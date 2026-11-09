@@ -10,3 +10,9 @@ Every agent you create must carry `role=<exact Paseo profile name>`; `create_age
 Prefer Paseo MCP `create_agent`, which records `paseo.parent-agent-id` automatically; labels example: `{"role":"Lead","deliverable":"short-slug"}`.
 For CLI creation, record the creator from `$PASEO_AGENT_ID`: `paseo run --label "role=Implementer" --label "parent=$PASEO_AGENT_ID" --label "deliverable=short-slug" ...`.
 Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on every agent that Lead creates. Every successor, in any role, must carry `predecessor=<old agent ID>` and retain the same `deliverable` label when present. Add `pr=<number>` once a PR exists if cheap.
+
+## Archiving and successions
+
+Archiving cascades to children and can kill their running work; messaging children does not protect them.
+Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
+Always archive via `agent-kit agents archive <agent-id>`.

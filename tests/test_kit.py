@@ -149,6 +149,11 @@ class KitTests(unittest.TestCase):
             for name in (*roots,*adapters):
                 with self.subTest(private=private,path=name):
                     body=(repo/name).read_text()
+                    for rule in ('Archiving cascades to children',
+                                 'messaging children does not protect them',
+                                 'agent-kit agents reparent --from <old> --to <successor>',
+                                 'Always archive via `agent-kit agents archive <agent-id>`'):
+                        self.assertIn(rule,body)
                     for label in ('role=<exact Paseo profile name>',
                                   'paseo.parent-agent-id', 'parent=$PASEO_AGENT_ID',
                                   'predecessor=<old agent ID>', 'same `deliverable` label',

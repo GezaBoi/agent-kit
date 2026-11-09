@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3 — 2026-11-09
+
+Guard Paseo archiving against cascading child shutdown: list unarchived children
+and descendants, reparent direct children with record verification, and refuse
+parent archiving unless descendants are moved or force-cascade is explicit.
+Require safe archive and reparent commands in succession rules and generated
+adapters; cover all Paseo mutations with isolated fixture/stub tests.
+
 ## 0.2.2 — 2026-11-09
 
 Require exact Paseo profile role labels and explicit creation ancestry, with

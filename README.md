@@ -237,6 +237,27 @@ a new name. Numeric names also require explicit authorization or a registry matc
 See the [import contract](docs/friction.md) for Sophie-tabs Markdown migration, estimate
 limits and recovery. Migration/rollout remains a separate project action.
 
+## Safe Paseo archiving
+
+```sh
+agent-kit agents children OLD_ID --recursive --json
+agent-kit agents reparent --from OLD_ID --to SUCCESSOR_ID --dry-run
+agent-kit agents reparent --from OLD_ID --to SUCCESSOR_ID
+agent-kit agents archive OLD_ID
+```
+
+Children reads persisted records under `$PASEO_HOME/agents` (default
+`~/.paseo/agents`); without `--recursive` it lists direct children. Archived
+agents are excluded. Reparent changes only unarchived direct children via Paseo
+argv and rereads records to verify each update; any failure exits nonzero.
+The successor must be outside the old parent's descendant tree to avoid cycles;
+move a successor created under the predecessor to its intended parent first.
+Archiving cascades to children and may kill running processes. Archive refuses
+while unarchived descendants remain and prints the reparent command. Explicit
+`--force-cascade` prints the affected descendants before archiving anyway.
+Messaging children does not protect them. Record errors fail closed; these
+checks are a snapshot, so avoid concurrent child creation during succession.
+
 ## Tools
 
 * `tools/pr-watch --repo OWNER/REPO --pr 123 --notify AGENT_ID --background`:

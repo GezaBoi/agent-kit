@@ -272,6 +272,9 @@ def doctor(path):
     return bool(errors)
 
 def main():
+    if len(sys.argv)>1 and sys.argv[1]=='agents':
+        from tools.agents import main as agents_main
+        return agents_main(sys.argv[2:])
     if len(sys.argv)>1 and sys.argv[1]=='friction':
         os.execv(str(ROOT/'tools/friction'),[str(ROOT/'tools/friction'),*sys.argv[2:]])
     if len(sys.argv)>1 and sys.argv[1]=='_hook': return hook_run(sys.argv[2],sys.argv[3],sys.argv[4:])
@@ -280,6 +283,7 @@ def main():
     s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
     sub.add_parser('status')
     sub.add_parser('friction',help='machine-local friction history; friction --help for commands')
+    sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
     a=p.parse_args()
     if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)
     elif a.action=='doctor': return doctor(a.repo)
