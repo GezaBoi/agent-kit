@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Wait for PR checks on the current head and notify a Paseo agent once."""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def duration(value):
+    m = re.fullmatch(r"([0-9]+)([smhd])", value)
+    if not m:
+        raise argparse.ArgumentTypeError("duration must be an integer followed by s, m, h, or d")
+    return int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo", required=True, help="OWNER/REPO")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--notify", required=True, help="Paseo agent ID")
+    p.add_argument("--required-only", action="store_true", help="watch only branch-protection required checks (repos with protection only)")
+    p.add_argument("--no-checks-grace", type=duration, default=600, help="how long an empty check list counts as still pending (default 10m)")
+    p.add_argument("--head")
+    p.add_argument("--timeout", type=duration, default=3 * 3600)
+    p.add_argument("--review-wait", type=duration, default=30 * 60)
+    p.add_argument("--interval", type=int, default=60)
+    p.add_argument("--background", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    return p
+
+
+def run(args, check=True):
+    return subprocess.run(args, check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def json_cmd(args):
+    return json.loads(run(args).stdout)
+
+
+def get_head(repo, pr):
+    return json_cmd(["gh", "pr", "view", str(pr), "-R", repo, "--json", "headRefOid"])["headRefOid"]
+
+
+def relevant_checks(rows):
+    return [r for r in rows if r.get("bucket") not in ("pass", "skipping")]
+
+
+def review_findings(repo, pr, head):
+    """Codex activity for this head: inline/review findings, plus clean summaries.
+
+    Codex posts findings as a PR review with inline comments (carrying commit_id),
+    but its clean summary as an issue comment (no commit_id); those count only if
+    posted after the head commit.
+    """
+    base = f"repos/{repo}/pulls/{pr}"
+    reviews = json_cmd(["gh", "api", base + "/reviews", "--paginate", "--slurp"])
+    comments = json_cmd(["gh", "api", base + "/comments", "--paginate", "--slurp"])
+    issue_comments = json_cmd(["gh", "api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "--slurp"])
+    head_date = json_cmd(["gh", "api", f"repos/{repo}/commits/{head}"])["commit"]["committer"]["date"]
+    reviews = [item for page in reviews for item in page]
+    comments = [item for page in comments for item in page]
+    issue_comments = [item for page in issue_comments for item in page]
+    found = []
+    for item in reviews + comments + issue_comments:
+        login = (item.get("user") or {}).get("login", "")
+        if "codex" not in login.lower():
+            continue
+        is_summary = item in issue_comments
+        if is_summary:
+            if (item.get("created_at") or "") < head_date:
+                continue
+        elif item.get("commit_id") != head:
+            continue
+        body = re.sub(r"\s+", " ", item.get("body") or "").strip()
+        if not body:
+            continue
+        title = item.get("path") or (body[:100] + ("…" if len(body) > 100 else ""))
+        if is_summary:
+            found.append((title, "summary"))
+            continue
+        priority = re.search(r"(?i)\b(P[0-3]|critical|high|medium|low)\b", body)
+        found.append((title, priority.group(1).upper() if priority else "unspecified"))
+    # Deduplicate repeated review/comment records while preserving order.
+    return list(dict.fromkeys(found))
+
+
+def make_report(repo, pr, head, status, failures, findings, review_wait):
+    lines = [f"PR watch: {repo}#{pr}", f"Head: {head}", f"Overall: {status}"]
+    for check in failures:
+        lines.append(f"Failing check: {check.get('name', 'unknown')} — {check.get('link', '')}")
+        link = check.get("link", "")
+        # GitHub's run URL is the only supported route to a failed log here. Keep it bounded.
+        match = re.search(r"/actions/runs/(\d+)", link)
+        if match:
+            proc = run(["gh", "run", "view", match[1], "-R", repo, "--log-failed"], check=False)
+            relevant = [line for line in proc.stdout.splitlines() if line.strip()][:20]
+            lines.extend("  " + line[:300] for line in relevant)
+    issues = [f for f in findings if f[1] != "summary"]
+    summaries = [f for f in findings if f[1] == "summary"]
+    if issues:
+        lines.append(f"Codex reviews: {len(issues)} finding(s)")
+        lines.extend(f"- {title[:180]} [priority: {priority}]" for title, priority in issues[:12])
+    elif summaries:
+        lines.append(f"Codex review: summary posted, no inline findings — {summaries[-1][0][:180]}")
+    else:
+        lines.append(f"No Codex review within {max(0, review_wait // 60)} min")
+    report = "\n".join(lines)
+    return report[:3900]
+
+
+def detached(opts):
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", opts.repo)
+    logdir = Path(os.environ.get("PR_WATCH_LOG_DIR", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "pr-watch")))
+    logdir.mkdir(parents=True, exist_ok=True)
+    logfile = logdir / f"{safe_repo}-{opts.pr}-{stamp}.log"
+    child = [sys.executable, str(Path(__file__).resolve())] + [x for x in sys.argv[1:] if x != "--background"]
+    with logfile.open("ab") as out:
+        proc = subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True, close_fds=True)
+    print(f"PID: {proc.pid}\nLog: {logfile}")
+
+
+def main():
+    opts = parser().parse_args()
+    if not re.fullmatch(r"[^/]+/[^/]+", opts.repo) or opts.pr < 1:
+        parser().error("--repo must be OWNER/REPO and --pr must be positive")
+    if opts.background:
+        detached(opts)
+        return 0
+    interval = max(60, opts.interval)
+    head = opts.head or get_head(opts.repo, opts.pr)
+    started = time.monotonic()
+    deadline = started + opts.timeout
+    status, failures = "timeout", []
+    while True:
+        current = get_head(opts.repo, opts.pr)
+        if current != head:
+            status = "superseded head"
+            break
+        cmd = ["gh", "pr", "checks", str(opts.pr), "-R", opts.repo, "--json", "name,state,bucket,link,workflow"]
+        if opts.required_only:
+            cmd.insert(6, "--required")
+        try:
+            checks = json_cmd(cmd)
+        except subprocess.CalledProcessError as e:
+            # gh exits non-zero while checks are pending or when none are reported yet; both mean keep waiting.
+            error = (e.stderr or "").lower()
+            checks = [] if "no checks reported" in error or "no required checks reported" in error else None
+        if checks is not None:
+            # An empty set is never a pass: CI may not have registered its runs yet.
+            if not checks:
+                if time.monotonic() - started >= opts.no_checks_grace:
+                    status = "no checks"
+                    break
+            else:
+                pending = [c for c in checks if c.get("bucket") == "pending"]
+                failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
+                if not pending:
+                    status = "fail" if failures else "pass"
+                    break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            status = "timeout"
+            break
+        time.sleep(min(interval, remaining))
+    findings = []
+    if status in ("pass", "fail") and opts.review_wait > 0:
+        review_deadline = time.monotonic() + opts.review_wait
+        while True:
+            if get_head(opts.repo, opts.pr) != head:
+                status = "superseded head"
+                break
+            try:
+                findings = review_findings(opts.repo, opts.pr, head)
+            except (subprocess.CalledProcessError, ValueError):
+                findings = []
+            if findings or time.monotonic() >= review_deadline:
+                break
+            time.sleep(min(interval, review_deadline - time.monotonic()))
+    report = make_report(opts.repo, opts.pr, head, status, failures, findings, opts.review_wait)
+    if opts.dry_run:
+        print(report)
+    else:
+        run(["paseo", "send", opts.notify, report, "--no-wait"])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        print(f"pr-watch: command failed: {shlex.join(exc.cmd)}", file=sys.stderr)
+        raise SystemExit(2)

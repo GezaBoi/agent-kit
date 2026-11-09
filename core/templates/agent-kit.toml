@@ -1,0 +1,10 @@
+schema_version = 1
+project = "Project"
+safety_prelude = "Follow the repository instructions. Preserve unrelated work. Obtain explicit authority for reserved actions."
+workflow = "Use the repository's documented delivery process."
+deploy_rules = "Deployment requires explicit authorization."
+gates = []
+targeted_tests = []
+heavy_classes = ["xcode", "browser-e2e", "next-build", "unit-test", "install"]
+[profiles]
+# lead = "Local profile name"

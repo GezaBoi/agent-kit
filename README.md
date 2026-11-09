@@ -1,0 +1,173 @@
+# agent-kit
+
+Portable operating rules and notification tools for coding agents. Python 3.11+
+standard library, Git and POSIX shell; no package installation required. Optional
+integrations: GitHub CLI for PR watching, Paseo CLI for notifications. No profiles,
+daemons, LaunchAgents or project rollout are installed automatically.
+
+## Use
+
+Clone this private repository, put its directory on `PATH`, and retain its release
+tags. Releases are pinned tags, never a floating branch:
+
+```sh
+agent-kit sync /path/to/repo --mode shared --version v0.1.0
+agent-kit sync /path/to/private-repo --mode private --version v0.1.0
+agent-kit status
+agent-kit doctor /path/to/repo
+```
+
+`--overlay /path/to/agent-kit.toml` supplies project-specific rules. Without it,
+first sync uses `core/templates/agent-kit.toml`; edit its safety prelude and gate
+commands before real adoption. Later syncs reuse the chosen mode, pin and overlay.
+`--source /path/to/release-repository` selects a local tagged source. Sync does not
+fetch, commit, push, merge, deploy or invoke project gates.
+
+The machine-local registry is `~/.config/agent-kit/repos.toml`, keyed by the
+absolute common Git directory (so all worktrees share one choice). Mode, tag,
+installed release location and last materialized repository are recorded there.
+`AGENT_KIT_CONFIG_HOME` and `AGENT_KIT_DATA_HOME` override config and release roots
+for isolated machines/tests. Releases live at
+`~/.local/share/agent-kit/<tag>-<content-hash>/`, with commit and per-file SHA-256
+hashes in `MANIFEST.json`. Modified installed/vendored releases fail validation.
+
+## Shared mode
+
+Commit `agent-kit.toml`, `.agent-kit/`, the marked sections in `AGENTS.md` and
+`CLAUDE.md`, and generated adapters. The vendored core and tools run offline with
+no machine runtime dependency. Generation preserves everything outside
+`<!-- agent-kit:begin -->` and `<!-- agent-kit:end -->`. Role skills are generated
+under `.claude/skills`, `.codex/skills` (compatibility), and `.agents/skills`
+(current Codex discovery); Claude commands live in `.claude/commands`.
+
+```sh
+python3 .agent-kit/generate.py . --check
+python3 .agent-kit/generate.py .
+.agent-kit/tools/heavy unit-test -- python3 -m unittest
+```
+
+The owning project decides which generated files to commit and how to review the
+diff; agent-kit does not alter its delivery policy. No automatic cross-mode
+conversion is offered, because it could remove tracked files or publish private
+rules. Reconcile existing files and the registry explicitly before changing mode.
+
+## Private mode and worktrees
+
+The overlay and release remain outside the repository. Local instructions and
+role adapters are materialized in each checkout and excluded by **exact paths**
+in `<common-git-dir>/info/exclude`. No tracked files or `.gitignore` are modified;
+Git metadata is machine-local and is not cloned/pushed to collaborators.
+
+* Codex: `AGENTS.override.md` includes the full current root `AGENTS.md` text,
+  followed by generated rules. Codex selects at most one instruction file at each
+  level, so merely pointing at `AGENTS.md` would lose safety rules in a no-tools
+  session. Nested repository instructions still apply. Resync after changing root
+  `AGENTS.md`; `doctor` catches a stale copy.
+* Claude Code: `CLAUDE.local.md` holds the rules. When no root `CLAUDE.md` exists,
+  it imports `@AGENTS.md` explicitly, because local Claude memory can suppress
+  AGENTS auto-discovery. Existing local memory outside the generated markers is
+  retained. No `.claude/settings.local.json` or user-level skills are needed.
+* Each tool's native role adapters are local/excluded. Tool paths embedded in
+  local instructions resolve to the pinned machine release, not another checkout.
+
+**Materialization uses a local Git hook dispatcher**, installed by private sync
+with repository-local `core.hooksPath=<common-git-dir>/agent-kit-hooks`. It chains
+existing executable hooks, including relative Husky paths, and materializes after
+`post-checkout` (branch/worktree checkout). It does not edit tracked Husky files.
+Only existing hooks plus `post-checkout` receive dispatchers: inventing an absent
+`push-to-checkout` or fsmonitor hook would change Git behavior. New releases refresh
+the dispatcher without losing its original hook chain. A registry lock serializes
+concurrent worktree materialization. Plain `git worktree add` is covered.
+
+A Paseo `workspace.create`/session lifecycle plugin was considered. It would need
+an installed/trusted TypeScript plugin and daemon configuration, miss worktrees
+made outside Paseo, and violate this phase's no-Paseo-change boundary. Git's hook
+is stdlib-only and works independently of the workspace creator.
+
+Failure modes and recovery:
+
+* `git -c core.hooksPath=/dev/null worktree add`, disabled hooks, a failing chained
+  hook, or later hook-manager reconfiguration can bypass materialization. Run
+  `agent-kit sync <worktree>` then `agent-kit doctor <worktree>` before agent launch.
+* Global/worktree-specific hooksPath overrides require explicit reconciliation;
+  sync refuses them. Do not suppress the error. A missing local release, moved
+  config directory, unavailable Python interpreter or insufficient permissions
+  also makes the hook fail visibly. Hook failure can leave a created worktree;
+  inspect and sync it rather than retrying creation blindly.
+* Newly added hooks in the old hook directory require another sync to get a
+  dispatcher. Git commands suppressing hooks cannot be made transparent; doctor
+  is the launch preflight. Concurrent launches before worktree creation completes
+  are unsupported.
+* Existing unowned overrides, edited role adapters, symlink outputs or tracked
+  private output paths are refused rather than overwritten. Private mode cannot
+  conceal files already tracked in a branch; resolve that conflict explicitly.
+* Turning off Claude local settings, safe mode, changing Codex discovery settings,
+  or instruction byte limits may disable/truncate instructions. Doctor checks file
+  setup, hashes and active hooks, not an already running model's context.
+
+Rollback of the dispatcher is local: read `previous` from
+`<common-git-dir>/agent-kit-hook.json`, restore `git config --local core.hooksPath`
+(or unset it if it pointed to the default hooks directory), then remove only
+agent-kit-owned local files, exact excludes, hook/state directories and registry
+entry. Do not delete shared files or another tool's hooks.
+
+## Overlay contract
+
+`core/overlay.schema.json` describes the schema; `generate.py` enforces it with
+stdlib `tomllib`. Unknown fields are rejected. Required fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema_version` | integer, `1` | Schema revision |
+| `project` | nonempty string | Project label |
+| `safety_prelude` | nonempty string | Full safety text for every worker/successor |
+| `workflow` | nonempty string | Branch/PR/spec/worktree process |
+| `deploy_rules` | nonempty string | Reserved promotion/deployment actions |
+| `gates` | string array | Project full gate commands |
+| `targeted_tests` | string array | Iteration/review checks |
+| `heavy_classes` | string array | Classes used by the project |
+| `profiles` | string map, optional | Role to local profile name; documentation only |
+
+Core policy is distilled from the original lead and routing templates and the
+token-efficiency policy. Concrete branch names, ticket/spec systems, test/deploy
+commands, profile names and machine facts belong in overlays.
+
+## Tools
+
+* `tools/pr-watch --repo OWNER/REPO --pr 123 --notify AGENT_ID --background`:
+  bounded exact-head GitHub check/review report. Watches all checks by default;
+  `--required-only` opts into protected-branch requirements. An empty check list
+  waits for registration until `--no-checks-grace` (10 minutes by default), then
+  reports `no checks`; it never reports an empty set as passing. `--dry-run` prints
+  without sending.
+  Logs default to `$XDG_STATE_HOME/pr-watch` (fallback `~/.local/state/pr-watch`);
+  override with `PR_WATCH_LOG_DIR`. `gh` and `paseo` are optional until invoked.
+* `tools/heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
+  foreground runs directly when `HEAVY_SCHEDULER` is absent; otherwise it executes
+  that scheduler's `CLASS -- COMMAND ...` protocol. The variable is an executable
+  path, not shell text. `heavy status` delegates or reports direct mode. Background
+  mode logs under `$XDG_STATE_HOME/heavy/logs` (`HEAVY_LOG_DIR` overrides) and sends
+  exactly one `paseo send AGENT_ID REPORT --no-wait` attempt on completion, including
+  launch failures. Reports include exit code, wall duration (including queue wait),
+  log path and bounded tail. Notification failures are logged without retries.
+  No wrapper can send after its own SIGKILL or host failure. Commands are executed
+  as argument arrays, never through an implicit shell.
+* `tools/checkpoint schema` emits a JSON handoff skeleton. Fill all fields and pipe
+  it to `tools/checkpoint write FILE`; `tools/checkpoint validate FILE` checks it.
+  Writes are atomic, permissions private, and require a nonempty full safety prelude.
+
+The machine scheduler is deliberately outside this repository. No scheduler or
+Paseo installation is needed for foreground portable tools.
+
+## Verification
+
+```sh
+python3 -m unittest discover -s tests -v
+sh tests/test-pr-watch.sh
+```
+
+Tests build tagged release fixtures and scratch clones in a private temporary
+directory outside repositories. They check shared drift/idempotence, private
+cleanliness/exclusions, plain worktrees and Husky chaining, release tampering,
+conflict preservation, checkpoint safety and one-shot background notification.
+Live no-tools instruction discovery probes are recorded in `docs/probes.md`.

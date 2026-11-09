@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Write or validate a JSON successor handoff; never accept a missing safety prelude."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+FIELDS = ('safety_prelude', 'objective', 'approved_scope', 'acceptance_criteria', 'repository', 'branch', 'head', 'decisions', 'remaining', 'findings', 'questions', 'authority', 'verification')
+def validate(data):
+    if not isinstance(data, dict): raise ValueError('checkpoint must be an object')
+    missing = [k for k in FIELDS if k not in data]
+    if missing: raise ValueError('missing fields: ' + ', '.join(missing))
+    if not isinstance(data['safety_prelude'], str) or not data['safety_prelude'].strip():
+        raise ValueError('safety_prelude must contain the full nonempty safety text')
+    for key in ('objective', 'repository', 'branch', 'head', 'authority'):
+        if not isinstance(data[key], str) or not data[key].strip(): raise ValueError(key + ' must be nonempty text')
+    for key in ('approved_scope', 'acceptance_criteria', 'decisions', 'remaining', 'findings', 'questions', 'verification'):
+        if not isinstance(data[key], list): raise ValueError(key + ' must be a list')
+    return data
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='action', required=True)
+    sub.add_parser('schema')
+    for name in ('write','validate'):
+        s=sub.add_parser(name); s.add_argument('path', type=Path)
+    a=p.parse_args()
+    if a.action=='schema': print(json.dumps({k: ('' if k in ('safety_prelude','objective','repository','branch','head','authority') else []) for k in FIELDS}, indent=2)); return
+    data=validate(json.loads(sys.stdin.read() if a.action=='write' else a.path.read_text()))
+    if a.action=='write':
+        a.path.parent.mkdir(parents=True,exist_ok=True)
+        fd,tmp=tempfile.mkstemp(dir=a.path.parent, prefix='.checkpoint-')
+        try:
+            with os.fdopen(fd,'w') as f: json.dump(data,f,indent=2); f.write('\n')
+            os.replace(tmp,a.path)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+    print('valid checkpoint')
+if __name__=='__main__':
+    try: main()
+    except (ValueError,OSError) as e: print(str(e),file=sys.stderr); sys.exit(2)

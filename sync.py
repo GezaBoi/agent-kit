@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Pinned, offline agent-kit sync with machine-local repository visibility."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from generate import BEGIN, END, outputs, overlay
+
+ROOT = Path(__file__).resolve().parent
+HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
+
+def git(repo, *args, check=True):
+    return subprocess.run(['git', '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
+
+def locations():
+    config = Path(os.environ.get('AGENT_KIT_CONFIG_HOME', str(Path.home()/'.config/agent-kit')))
+    cache = Path(os.environ.get('AGENT_KIT_DATA_HOME', str(Path.home()/'.local/share/agent-kit')))
+    return config, cache
+
+def identity(repo):
+    repo = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+    return repo, common
+
+def digest(value): return hashlib.sha256(value).hexdigest()
+
+def hashes(path):
+    return {str(p.relative_to(path)): digest(p.read_bytes()) for p in sorted(path.rglob('*')) if p.is_file() and '.git' not in p.relative_to(path).parts and '__pycache__' not in p.parts and p.relative_to(path) != Path('MANIFEST.json')}
+
+def load_registry():
+    path = locations()[0]/'repos.toml'
+    return tomllib.loads(path.read_text()).get('repos', {}) if path.exists() else {}
+
+def save_registry(repos):
+    path = locations()[0]/'repos.toml'; path.parent.mkdir(parents=True, exist_ok=True)
+    text = '# Machine-local repository choices. No credentials or remote URLs.\n'
+    for key, item in sorted(repos.items()):
+        text += '\n[repos.' + json.dumps(key) + ']\n'
+        for k,v in sorted(item.items()): text += k + ' = ' + json.dumps(v) + '\n'
+    atomic(path, text)
+
+def atomic(path, text):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.agent-kit-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f: f.write(text)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+@contextlib.contextmanager
+def registry_lock():
+    path = locations()[0]/'registry.lock'; path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX); yield
+
+def snapshot(source, version):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', version): raise ValueError('version must be a tag name')
+    # Resolve tags, never arbitrary branch tips. Archive contains no Git metadata.
+    commit = git(source, 'rev-parse', '--verify', f'refs/tags/{version}^{{commit}}')
+    raw = subprocess.run(['git','-C',str(source),'archive',commit],check=True,capture_output=True).stdout
+    with tempfile.TemporaryDirectory(prefix='agent-kit-archive-') as tmp:
+        temp = Path(tmp)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            for member in archive.getmembers():
+                if member.issym() or member.islnk() or not (member.isfile() or member.isdir()) or not Path(member.name).parts or '..' in Path(member.name).parts or Path(member.name).is_absolute():
+                    raise ValueError('unsafe release archive')
+            archive.extractall(temp, filter='data') if sys.version_info >= (3,12) else archive.extractall(temp)
+        release_hash = digest(json.dumps(hashes(temp),sort_keys=True).encode())
+        target = locations()[1]/f'{version}-{release_hash[:16]}'
+        manifest = {'version':version, 'commit':commit, 'hash':release_hash, 'files':hashes(temp)}
+        if target.exists():
+            if hashes(target) != manifest['files']: raise ValueError('installed release was modified')
+        else:
+            target.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copytree(temp,target)
+            atomic(target/'MANIFEST.json',json.dumps(manifest,indent=2)+'\n')
+    return target, manifest
+
+def state_path(common, repo): return common/'agent-kit-state'/f'{digest(str(repo).encode())[:24]}.json'
+
+def tracked(repo, name):
+    return bool(git(repo,'ls-files','--',name))
+
+def validate_write(repo, out, private, old_state):
+    for name, value in out.items():
+        path = repo/name
+        for parent in (path, *list(path.parents)[:len(Path(name).parts)-1]):
+            if parent.is_symlink(): raise ValueError(f'refusing symlink: {parent}')
+        if private and tracked(repo,name): raise ValueError(f'private output is tracked: {name}')
+        if path.exists() and path.read_text() != value:
+            old_hash = old_state.get('outputs',{}).get(name)
+            # Marked native instruction sections preserve owner text; role adapters are wholly owned.
+            marked = name in ('AGENTS.md','CLAUDE.md','CLAUDE.local.md')
+            if name == 'AGENTS.override.md': marked = False
+            if not marked and old_hash != digest(path.read_bytes()):
+                raise ValueError(f'unmanaged or modified output: {name}')
+            if name == 'CLAUDE.local.md' and path.read_text().count(BEGIN) not in (0,1):
+                raise ValueError('malformed local instructions')
+
+def check_hooks(repo, common):
+    current = git(repo,'config','--local','--get','core.hooksPath',check=False)
+    effective = git(repo,'config','--get','core.hooksPath',check=False)
+    if effective and effective != current: raise ValueError('worktree/global hooksPath override: reconcile before sync')
+    destination = common/'agent-kit-hooks'
+    if destination.exists() and not (common/'agent-kit-hook.json').exists(): raise ValueError('unmanaged hook dispatcher directory')
+
+def install_hooks(repo, common, kit):
+    check_hooks(repo, common)
+    destination = common/'agent-kit-hooks'
+    current = git(repo,'config','--local','--get','core.hooksPath',check=False)
+    meta = common/'agent-kit-hook.json'
+    if current == str(destination):
+        if not meta.exists(): raise ValueError('missing hook chain metadata')
+        previous = json.loads(meta.read_text())['previous']
+    else:
+        previous = current or str(common/'hooks')
+    # Worktree-local overrides would win over our common configuration.
+    effective = git(repo,'config','--get','core.hooksPath',check=False)
+    if effective and effective != current: raise ValueError('worktree/global hooksPath override: reconcile before sync')
+    if destination.exists() and not meta.exists(): raise ValueError('unmanaged hook dispatcher directory')
+    destination.mkdir(exist_ok=True)
+    metadata = {'previous':previous, 'kit':str(kit), 'config':str(locations()[0]), 'data':str(locations()[1])}
+    atomic(meta,json.dumps(metadata)+'\n')
+    import shlex
+    for hook in HOOKS:
+        prior = Path(previous)/hook
+        if not prior.is_absolute(): prior = repo/prior
+        if hook != 'post-checkout' and not (prior.is_file() and os.access(prior,os.X_OK)):
+            (destination/hook).unlink(missing_ok=True)
+            continue
+        script = '#!/bin/sh\nexec ' + shlex.join([sys.executable,str(kit/'sync.py'),'_hook',str(meta),hook]) + ' "$@"\n'
+        atomic(destination/hook,script); (destination/hook).chmod(0o755)
+    git(repo,'config','--local','core.hooksPath',str(destination))
+
+def hook_run(meta, hook, args):
+    data = json.loads(Path(meta).read_text())
+    old = Path(data['previous'])/hook
+    code = 0
+    if old.is_file() and os.access(old,os.X_OK): code = subprocess.run([str(old),*args]).returncode
+    if code: return code
+    if hook == 'post-checkout' and len(args) >= 3 and args[2] == '1':
+        os.environ['AGENT_KIT_CONFIG_HOME'] = data['config']; os.environ['AGENT_KIT_DATA_HOME'] = data['data']
+        # Git exports GIT_DIR/GIT_WORK_TREE to hooks. Strip repository selectors so
+        # identity comes from the new worktree's cwd, not its parent checkout.
+        for name in ('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_PREFIX'):
+            os.environ.pop(name,None)
+        sync(Path.cwd(), materialize=True)
+    return 0
+
+def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False):
+    repo, common = identity(path)
+    with registry_lock():
+        registry = load_registry(); key = str(common); entry = registry.get(key,{})
+        mode = mode or entry.get('mode')
+        if mode not in ('private','shared'): raise ValueError('first sync requires --mode shared|private')
+        if entry and mode != entry['mode']: raise ValueError('mode transition requires explicit removal of prior generated files/registry entry; never remove tracked files automatically')
+        if materialize:
+            if not entry or mode != 'private': return
+            kit = Path(entry['kit']); manifest = json.loads((kit/'MANIFEST.json').read_text())
+            if hashes(kit) != manifest['files']: raise ValueError('installed release was modified')
+        else:
+            version = version or entry.get('version') or 'v'+(source/'VERSION').read_text().strip()
+            kit, manifest = snapshot(source,version)
+        local_config = locations()[0]/'overlays'/f'{digest(key.encode())[:24]}.toml'
+        overlay_path = local_config if mode == 'private' else repo/'agent-kit.toml'
+        config_text = Path(config).read_text() if config else (overlay_path.read_text() if overlay_path.exists() else (kit/'core/templates/agent-kit.toml').read_text())
+        # Validate before touching the repository.
+        with tempfile.TemporaryDirectory(prefix='agent-kit-overlay-') as tmp:
+            validation = Path(tmp)/'overlay.toml'; validation.write_text(config_text); overlay(validation)
+            out = outputs(repo,kit,validation,mode == 'private')
+        state = state_path(common,repo)
+        old_state = json.loads(state.read_text()) if state.exists() else {}
+        validate_write(repo,out,mode == 'private',old_state)
+        if mode == 'private': check_hooks(repo,common)
+        if mode == 'shared':
+            vendor = repo/'.agent-kit'
+            if vendor.exists():
+                if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
+                old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
+                if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
+                shutil.rmtree(vendor)
+            shutil.copytree(kit,vendor,ignore=shutil.ignore_patterns('__pycache__'))
+        else:
+            exclude = common/'info/exclude'; existing = exclude.read_text() if exclude.exists() else ''
+            exclusions = list(out)
+            missing = ['/'+name for name in exclusions if '/'+name not in existing.splitlines()]
+            if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n')
+        atomic(overlay_path,config_text)
+        for name,text in out.items(): atomic(repo/name,text)
+        atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
+        registry[key] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}
+        save_registry(registry)
+        if mode == 'private': install_hooks(repo,common,kit)
+    print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
+
+def doctor(path):
+    repo,common = identity(path); entry = load_registry().get(str(common))
+    errors=[]
+    if not entry: errors.append('not registered; run sync --mode shared|private')
+    else:
+        state = state_path(common,repo)
+        if not state.exists(): errors.append('worktree not materialized; run sync')
+        else:
+            data=json.loads(state.read_text()); mode=entry['mode']
+            kit=Path(entry['kit']) if mode=='private' else repo/'.agent-kit'
+            if not (kit/'MANIFEST.json').exists(): errors.append('release missing')
+            else:
+                manifest=json.loads((kit/'MANIFEST.json').read_text())
+                if hashes(kit)!=manifest['files'] or manifest['hash']!=data['hash']: errors.append('release drift')
+            for tool in ('heavy','pr-watch','checkpoint'):
+                executable=kit/'tools'/tool
+                if not executable.is_file() or not os.access(executable,os.X_OK): errors.append('tool missing or not executable: '+tool)
+            config=locations()[0]/'overlays'/f'{digest(str(common).encode())[:24]}.toml' if mode=='private' else repo/'agent-kit.toml'
+            try:
+                expected=outputs(repo,kit,config,mode=='private')
+                for name,value in expected.items():
+                    p=repo/name
+                    if p.is_symlink() or not p.exists() or p.read_text()!=value: errors.append('missing or stale: '+name)
+                    if mode=='private':
+                        if tracked(repo,name): errors.append('tracked private file: '+name)
+                        if not git(repo,'check-ignore','--no-index','--',name,check=False): errors.append('not excluded: '+name)
+                if mode=='private' and git(repo,'config','--get','core.hooksPath',check=False)!=str(common/'agent-kit-hooks'): errors.append('worktree materialization hook inactive')
+                if mode=='private':
+                    dispatcher=common/'agent-kit-hooks/post-checkout'
+                    metadata=common/'agent-kit-hook.json'
+                    if not dispatcher.is_file() or not os.access(dispatcher,os.X_OK) or not metadata.exists(): errors.append('worktree hook missing or not executable')
+            except (ValueError,OSError) as e: errors.append(str(e))
+    print(json.dumps({'repo':str(repo),'ok':not errors,'errors':errors},indent=2))
+    return bool(errors)
+
+def main():
+    if len(sys.argv)>1 and sys.argv[1]=='_hook': return hook_run(sys.argv[2],sys.argv[3],sys.argv[4:])
+    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='action',required=True)
+    s=sub.add_parser('sync'); s.add_argument('repo',type=Path); s.add_argument('--mode',choices=('shared','private')); s.add_argument('--version'); s.add_argument('--source',type=Path,default=ROOT); s.add_argument('--overlay',type=Path)
+    s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
+    sub.add_parser('status')
+    a=p.parse_args()
+    if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)
+    elif a.action=='doctor': return doctor(a.repo)
+    else: print(json.dumps(load_registry(),indent=2))
+    return 0
+
+if __name__=='__main__':
+    try: raise SystemExit(main())
+    except (ValueError,OSError,subprocess.CalledProcessError) as e:
+        print('agent-kit: '+str(e),file=sys.stderr); raise SystemExit(2)

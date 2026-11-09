@@ -1,0 +1,157 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+import generate
+
+def run(*args, cwd=None, env=None, ok=True, input=None):
+    p=subprocess.run([str(a) for a in args],cwd=cwd,env=env,text=True,input=input,capture_output=True)
+    if ok and p.returncode: raise AssertionError(f'{args}: {p.stdout}\n{p.stderr}')
+    return p
+
+class KitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.release=tempfile.TemporaryDirectory(prefix='agent-kit-test-release-')
+        cls.source=Path(cls.release.name)/'source'
+        shutil.copytree(ROOT,cls.source,ignore=shutil.ignore_patterns('.git','__pycache__'))
+        run('git','init','-b','main',cwd=cls.source)
+        run('git','add','.',cwd=cls.source)
+        run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Release fixture',cwd=cls.source)
+        run('git','tag','v0.1.0',cwd=cls.source)
+    @classmethod
+    def tearDownClass(cls): cls.release.cleanup()
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='agent-kit-test-'); self.addCleanup(self.temp.cleanup)
+        self.base=Path(self.temp.name); self.origin=self.base/'origin'; self.origin.mkdir()
+        run('git','init','-b','main',cwd=self.origin)
+        (self.origin/'AGENTS.md').write_text('Project rules stay here.\n')
+        (self.origin/'README.md').write_text('Small test repository\n')
+        run('git','add','.',cwd=self.origin)
+        run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Initial',cwd=self.origin)
+        self.repo=self.base/'clone'; run('git','clone',self.origin,self.repo)
+        self.env={**os.environ,'AGENT_KIT_CONFIG_HOME':str(self.base/'config'),'AGENT_KIT_DATA_HOME':str(self.base/'data'),'GIT_CONFIG_NOSYSTEM':'1'}
+    def cli(self,*args,ok=True):
+        return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)
+    def sync(self,mode,repo=None):
+        return self.cli('sync',repo or self.repo,'--mode',mode,'--version','v0.1.0','--source',self.source)
+    def test_shared_offline_generation_and_drift(self):
+        self.sync('shared'); self.assertEqual(self.cli('doctor',self.repo).returncode,0)
+        self.assertIn('Project rules stay here.',(self.repo/'AGENTS.md').read_text())
+        self.assertTrue((self.repo/'.agent-kit/tools/heavy').stat().st_mode&0o111)
+        self.assertEqual(generate.generate(self.repo,self.repo/'.agent-kit',self.repo/'agent-kit.toml',check=True),[])
+        before=(self.repo/'AGENTS.md').read_text(); self.sync('shared')
+        self.assertEqual(before,(self.repo/'AGENTS.md').read_text())
+        skill=self.repo/'.claude/skills/agent-kit-lead/SKILL.md'; skill.write_text('owner edit')
+        self.assertNotEqual(self.sync_failure('shared').returncode,0)
+        self.assertEqual(skill.read_text(),'owner edit')
+    def sync_failure(self,mode): return self.cli('sync',self.repo,'--mode',mode,'--source',self.source,ok=False)
+    def test_private_clean_excluded_and_plain_worktree(self):
+        self.sync('private')
+        self.assertEqual(run('git','status','--porcelain',cwd=self.repo).stdout,'')
+        self.assertFalse((self.repo/'agent-kit.toml').exists()); self.assertFalse((self.repo/'.gitignore').exists())
+        self.assertIn('AGENTS.override.md',run('git','check-ignore','AGENTS.override.md',cwd=self.repo).stdout)
+        worktree=self.base/'new-worktree'
+        run('git','worktree','add','-b','scratch',worktree,cwd=self.repo,env=self.env)
+        self.assertEqual(run('git','status','--porcelain',cwd=worktree).stdout,'')
+        self.cli('doctor',worktree)
+        registry=json.loads(self.cli('status').stdout); installed=Path(next(iter(registry.values()))['kit'])
+        env={**self.env}; env.pop('HEAVY_SCHEDULER',None)
+        run(installed/'tools/heavy','unit-test','--',sys.executable,'-c','print(42)',cwd=worktree,env=env)
+        self.assertIn('safety_prelude',json.loads(run(installed/'tools/checkpoint','schema',cwd=worktree).stdout))
+        run(installed/'tools/pr-watch','--help',cwd=worktree)
+        self.assertIn('Project rules stay here.',(worktree/'AGENTS.override.md').read_text())
+        (worktree/'AGENTS.override.md').unlink()
+        self.assertNotEqual(self.cli('doctor',worktree,ok=False).returncode,0)
+    def test_private_preserves_husky_chain(self):
+        hookdir=self.repo/'.husky/_'; hookdir.mkdir(parents=True)
+        marker=self.base/'hook-ran'
+        hook=hookdir/'post-checkout'; hook.write_text('#!/bin/sh\nprintf ran >> '+str(marker)+'\n'); hook.chmod(0o755)
+        run('git','add','.husky',cwd=self.repo)
+        run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Hooks',cwd=self.repo)
+        run('git','config','core.hooksPath','.husky/_',cwd=self.repo)
+        self.sync('private'); wt=self.base/'husky-worktree'
+        run('git','worktree','add','-b','scratch',wt,cwd=self.repo,env=self.env)
+        self.assertEqual(marker.read_text(),'ran'); self.cli('doctor',wt)
+    def test_resync_keeps_original_hook_chain_and_doctor_checks_hook(self):
+        self.sync('private'); self.sync('private')
+        common=Path(run('git','rev-parse','--path-format=absolute','--git-common-dir',cwd=self.repo).stdout.strip())
+        metadata=json.loads((common/'agent-kit-hook.json').read_text())
+        self.assertEqual(metadata['previous'],str(common/'hooks'))
+        self.assertFalse((common/'agent-kit-hooks/push-to-checkout').exists())
+        self.assertFalse((common/'agent-kit-hooks/fsmonitor-watchman').exists())
+        self.cli('doctor',self.repo)
+        (common/'agent-kit-hooks/post-checkout').unlink()
+        self.assertNotEqual(self.cli('doctor',self.repo,ok=False).returncode,0)
+    def test_private_preserves_edited_owned_override(self):
+        self.sync('private')
+        local=self.repo/'AGENTS.override.md'; text=local.read_text()+'\nOwner edit\n'; local.write_text(text)
+        self.assertNotEqual(self.sync_failure('private').returncode,0)
+        self.assertEqual(local.read_text(),text)
+    def test_private_global_hook_override_fails_before_outputs(self):
+        global_config=self.base/'gitconfig'; global_config.write_text('[core]\n hooksPath = /unused/example-hooks\n')
+        self.env['GIT_CONFIG_GLOBAL']=str(global_config)
+        self.assertNotEqual(self.sync_failure('private').returncode,0)
+        self.assertFalse((self.repo/'AGENTS.override.md').exists())
+        self.assertEqual(run('git','status','--porcelain',cwd=self.repo).stdout,'')
+    def test_private_refuses_tracked_output(self):
+        (self.repo/'AGENTS.override.md').write_text('Owned instruction')
+        run('git','add','AGENTS.override.md',cwd=self.repo)
+        self.assertNotEqual(self.sync_failure('private').returncode,0)
+        self.assertEqual((self.repo/'AGENTS.override.md').read_text(),'Owned instruction')
+    def test_private_refuses_unowned_override(self):
+        (self.repo/'AGENTS.override.md').write_text('Owner local override')
+        self.assertNotEqual(self.sync_failure('private').returncode,0)
+    def test_release_tampering_and_missing_tag(self):
+        self.assertNotEqual(self.cli('sync',self.repo,'--mode','private','--version','nope','--source',self.source,ok=False).returncode,0)
+        self.sync('private'); cache=next((self.base/'data').iterdir()); (cache/'tools/heavy').write_text('bad')
+        self.assertNotEqual(self.cli('doctor',self.repo,ok=False).returncode,0)
+    def test_section_preserves_surrounding_content(self):
+        old='before\n'+generate.BEGIN+'\nold\n'+generate.END+'\nafter\n'
+        self.assertEqual(generate.section(old,'new'),'before\n'+generate.BEGIN+'\nnew\n'+generate.END+'\nafter\n')
+        with self.assertRaises(ValueError): generate.section(generate.BEGIN,'new')
+    def test_overlay_rejects_unknown_and_missing_safety(self):
+        p=self.base/'overlay.toml'; p.write_text('schema_version=1\nproject="x"\n')
+        with self.assertRaises(ValueError): generate.overlay(p)
+        p.write_text((ROOT/'core/templates/agent-kit.toml').read_text()+'\ninvalid = 1\n')
+        with self.assertRaises(ValueError): generate.overlay(p)
+    def test_checkpoint_round_trip_and_safety(self):
+        data=json.loads(run(ROOT/'tools/checkpoint','schema').stdout)
+        for key in ('safety_prelude','objective','repository','branch','head','authority'): data[key]='full text'
+        path=self.base/'handoff.json'
+        run(ROOT/'tools/checkpoint','write',path,input=json.dumps(data))
+        run(ROOT/'tools/checkpoint','validate',path)
+        data['safety_prelude']=''
+        bad=run(ROOT/'tools/checkpoint','write',path,input=json.dumps(data),ok=False)
+        self.assertEqual(bad.returncode,2); self.assertEqual(json.loads(path.read_text())['safety_prelude'],'full text')
+    def test_heavy_direct_and_configured_scheduler(self):
+        env={**self.env}; env.pop('HEAVY_SCHEDULER',None)
+        result=run(ROOT/'tools/heavy','unit-test','--',sys.executable,'-c','import sys;print("direct");sys.exit(7)',env=env,ok=False)
+        self.assertEqual(result.returncode,7); self.assertIn('direct',result.stdout)
+        scheduler=self.base/'scheduler'; scheduler.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\nshift\nshift\nexec "$@"\n'); scheduler.chmod(0o755)
+        env['HEAVY_SCHEDULER']=str(scheduler)
+        self.assertIn('unit-test',run(ROOT/'tools/heavy','unit-test','--','true',env=env).stdout)
+    def test_heavy_background_exactly_one_notification(self):
+        binpath=self.base/'bin'; binpath.mkdir(); marker=self.base/'notify'
+        paseo=binpath/'paseo'; paseo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_FILE"\n'); paseo.chmod(0o755)
+        env={**self.env,'PATH':str(binpath)+':'+os.environ['PATH'],'NOTIFY_FILE':str(marker),'HEAVY_LOG_DIR':str(self.base/'logs')}; env.pop('HEAVY_SCHEDULER',None)
+        result=run(ROOT/'tools/heavy','unit-test','--background','--notify','fake-agent','--',sys.executable,'-c','print("finished");raise SystemExit(3)',env=env)
+        output=json.loads(result.stdout)
+        import time
+        for _ in range(100):
+            if marker.exists(): break
+            time.sleep(.05)
+        self.assertTrue(marker.exists()); message=marker.read_text()
+        self.assertEqual(message.count('send fake-agent'),1); self.assertIn('--no-wait',message)
+        self.assertIn('Exit code: 3',message); self.assertIn('Duration:',message); self.assertIn(output['log'],message); self.assertIn('finished',message)
+
+if __name__=='__main__': unittest.main()
