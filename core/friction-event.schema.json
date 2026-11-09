@@ -1,0 +1,361 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-kit friction event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "at",
+    "action",
+    "evidence",
+    "item"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "action": {
+      "enum": [
+        "add",
+        "import",
+        "set-state",
+        "auto-archive"
+      ]
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "item": {
+      "$ref": "#/$defs/item"
+    }
+  },
+  "$defs": {
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1
+        },
+        "first_seen": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "last_seen": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "what": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lost_minutes": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "estimated_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "estimated_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "agent_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "kind": {
+          "enum": [
+            "one-off",
+            "systemic"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "project",
+            "kit"
+          ]
+        },
+        "cause": {
+          "type": "string"
+        },
+        "confidence": {
+          "enum": [
+            "unknown",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "fix_idea": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "human_interruptions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "enum": [
+            "open",
+            "fix-agreed",
+            "solved",
+            "archived"
+          ]
+        },
+        "owner": {
+          "type": "string"
+        },
+        "links": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prs",
+            "agent_ids",
+            "commits",
+            "other"
+          ],
+          "properties": {
+            "prs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "agent_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "commits": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "other": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "occurrences": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/occurrence"
+          }
+        },
+        "solved_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "watch_until": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "archived_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "project",
+        "first_seen",
+        "last_seen",
+        "what",
+        "lost_minutes",
+        "estimated_tokens",
+        "estimated_usd",
+        "agent_ids",
+        "kind",
+        "scope",
+        "cause",
+        "confidence",
+        "fix_idea",
+        "count",
+        "human_interruptions",
+        "state",
+        "owner",
+        "links",
+        "occurrences",
+        "solved_at",
+        "watch_until",
+        "archived_at"
+      ]
+    },
+    "occurrence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lost_minutes": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "estimated_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "estimated_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "human_interruptions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "agent_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "links": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prs",
+            "agent_ids",
+            "commits",
+            "other"
+          ],
+          "properties": {
+            "prs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "agent_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "commits": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "other": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "what": {
+          "type": "string"
+        },
+        "cause": {
+          "type": "string"
+        },
+        "confidence": {
+          "enum": [
+            "unknown",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "cost_note": {
+          "type": "string"
+        },
+        "source_note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "count",
+        "lost_minutes",
+        "estimated_tokens",
+        "estimated_usd",
+        "human_interruptions",
+        "agent_ids",
+        "links",
+        "what",
+        "cause",
+        "confidence",
+        "cost_note",
+        "source_note"
+      ]
+    }
+  }
+}

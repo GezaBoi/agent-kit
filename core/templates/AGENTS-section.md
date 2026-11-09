@@ -6,4 +6,4 @@
 
 {overlay}
 
-Tools: `{tools}/heavy`, `{tools}/pr-watch`, `{tools}/checkpoint`.
+Tools: `{tools}/heavy`, `{tools}/pr-watch`, `{tools}/checkpoint`, `{tools}/friction`.

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 — 2026-11-09
+
+Add core friction tracking: versioned machine-local JSONL events and item states,
+flock-safe deduplication and episode replay protection, proposal thresholds,
+authorized/verified lifecycle transitions, recurrence and lazy watch/expiry.
+Ship the friction CLI and agent-kit entry point, weekly cross-project JSON
+digests, Markdown exports, Sophie-tabs table and JSON observation importers.
+Shared/private overlays configure thresholds and outside-repository storage.
+Lead/Orchestrator rules require boundary reports and normal-supervision triage;
+no project rollout, writer commits, new daemon or automatic publication.
+
 ## 0.1.2 — 2026-11-09
 
 Repository identity and overlay/machine-default project caps are passed to the

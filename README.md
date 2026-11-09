@@ -11,8 +11,8 @@ Clone this private repository, put its directory on `PATH`, and retain its relea
 tags. Releases are pinned tags, never a floating branch:
 
 ```sh
-agent-kit sync /path/to/repo --mode shared --version v0.1.2
-agent-kit sync /path/to/private-repo --mode private --version v0.1.2
+agent-kit sync /path/to/repo --mode shared --version v0.2.0
+agent-kit sync /path/to/private-repo --mode private --version v0.2.0
 agent-kit status
 agent-kit doctor /path/to/repo
 ```
@@ -139,6 +139,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `targeted_tests` | string array | Iteration/review checks |
 | `heavy_classes` | string array | Classes used by the project |
 | `profiles` | string map, optional | Role to local profile name; documentation only |
+| `friction` | table, optional | Machine-local storage and fix-proposal thresholds; see [friction contract](docs/friction.md) |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -169,6 +170,65 @@ the configured cap. No project lock removal is performed by sync.
 Core policy is distilled from the original lead and routing templates and the
 token-efficiency policy. Concrete branch names, ticket/spec systems, test/deploy
 commands, profile names and machine facts belong in overlays.
+
+## Friction tracking
+
+Delivery friction is a core Lead/Orchestrator responsibility. At merge-ready or a
+terminal blocked boundary, record a concise 3–5-line episode through the tool:
+
+```sh
+agent-kit friction add --what "Review reran full gates" --kind systemic \
+  --cause "Brief omitted review budget" --confidence high --lost-minutes 45 \
+  --fix-idea "Target changed hunks and cap rounds" --agent-id SOURCE_AGENT \
+  --occurrence-id DELIVERY_EPISODE --scope kit
+agent-kit friction list
+agent-kit friction show ITEM_ID
+agent-kit friction set-state ITEM_ID fix-agreed --owner lead --evidence "Owner approved scoped fix"
+agent-kit friction set-state ITEM_ID solved --evidence "Targeted regression passed"
+agent-kit friction digest --week
+agent-kit friction digest --all-projects --week --format json
+agent-kit friction export --format md
+agent-kit friction --project PROJECT import-md /private/path/FRICTION.md
+agent-kit friction --project PROJECT import-json /private/path/items.json
+```
+
+`tools/friction` is also directly executable, including from vendored/pinned kits.
+Project selection defaults to the shared/private overlay label; `--project` can
+select one explicitly. Use unique labels for unrelated projects. `--id` merges
+explicitly; otherwise similar what+cause deduplicate. Repeated reports must reuse
+`--occurrence-id` to avoid counting an episode twice. Keep unknown time/cost
+unknown; optional `--estimated-tokens`, `--estimated-usd`, repeated `--agent-id`,
+`--pr`, `--commit`, and `--link` retain evidence for reporting/usage joins.
+
+Logs are **always machine-local**, regardless of shared/private mode:
+`$XDG_STATE_HOME/agent-kit/friction/<project>.jsonl` (fallback
+`~/.local/state/agent-kit/friction/`). Override with `AGENT_KIT_FRICTION_DIR` or
+`[friction].storage_dir`, both absolute directories outside every Git repository.
+No friction data is automatically exported, staged or committed. Flock protects
+appends and state changes; each versioned event retains the complete item and
+occurrences. Malformed/partial histories fail visibly without silent truncation.
+
+`add` prints **FIX PROPOSAL DUE** at three occurrences, 120 known lost minutes, or
+any human interruption (`--human-interruption`). Override with overlay fields
+`friction.proposal_occurrences`, `friction.proposal_lost_minutes`, and
+`friction.proposal_human_interruptions`. A proposal is not implementation approval.
+Authorized fixes become fix-agreed; verified fixes become solved with a 14-day
+watch. Recurrence reopens the same item. Completed watches archive, and only an
+open, nonrecurring one-off expires after 30 days; systemic/agreed work never
+expires. History is retained. Lifecycle transitions are applied on access, without
+a daemon.
+
+Digests rank up to three actionable records by human interruptions, occurrences,
+lost time, then estimated cost. `--week` selects the current UTC ISO week; an
+explicit `--week YYYY-Www` is supported. `--all-projects --format json` is the Dev
+weekly usage-report hook, including agent ids and episode cost provenance. A local
+index discovers previously used override storage roots. The CLI prints reports;
+it never publishes messages, schedules work, or invents a punctual supervision
+loop. The orchestrator owns weekly publication and its delivered-week marker.
+
+See the [schema, lifecycle, storage and import contract](docs/friction.md) for
+JSON imports of memory-held records, Sophie-tabs Markdown migration, estimate
+limits and recovery. Migration/rollout remains a separate project action.
 
 ## Tools
 

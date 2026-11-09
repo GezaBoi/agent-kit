@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Record delivery friction locally; thresholds propose work without granting authority."""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from machine import project_context
+from friction_store import (Store, digest, import_json, import_md, project_file,
+                            safe_directory, validate_config, known_directories, directory_items)
+
+
+def markdown(items, detailed=False):
+    fields=('id','project','what','lost_minutes','estimated_tokens','estimated_usd','count','kind','state','owner','fix_idea')
+    def cell(value):
+        return ('unknown' if value is None else str(value)).replace('|','\\|').replace('\n','<br>')
+    if detailed:
+        sections=[]
+        for item in items:
+            lines=['## '+cell(item['id'])+' — '+cell(item['what']),'']
+            for key,value in item.items():
+                if key == 'occurrences': continue
+                if isinstance(value,(dict,list)): value=json.dumps(value,ensure_ascii=False)
+                lines.append('- **'+key+':** '+cell(value))
+            lines += ['', '### Episode provenance', '', '```json', json.dumps(item['occurrences'],ensure_ascii=False,indent=2), '```', '']
+            sections.append('\n'.join(lines))
+        return '\n'.join(sections)
+    return '| '+' | '.join(fields)+' |\n| '+' | '.join('---' for _ in fields)+' |\n'+''.join(
+        '| '+' | '.join(cell(item.get(key,'')) for key in fields)+' |\n' for item in items)
+
+
+def main():
+    # Shared selection options are accepted before or after subcommands.
+    selection=argparse.ArgumentParser(add_help=False)
+    selection.add_argument('--project')
+    chosen,args=selection.parse_known_args()
+    parser=argparse.ArgumentParser(description=__doc__,parents=[selection])
+    sub=parser.add_subparsers(dest='action',required=True)
+    add=sub.add_parser('add',help='add an episode; merge by id or similar what+cause')
+    for key in ('id','what','cause','fix-idea','owner','occurrence-id'):
+        add.add_argument('--'+key,required=key=='what')
+    add.add_argument('--kind',choices=('one-off','systemic'))
+    add.add_argument('--scope',choices=('project','kit'))
+    add.add_argument('--confidence',choices=('unknown','low','medium','high'))
+    for key in ('lost-minutes','estimated-usd'): add.add_argument('--'+key,type=float)
+    for key in ('estimated-tokens','count'): add.add_argument('--'+key,type=int)
+    for key in ('agent-id','pr','commit','link'): add.add_argument('--'+key,action='append',default=[])
+    add.add_argument('--human-interruption',action='store_true')
+    listing=sub.add_parser('list'); listing.add_argument('--state',choices=('open','fix-agreed','solved','archived'))
+    listing.add_argument('--format',choices=('json','md'),default='md')
+    show=sub.add_parser('show'); show.add_argument('id')
+    state=sub.add_parser('set-state'); state.add_argument('id'); state.add_argument('state',choices=('open','fix-agreed','solved','archived'))
+    state.add_argument('--evidence',default=''); state.add_argument('--owner')
+    weekly=sub.add_parser('digest'); weekly.add_argument('--week',nargs='?',const='current')
+    weekly.add_argument('--all-projects',action='store_true'); weekly.add_argument('--format',choices=('json','md'),default='md')
+    export=sub.add_parser('export'); export.add_argument('--format',choices=('md','json'),required=True)
+    for name in ('import-md','import-json'):
+        importer=sub.add_parser(name); importer.add_argument('file',type=Path)
+    a=parser.parse_args(args)
+    context=project_context(); project=chosen.project or context['name']
+    config=validate_config(context['overlay'])
+    default_root=Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-kit/friction'
+    directory=safe_directory(os.environ.get('AGENT_KIT_FRICTION_DIR') or config.get('storage_dir') or
+                  default_root)
+    directories=known_directories(default_root,directory)
+    store=Store(project_file(directory,project),project,config)
+    if a.action=='add':
+        data={key:getattr(a,key) for key in ('id','what','cause','confidence','kind','scope','fix_idea','owner',
+              'lost_minutes','estimated_tokens','estimated_usd','count','occurrence_id') if getattr(a,key) is not None}
+        data.update(agent_ids=a.agent_id,human_interruptions=int(a.human_interruption),
+                    links={'prs':a.pr,'commits':a.commit,'other':a.link})
+        item,due=store.add(data)
+        print(json.dumps(item,ensure_ascii=False,indent=2))
+        if due: print('FIX PROPOSAL DUE: '+item['id']+' — evidence and smallest useful fix; obtain required authority.')
+    elif a.action in ('list','export','show'):
+        items=store.items()
+        if a.action=='show':
+            item=next((x for x in items if x['id']==a.id),None)
+            if item is None: raise ValueError('unknown friction id: '+a.id)
+            print(json.dumps(item,ensure_ascii=False,indent=2))
+        else:
+            if getattr(a,'state',None): items=[x for x in items if x['state']==a.state]
+            print(json.dumps(items,ensure_ascii=False,indent=2) if a.format=='json' else markdown(items,detailed=a.action=='export'),end='\n')
+    elif a.action=='set-state':
+        print(json.dumps(store.set_state(a.id,a.state,a.evidence,a.owner),ensure_ascii=False,indent=2))
+    elif a.action=='digest':
+        week=a.week
+        if week=='current': week=datetime.now(timezone.utc).strftime('%G-W%V')
+        if week:
+            if not re.fullmatch(r'\d{4}-W\d{2}',week): raise ValueError('week must be ISO YYYY-Www')
+            datetime.fromisocalendar(int(week[:4]),int(week[6:]),1)
+        if a.all_projects:
+            items=directory_items(directories,config)
+        else: items=store.items()
+        report=digest(items,week)
+        print(json.dumps(report,ensure_ascii=False,indent=2) if a.format=='json' else markdown(report['top']))
+    else:
+        imported=(import_md if a.action=='import-md' else import_json)(store,a.file)
+        print(json.dumps({'imported':len(imported),'ids':[x['id'] for x in imported]},indent=2))
+    return 0
+
+if __name__=='__main__':
+    try: raise SystemExit(main())
+    except (OSError,ValueError,KeyError,TypeError) as exc:
+        print('friction: '+str(exc),file=sys.stderr); raise SystemExit(2)

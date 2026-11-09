@@ -7,7 +7,7 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy'}
+FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction'}
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
@@ -23,6 +23,8 @@ def overlay(path):
         raise ValueError('profiles must map roles to names')
     from tools.machine import project_max
     project_max(data)
+    from tools.friction_store import validate_config
+    validate_config(data)
     return data
 
 def section(old, body):
@@ -57,7 +59,8 @@ def outputs(repo, kit, config, private=False):
         old = (repo/'CLAUDE.md').read_text() if (repo/'CLAUDE.md').exists() else ''
         out['CLAUDE.md'] = section(old, '@AGENTS.md')
     for role in ROLES:
-        text = rules[role] + '\n\n' + rules['token-policy'] + '\n\n' + rules['handoff-format'] + '\n\n' + rendered_overlay
+        role_rules = rules[role] + ('\n\n'+rules.get('friction','') if role in ('lead','orchestrator') else '')
+        text = role_rules + '\n\n' + rules['token-policy'] + '\n\n' + rules['handoff-format'] + '\n\n' + rendered_overlay
         for tool in ('.claude', '.codex', '.agents'):
             out[f'{tool}/skills/agent-kit-{role}/SKILL.md'] = (kit/'core/templates/skill.md').read_text().format(role=role, rules=text)
         out[f'.claude/commands/agent-kit-{role}.md'] = (kit/'core/templates/command.md').read_text().format(role=role, rules=text)

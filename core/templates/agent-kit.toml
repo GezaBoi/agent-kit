@@ -12,3 +12,10 @@ heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test",
 # Optional per-project cap; 0 = unlimited and overrides the machine default.
 # [heavy]
 # project_max = 1
+
+# Optional machine-local friction storage and proposal thresholds.
+# [friction]
+# storage_dir = "/absolute/path/outside/all/repos"
+# proposal_occurrences = 3
+# proposal_lost_minutes = 120
+# proposal_human_interruptions = 1

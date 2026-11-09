@@ -66,6 +66,28 @@
           "minimum": 0
         }
       }
+    },
+    "friction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "storage_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "proposal_occurrences": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "proposal_lost_minutes": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "proposal_human_interruptions": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
     }
   }
 }

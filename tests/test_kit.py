@@ -224,4 +224,27 @@ class KitTests(unittest.TestCase):
         self.assertEqual(message.count('send fake-agent'),1); self.assertIn('--no-wait',message)
         self.assertIn('Exit code: 3',message); self.assertIn('Duration:',message); self.assertIn(output['log'],message); self.assertIn('finished',message)
 
+    def test_friction_shared_and_private_local_state_and_overlay_validation(self):
+        config=self.base/'friction-overlay.toml'
+        text=(ROOT/'core/templates/agent-kit.toml').read_text()
+        for value in ('0','true','"3"','-1'):
+            config.write_text(text+'\n[friction]\nproposal_occurrences = '+value+'\n')
+            with self.assertRaises(ValueError): generate.overlay(config)
+        config.write_text(text+'\n[friction]\nproposal_occurrences = 1\n')
+        for mode in ('shared','private'):
+            repo=self.base/mode; run('git','clone',self.origin,repo)
+            self.cli('sync',repo,'--mode',mode,'--version',TAG,'--source',self.source,'--overlay',config)
+            before=run('git','status','--porcelain',cwd=repo).stdout
+            registry=json.loads(self.cli('status').stdout)
+            common=run('git','rev-parse','--path-format=absolute','--git-common-dir',cwd=repo).stdout.strip()
+            installed=Path(registry[common]['kit'])
+            runner=repo/'.agent-kit/tools/friction' if mode=='shared' else installed/'tools/friction'
+            env={**self.env,'XDG_STATE_HOME':str(self.base/(mode+'-state'))}
+            out=run(runner,'add','--what','Slow bounded test','--occurrence-id','delivery-1',cwd=repo,env=env)
+            self.assertIn('FIX PROPOSAL DUE',out.stdout)
+            item=json.loads(run(runner,'show',json.loads(out.stdout.split('\nFIX PROPOSAL')[0])['id'],cwd=repo,env=env).stdout)
+            self.assertEqual(item['project'],'Project')
+            self.assertEqual(run('git','status','--porcelain',cwd=repo).stdout,before)
+            self.cli('doctor',repo)
+
 if __name__=='__main__': unittest.main()

@@ -52,7 +52,7 @@ def project_context(cwd=None):
     common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
     root = git('rev-parse', '--show-toplevel')
     if not common or not root:
-        return {'id': 'directory:'+str(cwd), 'name': cwd.name, 'max': default}
+        return {'id': 'directory:'+str(cwd), 'name': cwd.name, 'max': default, 'overlay': {}}
     common = str(Path(common).resolve())
     root = Path(root)
     config = root/'agent-kit.toml'
@@ -68,4 +68,4 @@ def project_context(cwd=None):
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)
     if not isinstance(name, str) or not name.strip():
         raise ValueError('project name must be nonempty text')
-    return {'id': common, 'name': name, 'max': limit}
+    return {'id': common, 'name': name, 'max': limit, 'overlay': data}
