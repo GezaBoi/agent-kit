@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from machine import heavy_mode, project_context
+import notifications
 
 CLASSES=('xcode','browser-e2e','container','next-build','unit-test','install')
 def main():
@@ -17,12 +18,20 @@ def main():
     args=sys.argv[1:]; command=[]
     if '--' in args:
         split=args.index('--'); args,command=args[:split],args[split+1:]
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('job_class',choices=(*CLASSES,'status')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
+    p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    p.add_argument('job_class',choices=(*CLASSES,'status')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--notify-fallback'); p.add_argument('--_notification',help=argparse.SUPPRESS); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
     a=p.parse_args(args); scheduler=heavy_mode()['path']
     if a.job_class=='status':
-        if scheduler: return subprocess.call([scheduler,'status'])
-        print('No scheduler configured; commands run directly.'); return 0
+        report={'mode':'direct'}
+        if scheduler:
+            result=subprocess.run([scheduler,'status'],capture_output=True,text=True)
+            if result.returncode:
+                sys.stderr.write(result.stderr); return result.returncode
+            try: report=json.loads(result.stdout)
+            except ValueError: report={'scheduler_status':result.stdout.strip()}
+            if not isinstance(report,dict): report={'scheduler_status':report}
+        report['notifications']=notifications.status()
+        print(json.dumps(report,indent=2)); return 0
     if not command: p.error('command required after --')
     if a.background and not a.notify: p.error('--background requires --notify AGENT_ID')
     if a.notify and not (a.background or a._worker): p.error('--notify requires --background')
@@ -30,36 +39,41 @@ def main():
         logdir=Path(os.environ.get('HEAVY_LOG_DIR',str(Path(os.environ.get('XDG_STATE_HOME',str(Path.home()/'.local/state')))/'heavy/logs')))
         logdir.mkdir(parents=True,exist_ok=True,mode=0o700)
         fd,name=tempfile.mkstemp(prefix=a.job_class+'-',suffix='.log',dir=logdir)
-        child=[sys.executable,str(Path(__file__).resolve()),a.job_class,'--_worker','--notify',a.notify,'--_log',name,'--',*command]
-        with os.fdopen(fd,'ab') as log:
-            proc=subprocess.Popen(child,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
-        print(json.dumps({'pid':proc.pid,'log':name})); return 0
-    if scheduler:
-        project=project_context()
-        invocation=[scheduler,'--project',project['id'],'--project-name',project['name'],'--project-max',str(project['max']),a.job_class,'--',*command]
-    else:
-        invocation=command
+        identifier=notifications.register('heavy',a.notify,a.notify_fallback,name)
+        child=[sys.executable,str(Path(__file__).resolve()),a.job_class,'--_worker','--notify',a.notify,'--_log',name,'--_notification',identifier,'--',*command]
+        try:
+            with os.fdopen(fd,'ab') as log:
+                proc=subprocess.Popen(child,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
+            notifications.attach(identifier,proc.pid)
+        except OSError as exc:
+            notifications.orphan(identifier,'worker launch failed: '+str(exc)); raise
+        print(json.dumps({'pid':proc.pid,'log':name,'notification':identifier})); return 0
+    if a._worker:
+        if not a._notification: p.error('worker requires durable notification id')
+        notifications.attach(a._notification,os.getpid())
+    def invocation():
+        if scheduler:
+            project=project_context()
+            return [scheduler,'--project',project['id'],'--project-name',project['name'],'--project-max',str(project['max']),a.job_class,'--',*command]
+        return command
     if not a._worker:
-        os.execvpe(invocation[0],invocation,os.environ)
+        args=invocation()
+        os.execvpe(args[0],args,os.environ)
     began=time.monotonic(); code=127; child=None
     def forward(signum,frame):
         if child and child.poll() is None: child.send_signal(signum)
     for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP): signal.signal(sig,forward)
     try:
-        child=subprocess.Popen(invocation)
+        child=subprocess.Popen(invocation())
         result=child.wait(); code=result if result>=0 else 128-result
-    except OSError as e: print(f'heavy: {e}',file=sys.stderr,flush=True)
+    except (OSError,ValueError) as e: print(f'heavy: {e}',file=sys.stderr,flush=True)
     finally:
         sys.stdout.flush(); sys.stderr.flush()
         logfile=Path(a._log)
         with logfile.open('rb') as f:
             f.seek(max(0,logfile.stat().st_size-3000)); tail=f.read().decode(errors='replace').splitlines()[-12:]
         report=f'Heavy job: {a.job_class}\nExit code: {code}\nDuration: {time.monotonic()-began:.1f}s (includes queue wait)\nLog: {logfile}\n'+ '\n'.join(line[:200] for line in tail)
-        # Exactly one send attempt. A failed notification is logged, never retried.
-        try:
-            sent=subprocess.run(['paseo','send',a.notify,report[:3800],'--no-wait'],check=False)
-            if sent.returncode: print(f'heavy: notification failed ({sent.returncode}); no retry',file=sys.stderr)
-        except OSError as e: print(f'heavy: notification failed: {e}; no retry',file=sys.stderr)
+        notifications.deliver(a._notification,report[:3800])
     return code
 if __name__=='__main__':
     try: raise SystemExit(main())

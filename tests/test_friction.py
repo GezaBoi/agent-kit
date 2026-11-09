@@ -20,8 +20,8 @@ class FrictionTests(unittest.TestCase):
         self.env = {**os.environ, 'XDG_STATE_HOME': str(self.base/'state'),
                     'AGENT_KIT_CONFIG_HOME': str(self.base/'config')}
         self.env.pop('AGENT_KIT_FRICTION_DIR', None)
-    def cli(self, *args, ok=True, cwd=None):
-        p = subprocess.run([str(ROOT/'agent-kit'), 'friction', *args], cwd=cwd or self.base,
+    def cli(self, *args, ok=True, cwd=None, new_project=True):
+        p = subprocess.run([str(ROOT/'agent-kit'), 'friction', *(['--new-project'] if new_project else []), *args], cwd=cwd or self.base,
                            env=self.env, text=True, capture_output=True)
         if ok: self.assertEqual(p.returncode, 0, p.stderr)
         return p
@@ -182,3 +182,67 @@ class FrictionTests(unittest.TestCase):
         item,_=store.add({'id':'delay','what':'Delay','at':'2026-11-10T00:00:00Z'})
         self.assertEqual(item['state'],'solved')
         self.assertEqual(store.add({'id':'delay','what':'Delay'})[0]['state'],'open')
+    def test_orchestrator_wrapper_maps_aliases_coerces_and_preserves_extra(self):
+        source=self.base/'orchestrator.json'
+        source.write_text(json.dumps({'project':'wrapped','exported':'2026-11-09','items':[
+            {'id':'w1','what':['Build','blocked'],'occurrences':3,'cause':{'reason':'queue'},
+             'fix_idea':['limit jobs','reuse CI'],'details':'Original episode notes','notes':'Existing notes',
+             'source':['memory://lead','https://example.test/pr/1'],'links':['https://example.test/commit/a'],
+             'kind':None,'confidence':None,'state':'fix-applied','custom':{'keep':True}},
+            {'id':'w2','what':'Other delay','occurrences':None,'cause':None,'fix_idea':None}]}))
+        preview=json.loads(self.cli('import-json',str(source),'--dry-run').stdout)
+        self.assertEqual(preview['project'],'wrapped'); self.assertEqual(preview['accepted'],2)
+        self.assertEqual(preview['rejected'],0)
+        self.assertTrue(preview['rows'][0]['mappings']); self.assertTrue(preview['rows'][0]['coercions'])
+        self.assertFalse((self.base/'state').exists())
+        for _ in range(2): self.cli('import-json',str(source))
+        items=self.items('wrapped'); self.assertEqual(len(items),2)
+        first=next(x for x in items if x['id']=='w1')
+        self.assertEqual(first['count'],3); self.assertEqual(first['state'],'fix-agreed')
+        self.assertEqual(first['kind'],'systemic')
+        self.assertIn('Original episode notes',first['notes']); self.assertIn('Existing notes',first['notes'])
+        self.assertIn('limit jobs',first['fix_idea']); self.assertIn('queue',first['cause'])
+        self.assertIn('memory://lead',first['links']['other'])
+        self.assertEqual(first['extra']['custom'],{'keep':True})
+        self.assertEqual(first['occurrences'][0]['extra']['custom'],{'keep':True})
+        self.assertEqual(first['extra']['import_wrapper']['exported'],'2026-11-09')
+    def test_json_dry_run_reports_rejections_without_writes_and_project_mismatch(self):
+        source=self.base/'invalid.json'
+        source.write_text(json.dumps({'project':'alpha','items':[{'what':'Valid'},
+            {'what':None},{'what':'Negative time','lost_minutes':-1},{'what':'Bad count','occurrences':0},7]}))
+        out=self.cli('import-json',str(source),'--dry-run',ok=False)
+        self.assertEqual(out.returncode,2)
+        report=json.loads(out.stdout); self.assertEqual(report['accepted'],1); self.assertEqual(report['rejected'],4)
+        self.assertTrue(all(row.get('reason') for row in report['rows'] if not row['accepted']))
+        self.assertFalse((self.base/'state').exists())
+        self.assertNotEqual(self.cli('--project','beta','import-json',str(source),'--dry-run',ok=False).returncode,0)
+        self.assertFalse((self.base/'state').exists())
+    def test_import_notes_append_but_replay_does_not_duplicate_them(self):
+        source=self.base/'notes.json'
+        source.write_text(json.dumps([{'id':'noted','what':'Slow','details':'First note','occurrence_id':'a'}]))
+        self.cli('--project','alpha','import-json',str(source))
+        source.write_text(json.dumps([{'id':'noted','what':'Slow','details':{'new':'Second note'},'occurrence_id':'b','mystery':[1,2]}]))
+        for _ in range(2): self.cli('--project','alpha','import-json',str(source))
+        item=self.items()[0]; self.assertEqual(item['count'],2)
+        self.assertEqual(item['notes'].count('First note'),1); self.assertEqual(item['notes'].count('Second note'),1)
+        self.assertEqual(item['extra']['mystery'],[1,2])
+    def test_digest_limit_can_show_five_without_changing_default_three(self):
+        for i in range(6): self.add('--id',str(i),'--count',str(i+1))
+        report=json.loads(self.cli('digest','--all-projects','--week','--limit','5','--format','json').stdout)
+        self.assertEqual([x['count'] for x in report['top']],[6,5,4,3,2])
+        self.assertEqual(len(json.loads(self.cli('digest','--all-projects','--format','json').stdout)['top']),3)
+
+    def test_pr_flag_cannot_override_project_and_unknown_numeric_names_need_optin(self):
+        self.add('--id','first')
+        self.cli('--project','alpha','add','--what','PR delivery wait','--pr','24',new_project=False)
+        rows=self.items(); self.assertEqual(len(rows),2)
+        pr=next(x for x in rows if x['what']=='PR delivery wait')
+        self.assertEqual(pr['project'],'alpha'); self.assertEqual(pr['links']['prs'],['24'])
+        self.assertFalse((self.base/'state/agent-kit/friction/24.jsonl').exists())
+        for args in (('--project','24','add','--what','mistake'),
+                     ('--project','typo','add','--what','mistake'),
+                     ('--pro','alpha','add','--what','abbreviated'),
+                     ('--project','alpha','add','--what','abbreviated','--los','2')):
+            self.assertNotEqual(self.cli(*args,ok=False,new_project=False).returncode,0)
+        self.cli('--project','intentional','add','--what','Explicit new project')
+        self.assertEqual(self.items('intentional')[0]['project'],'intentional')

@@ -82,7 +82,8 @@ cost and row text are retained. Unknown costs stay null. Numeric row ids are
 namespaced by absolute source path. Reimporting the same row is a no-op; moving
 that source changes its identity. This is a one-time migration, not two-way sync.
 
-For memory-held records, dump an array of observations and run
+For memory-held records, dump an array of observations or a wrapper
+`{"project":"PROJECT","exported":"DATE","items":[...]}` and run
 `agent-kit friction --project PROJECT import-json /private/path/items.json`:
 
 ```json
@@ -109,7 +110,24 @@ For memory-held records, dump an array of observations and run
 ]
 ```
 
-Accepted fields are the add fields plus optional first_seen/last_seen, state,
+Preview with `import-json FILE --dry-run`: it reports every row’s mappings,
+coercions, retained extra fields and rejection reason, without creating stores or
+changing existing logs. A wrapper supplies project selection; conflicting explicit
+or per-row projects are rejected. Unknown/unregistered projects require
+`--new-project`; existing nonnumeric stores and registry overlay names are accepted.
+All option names are exact: `--pr` only supplies PR links, never project selection.
+
+Aliases: `occurrences` maps to count (episode lists sum their counts), `details`
+appends to notes, and `source` appends to links.other. Lists/objects become JSON
+text where text is required. Numeric strings are parsed; unknown counts become
+one reported episode, with the unknown source value preserved. Unknown kinds
+conservatively become systemic, so unclassified imports do not expire.
+`fix-applied`/`fixed` becomes fix-agreed, requiring verification before solved.
+Missing cost stays unknown; prose estimates are not inferred. Unknown fields,
+wrapper metadata and original coerced values remain in `extra`. Notes/extra are
+optional additions to schema v1, compatible with existing logs.
+
+Accepted fields are the add fields plus notes/extra and optional first_seen/last_seen, state,
 solved_at and watch_until. Dates cannot be future; counts/costs are aggregate
 observations, not target totals. `project`, if supplied, must match the selection.
 State on a new imported id is trusted historical evidence, not new approval; on
@@ -120,3 +138,6 @@ creates a new episode. Multi-row imports commit one row at a time, so retry afte
 an error is safe for unchanged prior rows. JSON export includes derived snapshots
 and is intended for reporting; restore raw JSONL backups rather than feeding that
 export back into this observation importer.
+
+Digests default to top three; `digest --all-projects --week --limit 5 --format json`
+provides a larger weekly report without changing stored evidence.

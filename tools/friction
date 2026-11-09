@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 import re
 import sys
-from machine import project_context
+from machine import project_context, registered_project
 from friction_store import (Store, digest, import_json, import_md, project_file,
-                            safe_directory, validate_config, known_directories, directory_items)
+                            safe_directory, validate_config, known_directories, directory_items, json_payload)
 
 
 def markdown(items, detailed=False):
@@ -31,12 +31,19 @@ def markdown(items, detailed=False):
         '| '+' | '.join(cell(item.get(key,'')) for key in fields)+' |\n' for item in items)
 
 
+class Parser(argparse.ArgumentParser):
+    def __init__(self,*args,**kwargs):
+        kwargs["allow_abbrev"]=False
+        super().__init__(*args,**kwargs)
+
+
 def main():
     # Shared selection options are accepted before or after subcommands.
-    selection=argparse.ArgumentParser(add_help=False)
+    selection=Parser(add_help=False)
     selection.add_argument('--project')
+    selection.add_argument('--new-project',action='store_true',help='explicitly permit a new/unrecognized project name')
     chosen,args=selection.parse_known_args()
-    parser=argparse.ArgumentParser(description=__doc__,parents=[selection])
+    parser=Parser(description=__doc__,parents=[selection])
     sub=parser.add_subparsers(dest='action',required=True)
     add=sub.add_parser('add',help='add an episode; merge by id or similar what+cause')
     for key in ('id','what','cause','fix-idea','owner','occurrence-id'):
@@ -46,7 +53,8 @@ def main():
     add.add_argument('--confidence',choices=('unknown','low','medium','high'))
     for key in ('lost-minutes','estimated-usd'): add.add_argument('--'+key,type=float)
     for key in ('estimated-tokens','count'): add.add_argument('--'+key,type=int)
-    for key in ('agent-id','pr','commit','link'): add.add_argument('--'+key,action='append',default=[])
+    for key in ('agent-id','commit','link'): add.add_argument('--'+key,action='append',default=[])
+    add.add_argument('--pr',dest='pr_number',action='append',default=[])
     add.add_argument('--human-interruption',action='store_true')
     listing=sub.add_parser('list'); listing.add_argument('--state',choices=('open','fix-agreed','solved','archived'))
     listing.add_argument('--format',choices=('json','md'),default='md')
@@ -54,23 +62,36 @@ def main():
     state=sub.add_parser('set-state'); state.add_argument('id'); state.add_argument('state',choices=('open','fix-agreed','solved','archived'))
     state.add_argument('--evidence',default=''); state.add_argument('--owner')
     weekly=sub.add_parser('digest'); weekly.add_argument('--week',nargs='?',const='current')
-    weekly.add_argument('--all-projects',action='store_true'); weekly.add_argument('--format',choices=('json','md'),default='md')
+    weekly.add_argument('--limit',type=int,default=3); weekly.add_argument('--all-projects',action='store_true'); weekly.add_argument('--format',choices=('json','md'),default='md')
     export=sub.add_parser('export'); export.add_argument('--format',choices=('md','json'),required=True)
     for name in ('import-md','import-json'):
         importer=sub.add_parser(name); importer.add_argument('file',type=Path)
+        if name=='import-json': importer.add_argument('--dry-run',action='store_true')
     a=parser.parse_args(args)
-    context=project_context(); project=chosen.project or context['name']
+    context=project_context(); project=chosen.project if chosen.project is not None else context['name']
+    payload=None
+    if a.action=='import-json':
+        payload=json_payload(a.file,project=chosen.project,fallback=context['name'])
+        project=payload[0]
     config=validate_config(context['overlay'])
     default_root=Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-kit/friction'
     directory=safe_directory(os.environ.get('AGENT_KIT_FRICTION_DIR') or config.get('storage_dir') or
                   default_root)
-    directories=known_directories(default_root,directory)
-    store=Store(project_file(directory,project),project,config)
+    path=project_file(directory,project)
+    if not (a.action=='digest' and a.all_projects) and not chosen.new_project:
+        known=registered_project(project)
+        if path.exists() and not project.isdecimal():
+            with path.open() as stream:
+                line=stream.readline()
+                if line: known=known or json.loads(line)['item']['project']==project
+        if not known: raise ValueError('unrecognized/numeric project '+repr(project)+'; use --new-project explicitly or sync a matching registry overlay')
+    directories=[] if getattr(a,'dry_run',False) else known_directories(default_root,directory)
+    store=Store(path,project,config)
     if a.action=='add':
         data={key:getattr(a,key) for key in ('id','what','cause','confidence','kind','scope','fix_idea','owner',
               'lost_minutes','estimated_tokens','estimated_usd','count','occurrence_id') if getattr(a,key) is not None}
         data.update(agent_ids=a.agent_id,human_interruptions=int(a.human_interruption),
-                    links={'prs':a.pr,'commits':a.commit,'other':a.link})
+                    links={'prs':a.pr_number,'commits':a.commit,'other':a.link})
         item,due=store.add(data)
         print(json.dumps(item,ensure_ascii=False,indent=2))
         if due: print('FIX PROPOSAL DUE: '+item['id']+' — evidence and smallest useful fix; obtain required authority.')
@@ -94,10 +115,14 @@ def main():
         if a.all_projects:
             items=directory_items(directories,config)
         else: items=store.items()
-        report=digest(items,week)
+        report=digest(items,week,a.limit)
         print(json.dumps(report,ensure_ascii=False,indent=2) if a.format=='json' else markdown(report['top']))
+    elif a.action=='import-json':
+        report=import_json(store,a.file,dry_run=a.dry_run,payload=payload)
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+        return 2 if report['rejected'] else 0
     else:
-        imported=(import_md if a.action=='import-md' else import_json)(store,a.file)
+        imported=import_md(store,a.file)
         print(json.dumps({'imported':len(imported),'ids':[x['id'] for x in imported]},indent=2))
     return 0
 

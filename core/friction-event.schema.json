@@ -203,6 +203,12 @@
             "null"
           ],
           "format": "date-time"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "extra": {
+          "type": "object"
         }
       },
       "required": [
@@ -338,6 +344,12 @@
         },
         "source_note": {
           "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "extra": {
+          "type": "object"
         }
       },
       "required": [

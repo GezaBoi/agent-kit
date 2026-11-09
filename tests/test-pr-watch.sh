@@ -19,10 +19,14 @@ esac
 SH
 cat > "$TMP/bin/paseo" <<'SH'
 #!/bin/sh
-echo "$*" >> "$STATE/paseo"
+case "$1" in
+  inspect) printf '{"Id":"agent","Status":"idle","Archived":false}\n' ;;
+  send) echo "$*" >> "$STATE/paseo" ;;
+  *) exit 2 ;;
+esac
 SH
 chmod +x "$TMP/bin/gh" "$TMP/bin/paseo"
-export PATH="$TMP/bin:$PATH" STATE="$TMP"
+export PATH="$TMP/bin:$PATH" STATE="$TMP" HEAVY_STATE_DIR="$TMP/heavy-state"
 
 python3 "$ROOT/tools/pr-watch" --help >/dev/null
 if python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr x --notify agent >/dev/null 2>&1; then

@@ -136,16 +136,17 @@ class Store:
             (item['lost_minutes'] or 0) >= self.config['proposal_lost_minutes'] or
             item['human_interruptions'] >= self.config['proposal_human_interruptions'])
 
-    def add(self, data, historical=False):
+    def add(self, data, historical=False, validate_only=False):
         data = copy.deepcopy(data)
         allowed = {'id','what','cause','confidence','kind','scope','fix_idea','owner','lost_minutes',
             'estimated_tokens','estimated_usd','agent_ids','links','human_interruptions','count',
-            'occurrence_id','at','cost_note','source_note','first_seen','last_seen','state','solved_at','watch_until'}
+            'occurrence_id','at','cost_note','source_note','first_seen','last_seen','state','solved_at','watch_until','notes','extra'}
         if set(data)-allowed: raise ValueError('unknown friction fields: '+', '.join(sorted(set(data)-allowed)))
         what = text(data.get('what',''),'what',True)
         cause = text(data.get('cause',''),'cause')
-        for field in ('id','fix_idea','owner','occurrence_id','cost_note','source_note'):
+        for field in ('id','fix_idea','owner','occurrence_id','cost_note','source_note','notes'):
             if field in data: text(data[field],field,field in ('id','occurrence_id'))
+        if not isinstance(data.get('extra',{}),dict): raise ValueError('extra must be an object')
         kind = data.get('kind','one-off')
         if kind not in ('one-off','systemic'): raise ValueError('kind must be one-off or systemic')
         confidence = data.get('confidence','unknown')
@@ -168,13 +169,15 @@ class Store:
         occurrence = {'id':data.get('occurrence_id') or uuid.uuid4().hex, 'at':iso(at),
             'count':count,'lost_minutes':data.get('lost_minutes'),'estimated_tokens':data.get('estimated_tokens'),
             'estimated_usd':data.get('estimated_usd'),'human_interruptions':human,'agent_ids':agents,
-            'links':links,'what':what,'cause':cause,'confidence':confidence,'cost_note':data.get('cost_note',''),'source_note':data.get('source_note','')}
+            'links':links,'what':what,'cause':cause,'confidence':confidence,'cost_note':data.get('cost_note',''),'source_note':data.get('source_note',''),'notes':data.get('notes',''),'extra':data.get('extra',{})}
         if historical:
             state = data.get('state','open')
             if state not in STATES: raise ValueError('invalid imported state')
             solved = timestamp(data.get('solved_at') or at) if state=='solved' else None
             watch = timestamp(data.get('watch_until') or (solved+timedelta(days=14))) if solved else None
             if solved and (solved > timestamp(self.clock()) or watch < solved): raise ValueError('invalid imported watch dates')
+        json.dumps(data,allow_nan=False)
+        if validate_only: return None,False
         with self.transaction() as (stream,items):
             item = items.get(data.get('id')) if data.get('id') else next((x for x in items.values() if similar(x,{'what':what,'cause':cause})),None)
             if item and any(x['id']==occurrence['id'] for x in item['occurrences']):
@@ -182,7 +185,7 @@ class Store:
             if not item:
                 item = {'id':data.get('id') or uuid.uuid4().hex[:12], 'project':self.project,
                     'first_seen':iso(first),'last_seen':iso(at),'what':what,'cause':cause,'confidence':confidence,
-                    'kind':kind,'scope':data.get('scope','project'),'fix_idea':data.get('fix_idea',''),
+                    'notes':'','extra':{},'kind':kind,'scope':data.get('scope','project'),'fix_idea':data.get('fix_idea',''),
                     'state':'open','owner':data.get('owner',''),'count':0,'lost_minutes':None,
                     'estimated_tokens':None,'estimated_usd':None,'agent_ids':[],'human_interruptions':0,
                     'links':{key:[] for key in links},'occurrences':[], 'solved_at':None,'watch_until':None,'archived_at':None}
@@ -198,6 +201,10 @@ class Store:
                 if data.get(field): item[field]=data[field]
             if kind=='systemic': item['kind']='systemic'
             if data.get('scope')=='kit': item['scope']='kit'
+            notes=data.get('notes','')
+            if notes and notes not in item.get('notes','').split('\n\n'):
+                item['notes']='\n\n'.join(filter(None,(item.get('notes',''),notes)))
+            item.setdefault('extra',{}).update(data.get('extra',{}))
             item['count']+=count; item['human_interruptions']+=human
             for field in ('lost_minutes','estimated_tokens','estimated_usd'):
                 if occurrence[field] is not None: item[field]=(item[field] or 0)+occurrence[field]
@@ -226,7 +233,8 @@ class Store:
             return copy.deepcopy(item)
 
 
-def digest(items, week=None):
+def digest(items, week=None, limit=3):
+    if type(limit) is not int or limit < 1: raise ValueError("digest limit must be a positive integer")
     selected=[]
     for original in items:
         if original['state'] not in ('open','fix-agreed'): continue
@@ -245,22 +253,133 @@ def digest(items, week=None):
     selected.sort(key=lambda x:(-x['human_interruptions'],-x['count'],-(x['lost_minutes'] or 0),
                                 -(x['estimated_usd'] or 0),-(x['estimated_tokens'] or 0),x['project'],x['id']))
     return {'schema_version':1,'week':week,'ranking':['human_interruptions','occurrences','lost_minutes','estimated_usd','estimated_tokens'],
-            'actionable_items':len(selected),'top':selected[:3]}
+            'actionable_items':len(selected),'top':selected[:limit]}
 
 
-def import_json(store, path):
+IMPORT_FIELDS = {'id','what','cause','confidence','kind','scope','fix_idea','owner','lost_minutes',
+    'estimated_tokens','estimated_usd','agent_ids','links','human_interruptions','count','occurrence_id',
+    'at','cost_note','source_note','first_seen','last_seen','state','solved_at','watch_until','notes','extra'}
+
+
+def json_payload(path, project=None, fallback=None):
     raw=json.loads(Path(path).read_text())
-    if not isinstance(raw,list): raise ValueError('JSON import must be an array of item objects')
-    results=[]
-    # Validate and import snapshots through observations, with stable per-source replay keys.
-    for row in raw:
-        if not isinstance(row,dict): raise ValueError('each JSON import item must be an object')
-        row=dict(row)
-        if row.pop('project',store.project)!=store.project: raise ValueError('import project mismatch')
-        row.setdefault('id','import-'+hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest()[:16])
-        row.setdefault('occurrence_id','json-'+hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest())
-        results.append(store.add(row,historical=True)[0])
-    return results
+    wrapper={}
+    if isinstance(raw,dict):
+        wrapper={k:v for k,v in raw.items() if k!='items'}
+        supplied=raw.get('project')
+        if supplied is not None:
+            supplied=import_text(supplied)
+            if project is not None and project!=supplied: raise ValueError('wrapper project mismatch')
+            project=supplied
+        raw=raw.get('items')
+    if not isinstance(raw,list): raise ValueError('JSON import needs an array or {items: [...]} wrapper')
+    project=project or fallback
+    text(project,'project',True)
+    return project,raw,wrapper
+
+
+def import_text(value):
+    if value is None: return ''
+    return value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,sort_keys=True,allow_nan=False)
+
+
+def map_import_row(original, project, wrapper):
+    if not isinstance(original,dict): raise ValueError('item must be an object')
+    row=copy.deepcopy(original); mappings=[]; coercions=[]
+    supplied=row.pop('project',project)
+    if import_text(supplied)!=project: raise ValueError('item project mismatch')
+    original_extra=row.pop('extra',{})
+    extra=original_extra.copy() if isinstance(original_extra,dict) else {'original_extra':original_extra}
+    if wrapper: extra['import_wrapper']=wrapper
+    originals={}
+    def changed(key,old,new,reason):
+        originals[key]=old
+        coercions.append({'field':key,'from_type':type(old).__name__,'to':new,'reason':reason})
+        return new
+    if 'occurrences' in row:
+        value=row.pop('occurrences'); mappings.append('occurrences -> count')
+        if 'count' not in row:
+            if isinstance(value,list):
+                row['count']=sum(x.get('count',1) if isinstance(x,dict) else 1 for x in value)
+                originals['occurrences']=value
+            else: row['count']=value
+        else: extra['occurrences']=value
+    if 'details' in row:
+        value=row.pop('details'); mappings.append('details -> appended notes')
+        row['notes']='\n\n'.join(filter(None,(import_text(row.get('notes')),import_text(value))))
+        originals['details']=value
+        if not isinstance(value,str): changed('details',value,import_text(value),'text coercion')
+    source=row.pop('source',None)
+    if source is not None: mappings.append('source -> links.other'); originals['source']=source
+    for key in list(row):
+        if key not in IMPORT_FIELDS: extra[key]=row.pop(key)
+    for key in ('id','what','cause','fix_idea','owner','occurrence_id','cost_note','source_note','notes'):
+        if key in row and not isinstance(row[key],str): row[key]=changed(key,row[key],import_text(row[key]),'text coercion')
+    for key in ('at','first_seen','last_seen','solved_at','watch_until'):
+        if key in row and row[key] is None: row.pop(key); changed(key,None,None,'absent date retained as unknown')
+    for key in ('count','human_interruptions','lost_minutes','estimated_tokens','estimated_usd'):
+        if key not in row: continue
+        value=row[key]
+        if value is None and key in ('count','human_interruptions'):
+            row[key]=changed(key,value,1 if key=='count' else 0,'unquantified report; original retained')
+        elif isinstance(value,str):
+            try: parsed=int(value) if key in ('count','human_interruptions','estimated_tokens') else float(value)
+            except ValueError: raise ValueError('invalid numeric '+key)
+            row[key]=changed(key,value,parsed,'numeric text')
+    for key,valid,default in (('kind',('one-off','systemic'),'systemic'),
+        ('confidence',('unknown','low','medium','high'),'unknown'),('scope',('project','kit'),'project')):
+        if key in row and row[key] not in valid: row[key]=changed(key,row[key],default,'unknown value retained; conservative default')
+        elif key=='kind' and key not in row: row[key]=changed(key,None,default,'unclassified import must not auto-expire')
+    state=row.get('state','open')
+    canonical=import_text(state).strip().lower().replace(' ','-').replace('_','-')
+    canonical={'fix-applied':'fix-agreed','fixed':'fix-agreed','watch':'open'}.get(canonical,canonical)
+    if canonical not in STATES: canonical='open'
+    if state!=canonical: changed('state',state,canonical,'canonical lifecycle; applied is not verified')
+    row['state']=canonical
+    links=row.get('links',{})
+    if not isinstance(links,dict):
+        changed('links',links,'links.other','flat links converted to categorized links')
+        links={'other':links if isinstance(links,list) else [links]}
+    clean={key:[] for key in ('prs','agent_ids','commits','other')}
+    for key,value in links.items():
+        dest={'pr':'prs','agent_id':'agent_ids','commit':'commits'}.get(key,key)
+        if dest not in clean: extra.setdefault('unknown_links',{})[key]=value; dest='other'
+        values=value if isinstance(value,list) else [value]
+        clean[dest].extend(import_text(x) for x in values if x is not None and import_text(x).strip())
+    if source is not None:
+        clean['other'].extend(import_text(x) for x in (source if isinstance(source,list) else [source]) if x is not None)
+    row['links']={key:list(dict.fromkeys(values)) for key,values in clean.items()}
+    if 'agent_ids' in row:
+        old=row['agent_ids']; values=old if isinstance(old,list) else [old]
+        row['agent_ids']=[import_text(x) for x in values if x is not None and import_text(x).strip()]
+        if old!=row['agent_ids']: changed('agent_ids',old,row['agent_ids'],'string list')
+    if originals: extra['import_original']={**extra.get('import_original',{}),**originals}
+    row['extra']=extra
+    # Retain v0.2.0 replay keys for unchanged canonical array imports. Wrapper
+    # metadata/defaults/coercions never create another episode on a repeated dump.
+    replay=dict(original); replay.pop('project',None)
+    identifier=row.get('id') or 'import-'+hashlib.sha256(json.dumps(replay,sort_keys=True).encode()).hexdigest()[:16]
+    row['id']=identifier; replay.setdefault('id',identifier)
+    row.setdefault('occurrence_id','json-'+hashlib.sha256(json.dumps(replay,sort_keys=True).encode()).hexdigest())
+    return row,mappings,coercions
+
+
+def import_json(store, path, dry_run=False, payload=None):
+    project,raw,wrapper=payload or json_payload(path,project=store.project)
+    report={'project':project,'dry_run':dry_run,'accepted':0,'rejected':0,'imported':0,'ids':[],'rows':[]}
+    for number,original in enumerate(raw,1):
+        entry={'row':number,'accepted':False}
+        try:
+            row,mappings,coercions=map_import_row(original,project,wrapper)
+            entry.update(id=row['id'],mappings=mappings,coercions=coercions,extra_fields=sorted(row.get('extra',{})))
+            store.add(row,historical=True,validate_only=True)
+            if not dry_run:
+                store.add(row,historical=True); report['imported']+=1
+            entry['accepted']=True; report['accepted']+=1; report['ids'].append(row['id'])
+        except (ValueError,TypeError,KeyError,OverflowError) as exc:
+            entry['reason']=str(exc); report['rejected']+=1
+        report['rows'].append(entry)
+    return report
 
 
 def import_md(store, path):

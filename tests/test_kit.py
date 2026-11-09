@@ -40,7 +40,7 @@ class KitTests(unittest.TestCase):
         run('git','add','.',cwd=self.origin)
         run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Initial',cwd=self.origin)
         self.repo=self.base/'clone'; run('git','clone',self.origin,self.repo)
-        self.env={**os.environ,'AGENT_KIT_CONFIG_HOME':str(self.base/'config'),'AGENT_KIT_DATA_HOME':str(self.base/'data'),'GIT_CONFIG_NOSYSTEM':'1'}
+        self.env={**os.environ,'AGENT_KIT_CONFIG_HOME':str(self.base/'config'),'AGENT_KIT_DATA_HOME':str(self.base/'data'),'GIT_CONFIG_NOSYSTEM':'1','HEAVY_STATE_DIR':str(self.base/'heavy-state')}
     def cli(self,*args,ok=True):
         return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)
     def sync(self,mode,repo=None):
@@ -162,10 +162,10 @@ class KitTests(unittest.TestCase):
         self.sync('private')
         self.assertEqual(json.loads(run(sys.executable,ROOT/'sync.py','doctor',self.repo,env=env).stdout)['heavy']['path'],str(scheduler))
         env['HEAVY_SCHEDULER']=''
-        self.assertIn('directly',run(ROOT/'tools/heavy','status',env=env).stdout)
+        self.assertEqual(json.loads(run(ROOT/'tools/heavy','status',env=env).stdout)['mode'],'direct')
         other=self.base/'env-scheduler'; other.write_text('#!/bin/sh\nprintf env-scheduler\n'); other.chmod(0o755)
         env['HEAVY_SCHEDULER']=str(other)
-        self.assertEqual(run(ROOT/'tools/heavy','status',env=env).stdout,'env-scheduler')
+        self.assertEqual(json.loads(run(ROOT/'tools/heavy','status',env=env).stdout)['scheduler_status'],'env-scheduler')
         (config/'machine.toml').write_text('heavy_scheduler = 42\n'); env.pop('HEAVY_SCHEDULER')
         self.assertEqual(run(ROOT/'tools/heavy','status',env=env,ok=False).returncode,2)
         self.assertEqual(json.loads(run(sys.executable,ROOT/'sync.py','doctor',self.repo,env=env,ok=False).stdout)['heavy']['mode'],'invalid')
@@ -212,8 +212,8 @@ class KitTests(unittest.TestCase):
         self.assertIn('unit-test',result); self.assertIn('--project ',result); self.assertIn('--project-max 0',result)
     def test_heavy_background_exactly_one_notification(self):
         binpath=self.base/'bin'; binpath.mkdir(); marker=self.base/'notify'
-        paseo=binpath/'paseo'; paseo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_FILE"\n'); paseo.chmod(0o755)
-        env={**self.env,'PATH':str(binpath)+':'+os.environ['PATH'],'NOTIFY_FILE':str(marker),'HEAVY_LOG_DIR':str(self.base/'logs')}; env.pop('HEAVY_SCHEDULER',None)
+        paseo=binpath/'paseo'; paseo.write_text('#!/bin/sh\nif [ "$1" = inspect ]; then\n  printf \'{"Id":"fake-agent","Status":"idle","Archived":false}\\n\'\nelse\n  printf "%s\\n" "$*" >> "$NOTIFY_FILE"\nfi\n'); paseo.chmod(0o755)
+        env={**self.env,'PATH':str(binpath)+':'+os.environ['PATH'],'NOTIFY_FILE':str(marker),'HEAVY_LOG_DIR':str(self.base/'logs'),'HEAVY_STATE_DIR':str(self.base/'heavy-state')}; env.pop('HEAVY_SCHEDULER',None)
         result=run(ROOT/'tools/heavy','unit-test','--background','--notify','fake-agent','--',sys.executable,'-c','print("finished");raise SystemExit(3)',env=env)
         output=json.loads(result.stdout)
         import time

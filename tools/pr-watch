@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import notifications
 
 
 def duration(value):
@@ -20,10 +22,12 @@ def duration(value):
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument("--repo", required=True, help="OWNER/REPO")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--notify", required=True, help="Paseo agent ID")
+    p.add_argument("--notify-fallback")
+    p.add_argument("--_notification",help=argparse.SUPPRESS)
     p.add_argument("--required-only", action="store_true", help="watch only branch-protection required checks (repos with protection only)")
     p.add_argument("--no-checks-grace", type=duration, default=600, help="how long an empty check list counts as still pending (default 10m)")
     p.add_argument("--head")
@@ -120,11 +124,14 @@ def detached(opts):
     logdir = Path(os.environ.get("PR_WATCH_LOG_DIR", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "pr-watch")))
     logdir.mkdir(parents=True, exist_ok=True)
     logfile = logdir / f"{safe_repo}-{opts.pr}-{stamp}.log"
+    identifier=None if opts.dry_run else notifications.register("pr-watch",opts.notify,opts.notify_fallback,logfile)
     child = [sys.executable, str(Path(__file__).resolve())] + [x for x in sys.argv[1:] if x != "--background"]
+    if identifier: child += ["--_notification",identifier]
     with logfile.open("ab") as out:
         proc = subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True, close_fds=True)
-    print(f"PID: {proc.pid}\nLog: {logfile}")
+    if identifier: notifications.attach(identifier,proc.pid)
+    print(f"PID: {proc.pid}\nLog: {logfile}\nNotification: {identifier}")
 
 
 def main():
@@ -134,6 +141,16 @@ def main():
     if opts.background:
         detached(opts)
         return 0
+    identifier=None if opts.dry_run else (opts._notification or notifications.register('pr-watch',opts.notify,opts.notify_fallback))
+    if identifier: notifications.attach(identifier,os.getpid())
+    try:
+        return watch(opts,identifier)
+    except Exception as exc:
+        if identifier: notifications.deliver(identifier,'PR watch failed: '+str(exc)[:1500])
+        raise
+
+
+def watch(opts,identifier):
     interval = max(60, opts.interval)
     head = opts.head or get_head(opts.repo, opts.pr)
     started = time.monotonic()
@@ -188,7 +205,7 @@ def main():
     if opts.dry_run:
         print(report)
     else:
-        run(["paseo", "send", opts.notify, report, "--no-wait"])
+        notifications.deliver(identifier,report)
     return 0
 
 

@@ -69,3 +69,17 @@ def project_context(cwd=None):
     if not isinstance(name, str) or not name.strip():
         raise ValueError('project name must be nonempty text')
     return {'id': common, 'name': name, 'max': limit, 'overlay': data}
+
+
+def registered_project(name):
+    """Match labels from locally registered overlays; never infer numeric PRs as projects."""
+    import hashlib
+    registry=config_dir()/'repos.toml'
+    entries=tomllib.loads(registry.read_text()).get('repos',{}) if registry.exists() else {}
+    for common,entry in entries.items():
+        if entry.get('mode')=='private':
+            path=config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
+        else: path=Path(entry['repo'])/'agent-kit.toml'
+        if path.exists():
+            if tomllib.loads(path.read_text()).get('project')==name: return True
+    return False

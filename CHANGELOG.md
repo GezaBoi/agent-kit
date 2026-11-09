@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — 2026-11-09
+
+Accept wrapped orchestrator JSON exports, aliases and text coercions; preserve
+unknown/original fields in extra and details in notes. Add a write-free import
+preview with row rejection diagnostics and configurable digest length. Disable
+option abbreviation throughout friction and separate PR/project destinations;
+require explicit new-project selection or a recognized registry/store name.
+Persist heavy/pr-watch notifications with submit-time fallback ownership, normal
+Paseo send recovery, bounded fallback attempts and pending/orphan status. Document
+archive precautions and the verified Project-c explicit-client archive incident.
+
 ## 0.2.0 — 2026-11-09
 
 Add core friction tracking: versioned machine-local JSONL events and item states,

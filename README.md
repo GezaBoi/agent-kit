@@ -218,7 +218,8 @@ open, nonrecurring one-off expires after 30 days; systemic/agreed work never
 expires. History is retained. Lifecycle transitions are applied on access, without
 a daemon.
 
-Digests rank up to three actionable records by human interruptions, occurrences,
+Digests default to three actionable records (`--limit 5` selects five), ranked
+by human interruptions, occurrences,
 lost time, then estimated cost. `--week` selects the current UTC ISO week; an
 explicit `--week YYYY-Www` is supported. `--all-projects --format json` is the Dev
 weekly usage-report hook, including agent ids and episode cost provenance. A local
@@ -226,8 +227,14 @@ index discovers previously used override storage roots. The CLI prints reports;
 it never publishes messages, schedules work, or invents a punctual supervision
 loop. The orchestrator owns weekly publication and its delivered-week marker.
 
-See the [schema, lifecycle, storage and import contract](docs/friction.md) for
-JSON imports of memory-held records, Sophie-tabs Markdown migration, estimate
+JSON imports accept arrays or `{"project": "NAME", "items": [...]}` wrappers.
+Use `import-json FILE --dry-run` to inspect mappings, coercions and rejections
+without writes. Unknown fields remain in `extra`; `details` becomes notes,
+`source` becomes links, and `occurrences` becomes count. Project selection requires
+a registry match or existing named store; pass `--new-project` intentionally for
+a new name. Numeric names also require explicit authorization or a registry match.
+
+See the [import contract](docs/friction.md) for Sophie-tabs Markdown migration, estimate
 limits and recovery. Migration/rollout remains a separate project action.
 
 ## Tools
@@ -251,9 +258,13 @@ limits and recovery. Migration/rollout remains a separate project action.
   scheduler. A machine file can contain:
   `heavy_scheduler = "/absolute/path/to/heavy-scheduler"`. Background
   mode logs under `$XDG_STATE_HOME/heavy/logs` (`HEAVY_LOG_DIR` overrides) and sends
-  exactly one `paseo send AGENT_ID REPORT --no-wait` attempt on completion, including
-  launch failures. Reports include exit code, wall duration (including queue wait),
-  log path and bounded tail. Notification failures are logged without retries.
+  a durable completion notification, including command launch failures. Reports
+  include exit code, wall duration (including queue wait), log path and bounded
+  tail. Both heavy and pr-watch accept `--notify-fallback AGENT_ID`; absent that,
+  the target’s parent is captured at submit time. Normal send restores persistent
+  recipients; failed recovery routes once to the fallback. `heavy status` shows
+  pending/orphaned reports. See [notification recovery](docs/notifications.md) for
+  delivery limits, archive precautions and manual orphan handling.
   No wrapper can send after its own SIGKILL or host failure. Commands are executed
   as argument arrays, never through an implicit shell.
 * `tools/checkpoint schema` emits a JSON handoff skeleton. Fill all fields and pipe
