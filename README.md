@@ -11,8 +11,8 @@ Clone this private repository, put its directory on `PATH`, and retain its relea
 tags. Releases are pinned tags, never a floating branch:
 
 ```sh
-agent-kit sync /path/to/repo --mode shared --version v0.1.0
-agent-kit sync /path/to/private-repo --mode private --version v0.1.0
+agent-kit sync /path/to/repo --mode shared --version v0.1.1
+agent-kit sync /path/to/private-repo --mode private --version v0.1.1
 agent-kit status
 agent-kit doctor /path/to/repo
 ```
@@ -26,8 +26,10 @@ fetch, commit, push, merge, deploy or invoke project gates.
 The machine-local registry is `~/.config/agent-kit/repos.toml`, keyed by the
 absolute common Git directory (so all worktrees share one choice). Mode, tag,
 installed release location and last materialized repository are recorded there.
-`AGENT_KIT_CONFIG_HOME` and `AGENT_KIT_DATA_HOME` override config and release roots
-for isolated machines/tests. Releases live at
+`XDG_CONFIG_HOME/agent-kit` and `XDG_DATA_HOME/agent-kit` are respected
+(defaults: `~/.config/agent-kit` and `~/.local/share/agent-kit`).
+`AGENT_KIT_CONFIG_HOME` and `AGENT_KIT_DATA_HOME` take precedence and name the
+complete kit directories, for isolated machines/tests. Releases live at
 `~/.local/share/agent-kit/<tag>-<content-hash>/`, with commit and per-file SHA-256
 hashes in `MANIFEST.json`. Modified installed/vendored releases fail validation.
 
@@ -143,9 +145,15 @@ commands, profile names and machine facts belong in overlays.
   Logs default to `$XDG_STATE_HOME/pr-watch` (fallback `~/.local/state/pr-watch`);
   override with `PR_WATCH_LOG_DIR`. `gh` and `paseo` are optional until invoked.
 * `tools/heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
-  foreground runs directly when `HEAVY_SCHEDULER` is absent; otherwise it executes
-  that scheduler's `CLASS -- COMMAND ...` protocol. The variable is an executable
-  path, not shell text. `heavy status` delegates or reports direct mode. Background
+  resolves the scheduler from `HEAVY_SCHEDULER`, then `heavy_scheduler` in the
+  machine-local `machine.toml` below the resolved config directory, then runs
+  directly. An explicitly empty `HEAVY_SCHEDULER` forces direct execution even
+  when machine configuration exists. Paths are executable names/paths, not shell
+  text. Config values must be strings; malformed configuration fails visibly.
+  `heavy status` delegates or reports direct mode. `agent-kit doctor REPO` includes
+  `heavy.mode`, `heavy.source` and `heavy.path`, and rejects an unusable configured
+  scheduler. A machine file can contain:
+  `heavy_scheduler = "/absolute/path/to/heavy-scheduler"`. Background
   mode logs under `$XDG_STATE_HOME/heavy/logs` (`HEAVY_LOG_DIR` overrides) and sends
   exactly one `paseo send AGENT_ID REPORT --no-wait` attempt on completion, including
   launch failures. Reports include exit code, wall duration (including queue wait),

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
+TAG='v'+(ROOT/'VERSION').read_text().strip()
 sys.path.insert(0,str(ROOT))
 import generate
 
@@ -27,7 +28,7 @@ class KitTests(unittest.TestCase):
         run('git','init','-b','main',cwd=cls.source)
         run('git','add','.',cwd=cls.source)
         run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Release fixture',cwd=cls.source)
-        run('git','tag','v0.1.0',cwd=cls.source)
+        run('git','tag',TAG,cwd=cls.source)
     @classmethod
     def tearDownClass(cls): cls.release.cleanup()
     def setUp(self):
@@ -43,7 +44,7 @@ class KitTests(unittest.TestCase):
     def cli(self,*args,ok=True):
         return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)
     def sync(self,mode,repo=None):
-        return self.cli('sync',repo or self.repo,'--mode',mode,'--version','v0.1.0','--source',self.source)
+        return self.cli('sync',repo or self.repo,'--mode',mode,'--version',TAG,'--source',self.source)
     def test_shared_offline_generation_and_drift(self):
         self.sync('shared'); self.assertEqual(self.cli('doctor',self.repo).returncode,0)
         self.assertIn('Project rules stay here.',(self.repo/'AGENTS.md').read_text())
@@ -124,6 +125,31 @@ class KitTests(unittest.TestCase):
         with self.assertRaises(ValueError): generate.overlay(p)
         p.write_text((ROOT/'core/templates/agent-kit.toml').read_text()+'\ninvalid = 1\n')
         with self.assertRaises(ValueError): generate.overlay(p)
+    def test_xdg_registry_and_cache_are_isolated(self):
+        self.env.pop('AGENT_KIT_CONFIG_HOME',None); self.env.pop('AGENT_KIT_DATA_HOME',None)
+        self.env['XDG_CONFIG_HOME']=str(self.base/'xdg-config'); self.env['XDG_DATA_HOME']=str(self.base/'xdg-data')
+        self.sync('private')
+        self.assertTrue((self.base/'xdg-config/agent-kit/repos.toml').exists())
+        self.assertTrue((self.base/'xdg-data/agent-kit').is_dir())
+        self.assertFalse((self.base/'config').exists())
+        wt=self.base/'xdg-worktree'; run('git','worktree','add','-b','xdg-test',wt,cwd=self.repo,env=self.env)
+        self.assertEqual(json.loads(self.cli('doctor',wt).stdout)['heavy']['mode'],'direct')
+    def test_machine_config_discovery_environment_precedence_and_doctor(self):
+        config=self.base/'config'; config.mkdir()
+        scheduler=self.base/'fake-scheduler'; scheduler.write_text('#!/bin/sh\nprintf "machine-scheduler:%s\\n" "$1"\n'); scheduler.chmod(0o755)
+        (config/'machine.toml').write_text('heavy_scheduler = '+json.dumps(str(scheduler))+'\n')
+        env={**self.env}; env.pop('HEAVY_SCHEDULER',None)
+        self.assertIn('machine-scheduler:status',run(ROOT/'tools/heavy','status',env=env).stdout)
+        self.sync('private')
+        self.assertEqual(json.loads(run(sys.executable,ROOT/'sync.py','doctor',self.repo,env=env).stdout)['heavy']['path'],str(scheduler))
+        env['HEAVY_SCHEDULER']=''
+        self.assertIn('directly',run(ROOT/'tools/heavy','status',env=env).stdout)
+        other=self.base/'env-scheduler'; other.write_text('#!/bin/sh\nprintf env-scheduler\n'); other.chmod(0o755)
+        env['HEAVY_SCHEDULER']=str(other)
+        self.assertEqual(run(ROOT/'tools/heavy','status',env=env).stdout,'env-scheduler')
+        (config/'machine.toml').write_text('heavy_scheduler = 42\n'); env.pop('HEAVY_SCHEDULER')
+        self.assertEqual(run(ROOT/'tools/heavy','status',env=env,ok=False).returncode,2)
+        self.assertEqual(json.loads(run(sys.executable,ROOT/'sync.py','doctor',self.repo,env=env,ok=False).stdout)['heavy']['mode'],'invalid')
     def test_checkpoint_round_trip_and_safety(self):
         data=json.loads(run(ROOT/'tools/checkpoint','schema').stdout)
         for key in ('safety_prelude','objective','repository','branch','head','authority'): data[key]='full text'

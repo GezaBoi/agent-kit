@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from machine import heavy_mode
 
 CLASSES=('xcode','browser-e2e','next-build','unit-test','install')
 def main():
@@ -18,7 +19,7 @@ def main():
         split=args.index('--'); args,command=args[:split],args[split+1:]
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('job_class',choices=(*CLASSES,'status')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
-    a=p.parse_args(args); scheduler=os.environ.get('HEAVY_SCHEDULER')
+    a=p.parse_args(args); scheduler=heavy_mode()['path']
     if a.job_class=='status':
         if scheduler: return subprocess.call([scheduler,'status'])
         print('No scheduler configured; commands run directly.'); return 0
@@ -56,4 +57,7 @@ def main():
             if sent.returncode: print(f'heavy: notification failed ({sent.returncode}); no retry',file=sys.stderr)
         except OSError as e: print(f'heavy: notification failed: {e}; no retry',file=sys.stderr)
     return code
-if __name__=='__main__': raise SystemExit(main())
+if __name__=='__main__':
+    try: raise SystemExit(main())
+    except (OSError,ValueError) as e:
+        print('heavy: '+str(e),file=sys.stderr); raise SystemExit(2)

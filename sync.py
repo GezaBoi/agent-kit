@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import tomllib
 from generate import BEGIN, END, outputs, overlay
+from tools.machine import config_dir, heavy_mode
 
 ROOT = Path(__file__).resolve().parent
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
@@ -24,8 +25,8 @@ def git(repo, *args, check=True):
     return subprocess.run(['git', '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
 
 def locations():
-    config = Path(os.environ.get('AGENT_KIT_CONFIG_HOME', str(Path.home()/'.config/agent-kit')))
-    cache = Path(os.environ.get('AGENT_KIT_DATA_HOME', str(Path.home()/'.local/share/agent-kit')))
+    config = config_dir()
+    cache = Path(os.environ.get('AGENT_KIT_DATA_HOME') or Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'agent-kit')
     return config, cache
 
 def identity(repo):
@@ -237,7 +238,15 @@ def doctor(path):
                     metadata=common/'agent-kit-hook.json'
                     if not dispatcher.is_file() or not os.access(dispatcher,os.X_OK) or not metadata.exists(): errors.append('worktree hook missing or not executable')
             except (ValueError,OSError) as e: errors.append(str(e))
-    print(json.dumps({'repo':str(repo),'ok':not errors,'errors':errors},indent=2))
+    try:
+        heavy = heavy_mode()
+        if heavy['path']:
+            executable = shutil.which(heavy['path'])
+            if not executable: errors.append('heavy scheduler missing or not executable: '+heavy['path'])
+    except (OSError,ValueError) as e:
+        heavy = {'mode':'invalid','source':str(config_dir()/'machine.toml'),'path':None}
+        errors.append('heavy configuration: '+str(e))
+    print(json.dumps({'repo':str(repo),'ok':not errors,'errors':errors,'heavy':heavy},indent=2))
     return bool(errors)
 
 def main():
