@@ -135,6 +135,32 @@ class KitTests(unittest.TestCase):
         self.assertNotEqual(self.cli('sync',self.repo,'--mode','private','--version','nope','--source',self.source,ok=False).returncode,0)
         self.sync('private'); cache=next((self.base/'data').iterdir()); (cache/'tools/heavy').write_text('bad')
         self.assertNotEqual(self.cli('doctor',self.repo,ok=False).returncode,0)
+    def test_generated_attribution_shared_private_and_all_role_adapters(self):
+        config=ROOT/'core/templates/agent-kit.toml'
+        for private in (False,True):
+            repo=self.base/('private-attribution' if private else 'shared-attribution')
+            repo.mkdir()
+            generate.generate(repo,ROOT,config,private=private)
+            self.assertEqual(generate.generate(repo,ROOT,config,private=private,check=True),[])
+            roots=('AGENTS.override.md','CLAUDE.local.md') if private else ('AGENTS.md',)
+            adapters=[f'{tool}/skills/agent-kit-{role}/SKILL.md'
+                      for tool in ('.claude','.codex','.agents') for role in generate.ROLES]
+            adapters += [f'.claude/commands/agent-kit-{role}.md' for role in generate.ROLES]
+            for name in (*roots,*adapters):
+                with self.subTest(private=private,path=name):
+                    body=(repo/name).read_text()
+                    for label in ('role=<exact Paseo profile name>',
+                                  'paseo.parent-agent-id', 'parent=$PASEO_AGENT_ID',
+                                  'predecessor=<old agent ID>', 'same `deliverable` label',
+                                  'pr=<number>'):
+                        self.assertIn(label,body)
+                    if name in roots or any(f'agent-kit-{role}' in name for role in ('orchestrator','lead')):
+                        self.assertIn('Every agent you create must carry',body)
+                        self.assertIn('create_agent` has no profile parameter',body)
+                        self.assertIn('{"role":"Lead","deliverable":"short-slug"}',body)
+                        self.assertIn('paseo run --label "role=Implementer"',body)
+                        self.assertIn('inherit it on every agent that Lead creates',body)
+
     def test_section_preserves_surrounding_content(self):
         old='before\n'+generate.BEGIN+'\nold\n'+generate.END+'\nafter\n'
         self.assertEqual(generate.section(old,'new'),'before\n'+generate.BEGIN+'\nnew\n'+generate.END+'\nafter\n')

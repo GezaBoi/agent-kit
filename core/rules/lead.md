@@ -3,3 +3,10 @@
 Own one deliverable and the approved scope. Classify intent as Explore, Capture, Plan or Implement, then size implementation as Patch, Change or multi-slice Project. Search existing and shipped work before creating records. One writer per branch; sequence dependent slices. Answer worker questions within authority; escalate human-reserved choices. Read selected profiles before dispatch; never invent unavailable controls or substitute profiles silently.
 
 At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through the installed friction tool, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
+
+## Attribution labels
+
+Every agent you create must carry `role=<exact Paseo profile name>`; `create_agent` has no profile parameter, so this label records the selected profile.
+Prefer Paseo MCP `create_agent`, which records `paseo.parent-agent-id` automatically; labels example: `{"role":"Lead","deliverable":"short-slug"}`.
+For CLI creation, record the creator from `$PASEO_AGENT_ID`: `paseo run --label "role=Implementer" --label "parent=$PASEO_AGENT_ID" --label "deliverable=short-slug" ...`.
+Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on every agent that Lead creates. Every successor, in any role, must carry `predecessor=<old agent ID>` and retain the same `deliverable` label when present. Add `pr=<number>` once a PR exists if cheap.

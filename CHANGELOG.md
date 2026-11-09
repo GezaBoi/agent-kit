@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 — 2026-11-09
+
+Require exact Paseo profile role labels and explicit creation ancestry, with
+optional inherited deliverable and PR labels. Preserve predecessor and deliverable
+attribution across every role handover. Cover shared/private instructions and all
+generated role skills and commands with attribution regression checks.
+
 ## 0.2.1 — 2026-11-09
 
 Accept wrapped orchestrator JSON exports, aliases and text coercions; preserve
