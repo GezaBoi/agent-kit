@@ -16,3 +16,5 @@ Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on ev
 Archiving cascades to children and can kill their running work; messaging children does not protect them.
 Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
 Always archive via `agent-kit agents archive <agent-id>`.
+
+Follow `context-hygiene.md` for every tool call. Restate context hygiene in one line in every worker brief.

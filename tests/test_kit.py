@@ -135,6 +135,20 @@ class KitTests(unittest.TestCase):
         self.assertNotEqual(self.cli('sync',self.repo,'--mode','private','--version','nope','--source',self.source,ok=False).returncode,0)
         self.sync('private'); cache=next((self.base/'data').iterdir()); (cache/'tools/heavy').write_text('bad')
         self.assertNotEqual(self.cli('doctor',self.repo,ok=False).returncode,0)
+    def test_context_hygiene_in_all_generated_surfaces(self):
+        rule=(ROOT/'core/rules/context-hygiene.md').read_text().strip()
+        for private in (False, True):
+            repo=self.base/('private-hygiene' if private else 'shared-hygiene')
+            repo.mkdir()
+            generated=generate.outputs(repo,ROOT,ROOT/'core/templates/agent-kit.toml',private)
+            for name, body in generated.items():
+                if name == 'CLAUDE.md':
+                    continue
+                with self.subTest(private=private,path=name):
+                    self.assertIn(rule,body)
+            generate.generate(repo,ROOT,ROOT/'core/templates/agent-kit.toml',private)
+            self.assertEqual(generate.generate(repo,ROOT,ROOT/'core/templates/agent-kit.toml',private,check=True),[])
+
     def test_generated_attribution_shared_private_and_all_role_adapters(self):
         config=ROOT/'core/templates/agent-kit.toml'
         for private in (False,True):

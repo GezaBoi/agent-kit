@@ -60,7 +60,7 @@ def outputs(repo, kit, config, private=False):
         out['CLAUDE.md'] = section(old, '@AGENTS.md')
     for role in ROLES:
         role_rules = rules[role] + ('\n\n'+rules.get('friction','') if role in ('lead','orchestrator') else '')
-        text = role_rules + '\n\n' + rules['token-policy'] + '\n\n' + rules['handoff-format'] + '\n\n' + rendered_overlay
+        text = role_rules + '\n\n' + rules['context-hygiene'] + '\n\n' + rules['token-policy'] + '\n\n' + rules['handoff-format'] + '\n\n' + rendered_overlay
         for tool in ('.claude', '.codex', '.agents'):
             out[f'{tool}/skills/agent-kit-{role}/SKILL.md'] = (kit/'core/templates/skill.md').read_text().format(role=role, rules=text)
         out[f'.claude/commands/agent-kit-{role}.md'] = (kit/'core/templates/command.md').read_text().format(role=role, rules=text)

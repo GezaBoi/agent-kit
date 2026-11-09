@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Run argv with full file logging and a bounded failure report."""
+import argparse
+from collections import deque
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def main():
+    args = sys.argv[1:]
+    command = []
+    if '--' in args:
+        split = args.index('--')
+        args, command = args[:split], args[split + 1:]
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--tail', type=int, default=40)
+    parser.add_argument('--log', type=Path)
+    parser.add_argument('--label')
+    options = parser.parse_args(args)
+    if not command:
+        parser.error('command required after --')
+    if options.tail < 0:
+        parser.error('--tail must be nonnegative')
+    if options.log:
+        path = options.log.absolute()
+        # Refuse existing paths, including symlinks, rather than clobber logs.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    else:
+        directory = Path(tempfile.gettempdir()) / 'agent-kit-logs'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix='run-', suffix='.log', dir=directory)
+        path = Path(name)
+    label = ' '.join((options.label or Path(command[0]).name).splitlines())
+    began = time.monotonic()
+    with os.fdopen(fd, 'wb') as log:
+        try:
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+            code = result.returncode if result.returncode >= 0 else 128 - result.returncode
+        except OSError as exc:
+            log.write(f'Command launch failed: {exc}\n'.encode())
+            code = 127
+    duration = time.monotonic() - began
+    if code == 0:
+        print(f'OK {label} ({duration:.1f}s, log: {path})')
+    else:
+        print(f'FAIL {label} (exit code: {code}, {duration:.1f}s, log: {path})', flush=True)
+        if options.tail:
+            # Scan backwards in bounded chunks: do not load a large log into RAM.
+            with path.open('rb') as log:
+                log.seek(0, os.SEEK_END)
+                position = log.tell()
+                chunks = deque()
+                lines = 0
+                while position and lines <= options.tail:
+                    size = min(position, 8192)
+                    position -= size
+                    log.seek(position)
+                    chunk = log.read(size)
+                    chunks.appendleft(chunk)
+                    lines += chunk.count(b'\n')
+                tail = b'\n'.join(b''.join(chunks).splitlines()[-options.tail:])
+            sys.stdout.flush()
+            sys.stdout.buffer.write(tail + (b'\n' if tail else b''))
+    return code
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as exc:
+        print(f'run-quiet: {exc}', file=sys.stderr)
+        raise SystemExit(2)

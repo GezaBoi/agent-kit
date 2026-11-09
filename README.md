@@ -260,6 +260,15 @@ checks are a snapshot, so avoid concurrent child creation during succession.
 
 ## Tools
 
+* `agent-kit run-quiet [--tail N] [--log PATH] [--label NAME] -- <command> [args...]`
+  (also `tools/run-quiet`): execute argv without a shell, streaming stdout and
+  stderr to a private log (unique under `$TMPDIR/agent-kit-logs/` by default).
+  Success prints one status line with duration and log path; failure prints the
+  command exit code, last N lines (default 40) and log path. The command's exit
+  code is preserved (signals use 128 + signal); launch failure returns 127.
+  Logs can contain command secrets: choose commands carefully and inspect only
+  relevant failure ranges. See [instruction sizes](docs/instruction-sizes.md).
+
 * `tools/pr-watch --repo OWNER/REPO --pr 123 --notify AGENT_ID --background`:
   bounded exact-head GitHub check/review report. Watches all checks by default;
   `--required-only` opts into protected-branch requirements. An empty check list

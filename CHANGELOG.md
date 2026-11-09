@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4 — 2026-11-09
+
+Load portable context hygiene in every tool-running role and restate it in briefs.
+Add argv-only run-quiet with full private logs, bounded failure tails and command
+exit-code passthrough. Measure generated instruction surfaces and per-role totals
+without trimming existing rules; regenerate/check all adapters in isolated fixtures.
+
 ## 0.2.3 — 2026-11-09
 
 Guard Paseo archiving against cascading child shutdown: list unarchived children
