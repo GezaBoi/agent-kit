@@ -5,6 +5,10 @@ workflow = "Use the repository's documented delivery process."
 deploy_rules = "Deployment requires explicit authorization."
 gates = []
 targeted_tests = []
-heavy_classes = ["xcode", "browser-e2e", "next-build", "unit-test", "install"]
+heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test", "install"]
 [profiles]
 # lead = "Local profile name"
+
+# Optional per-project cap; 0 = unlimited and overrides the machine default.
+# [heavy]
+# project_max = 1

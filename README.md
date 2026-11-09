@@ -11,8 +11,8 @@ Clone this private repository, put its directory on `PATH`, and retain its relea
 tags. Releases are pinned tags, never a floating branch:
 
 ```sh
-agent-kit sync /path/to/repo --mode shared --version v0.1.1
-agent-kit sync /path/to/private-repo --mode private --version v0.1.1
+agent-kit sync /path/to/repo --mode shared --version v0.1.2
+agent-kit sync /path/to/private-repo --mode private --version v0.1.2
 agent-kit status
 agent-kit doctor /path/to/repo
 ```
@@ -54,6 +54,16 @@ conversion is offered, because it could remove tracked files or publish private
 rules. Reconcile existing files and the registry explicitly before changing mode.
 
 ## Private mode and worktrees
+
+**Private installation and upgrades are a one-time human/orchestrator step per
+repository**, because sync sets local `core.hooksPath` and installs a dispatcher.
+Claude Code auto-mode may classify this as Unauthorized Persistence; route the
+installation to the human/orchestrator rather than asking implementation agents
+to bypass that classifier. Sync materializes **all existing worktrees** of the
+repository and prints a summary of successes and conflicts. A conflict is preserved
+and reported with nonzero exit status; other eligible worktrees are still set up.
+**New worktrees need no follow-up action**: the installed hook materializes them
+when Git creates them. Ordinary agents use the already-installed files and tools.
 
 The overlay and release remain outside the repository. Local instructions and
 role adapters are materialized in each checkout and excluded by **exact paths**
@@ -129,6 +139,32 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `targeted_tests` | string array | Iteration/review checks |
 | `heavy_classes` | string array | Classes used by the project |
 | `profiles` | string map, optional | Role to local profile name; documentation only |
+| `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
+
+Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
+project overlay to replace an outer per-project lock. The same field in
+machine.toml supplies a machine-wide default; an explicit overlay value (including
+0) wins. `heavy` resolves private overlays from the local registry and shared
+overlays from the checkout. Identity is the canonical Git common directory, so
+worktrees share a cap; the overlay `project` is the display label, so equal names
+in unrelated repositories do not accidentally share a cap. Outside Git, the
+current directory provides identity and only the machine default applies.
+
+The runner passes `--project ID --project-name NAME --project-max N` before the
+scheduler's class/command arguments. Admission rotates between waiting projects
+and retains FIFO within each project/class. Projects at their cap or blocked on a
+class/memory/legacy resource are skipped so eligible projects can run. A project's
+backlog cannot monopolize subsequent admissions. Caps are enforced with inherited
+kernel leases across all classes, including `container` (Docker/OrbStack build or
+smoke, one memory-heavy slot). Status keeps the per-class data and adds `projects`,
+keyed by identity, with name, effective max, holders and queue. A limit of 0 means
+unlimited. If concurrent worktrees supply different limits, the smallest nonzero
+limit among queued/active requests applies until those requests finish.
+
+The machine scheduler must be upgraded with this runner. Older runners do not
+supply identity and are grouped as `unscoped`; they cannot enforce repository caps.
+Do not remove an existing project lock until its callers use the new runner and
+the configured cap. No project lock removal is performed by sync.
 
 Core policy is distilled from the original lead and routing templates and the
 token-efficiency policy. Concrete branch names, ticket/spec systems, test/deploy

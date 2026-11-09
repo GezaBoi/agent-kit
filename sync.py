@@ -160,6 +160,14 @@ def hook_run(meta, hook, args):
         sync(Path.cwd(), materialize=True)
     return 0
 
+def existing_worktrees(repo):
+    records = git(repo,'worktree','list','--porcelain','-z').split('\0\0')
+    for record in records:
+        fields = record.split('\0')
+        if 'bare' in fields: continue
+        for field in fields:
+            if field.startswith('worktree '): yield Path(field[len('worktree '):]).resolve()
+
 def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False):
     repo, common = identity(path)
     with registry_lock():
@@ -205,6 +213,20 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         save_registry(registry)
         if mode == 'private': install_hooks(repo,common,kit)
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
+    if mode == 'private' and not materialize:
+        print('Private installation is a one-time human/orchestrator step: it installs local Git hooks. New worktrees are materialized automatically; agents need no follow-up sync.')
+        completed = [str(repo)]
+        failures = []
+        for worktree in existing_worktrees(repo):
+            if worktree == repo: continue
+            try:
+                sync(worktree, materialize=True)
+                completed.append(str(worktree))
+            except (ValueError,OSError,subprocess.CalledProcessError) as e:
+                failures.append({'worktree':str(worktree),'error':str(e)})
+        print(json.dumps({'private_worktrees':{'materialized':completed,'failed':failures}},indent=2))
+        if failures: raise ValueError('some existing worktrees need human/orchestrator reconciliation; existing files were preserved')
+
 
 def doctor(path):
     repo,common = identity(path); entry = load_registry().get(str(common))

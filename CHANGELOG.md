@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2 — 2026-11-09
+
+Repository identity and overlay/machine-default project caps are passed to the
+scheduler; worktrees share identity and private overlays stay machine-local.
+Add the memory-heavy container class. Private installation is explicitly a
+human/orchestrator step and materializes all existing worktrees, with a summary
+and conflict preservation. New worktrees are handled by the installed hook.
+The companion scheduler adds round-robin project admission, per-project
+status and inherited project leases.
+
 ## 0.1.1 — 2026-11-09
 
 Heavy runner and doctor discover machine-local scheduler configuration, with

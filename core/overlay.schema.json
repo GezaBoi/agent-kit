@@ -56,6 +56,16 @@
       "additionalProperties": {
         "type": "string"
       }
+    },
+    "heavy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project_max": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   }
 }

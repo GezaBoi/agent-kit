@@ -25,3 +25,47 @@ def heavy_mode():
         raise ValueError('heavy_scheduler must be a string executable path')
     value = os.path.expanduser(value.strip())
     return {'mode': 'scheduler' if value else 'direct', 'source': source, 'path': value or None}
+
+
+def project_max(data):
+    """0 means unlimited; reject booleans and invalid limits rather than silently bypassing."""
+    heavy = data.get('heavy', {})
+    if not isinstance(heavy, dict) or set(heavy) - {'project_max'}:
+        raise ValueError('heavy must contain only project_max')
+    value = heavy.get('project_max', 0)
+    if type(value) is not int or value < 0:
+        raise ValueError('heavy.project_max must be a nonnegative integer (0 = unlimited)')
+    return value
+
+
+def project_context(cwd=None):
+    """Common Git directory is identity; overlay project is a display name, never a key."""
+    import hashlib
+    import subprocess
+    cwd = Path(cwd or Path.cwd()).resolve()
+    machine = config_dir()/'machine.toml'
+    default = project_max(tomllib.loads(machine.read_text())) if machine.exists() else 0
+    def git(*args):
+        result = subprocess.run(['git', '-C', str(cwd), *args], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return result.stdout.strip() if result.returncode == 0 else None
+    common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
+    root = git('rev-parse', '--show-toplevel')
+    if not common or not root:
+        return {'id': 'directory:'+str(cwd), 'name': cwd.name, 'max': default}
+    common = str(Path(common).resolve())
+    root = Path(root)
+    config = root/'agent-kit.toml'
+    registry = config_dir()/'repos.toml'
+    entry = tomllib.loads(registry.read_text()).get('repos', {}).get(common, {}) if registry.exists() else {}
+    if entry.get('mode') == 'private':
+        config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
+        if not config.exists():
+            raise ValueError('private project overlay is missing; run agent-kit sync')
+    data = tomllib.loads(config.read_text()) if config.exists() else {}
+    if 'heavy' in data: project_max(data)
+    limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
+    name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('project name must be nonempty text')
+    return {'id': common, 'name': name, 'max': limit}

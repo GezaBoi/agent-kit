@@ -98,6 +98,25 @@ class KitTests(unittest.TestCase):
         local=self.repo/'AGENTS.override.md'; text=local.read_text()+'\nOwner edit\n'; local.write_text(text)
         self.assertNotEqual(self.sync_failure('private').returncode,0)
         self.assertEqual(local.read_text(),text)
+    def test_private_install_materializes_all_existing_worktrees(self):
+        first=self.base/'existing one'; second=self.base/'existing-two'
+        run('git','worktree','add','-b','first',first,cwd=self.repo)
+        run('git','worktree','add','-b','second',second,cwd=self.repo)
+        result=self.sync('private')
+        self.assertIn('one-time human/orchestrator',result.stdout)
+        self.assertIn('private_worktrees',result.stdout)
+        for repo in (self.repo,first,second):
+            self.cli('doctor',repo)
+            self.assertEqual(run('git','status','--porcelain',cwd=repo).stdout,'')
+    def test_existing_worktree_conflict_is_preserved_and_reported(self):
+        bad=self.base/'conflicting'; good=self.base/'good'
+        run('git','worktree','add','-b','bad',bad,cwd=self.repo)
+        run('git','worktree','add','-b','good',good,cwd=self.repo)
+        (bad/'AGENTS.override.md').write_text('Owner local instructions')
+        result=self.sync_failure('private')
+        self.assertEqual(result.returncode,2); self.assertIn('failed',result.stdout)
+        self.assertEqual((bad/'AGENTS.override.md').read_text(),'Owner local instructions')
+        self.cli('doctor',good)
     def test_private_global_hook_override_fails_before_outputs(self):
         global_config=self.base/'gitconfig'; global_config.write_text('[core]\n hooksPath = /unused/example-hooks\n')
         self.env['GIT_CONFIG_GLOBAL']=str(global_config)
@@ -150,6 +169,30 @@ class KitTests(unittest.TestCase):
         (config/'machine.toml').write_text('heavy_scheduler = 42\n'); env.pop('HEAVY_SCHEDULER')
         self.assertEqual(run(ROOT/'tools/heavy','status',env=env,ok=False).returncode,2)
         self.assertEqual(json.loads(run(sys.executable,ROOT/'sync.py','doctor',self.repo,env=env,ok=False).stdout)['heavy']['mode'],'invalid')
+    def test_project_identity_worktrees_private_overlay_and_machine_default(self):
+        config=self.base/'config'; config.mkdir()
+        (config/'machine.toml').write_text('[heavy]\nproject_max = 2\n')
+        self.sync('private')
+        # Use a separate interpreter just as the standalone heavy runner does.
+        code='import json,sys;sys.path.insert(0,'+repr(str(ROOT/'tools'))+');from machine import project_context;print(json.dumps(project_context()))'
+        def context(repo): return json.loads(run(sys.executable,'-c',code,cwd=repo,env=self.env).stdout)
+        base=context(self.repo); self.assertEqual(base['max'],2)
+        private_overlay=next((config/'overlays').glob('*.toml'))
+        private_overlay.write_text(private_overlay.read_text()+'\n[heavy]\nproject_max = 1\n')
+        self.assertEqual(context(self.repo)['max'],1)
+        worktree=self.base/'capped-worktree'; run('git','worktree','add','-b','capped',worktree,cwd=self.repo,env=self.env)
+        self.assertEqual(context(self.repo),context(worktree))
+        other=self.base/'other';run('git','clone',self.origin,other)
+        self.assertNotEqual(context(self.repo)['id'],context(other)['id'])
+        private_overlay.write_text(private_overlay.read_text().replace('project_max = 1','project_max = 0'))
+        self.assertEqual(context(self.repo)['max'],0)
+    def test_overlay_project_cap_validation(self):
+        config=self.base/'overlay.toml'; text=(ROOT/'core/templates/agent-kit.toml').read_text()
+        for value in ('-1','true','"1"'):
+            config.write_text(text+'\n[heavy]\nproject_max = '+value+'\n')
+            with self.assertRaises(ValueError): generate.overlay(config)
+        config.write_text(text+'\n[heavy]\nproject_max = 1\n')
+        self.assertEqual(generate.overlay(config)['heavy']['project_max'],1)
     def test_checkpoint_round_trip_and_safety(self):
         data=json.loads(run(ROOT/'tools/checkpoint','schema').stdout)
         for key in ('safety_prelude','objective','repository','branch','head','authority'): data[key]='full text'
@@ -163,9 +206,10 @@ class KitTests(unittest.TestCase):
         env={**self.env}; env.pop('HEAVY_SCHEDULER',None)
         result=run(ROOT/'tools/heavy','unit-test','--',sys.executable,'-c','import sys;print("direct");sys.exit(7)',env=env,ok=False)
         self.assertEqual(result.returncode,7); self.assertIn('direct',result.stdout)
-        scheduler=self.base/'scheduler'; scheduler.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\nshift\nshift\nexec "$@"\n'); scheduler.chmod(0o755)
+        scheduler=self.base/'scheduler'; scheduler.write_text('#!/usr/bin/env python3\nimport sys,subprocess\nprint(" ".join(sys.argv[1:]),flush=True)\nraise SystemExit(subprocess.call(sys.argv[sys.argv.index("--")+1:]))\n'); scheduler.chmod(0o755)
         env['HEAVY_SCHEDULER']=str(scheduler)
-        self.assertIn('unit-test',run(ROOT/'tools/heavy','unit-test','--','true',env=env).stdout)
+        result=run(ROOT/'tools/heavy','unit-test','--','true',cwd=self.repo,env=env).stdout
+        self.assertIn('unit-test',result); self.assertIn('--project ',result); self.assertIn('--project-max 0',result)
     def test_heavy_background_exactly_one_notification(self):
         binpath=self.base/'bin'; binpath.mkdir(); marker=self.base/'notify'
         paseo=binpath/'paseo'; paseo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_FILE"\n'); paseo.chmod(0o755)

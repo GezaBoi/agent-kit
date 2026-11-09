@@ -9,9 +9,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from machine import heavy_mode
+from machine import heavy_mode, project_context
 
-CLASSES=('xcode','browser-e2e','next-build','unit-test','install')
+CLASSES=('xcode','browser-e2e','container','next-build','unit-test','install')
 def main():
     # Split before argparse: options after -- belong entirely to the command.
     args=sys.argv[1:]; command=[]
@@ -34,7 +34,11 @@ def main():
         with os.fdopen(fd,'ab') as log:
             proc=subprocess.Popen(child,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
         print(json.dumps({'pid':proc.pid,'log':name})); return 0
-    invocation=[scheduler,a.job_class,'--',*command] if scheduler else command
+    if scheduler:
+        project=project_context()
+        invocation=[scheduler,'--project',project['id'],'--project-name',project['name'],'--project-max',str(project['max']),a.job_class,'--',*command]
+    else:
+        invocation=command
     if not a._worker:
         os.execvpe(invocation[0],invocation,os.environ)
     began=time.monotonic(); code=127; child=None
