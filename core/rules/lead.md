@@ -21,4 +21,8 @@ Always archive via `agent-kit agents archive <agent-id>`.
 
 Paseo closes idle agents after 60 minutes to save resources; closed is not archived. A normal send (MCP `send_agent_prompt`, `paseo send`, notifier callbacks) resumes the same provider thread automatically. Do not reload agents routinely: a reload can cancel active work. Reload only to recover a demonstrated provider failure, after checking for active work. If an expected callback does not arrive, check `heavy status` for orphaned notifications.
 
+## Heartbeats
+
+When a heartbeat run finds the same blocker as the previous run, escalate it once instead of recording it again: to the owner for a human gate, otherwise to your orchestrator, stating what you need. Delete your heartbeats when their goal is reached and before a handoff. Only the target agent can delete its heartbeat; archiving the target also stops it.
+
 Follow `context-hygiene.md` for every tool call. Restate context hygiene in one line in every worker brief.

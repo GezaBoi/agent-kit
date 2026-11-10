@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.11 — 2026-11-10
+
+Orchestrator and lead rules: a heartbeat that finds an unchanged blocker escalates
+it once (owner for human gates, otherwise the orchestrator) instead of re-recording
+it; delete heartbeats when done and before handoffs; archiving the target stops them.
+
 ## 0.2.10 — 2026-11-10
 
 `agent-kit orchestrator --launch` removes `PASEO_AGENT_ID` from the `paseo run`
