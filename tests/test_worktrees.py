@@ -54,6 +54,7 @@ with pathlib.Path(os.environ['FAKE_CALLS']).open('a') as f: f.write(json.dumps(s
 if sys.argv[1:3]==['workspace','ls']: print(pathlib.Path(os.environ['FAKE_SPACES']).read_text())
 else: raise SystemExit(0)
 """)
+        self.binary('lsof', "print('p1\\0\\nfcwd\\0n/\\0')")
         self.env = {**os.environ, 'PASEO_HOME': str(self.paseo), 'PATH': f'{self.bin}:{os.environ["PATH"]}',
                     'FAKE_PRS': str(self.prs), 'FAKE_SPACES': str(self.spaces), 'FAKE_CALLS': str(self.calls),
                     'AGENT_KIT_CONFIG_HOME': str(self.base/'config'), 'PASEO_AGENT_ID': 'test-actor',
@@ -213,6 +214,111 @@ else: raise SystemExit(0)
         self.assertEqual(self.rows()['disposable']['verdict'], 'auto')
         (wt/'.env.production').write_text('fixture')
         self.assertNotEqual(self.rows()['disposable']['verdict'], 'auto')
+
+    def test_preserve_overrides_nested_defaults_and_disposable(self):
+        (self.repo/'agent-kit.toml').write_text(
+            'preserve=["apple/build/releases/**", "CLAUDE.local.md", "keep.tsbuildinfo"]\n'
+            'disposable=["apple", "CLAUDE.local.md"]\n')
+        wt = self.worktree('preserved')
+        with (self.repo/'.git/info/exclude').open('a') as exclude:
+            exclude.write('apple/\n')
+        (wt/'apple/build/releases').mkdir(parents=True)
+        for name in ('apple/build/releases/evidence', 'apple/build/cache', 'CLAUDE.local.md', 'keep.tsbuildinfo'):
+            (wt/name).write_text('fixture')
+        row = self.rows()[wt.name]
+        self.assertEqual(row['ignored_data'], ['CLAUDE.local.md', 'apple/build/releases/evidence', 'keep.tsbuildinfo'])
+        self.assertIn('apple/build/cache', row['disposable_ignored'])
+
+    def test_no_pr_requires_durable_commits(self):
+        wt = self.worktree('local-only')
+        self.commit(wt)
+        row = self.rows()[wt.name]
+        self.assertEqual(row['verdict'], 'review')
+        self.assertIn('unpushed commits without PR', row['reasons'])
+        git(wt, 'push', '-q', 'origin', 'HEAD:local-only')
+        self.assertEqual(self.rows()[wt.name]['verdict'], 'auto')
+
+    def test_conditional_disposal_hashes_without_outputting_contents(self):
+        (self.repo/'agent-kit.toml').write_text(
+            'disposable_if_identical=[".env.local"]\ndisposable=[".env*"]\n')
+        wt = self.worktree('env-copy')
+        (self.repo/'.env.local').write_bytes(b'private-main\x00')
+        (wt/'.env.local').write_bytes(b'private-main\x00')
+        self.assertEqual(self.rows()[wt.name]['verdict'], 'auto')
+        (wt/'.env.local').write_bytes(b'private-copy\x00')
+        result = self.cli(self.repo, '--json')
+        self.assertNotIn('private-', result.stdout+result.stderr)
+        row = json.loads(result.stdout)['worktrees'][0]
+        self.assertEqual(row['ignored_data'], ['.env.local'])
+        self.assertEqual(row['verdict'], 'review')
+
+    def test_process_cwd_and_lookup_failure_block_abandonment(self):
+        wt = self.worktree('process-cwd')
+        (wt/'logs').mkdir()
+        self.binary('lsof', f"print({('p1\x00\nfcwd\x00n'+str(wt/'logs')+'\x00')!r})")
+        self.assertIn('process cwd inside worktree', self.rows()[wt.name]['blockers'])
+        self.assertNotEqual(self.abandon(wt, '--dry-run', ok=False).returncode, 0)
+        self.binary('lsof', 'raise SystemExit(1)')
+        self.assertIn('cannot verify processes', self.rows()[wt.name]['blockers'])
+        self.assertNotEqual(self.abandon(wt, '--dry-run', ok=False).returncode, 0)
+
+    def test_no_pr_local_merge_can_contain_unique_work(self):
+        wt = self.worktree('local-merge')
+        local_head = self.commit(wt, 'equivalent patch')
+        base_head = self.commit(self.repo, 'equivalent patch', old=False)
+        git(self.repo, 'push', '-q', 'origin', 'main')
+        self.assertEqual(self.rows()[wt.name]['verdict'], 'auto')
+        tree = git(wt, 'rev-parse', 'HEAD^{tree}')
+        merge = git(wt, 'commit-tree', tree, '-p', local_head, '-p', base_head,
+                    '-m', 'local merge', env=self.old_env)
+        git(wt, 'reset', '--hard', merge)
+        self.assertIn('unpushed commits without PR', self.rows()[wt.name]['reasons'])
+
+    def test_process_lookup_rejects_warnings_and_incomplete_records(self):
+        wt = self.worktree('unknown-processes')
+        for script in (
+            "print('p1')",
+            "import sys; print('p1\\0\\nfcwd\\0n/\\0'); print('incomplete', file=sys.stderr)",
+        ):
+            with self.subTest(script=script):
+                self.binary('lsof', script)
+                self.assertIn('cannot verify processes', self.rows()[wt.name]['blockers'])
+
+    def test_process_rechecks_block_immediately_before_archive(self):
+        wt = self.worktree('late-process')
+        self.spaces.write_text(json.dumps([{'workspaceId': 'wks_late', 'cwd': str(wt)}]))
+        counter = self.base/'lsof-count'
+        for abandoned, late in ((False, 2), (True, 2), (True, 3)):
+            with self.subTest(abandoned=abandoned, late=late):
+                counter.unlink(missing_ok=True)
+                self.binary('lsof', f"""from pathlib import Path
+p = Path({str(counter)!r})
+count = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(count))
+cwd = {str(wt)!r} if count >= {late} else '/'
+print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
+""")
+                result = (self.abandon(wt, '--json', ok=False) if abandoned else
+                          self.cli(self.repo, '--archive', '--audit-log', self.audit, '--json', ok=False))
+                self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
+                self.assertIn('process cwd inside worktree', result.stdout)
+                self.assertTrue(wt.is_dir())
+                self.assertNotIn('["workspace", "archive", "wks_late"]', self.calls.read_text())
+
+    def test_abandoned_does_not_snapshot_ignored_conditional_copy_of_staged_deletion(self):
+        wt = self.worktree('ignored-secret')
+        (self.repo/'agent-kit.toml').write_text('disposable_if_identical=[".env.local"]\n')
+        secret = wt/'.env.local'
+        secret.write_text('old tracked fixture')
+        git(wt, 'add', '-f', '.env.local')
+        git(wt, 'commit', '-qm', 'track fixture', env=self.old_env)
+        git(wt, 'rm', '--cached', '.env.local')
+        secret.write_text('private copy')
+        result = self.abandon(wt, '--discard', '.env.local', '--json', ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('cannot snapshot conditionally disposable ignored file: .env.local', result.stdout)
+        self.assertNotIn('private copy', result.stdout+result.stderr+self.audit.read_text())
+        self.assertEqual(git(wt, 'for-each-ref', 'refs/agent-kit/abandoned'), '')
 
     def test_error_isolation_and_detached_reachability(self):
         good = self.worktree('good'); bad = self.worktree('bad')
@@ -396,9 +502,11 @@ os.execv({real_git!r}, [{real_git!r}]+args)
         self.assertNotEqual(row['verdict'],'auto')
         self.assertIn('valuable-private-data',row['ignored_data'])
 
-    def test_detached_head_with_surviving_ref_can_auto_archive(self):
+    def test_detached_head_with_surviving_ref_requires_remote_ref(self):
         wt=self.worktree('referenced',detached=True); head=self.commit(wt)
         git(self.repo,'update-ref','refs/agent-kit/recoverable',head)
+        self.assertEqual(self.rows()['referenced']['verdict'],'review')
+        git(wt, 'push', '-q', 'origin', 'HEAD:refs/heads/referenced')
         self.assertEqual(self.rows()['referenced']['verdict'],'auto')
 
     def test_ownership_discovery_failure_prevents_archive(self):

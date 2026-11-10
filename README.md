@@ -141,6 +141,8 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `profiles` | string map, optional | Role to local profile name; documentation only |
 | `friction` | table, optional | Machine-local storage and fix-proposal thresholds; see [friction contract](docs/friction.md) |
 | `disposable` | string array, optional | Ignored paths/globs safe to regenerate during workspace cleanup; project opt-in |
+| `preserve` | string array, optional | Ignored paths/globs treated as data even when a disposal rule matches |
+| `disposable_if_identical` | string array, optional | Exact ignored file paths disposable only when their contents match the main checkout |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -287,7 +289,9 @@ Classification is read-only by default. `auto` requires a clean tracked/untracke
 state, only disposable ignored paths, HEAD reachable from a surviving ref, no
 running/initializing agent or orchestrator, and at least
 24 quiet hours (latest agent activity or HEAD commit time). A merged/closed PR
-qualifies; a no-PR branch needs seven quiet days. An open PR never qualifies.
+qualifies. A no-PR branch needs seven quiet days and a HEAD contained in a
+remote-tracking ref or already integrated into the base by ancestry or patch
+equivalence. An open PR never qualifies.
 Non-auto worktrees quiet for three days enter `review`; newer ones stay `keep`.
 Tune these thresholds with `--auto-hours`, `--no-pr-days`, and `--review-days`;
 `--limit` controls the archive cap (1–20).
@@ -299,6 +303,10 @@ PR evidence must match both branch
 and HEAD ancestry, which handles squash merges without accepting reused branches.
 An open PR on the same branch also blocks cleanup when the local HEAD is ahead
 or diverged. Hidden index entries (assume-unchanged/skip-worktree) block cleanup.
+A live process with its working directory inside the worktree blocks both auto
+archive and explicit abandonment. The janitor excludes its own PID, uses
+`lsof` with a timeout, and blocks cleanup if the lookup fails. It refreshes
+the process check immediately before cleanup.
 Children in the same workspace add no parent blocker. Children in other workspaces
 block while running/initializing or unarchived and active within the last 24 hours;
 older idle/closed children do not block. Activity inside the workspace still updates
@@ -331,11 +339,19 @@ until recovery is understood. No `git stash` is used.
 The append-only audit at `~/.local/state/agent-kit/janitor/archive.jsonl` records
 time, repository, path, branch, HEAD, decision/reason and `$PASEO_AGENT_ID`.
 
-The `disposable = ["qa-artifacts/**", ".env.local"]` overlay field opts a project
-into regenerating those ignored paths. Defaults cover common build/dependency
-caches; `.env*` files always require project opt-in. Globs are relative to the
-worktree; keep them narrow. Overlays require project-orchestrator confirmation;
-scans report ignored paths to support that decision.
+Use `disposable = ["qa-artifacts/**"]` to opt into regenerating ignored paths.
+Defaults cover common build and dependency caches. Use
+`preserve = ["apple/build/**"]` to treat ignored release evidence as data even
+inside a default build directory or a path covered by `disposable` or a kit
+exclusion. Use `disposable_if_identical = [".env.local"]` to compare an ignored
+file by hash against the same path in the main checkout (the first Git worktree
+entry). A missing, unreadable or differing copy is data even if a default or
+`disposable` matches. `preserve` takes precedence over both disposal rules.
+The comparison reports paths only and ignored contents stay out of snapshots.
+
+Use nonempty repository-relative strings without `..` components. Keep globs
+narrow and use exact paths for `disposable_if_identical`. Overlays require
+project-orchestrator confirmation.
 
 ## Tools
 

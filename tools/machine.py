@@ -1,5 +1,6 @@
 """Shared machine-local discovery for the portable runner and doctor."""
 import os
+import re
 from pathlib import Path
 import tomllib
 
@@ -40,11 +41,16 @@ def project_max(data):
 
 def disposable(data):
     """Extra repository-relative globs; defaults live in the janitor, never here."""
-    value = data.get('disposable', [])
+    return janitor_paths(data, 'disposable')
+
+
+def janitor_paths(data, key):
+    value = data.get(key, [])
     if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip()
             or item.startswith(('/', '~', '!')) or '\\' in item or '\x00' in item
+            or re.match(r'^[A-Za-z]:', item)
             or any(part == '..' for part in item.split('/')) for item in value):
-        raise ValueError('disposable must be a list of nonempty repository-relative globs')
+        raise ValueError(f'{key} must be a list of nonempty repository-relative paths')
     return list(value)
 
 
@@ -79,7 +85,8 @@ def project_context(cwd=None):
         if (canonical/'agent-kit.toml').exists():
             config = canonical/'agent-kit.toml'
     data = tomllib.loads(config.read_text()) if config.exists() else {}
-    disposable(data)
+    for key in ('disposable', 'preserve', 'disposable_if_identical'):
+        janitor_paths(data, key)
     if 'heavy' in data: project_max(data)
     limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)

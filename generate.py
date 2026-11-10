@@ -7,7 +7,7 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable'}
+FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical'}
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
@@ -21,9 +21,10 @@ def overlay(path):
             raise ValueError(f'{key} must be a list of strings')
     if not isinstance(data.get('profiles', {}), dict) or not all(isinstance(x, str) for x in data.get('profiles', {}).values()):
         raise ValueError('profiles must map roles to names')
-    from tools.machine import project_max, disposable
+    from tools.machine import project_max, janitor_paths
     project_max(data)
-    disposable(data)
+    for key in ('disposable', 'preserve', 'disposable_if_identical'):
+        janitor_paths(data, key)
     from tools.friction_store import validate_config
     validate_config(data)
     return data

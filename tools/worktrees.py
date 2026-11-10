@@ -2,6 +2,7 @@
 import argparse
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -9,11 +10,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 
-from .machine import disposable, project_context
+from .machine import disposable, janitor_paths, project_context
 
 REGENERABLE = {'.venv', 'venv', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache',
                '.mypy_cache', '.next', '.turbo', 'dist', 'build', 'coverage', '.DS_Store',
@@ -44,7 +46,7 @@ def git(path, *args, check=True, env=None, input=None):
                env=env if env is not None else {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}, input=input)
 
 
-def worktrees(repo):
+def worktrees(repo, *, include_main=False):
     rows, row = [], {}
     for field in git(repo, 'worktree', 'list', '--porcelain', '-z').stdout.split('\0'):
         if not field:
@@ -56,7 +58,7 @@ def worktrees(repo):
         row[key] = value or True
     if row:
         rows.append(row)
-    return rows[1:]  # Git always lists the main checkout first, including bare repositories.
+    return rows if include_main else rows[1:]  # The first entry is the main checkout or bare repo.
 
 
 def kit_paths(common):
@@ -288,23 +290,84 @@ def status_paths(path):
     return changed, ignored
 
 
-def ignored_paths(path, entries, kit, extra):
-    data, regenerated = [], []
+def identical_file(target, main, name):
+    if main is None:
+        return False
+    reference = main/name
+    try:
+        # Do not follow symlinked reference directories outside the main checkout.
+        if not reference.resolve().is_relative_to(main):
+            return False
+        if not all(stat.S_ISREG(file.lstat().st_mode) for file in (target, reference)):
+            return False
+        with target.open('rb') as candidate, reference.open('rb') as original:
+            return hashlib.file_digest(candidate, 'sha256').digest() == hashlib.file_digest(original, 'sha256').digest()
+    except (OSError, RuntimeError):
+        return False
 
-    def visit(name):
+
+def ignored_paths(path, entries, kit, extra, *, preserve=(), identical=(), main=None):
+    data, regenerated = [], []
+    # A literal prefix rules out unrelated directories even with fnmatch's
+    # slash-spanning wildcards. Ambiguous patterns require descent.
+    prefixes = [re.split(r'[*?\[]', pattern, maxsplit=1)[0] for pattern in preserve]
+
+    def visit(name, inherited=False):
         clean = name.rstrip('/')
         target = path/clean
-        if clean in kit or is_disposable(clean, extra):
-            regenerated.append(name)
-        elif target.is_symlink() or not target.is_dir():
+        if matches(clean, preserve):
             data.append(name)
+        elif clean in identical:
+            (regenerated if identical_file(target, main, clean) else data).append(name)
         else:
-            # An ignored parent can contain both kit files/artifacts and valuable data.
-            for child in sorted(target.iterdir()):
-                visit(child.relative_to(path).as_posix()+('/' if child.is_dir() and not child.is_symlink() else ''))
+            disposable_path = inherited or clean in kit or is_disposable(clean, extra)
+            directory = not target.is_symlink() and target.is_dir()
+            prefix = clean+'/'
+            inspect_children = any(prefix.startswith(part) or part.startswith(prefix) for part in prefixes)
+            inspect_children |= any(item.startswith(prefix) for item in identical)
+            if directory and (not disposable_path or inspect_children):
+                for child in sorted(target.iterdir()):
+                    visit(child.relative_to(path).as_posix()+('/' if child.is_dir() and not child.is_symlink() else ''),
+                          disposable_path)
+            else:
+                (regenerated if disposable_path else data).append(name)
+
     for entry in entries:
         visit(entry)
     return sorted(data), sorted(regenerated)
+
+
+def process_cwds():
+    """Read a single system-wide cwd snapshot. None indicates verification failed."""
+    try:
+        result = subprocess.run(['lsof', '-d', 'cwd', '-F0pfn'], cwd='/',
+                                capture_output=True, check=True, timeout=5)
+        if result.stderr or not result.stdout:
+            return None
+        paths = set()
+        end = 0
+        for record in re.finditer(rb'p([0-9]+)\0\nfcwd\0n(/[^\0]*)\0\n', result.stdout):
+            if record.start() != end:
+                return None
+            end = record.end()
+            if int(record[1]) != os.getpid():
+                name = record[2]
+                # lsof can escape control characters with backslashes or caret
+                # notation, making a literal path comparison unreliable.
+                if b'\\' in name or b'^' in name:
+                    return None
+                paths.add(Path(os.fsdecode(name)).resolve())
+        return paths if end == len(result.stdout) else None
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return None
+
+
+def process_blocker(path, cwds):
+    if cwds is None:
+        return 'cannot verify processes'
+    if any(cwd.is_relative_to(path) for cwd in cwds):
+        return 'process cwd inside worktree'
+    return None
 
 
 def empty_info(row):
@@ -316,7 +379,8 @@ def empty_info(row):
 
 
 def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra=(), errors=(),
-             auto_hours=24, no_pr_days=7, review_days=3):
+             auto_hours=24, no_pr_days=7, review_days=3,
+             preserve=(), identical=(), main=None, cwds=None, abandoned=False):
     info = empty_info(row)
     path = Path(info['path'])
     if not path.is_dir():
@@ -326,6 +390,8 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     if head != row.get('HEAD'):
         raise ValueError('worktree HEAD changed during discovery')
     blockers = list(errors)
+    if blocker := process_blocker(path, cwds):
+        blockers.append(blocker)
     if 'locked' in row or 'prunable' in row:
         blockers.append('worktree locked or prunable')
     index = git(path, 'ls-files', '-v', '-z').stdout.split('\0')
@@ -344,7 +410,7 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     seen = max([seen]+[state['seen'] for state in states if state['seen'] is not None])
     info['quiet_hours'] = max(0, (dt.datetime.now(dt.timezone.utc).timestamp()-seen)/3600)
     changed, ignored = status_paths(path)
-    data, regenerated = ignored_paths(path, ignored, kit, extra)
+    data, regenerated = ignored_paths(path, ignored, kit, extra, preserve=preserve, identical=identical, main=main)
     info.update(ignored_data=data, disposable_ignored=regenerated)
     reasons = []
     if changed:
@@ -359,13 +425,21 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     open_branch = any(pr['headRefName'] == info['branch'] and pr['state'] == 'OPEN' for pr in prs or [])
     if state == 'OPEN' or open_branch:
         reasons.append('open PR on branch')
-    elif state == 'unavailable':
-        merged = ancestor(path, head, base)
+    elif not abandoned and (state == 'unavailable' or
+                            (state is None and not any(ref.startswith('refs/remotes/') for ref in reachable))):
+        resolved = git(path, 'rev-parse', '--verify', '--quiet', '--end-of-options', base+'^{commit}', check=False)
+        if resolved.returncode not in (0, 1) or (resolved.returncode and state == 'unavailable'):
+            raise ValueError('cannot verify base commit')
+        merged = False
+        if not resolved.returncode:
+            base_commit = resolved.stdout.strip()
+            merged = ancestor(path, head, base_commit)
+            if not merged and not git(path, 'rev-list', '--merges', '-1', base_commit+'..'+head).stdout:
+                # Git cherry omits merge commits, which can contain unique edits.
+                cherry = git(path, 'cherry', base_commit, head)
+                merged = not any(line.startswith('+') for line in cherry.stdout.splitlines())
         if not merged:
-            cherry = git(path, 'cherry', base, head)  # Failure never means an empty/merged result.
-            merged = not any(line.startswith('+') for line in cherry.stdout.splitlines())
-        if not merged:
-            reasons.append(f'commits not in {base}')
+            reasons.append('unpushed commits without PR' if state is None else f'commits not in {base}')
     required = no_pr_days*24 if state is None else auto_hours
     if info['quiet_hours'] < required:
         reasons.append(f'quiet < {required:g}h')
@@ -411,7 +485,7 @@ def audit(path, info, outcome, reason=None, discard=()):
         os.fsync(stream.fileno())
 
 
-def capture_trees(path, head):
+def capture_trees(path, head, identical=()):
     """Read staged and worktree trees through a temporary index only."""
     env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
     with tempfile.TemporaryDirectory(prefix='agent-kit-abandoned-') as directory:
@@ -423,6 +497,11 @@ def capture_trees(path, head):
         # them. HEAD also covers staged deletions that reappear as ignored files.
         tracked = set(git(path, 'ls-files', '--cached', '-z', env=env).stdout.split('\0'))
         tracked.update(git(path, 'ls-tree', '-r', '-z', '--name-only', head).stdout.split('\0'))
+        if tracked.intersection(identical):
+            _, ignored = status_paths(path)
+            for name in sorted(tracked.intersection(identical)):
+                if any(name == entry.rstrip('/') or name.startswith(entry.rstrip('/')+'/') for entry in ignored):
+                    raise ValueError('cannot snapshot conditionally disposable ignored file: '+name)
         git(path, 'read-tree', head, env=env)
         git(path, 'add', '-A', '--', '.', env=env)
         existing = sorted(name for name in tracked if name and ((path/name).exists() or (path/name).is_symlink()))
@@ -433,7 +512,7 @@ def capture_trees(path, head):
     return staged, working
 
 
-def snapshot(path, head, branch, reason):
+def snapshot(path, head, branch, reason, identical=()):
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     safe = re.sub(r'[^A-Za-z0-9_-]+', '-', branch).strip('-')[:100] or 'detached'
     ref = 'refs/agent-kit/abandoned/'+safe+'-'+stamp
@@ -442,7 +521,7 @@ def snapshot(path, head, branch, reason):
         return ref
     env = {**os.environ, 'GIT_AUTHOR_NAME': 'agent-kit janitor', 'GIT_AUTHOR_EMAIL': 'janitor@localhost',
            'GIT_COMMITTER_NAME': 'agent-kit janitor', 'GIT_COMMITTER_EMAIL': 'janitor@localhost'}
-    index_tree, tree = capture_trees(path, head)
+    index_tree, tree = capture_trees(path, head, identical)
     staged = git(path, 'commit-tree', index_tree, '-p', head, env=env,
                  input='Abandoned worktree staged state: '+reason+'\n').stdout.strip()
     commit = git(path, 'commit-tree', tree, '-p', staged, env=env,
@@ -466,7 +545,7 @@ def discard_ignored(path, names):
             shutil.rmtree(target)
 
 
-def archive_one(repo, original, args, *, base, kit, prs, extra, abandoned=False):
+def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, abandoned=False, **ignored_policy):
     info = empty_info(original)
     log = audit_path(args.audit_log)
     try:
@@ -474,7 +553,8 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, abandoned=False)
         info['repo'] = str(Path(common).resolve())
         current = linked_row(repo, original['worktree'])
         agents, owners, errors = discover(auto_hours=getattr(args, 'auto_hours', RECENT_HOURS))
-        info = classify(current, base, kit, agents, owners, prs=prs, extra=extra, errors=errors,
+        info = classify(current, base, kit, agents, owners, prs=prs, extra=extra, errors=errors, cwds=cwds,
+                        abandoned=abandoned, **ignored_policy,
                         auto_hours=getattr(args, 'auto_hours', 24), no_pr_days=getattr(args, 'no_pr_days', 7),
                         review_days=getattr(args, 'review_days', 3))
         info['repo'] = str(Path(common).resolve())
@@ -502,14 +582,15 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, abandoned=False)
         audit(log, info, 'started', getattr(args, 'reason', None), getattr(args, 'discard', ()))
         if abandoned:
             before = status_paths(path)
-            info['recovery_ref'] = snapshot(path, info['head'], info['branch'], args.reason)
+            info['recovery_ref'] = snapshot(path, info['head'], info['branch'], args.reason, ignored_policy.get('identical', ()))
             info['recovery'] = recovery(info, bool(before[0]), common)
             audit(log, info, 'snapshotted', args.reason, args.discard)
         # Workspace archive may remove files forcefully; repeat all safety checks
         # after audit/snapshot I/O, immediately before any destructive operation.
         agents, owners, errors = discover(auto_hours=getattr(args, 'auto_hours', RECENT_HOURS))
         verified = classify(linked_row(common, path), base, kit, agents, owners, prs=prs,
-                            extra=extra, errors=errors, auto_hours=getattr(args, 'auto_hours', 24),
+                            extra=extra, errors=errors, cwds=cwds, abandoned=abandoned, **ignored_policy,
+                            auto_hours=getattr(args, 'auto_hours', 24),
                             no_pr_days=getattr(args, 'no_pr_days', 7), review_days=getattr(args, 'review_days', 3))
         if verified['head'] != info['head'] or verified['workspace'] != info['workspace']:
             raise ValueError('HEAD or workspace ownership changed before archive')
@@ -523,14 +604,18 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, abandoned=False)
                 raise ValueError('worktree changed during snapshot; recovery ref retained')
             expected_working = git(path, 'rev-parse', info['recovery_ref']+'^{tree}').stdout.strip()
             expected_staged = git(path, 'rev-parse', info['recovery_ref']+('^' if before[0] else '')+'^{tree}').stdout.strip()
-            if capture_trees(path, info['head']) != (expected_staged, expected_working):
+            if capture_trees(path, info['head'], ignored_policy.get('identical', ())) != (expected_staged, expected_working):
                 raise ValueError('worktree or index content changed during snapshot; recovery ref retained')
+            if blocker := process_blocker(path, process_cwds()):
+                raise ValueError('archive blocked: '+blocker)
             # No branch/HEAD movement. Dirty content is durable before cleaning the checkout.
             git(path, 'restore', '--source=HEAD', '--staged', '--worktree', '--', '.')
             git(path, 'clean', '-fd', '--')
             discard_ignored(path, info['ignored_data'])
         elif verified['verdict'] != 'auto':
             raise ValueError('worktree is no longer an auto candidate: '+'; '.join(verified['reasons']))
+        if blocker := process_blocker(path, process_cwds()):
+            raise ValueError('archive blocked: '+blocker)
         if info['workspace']:
             run(['paseo', 'workspace', 'archive', info['workspace']])
         else:
@@ -592,12 +677,21 @@ def main(argv=None):
     common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
     base = getattr(args, 'base', None) or (git(repo, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD', check=False).stdout.strip() or 'origin/main')
     kit = kit_paths(common)
-    extra = disposable(project_context(repo)['overlay'])
+    overlay = project_context(repo)['overlay']
+    extra = disposable(overlay)
+    listed = worktrees(repo, include_main=True)
+    main_row = listed[0]
+    ignored_policy = {
+        'preserve': janitor_paths(overlay, 'preserve'),
+        'identical': {Path(name).as_posix() for name in janitor_paths(overlay, 'disposable_if_identical')},
+        'main': None if 'bare' in main_row else Path(main_row['worktree']).resolve(),
+    }
+    cwds = process_cwds()
     warnings = []
     if abandoned:
         # Explicit abandonment does not depend on GitHub or integration history.
         original = linked_row(repo, repo)
-        rows = [archive_one(repo, original, args, base=base, kit=kit, prs=[], extra=extra, abandoned=True)]
+        rows = [archive_one(repo, original, args, base=base, kit=kit, prs=[], extra=extra, cwds=cwds, abandoned=True, **ignored_policy)]
     else:
         # gh operates in the repository cwd; the parent process cwd stays unchanged.
         prs = pull_requests_in(repo, warnings)
@@ -605,15 +699,16 @@ def main(argv=None):
         warnings += errors
         rows = []
         attempted = 0
-        for row in worktrees(repo):
+        for row in listed[1:]:
             try:
-                info = classify(row, base, kit, agents, owners, args.sizes, prs=prs, extra=extra, errors=errors,
+                info = classify(row, base, kit, agents, owners, args.sizes, prs=prs, extra=extra, errors=errors, cwds=cwds,
+                                **ignored_policy,
                                 auto_hours=args.auto_hours, no_pr_days=args.no_pr_days, review_days=args.review_days)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 info = error_info(row, exc)
             if args.archive and info['verdict'] == 'auto' and attempted < args.limit:
                 attempted += 1
-                info = archive_one(repo, row, args, base=base, kit=kit, prs=prs, extra=extra)
+                info = archive_one(repo, row, args, base=base, kit=kit, prs=prs, extra=extra, cwds=cwds, **ignored_policy)
             rows.append(info)
     if args.json:
         print(json.dumps({'base': base, 'worktrees': rows, 'warnings': warnings}, indent=2))

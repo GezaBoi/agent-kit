@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-11-10
+
+Workspace janitor: preserve ignored data inside regenerable paths, allow
+conditional disposal of files matching the main checkout, require pushed or
+integrated commits for no-PR auto cleanup, and block archives when a live
+process uses the worktree or process verification fails.
+
 ## 0.3.0 — 2026-11-10
 
 Workspace janitor: GitHub-aware auto/review/keep/error classification, configurable
