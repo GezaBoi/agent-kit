@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.9 — 2026-11-10
+
+`agent-kit orchestrator <repo>` renders a project orchestrator kickoff from the
+enrolled overlay and, with `--launch`, creates it in the repository's root Paseo
+workspace (`role=Orchestrator`, optional `predecessor=`, no parent label). A
+predecessor's children are adopted via `agents reparent` instead of reading its
+transcript. Launch defaults come from `[orchestrator]` in machine.toml.
+
 ## 0.2.8 — 2026-11-10
 
 pr-watch: when Codex publishes `codex-review-state:v1` markers (edited in place),

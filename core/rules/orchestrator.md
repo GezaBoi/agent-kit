@@ -16,6 +16,7 @@ Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on ev
 Archiving cascades to children and can kill their running work; messaging children does not protect them.
 Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
 Always archive via `agent-kit agents archive <agent-id>`.
+Create or replace a project orchestrator with `agent-kit orchestrator <repo> [--predecessor <old>] --launch`.
 
 ## Closed agents
 

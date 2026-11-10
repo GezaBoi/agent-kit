@@ -258,6 +258,24 @@ while unarchived descendants remain and prints the reparent command. Explicit
 Messaging children does not protect them. Record errors fail closed; these
 checks are a snapshot, so avoid concurrent child creation during succession.
 
+## Project orchestrators
+
+```sh
+agent-kit orchestrator /path/to/repo                      # print the kickoff
+agent-kit orchestrator /path/to/repo --predecessor OLD_ID --note "..." --launch
+```
+
+The kickoff is rendered from the enrolled overlay (`core/templates/orchestrator-kickoff.md`):
+safety prelude, workflow, reserved actions, gates, pinned tool paths, operating rules
+(delegation, checkpoints instead of size successions, closed agents, owner versus Main
+Orchestrator routing) and a first turn that reports state without starting work. With
+`--predecessor` it tells the new orchestrator to adopt the old one's children with
+`agents reparent` instead of reading an oversized transcript. Unenrolled repositories are
+refused. `--launch` runs `paseo run --no-wait` in the single local workspace at the
+repository root (or `--workspace`), labelled `role=Orchestrator` and `predecessor=` with
+no parent label, so archiving the launcher cannot cascade. Provider, thinking and mode
+come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
+
 ## Tools
 
 * `agent-kit run-quiet [--tail N] [--log PATH] [--label NAME] -- <command> [args...]`
