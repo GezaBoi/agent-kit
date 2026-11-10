@@ -337,12 +337,64 @@ def ignored_paths(path, entries, kit, extra, *, preserve=(), identical=(), main=
     return sorted(data), sorted(regenerated)
 
 
+REMOTE_FILESYSTEMS = {b'smbfs', b'afpfs', b'nfs', b'nfs4', b'webdav', b'davfs',
+                      b'cifs', b'smb3', b'fuse.sshfs', b'fuse.davfs', b'autofs'}
+
+
+def mounted_filesystems():
+    result = subprocess.run(['mount'], cwd='/', capture_output=True, check=True, timeout=5)
+    mounts = []
+    if result.stderr or not result.stdout:
+        raise ValueError('cannot read mount table')
+    for line in result.stdout.splitlines():
+        # BSD mount places the filesystem type first in the parenthesized options.
+        pattern = (rb'(.+) on (/.*) \(([^,)]+)(?:,.*)?\)' if sys.platform == 'darwin'
+                   else rb'(.+) on (/.*) type (\S+) \(.*\)')
+        record = re.fullmatch(pattern, line)
+        if record is None:
+            raise ValueError('cannot read mount table')
+        source, mountpoint, filesystem = record.groups()
+        if sys.platform != 'darwin':
+            mountpoint = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), mountpoint)
+        mounts.append((source, mountpoint, filesystem))
+    return mounts
+
+
+def expected_lsof_stderr(stderr, mounts, skip_stat):
+    for source, mountpoint, filesystem in mounts:
+        warning = b"lsof: WARNING: can't stat() "+filesystem+b' file system '+mountpoint
+        detail = (rb'\n +Output information may be incomplete\.\n'
+                  rb' +assuming "dev=[0-9a-fA-F]+" from mount table\n')
+        if skip_stat:
+            # Darwin's lsof reports deliberately skipped lookups, including
+            # local mount metadata. Cwd names come from the process file records.
+            notice = b'lsof: avoiding stat('+mountpoint+b'): -b was specified.\n'
+            stderr = re.sub(rb'(?m)^'+re.escape(notice+warning)+detail, b'', stderr, count=1)
+            for target in (source, mountpoint):
+                for operation in (b'readlink', b'stat'):
+                    notice = b'lsof: avoiding '+operation+b'('+target+b'): -b was specified.\n'
+                    stderr = re.sub(rb'(?m)^'+re.escape(notice), b'', stderr, count=1)
+        if filesystem in REMOTE_FILESYSTEMS:
+            stderr = re.sub(rb'(?m)^'+re.escape(warning)+detail, b'', stderr, count=1)
+    return not stderr
+
+
 def process_cwds():
-    """Read a single system-wide cwd snapshot. None indicates verification failed."""
+    """Read cwd paths and excluded mounts. None indicates verification failed."""
     try:
-        result = subprocess.run(['lsof', '-d', 'cwd', '-F0pfn'], cwd='/',
-                                capture_output=True, check=True, timeout=5)
-        if result.stderr or not result.stdout:
+        mounts = mounted_filesystems()
+        remote = [name for _, name, filesystem in mounts if filesystem in REMOTE_FILESYSTEMS]
+        excluded = {Path(os.fsdecode(name)) for name in remote}
+        command = ['lsof', '-d', 'cwd', '-F0pfn']
+        # Apple's lsof lacks per-mount -e. Its -b skips blocking filesystem calls.
+        skip_stat = bool(remote) and sys.platform == 'darwin'
+        if skip_stat:
+            command.append('-b')
+        else:
+            for name in remote:
+                command.extend(('-e', os.fsdecode(name)))
+        result = subprocess.run(command, cwd='/', capture_output=True, check=True, timeout=5)
+        if not result.stdout or not expected_lsof_stderr(result.stderr, mounts, skip_stat):
             return None
         paths = set()
         end = 0
@@ -356,16 +408,21 @@ def process_cwds():
                 # notation, making a literal path comparison unreliable.
                 if b'\\' in name or b'^' in name:
                     return None
-                paths.add(Path(os.fsdecode(name)).resolve())
-        return paths if end == len(result.stdout) else None
-    except (OSError, subprocess.SubprocessError, RuntimeError):
+                cwd = Path(os.fsdecode(name))
+                if not any(cwd.is_relative_to(mount) for mount in excluded):
+                    paths.add(cwd.resolve())
+        return (paths, excluded) if end == len(result.stdout) else None
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
         return None
 
 
 def process_blocker(path, cwds):
     if cwds is None:
         return 'cannot verify processes'
-    if any(cwd.is_relative_to(path) for cwd in cwds):
+    paths, excluded = cwds
+    if any(path.is_relative_to(mount) or mount.is_relative_to(path) for mount in excluded):
+        return 'cannot verify processes'
+    if any(cwd.is_relative_to(path) for cwd in paths):
         return 'process cwd inside worktree'
     return None
 

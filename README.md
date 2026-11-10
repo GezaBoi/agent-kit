@@ -306,7 +306,9 @@ or diverged. Hidden index entries (assume-unchanged/skip-worktree) block cleanup
 A live process with its working directory inside the worktree blocks both auto
 archive and explicit abandonment. The janitor excludes its own PID, uses
 `lsof` with a timeout, and blocks cleanup if the lookup fails. It refreshes
-the process check immediately before cleanup.
+the process check immediately before cleanup. The scan skips blocking
+filesystem lookups on remote mounts. A worktree on or containing an excluded
+mount stays blocked with `cannot verify processes`.
 Children in the same workspace add no parent blocker. Children in other workspaces
 block while running/initializing or unarchived and active within the last 24 hours;
 older idle/closed children do not block. Activity inside the workspace still updates

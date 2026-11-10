@@ -54,6 +54,8 @@ with pathlib.Path(os.environ['FAKE_CALLS']).open('a') as f: f.write(json.dumps(s
 if sys.argv[1:3]==['workspace','ls']: print(pathlib.Path(os.environ['FAKE_SPACES']).read_text())
 else: raise SystemExit(0)
 """)
+        self.binary('mount', "print("+repr('/dev/local on / (apfs, local)' if sys.platform == 'darwin'
+                                         else '/dev/local on / type ext4 (rw)')+")")
         self.binary('lsof', "print('p1\\0\\nfcwd\\0n/\\0')")
         self.env = {**os.environ, 'PASEO_HOME': str(self.paseo), 'PATH': f'{self.bin}:{os.environ["PATH"]}',
                     'FAKE_PRS': str(self.prs), 'FAKE_SPACES': str(self.spaces), 'FAKE_CALLS': str(self.calls),
@@ -273,6 +275,35 @@ else: raise SystemExit(0)
                     '-m', 'local merge', env=self.old_env)
         git(wt, 'reset', '--hard', merge)
         self.assertIn('unpushed commits without PR', self.rows()[wt.name]['reasons'])
+
+    def test_remote_mounts_are_excluded_and_block_only_affected_worktrees(self):
+        local = self.worktree('local')
+        remote = self.worktree('remote with spaces', detached=True)
+        mount_row = (f'server on {remote} (smbfs, nobrowse)' if sys.platform == 'darwin'
+                     else f'server on {remote} type smbfs (rw)')
+        self.binary('mount', f'print({mount_row!r})')
+        warning = (f"lsof: WARNING: can't stat() smbfs file system {remote}\n"
+                   '      Output information may be incomplete.\n'
+                   '      assuming "dev=123" from mount table\n')
+        def lsof(cwd='/', diagnostic=warning):
+            record = 'p1\x00\nfcwd\x00n'+str(cwd)+'\x00'
+            self.binary('lsof', f"""import sys
+assert '-b' in sys.argv or sys.argv[sys.argv.index('-e')+1] == {str(remote)!r}
+print({record!r})
+sys.stderr.write({diagnostic!r})
+""")
+
+        lsof()
+        rows = self.rows()
+        self.assertEqual(rows[local.name]['verdict'], 'auto')
+        self.assertIn('cannot verify processes', rows[remote.name]['blockers'])
+        self.assertNotEqual(self.abandon(remote, '--dry-run', ok=False).returncode, 0)
+        lsof(local)
+        self.assertIn('process cwd inside worktree', self.rows()[local.name]['blockers'])
+        lsof(diagnostic=warning+'lsof: unexpected lookup failure\n')
+        self.assertIn('cannot verify processes', self.rows()[local.name]['blockers'])
+        self.binary('mount', 'raise SystemExit(1)')
+        self.assertIn('cannot verify processes', self.rows()[local.name]['blockers'])
 
     def test_process_lookup_rejects_warnings_and_incomplete_records(self):
         wt = self.worktree('unknown-processes')
