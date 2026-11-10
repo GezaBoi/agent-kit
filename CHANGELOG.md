@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0-rc.1 — 2026-11-10
+## 0.3.0 — 2026-11-10
 
 Workspace janitor: GitHub-aware auto/review/keep/error classification, configurable
 disposable ignored paths and quiet periods, bounded archives with immediate safety
