@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write or validate a JSON successor handoff; never accept a missing safety prelude."""
+"""Write or validate a JSON checkpoint (successor handoff or post-compaction re-read); never accept a missing safety prelude."""
 import argparse
 import json
 import os

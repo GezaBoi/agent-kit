@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.5 — 2026-11-10
+
+Replace context-size successor handoffs with automatic compaction plus a living
+checkpoint re-read after every compaction; successors remain for role/model
+changes, persistent confusion and orchestrator replacement. Orchestrators stop
+tracking worker context sizes. Add the bounded focused-worker lane (checklist,
+one correction round, escalate to an implementer) from the project-a replay
+benchmark.
+
 ## 0.2.4 — 2026-11-09
 
 Load portable context hygiene in every tool-running role and restate it in briefs.

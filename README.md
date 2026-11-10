@@ -297,7 +297,8 @@ checks are a snapshot, so avoid concurrent child creation during succession.
   delivery limits, archive precautions and manual orphan handling.
   No wrapper can send after its own SIGKILL or host failure. Commands are executed
   as argument arrays, never through an implicit shell.
-* `tools/checkpoint schema` emits a JSON handoff skeleton. Fill all fields and pipe
+* `tools/checkpoint schema` emits a JSON checkpoint skeleton (successor handoff or the
+  living checkpoint a long-lived role re-reads after every compaction). Fill all fields and pipe
   it to `tools/checkpoint write FILE`; `tools/checkpoint validate FILE` checks it.
   Writes are atomic, permissions private, and require a nonempty full safety prelude.
 

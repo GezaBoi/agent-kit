@@ -166,8 +166,11 @@ class KitTests(unittest.TestCase):
                     for rule in ('Archiving cascades to children',
                                  'messaging children does not protect them',
                                  'agent-kit agents reparent --from <old> --to <successor>',
-                                 'Always archive via `agent-kit agents archive <agent-id>`'):
+                                 'Always archive via `agent-kit agents archive <agent-id>`',
+                                 'Do not hand off for context size alone',
+                                 're-read it immediately after every compaction'):
                         self.assertIn(rule,body)
+                    self.assertNotIn('near 200k tokens',body)
                     for label in ('role=<exact Paseo profile name>',
                                   'paseo.parent-agent-id', 'parent=$PASEO_AGENT_ID',
                                   'predecessor=<old agent ID>', 'same `deliverable` label',
