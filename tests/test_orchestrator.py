@@ -41,9 +41,10 @@ class OrchestratorTests(unittest.TestCase):
         (bin_dir/'paseo').write_text(
             '#!/usr/bin/env python3\nimport json,sys\n'
             f'if sys.argv[1:3]==["workspace","ls"]: print({workspaces!r}); sys.exit(0)\n'
-            f'open({str(self.calls)!r},"w").write(json.dumps(sys.argv[1:])); print("agent-new")\n')
+            'import os\n'
+            f'open({str(self.calls)!r},"w").write(json.dumps([os.environ.get("PASEO_AGENT_ID"), *sys.argv[1:]])); print("agent-new")\n')
         (bin_dir/'paseo').chmod(0o755)
-        self.env = {**os.environ, 'AGENT_KIT_CONFIG_HOME': str(self.config), 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+        self.env = {**os.environ, 'PASEO_AGENT_ID': 'launcher-1', 'AGENT_KIT_CONFIG_HOME': str(self.config), 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
 
     def run_kit(self, *args, ok=True):
         result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'orchestrator', str(self.repo), *args],
@@ -65,7 +66,8 @@ class OrchestratorTests(unittest.TestCase):
     def test_launch_uses_root_workspace_labels_and_machine_defaults(self):
         out = self.run_kit('--launch', '--predecessor', 'old-1', '--mode', 'auto').stdout
         self.assertEqual(out.strip(), 'agent-new')
-        argv = json.loads(self.calls.read_text())
+        caller, *argv = json.loads(self.calls.read_text())
+        self.assertIsNone(caller)
         self.assertEqual(argv[:2], ['run', '--no-wait'])
         pairs = [argv[i:i+2] for i in range(len(argv)-1)]
         for pair in (['--workspace', 'wks_demo'], ['--label', 'role=Orchestrator'], ['--label', 'predecessor=old-1'],

@@ -272,8 +272,8 @@ Orchestrator routing) and a first turn that reports state without starting work.
 `--predecessor` it tells the new orchestrator to adopt the old one's children with
 `agents reparent` instead of reading an oversized transcript. Unenrolled repositories are
 refused. `--launch` runs `paseo run --no-wait` in the single local workspace at the
-repository root (or `--workspace`), labelled `role=Orchestrator` and `predecessor=` with
-no parent label, so archiving the launcher cannot cascade. Provider, thinking and mode
+repository root (or `--workspace`), labelled `role=Orchestrator` and `predecessor=`. It drops
+`PASEO_AGENT_ID`, so Paseo records no parent and archiving the launcher cannot cascade. Provider, thinking and mode
 come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 
 ## Tools

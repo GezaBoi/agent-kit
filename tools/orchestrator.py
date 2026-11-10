@@ -1,6 +1,7 @@
 """Render a project orchestrator kickoff from the overlay and optionally launch it in Paseo."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -82,7 +83,9 @@ def main(argv=None):
         value = getattr(a, option) or defaults.get(option)
         if value:
             command += ['--'+option, str(value)]
-    result = subprocess.run([*command, prompt], capture_output=True, text=True)
+    # paseo run labels the calling agent as parent; a project orchestrator stands outside every cascade.
+    env = {key: value for key, value in os.environ.items() if key != 'PASEO_AGENT_ID'}
+    result = subprocess.run([*command, prompt], capture_output=True, text=True, env=env)
     if result.returncode:
         raise ValueError(f'paseo run failed (exit {result.returncode}): {result.stderr.strip()[:300]}')
     print(result.stdout.strip())

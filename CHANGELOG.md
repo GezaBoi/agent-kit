@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.10 — 2026-11-10
+
+`agent-kit orchestrator --launch` removes `PASEO_AGENT_ID` from the `paseo run`
+environment: Paseo otherwise labels the launching agent as parent.
+
 ## 0.2.9 — 2026-11-10
 
 `agent-kit orchestrator <repo>` renders a project orchestrator kickoff from the
