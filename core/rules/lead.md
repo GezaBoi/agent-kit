@@ -17,4 +17,8 @@ Archiving cascades to children and can kill their running work; messaging childr
 Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
 Always archive via `agent-kit agents archive <agent-id>`.
 
+## Closed agents
+
+Paseo closes idle agents after 60 minutes to save resources; closed is not archived. A normal send (MCP `send_agent_prompt`, `paseo send`, notifier callbacks) resumes the same provider thread automatically. Do not reload agents routinely: a reload can cancel active work. Reload only to recover a demonstrated provider failure, after checking for active work. If an expected callback does not arrive, check `heavy status` for orphaned notifications.
+
 Follow `context-hygiene.md` for every tool call. Restate context hygiene in one line in every worker brief.

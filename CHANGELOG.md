@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.6 — 2026-11-10
+
+Document Paseo closed-agent semantics for orchestrators and leads: idle agents
+close after 60 minutes and resume their thread on any normal send, so routine
+reloads are unnecessary and can cancel active work; check `heavy status` for
+orphaned callbacks.
+
 ## 0.2.5 — 2026-11-10
 
 Replace context-size successor handoffs with automatic compaction plus a living

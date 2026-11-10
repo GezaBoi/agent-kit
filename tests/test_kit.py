@@ -181,6 +181,7 @@ class KitTests(unittest.TestCase):
                         self.assertIn('create_agent` has no profile parameter',body)
                         self.assertIn('{"role":"Lead","deliverable":"short-slug"}',body)
                         self.assertIn('paseo run --label "role=Implementer"',body)
+                        self.assertIn('Do not reload agents routinely',body)
                         self.assertIn('inherit it on every agent that Lead creates',body)
 
     def test_section_preserves_surrounding_content(self):
