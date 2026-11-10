@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.7 — 2026-11-10
+
+Friction: when an existing history file matches the project name only up to case
+(case-insensitive filesystems map `Project-c.jsonl` and `project-c.jsonl` to one file), adopt
+the stored spelling instead of rejecting every event as a project mismatch.
+
 ## 0.2.6 — 2026-11-10
 
 Document Paseo closed-agent semantics for orchestrators and leads: idle agents

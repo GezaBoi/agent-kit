@@ -35,6 +35,14 @@ class FrictionTests(unittest.TestCase):
         import friction_store
         self.clock = datetime(2026, 11, 9, tzinfo=timezone.utc)
         return friction_store.Store(self.base/'clock.jsonl','clock',clock=lambda:self.clock)
+    def test_case_variant_project_adopts_existing_history_spelling(self):
+        self.add()
+        directory=self.base/'state/agent-kit/friction'
+        if not (directory/'ALPHA.jsonl').exists(): self.skipTest('case-sensitive filesystem')
+        items=json.loads(self.cli('--project','Alpha','list','--format','json',new_project=False).stdout)
+        self.assertEqual([i['project'] for i in items],['alpha'])
+        self.cli('--project','Alpha','add','--what','Other blocker','--cause','x',new_project=False)
+        self.assertEqual({i['project'] for i in self.items()},{'alpha'})
     def test_dedupe_preserves_occurrences_cost_and_explicit_replay(self):
         self.add('--lost-minutes','45','--agent-id','agent-a','--estimated-tokens','500',
                  '--estimated-usd','1.25','--occurrence-id','run-a')

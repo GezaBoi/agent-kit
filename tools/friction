@@ -78,6 +78,13 @@ def main():
     directory=safe_directory(os.environ.get('AGENT_KIT_FRICTION_DIR') or config.get('storage_dir') or
                   default_root)
     path=project_file(directory,project)
+    if path.exists() and not project.isdecimal():
+        # Case-insensitive filesystems map Project-c.jsonl and project-c.jsonl to one history; adopt its spelling.
+        with path.open() as stream:
+            line=stream.readline()
+        try: stored=json.loads(line)['item']['project'] if line else None
+        except (ValueError,KeyError,TypeError): stored=None
+        if isinstance(stored,str) and stored!=project and stored.casefold()==project.casefold(): project=stored
     if not (a.action=='digest' and a.all_projects) and not chosen.new_project:
         known=registered_project(project)
         if path.exists() and not project.isdecimal():
