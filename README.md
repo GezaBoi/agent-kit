@@ -276,6 +276,21 @@ repository root (or `--workspace`), labelled `role=Orchestrator` and `predecesso
 `PASEO_AGENT_ID`, so Paseo records no parent and archiving the launcher cannot cascade. Provider, thinking and mode
 come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 
+## Worktree cleanup
+
+```sh
+agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main]
+```
+
+Read-only. A linked worktree is `removable` when its HEAD is in the base (ancestor
+or patch-equivalent), it has no uncommitted or untracked files, its ignored files are
+only agent-kit outputs or regenerable caches (`.venv`, `node_modules`, …), and no
+unarchived Paseo agent in it is live, an orchestrator, a parent of unarchived agents
+or active in the last 24 hours. Everything else is `keep` with reasons. Removal
+commands are only suggested (`paseo workspace archive`, which also archives the
+workspace's agents, or `git worktree remove`); removing is the owner's or
+orchestrator's decision.
+
 ## Tools
 
 * `agent-kit run-quiet [--tail N] [--log PATH] [--label NAME] -- <command> [args...]`

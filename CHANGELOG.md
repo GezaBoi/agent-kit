@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.12 — 2026-11-10
+
+`agent-kit worktrees <repo>` classifies linked worktrees as removable or keep
+(merged, clean, only kit/regenerable ignored files, no live/orchestrator/parent/
+recent agent) and suggests removal commands without running them.
+
 ## 0.2.11 — 2026-11-10
 
 Orchestrator and lead rules: a heartbeat that finds an unchanged blocker escalates
