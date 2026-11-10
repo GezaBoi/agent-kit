@@ -55,12 +55,31 @@ def relevant_checks(rows):
     return [r for r in rows if r.get("bucket") not in ("pass", "skipping")]
 
 
+STATE_MARKER = re.compile(r"<!--\s*codex-review-state:v1\s*(\{.*?\})\s*-->", re.S)
+TERMINAL_STATES = ("completed", "failed", "error", "cancelled", "canceled", "skipped")
+
+
+def review_state(issue_comments, head):
+    """Codex's edited-in-place summary marker. Returns (markers_seen, code_review for head or None)."""
+    seen = False; current = None
+    for item in issue_comments:
+        if "codex" not in ((item.get("user") or {}).get("login", "")).lower():
+            continue
+        for match in STATE_MARKER.finditer(item.get("body") or ""):
+            try: review = (json.loads(match[1]).get("code_review") or {})
+            except ValueError: continue
+            seen = True
+            if review.get("commit_sha") == head: current = review
+    return seen, current
+
+
 def review_findings(repo, pr, head):
-    """Codex activity for this head: inline/review findings, plus clean summaries.
+    """Codex activity for this head: inline/review findings, clean summaries and the state marker.
 
     Codex posts findings as a PR review with inline comments (carrying commit_id),
     but its clean summary as an issue comment (no commit_id); those count only if
-    posted after the head commit.
+    posted after the head commit. When Codex publishes `codex-review-state:v1`
+    markers, only a marker for the full head SHA with a terminal status completes.
     """
     base = f"repos/{repo}/pulls/{pr}"
     reviews = json_cmd(["gh", "api", base + "/reviews", "--paginate", "--slurp"])
@@ -91,10 +110,16 @@ def review_findings(repo, pr, head):
         priority = re.search(r"(?i)\b(P[0-3]|critical|high|medium|low)\b", body)
         found.append((title, priority.group(1).upper() if priority else "unspecified"))
     # Deduplicate repeated review/comment records while preserving order.
-    return list(dict.fromkeys(found))
+    return list(dict.fromkeys(found)), review_state(issue_comments, head)
 
 
-def make_report(repo, pr, head, status, failures, findings, review_wait):
+def review_done(findings, state):
+    seen, current = state
+    if seen: return bool(current) and current.get("status") in TERMINAL_STATES
+    return bool(findings)
+
+
+def make_report(repo, pr, head, status, failures, findings, review_wait, state=(False, None)):
     lines = [f"PR watch: {repo}#{pr}", f"Head: {head}", f"Overall: {status}"]
     for check in failures:
         lines.append(f"Failing check: {check.get('name', 'unknown')} — {check.get('link', '')}")
@@ -107,7 +132,17 @@ def make_report(repo, pr, head, status, failures, findings, review_wait):
             lines.extend("  " + line[:300] for line in relevant)
     issues = [f for f in findings if f[1] != "summary"]
     summaries = [f for f in findings if f[1] == "summary"]
-    if issues:
+    seen, current = state
+    if seen:
+        if not current:
+            lines.append(f"Codex review: no state for this head within {max(0, review_wait // 60)} min")
+        elif current.get("status") not in TERMINAL_STATES:
+            lines.append(f"Codex review: still {current.get('status') or 'pending'} after {max(0, review_wait // 60)} min (not a PASS)")
+        else:
+            lines.append(f"Codex review: {current['status']} — any findings: {current.get('has_any_findings')}, "
+                         f"unresolved: {current.get('has_unresolved_findings')}")
+        lines.extend(f"- {title[:180]} [priority: {priority}]" for title, priority in issues[:12])
+    elif issues:
         lines.append(f"Codex reviews: {len(issues)} finding(s)")
         lines.extend(f"- {title[:180]} [priority: {priority}]" for title, priority in issues[:12])
     elif summaries:
@@ -187,7 +222,7 @@ def watch(opts,identifier):
             status = "timeout"
             break
         time.sleep(min(interval, remaining))
-    findings = []
+    findings = []; state = (False, None)
     if status in ("pass", "fail") and opts.review_wait > 0:
         review_deadline = time.monotonic() + opts.review_wait
         while True:
@@ -195,13 +230,13 @@ def watch(opts,identifier):
                 status = "superseded head"
                 break
             try:
-                findings = review_findings(opts.repo, opts.pr, head)
+                findings, state = review_findings(opts.repo, opts.pr, head)
             except (subprocess.CalledProcessError, ValueError):
-                findings = []
-            if findings or time.monotonic() >= review_deadline:
+                findings, state = [], (False, None)
+            if review_done(findings, state) or time.monotonic() >= review_deadline:
                 break
             time.sleep(min(interval, review_deadline - time.monotonic()))
-    report = make_report(opts.repo, opts.pr, head, status, failures, findings, opts.review_wait)
+    report = make_report(opts.repo, opts.pr, head, status, failures, findings, opts.review_wait, state)
     if opts.dry_run:
         print(report)
     else:

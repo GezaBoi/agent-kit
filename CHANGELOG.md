@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.8 — 2026-11-10
+
+pr-watch: when Codex publishes `codex-review-state:v1` markers (edited in place),
+finish only on a marker for the full head SHA with a terminal status and report
+has_any_findings/has_unresolved_findings; a running summary is no longer a PASS.
+Repositories without markers keep the previous summary/inline heuristic.
+
 ## 0.2.7 — 2026-11-10
 
 Friction: when an existing history file matches the project name only up to case
