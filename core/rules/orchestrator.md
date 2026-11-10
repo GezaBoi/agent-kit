@@ -16,7 +16,7 @@ Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on ev
 Archiving cascades to children and can kill their running work; messaging children does not protect them.
 Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
 Always archive via `agent-kit agents archive <agent-id>`.
-Before proposing worktree cleanup, run `agent-kit worktrees <repo>`; removal stays an owner decision.
+A nightly janitor archives clear workspace cleanup cases. For its weekly review list, rescue valuable work (commit/push/PR), then confirm abandoned work with `agent-kit worktrees archive <path> --abandoned --reason "<why>"`. Ask the owner only when you cannot judge (someone else’s work or unclear value). After a deliverable merges, archive its workspace.
 Create or replace a project orchestrator with `agent-kit orchestrator <repo> [--predecessor <old>] --launch`.
 
 ## Closed agents

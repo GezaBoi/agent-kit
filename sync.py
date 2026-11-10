@@ -293,7 +293,7 @@ def main():
     sub.add_parser('run-quiet',help='log command output; run-quiet --help for options')
     sub.add_parser('friction',help='machine-local friction history; friction --help for commands')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
-    sub.add_parser('worktrees',help='classify linked worktrees as removable or keep (read-only); worktrees --help')
+    sub.add_parser('worktrees',help='classify or safely archive linked worktrees; worktrees --help')
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
     a=p.parse_args()
     if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)

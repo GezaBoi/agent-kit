@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0-rc.1 — 2026-11-10
+
+Workspace janitor: GitHub-aware auto/review/keep/error classification, configurable
+disposable ignored paths and quiet periods, bounded archives with immediate safety
+checks and JSONL audits, and confirmed abandonment with recoverable snapshot refs.
+Idle agents no longer block cleanup; errors stay isolated to their worktrees.
+Orchestrators own weekly rescue decisions and archive merged deliverables.
+
 ## 0.2.12 — 2026-11-10
 
 `agent-kit worktrees <repo>` classifies linked worktrees as removable or keep

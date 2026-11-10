@@ -38,6 +38,16 @@ def project_max(data):
     return value
 
 
+def disposable(data):
+    """Extra repository-relative globs; defaults live in the janitor, never here."""
+    value = data.get('disposable', [])
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip()
+            or item.startswith(('/', '~', '!')) or '\\' in item or '\x00' in item
+            or any(part == '..' for part in item.split('/')) for item in value):
+        raise ValueError('disposable must be a list of nonempty repository-relative globs')
+    return list(value)
+
+
 def project_context(cwd=None):
     """Common Git directory is identity; overlay project is a display name, never a key."""
     import hashlib
@@ -62,7 +72,14 @@ def project_context(cwd=None):
         config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
         if not config.exists():
             raise ValueError('private project overlay is missing; run agent-kit sync')
+    elif not config.exists():
+        # A linked checkout may have no overlay of its own. Prefer the registry's
+        # shared checkout, then the canonical checkout for an ordinary repository.
+        canonical = Path(entry['repo']) if entry.get('repo') else Path(common).parent
+        if (canonical/'agent-kit.toml').exists():
+            config = canonical/'agent-kit.toml'
     data = tomllib.loads(config.read_text()) if config.exists() else {}
+    disposable(data)
     if 'heavy' in data: project_max(data)
     limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)

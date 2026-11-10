@@ -140,6 +140,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `heavy_classes` | string array | Classes used by the project |
 | `profiles` | string map, optional | Role to local profile name; documentation only |
 | `friction` | table, optional | Machine-local storage and fix-proposal thresholds; see [friction contract](docs/friction.md) |
+| `disposable` | string array, optional | Ignored paths/globs safe to regenerate during workspace cleanup; project opt-in |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -282,14 +283,59 @@ come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main]
 ```
 
-Read-only. A linked worktree is `removable` when its HEAD is in the base (ancestor
-or patch-equivalent), it has no uncommitted or untracked files, its ignored files are
-only agent-kit outputs or regenerable caches (`.venv`, `node_modules`, …), and no
-unarchived Paseo agent in it is live, an orchestrator, a parent of unarchived agents
-or active in the last 24 hours. Everything else is `keep` with reasons. Removal
-commands are only suggested (`paseo workspace archive`, which also archives the
-workspace's agents, or `git worktree remove`); removing is the owner's or
-orchestrator's decision.
+Classification is read-only by default. `auto` requires a clean tracked/untracked
+state, only disposable ignored paths, HEAD reachable from a surviving ref, no
+running/initializing agent or orchestrator, and at least
+24 quiet hours (latest agent activity or HEAD commit time). A merged/closed PR
+qualifies; a no-PR branch needs seven quiet days. An open PR never qualifies.
+Non-auto worktrees quiet for three days enter `review`; newer ones stay `keep`.
+Tune these thresholds with `--auto-hours`, `--no-pr-days`, and `--review-days`;
+`--limit` controls the archive cap (1–20).
+A broken worktree gets `error` and does not stop its neighbors. GitHub PR metadata
+is bounded and cached per repository for each scan; unavailable GitHub emits a
+warning and falls back to Git merge evidence. When the bounded PR list is truncated,
+matched evidence remains usable; unmatched branches use that fallback.
+PR evidence must match both branch
+and HEAD ancestry, which handles squash merges without accepting reused branches.
+An open PR on the same branch also blocks cleanup when the local HEAD is ahead
+or diverged. Hidden index entries (assume-unchanged/skip-worktree) block cleanup.
+Children in the same workspace add no parent blocker. Children in other workspaces
+block while running/initializing or unarchived and active within the last 24 hours;
+older idle/closed children do not block. Activity inside the workspace still updates
+its quiet time, and orchestrators always block.
+
+```sh
+agent-kit worktrees /path/to/repo --archive --dry-run
+agent-kit worktrees /path/to/repo --archive
+agent-kit worktrees archive /path/to/worktree --abandoned --reason "superseded by PR 42"
+```
+
+`--archive` rechecks every `auto` candidate immediately before acting, with a
+default cap of 20 per run. Paseo-owned worktrees use `paseo workspace archive`;
+others use `git worktree remove` without force, then prune. Paseo archives agents
+and removes the owned directory, including ignored files. The Git branch stays.
+The nightly runner initially uses report-only mode; deployment is a separate step.
+
+For weekly `review` items, the project orchestrator commits/pushes/opens a PR for
+valuable work, confirms abandoned work with the command above, and asks the owner
+only when it cannot judge. Explicit abandonment refuses blockers and unknown
+ignored data. Each non-disposable ignored path requires a matching explicit
+`--discard '<glob>'`; discarded ignored data is not included in the snapshot.
+Dirty/untracked files are saved using a temporary Git index to a snapshot commit
+on `refs/agent-kit/abandoned/<branch-or-detached>-<UTC timestamp>`, without moving
+HEAD or the branch. Detached HEADs receive a recovery ref too. The command prints
+a recovery command; use `git worktree add -b rescue /safe/new/path <ref>` for a
+snapshot, or use the surviving branch for clean work. Never reuse the removed path
+until recovery is understood. No `git stash` is used.
+
+The append-only audit at `~/.local/state/agent-kit/janitor/archive.jsonl` records
+time, repository, path, branch, HEAD, decision/reason and `$PASEO_AGENT_ID`.
+
+The `disposable = ["qa-artifacts/**", ".env.local"]` overlay field opts a project
+into regenerating those ignored paths. Defaults cover common build/dependency
+caches; `.env*` files always require project opt-in. Globs are relative to the
+worktree; keep them narrow. Overlays require project-orchestrator confirmation;
+scans report ignored paths to support that decision.
 
 ## Tools
 

@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -8,10 +9,15 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
-def git(cwd, *args):
-    subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@example.test', *args], cwd=cwd, check=True, capture_output=True)
+def git(cwd, *args, env=None):
+    result = subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@example.test', *args],
+                            cwd=cwd, env=env, capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(result.stderr)
+    return result.stdout.strip()
 
 
 class WorktreeTests(unittest.TestCase):
@@ -20,79 +26,386 @@ class WorktreeTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         origin, self.repo = self.base/'origin.git', self.base/'repo'
+        self.old_env = {**os.environ, 'GIT_AUTHOR_DATE': '2026-01-01T00:00:00Z',
+                        'GIT_COMMITTER_DATE': '2026-01-01T00:00:00Z'}
         git(self.base, 'init', '-q', '--bare', '-b', 'main', str(origin))
         git(self.base, 'clone', '-q', str(origin), str(self.repo))
-        (self.repo/'.gitignore').write_text('logs/\n.venv/\n')
-        git(self.repo, 'add', '.gitignore')
-        git(self.repo, 'commit', '-qm', 'init')
+        (self.repo/'.gitignore').write_text('logs/\n.venv/\n.env*\nqa-artifacts/\n*.tsbuildinfo\n')
+        (self.repo/'tracked.txt').write_text('original\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'init', env=self.old_env)
         git(self.repo, 'push', '-q', 'origin', 'HEAD:main')
         git(self.repo, 'remote', 'set-head', 'origin', 'main')
         (self.repo/'.git/info/exclude').write_text('# agent-kit local instruction files\n/CLAUDE.local.md\n/.claude/skills/agent-kit-lead/SKILL.md\n')
         self.paseo = self.base/'paseo'
         (self.paseo/'agents').mkdir(parents=True)
-        bin_dir = self.base/'bin'
-        bin_dir.mkdir()
-        (bin_dir/'paseo').write_text('#!/bin/sh\nexit 1\n')
-        (bin_dir/'paseo').chmod(0o755)
-        self.env = {**os.environ, 'PASEO_HOME': str(self.paseo), 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+        self.bin = self.base/'bin'
+        self.bin.mkdir()
+        self.prs = self.base/'prs.json'; self.prs.write_text('[]')
+        self.spaces = self.base/'spaces.json'; self.spaces.write_text('[]')
+        self.calls = self.base/'calls.jsonl'
+        self.binary('gh', """import os, pathlib
+p=pathlib.Path(os.environ['FAKE_CALLS'])
+with p.open('a') as f: f.write('gh\\n')
+print(pathlib.Path(os.environ['FAKE_PRS']).read_text())
+""")
+        self.binary('paseo', """import json, os, pathlib, sys
+with pathlib.Path(os.environ['FAKE_CALLS']).open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
+if sys.argv[1:3]==['workspace','ls']: print(pathlib.Path(os.environ['FAKE_SPACES']).read_text())
+else: raise SystemExit(0)
+""")
+        self.env = {**os.environ, 'PASEO_HOME': str(self.paseo), 'PATH': f'{self.bin}:{os.environ["PATH"]}',
+                    'FAKE_PRS': str(self.prs), 'FAKE_SPACES': str(self.spaces), 'FAKE_CALLS': str(self.calls),
+                    'AGENT_KIT_CONFIG_HOME': str(self.base/'config'), 'PASEO_AGENT_ID': 'test-actor',
+                    'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@example.test',
+                    'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+        self.audit = self.base/'audit.jsonl'
 
-    def worktree(self, name):
+    def binary(self, name, source):
+        path = self.bin/name
+        path.write_text(f'#!{sys.executable}\n'+source); path.chmod(0o755)
+
+    def worktree(self, name, detached=False):
         path = self.base/name
-        git(self.repo, 'worktree', 'add', '-q', '-b', name, str(path), 'origin/main')
+        args = ['--detach'] if detached else ['-b', name]
+        git(self.repo, 'worktree', 'add', '-q', *args, str(path), 'origin/main')
         return path
+
+    def commit(self, path, text='work', old=True):
+        (path/'tracked.txt').write_text(text)
+        git(path, 'add', 'tracked.txt')
+        git(path, 'commit', '-qm', text, env=self.old_env if old else None)
+        return git(path, 'rev-parse', 'HEAD')
 
     def agent(self, identifier, path, status='closed', hours_ago=48, **labels):
         seen = (dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=hours_ago)).isoformat()
         (self.paseo/f'agents/{identifier}.json').write_text(json.dumps(
-            {'id': identifier, 'cwd': str(path), 'lastStatus': status, 'lastActivityAt': seen, 'title': identifier, 'labels': labels}))
+            {'id': identifier, 'cwd': str(path), 'lastStatus': status, 'lastActivityAt': seen,
+             'title': identifier, 'labels': labels}))
 
-    def verdicts(self):
-        result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'worktrees', str(self.repo), '--json'],
+    def cli(self, *args, ok=True):
+        result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'worktrees', *map(str, args)],
                                 env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return {Path(row['path']).name: (row['verdict'], row['reasons']) for row in json.loads(result.stdout)['worktrees']}
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr+'\n'+result.stdout)
+        return result
 
-    def test_classification(self):
+    def scan(self, *args):
+        return json.loads(self.cli(self.repo, '--json', *args).stdout)
+
+    def rows(self, *args):
+        return {Path(r['path']).name: r for r in self.scan(*args)['worktrees']}
+
+    def pr(self, path, state, sha=None):
+        rows = json.loads(self.prs.read_text())
+        rows.append({'headRefName': path.name, 'headRefOid': sha or git(path, 'rev-parse', 'HEAD'), 'state': state})
+        self.prs.write_text(json.dumps(rows))
+
+    def abandon(self, path, *args, ok=True):
+        return self.cli('archive', path, '--abandoned', '--reason', 'superseded', '--audit-log', self.audit, *args, ok=ok)
+
+    def test_verdicts_and_ignored_defaults(self):
         self.worktree('clean')
         kit = self.worktree('kit-only')
         (kit/'CLAUDE.local.md').write_text('rules')
         (kit/'.claude/skills/agent-kit-lead').mkdir(parents=True)
         (kit/'.claude/skills/agent-kit-lead/SKILL.md').write_text('x')
-        (kit/'.venv').mkdir()
-        (kit/'.venv/lib').write_text('x')
-        unmerged = self.worktree('unmerged')
-        (unmerged/'f.txt').write_text('x')
-        git(unmerged, 'add', 'f.txt')
-        git(unmerged, 'commit', '-qm', 'work')
-        dirty = self.worktree('dirty')
-        (dirty/'notes.txt').write_text('x')
-        logs = self.worktree('logs')
-        (logs/'logs').mkdir()
-        (logs/'logs/run.log').write_text('x')
-        old = self.worktree('old-agents')
-        self.agent('a1', old)
-        self.agent('a2', self.worktree('idle-agent'), status='idle')
-        self.agent('a3', self.worktree('orchestrator'), role='Orchestrator')
-        parent = self.worktree('parent')
-        self.agent('p1', parent)
-        self.agent('c1', self.base/'elsewhere', **{'paseo.parent-agent-id': 'p1'})
-        self.agent('r1', self.worktree('recent'), hours_ago=2)
-        v = self.verdicts()
-        for name in ('clean', 'kit-only', 'old-agents'):
-            self.assertEqual(v[name][0], 'removable', (name, v[name]))
-        expected = {'unmerged': 'commits not in origin/main', 'dirty': '1 uncommitted or untracked files',
-                    'logs': 'ignored data: logs', 'idle-agent': 'agent idle', 'orchestrator': 'orchestrator',
-                    'parent': 'agent with live children', 'recent': 'agent active < 24h'}
-        for name, reason in expected.items():
-            self.assertEqual(v[name][0], 'keep', name)
-            self.assertIn(reason, v[name][1], name)
+        (kit/'.venv').mkdir(); (kit/'.venv/lib').write_text('x')
+        dirty = self.worktree('dirty'); (dirty/'notes.txt').write_text('x')
+        logs = self.worktree('logs'); (logs/'logs').mkdir(); (logs/'logs/run.log').write_text('x')
+        env = self.worktree('env'); (env/'.env.local').write_text('secret fixture')
+        self.agent('idle', self.worktree('idle-agent'), status='idle', hours_ago=240)
+        self.agent('run', self.worktree('running'), status='running', hours_ago=240)
+        self.agent('init', self.worktree('initializing'), status='initializing', hours_ago=240)
+        self.agent('orch', self.worktree('orchestrator'), role='Orchestrator', hours_ago=240)
+        self.agent('parent', self.worktree('parent'), hours_ago=240)
+        self.agent('child', self.base/'elsewhere', status='running', hours_ago=240, **{'paseo.parent-agent-id': 'parent'})
+        self.agent('recent', self.worktree('recent'), hours_ago=2)
+        self.agent('review', self.worktree('review'), hours_ago=96)
+        v = self.rows()
+        for name in ('clean', 'kit-only', 'idle-agent'):
+            self.assertEqual(v[name]['verdict'], 'auto', (name,v[name]))
+        for name in ('dirty', 'logs', 'env', 'running', 'initializing', 'orchestrator', 'parent', 'review'):
+            self.assertEqual(v[name]['verdict'], 'review', (name,v[name]))
+        self.assertEqual(v['recent']['verdict'], 'keep')
+        self.assertTrue(v['env']['ignored_data'])
+        self.assertFalse(v['kit-only']['ignored_data'])
 
-    def test_text_output_suggests_git_removal_without_paseo(self):
-        self.worktree('clean')
-        out = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'worktrees', str(self.repo)],
-                             env=self.env, capture_output=True, text=True).stdout
-        self.assertIn('worktree remove', out)
-        self.assertIn('owner/orchestrator decision', out)
+    def test_child_blockers_use_workspace_status_and_activity(self):
+        same=self.worktree('same-workspace')
+        self.agent('same-parent',same,hours_ago=240)
+        self.agent('same-child',same,status='idle',hours_ago=240,**{'paseo.parent-agent-id':'same-parent'})
+        old=self.worktree('old-cross-workspace')
+        self.agent('old-parent',old,hours_ago=240)
+        self.agent('old-child',self.base/'other-old',status='closed',hours_ago=240,
+                   **{'paseo.parent-agent-id':'old-parent'})
+        recent=self.worktree('recent-cross-workspace')
+        self.agent('recent-parent',recent,hours_ago=240)
+        self.agent('recent-child',self.base/'other-recent',status='idle',hours_ago=2,
+                   **{'paseo.parent-agent-id':'recent-parent'})
+        running=self.worktree('running-cross-workspace')
+        self.agent('running-parent',running,hours_ago=240)
+        self.agent('running-child',self.base/'other-running',status='running',hours_ago=240,
+                   **{'paseo.parent-agent-id':'running-parent'})
+        v=self.rows()
+        for name in (same.name,old.name):
+            self.assertEqual(v[name]['verdict'],'auto',v[name])
+            self.assertFalse(any('children' in s for s in v[name]['blockers']))
+        for name in (recent.name,running.name):
+            self.assertNotEqual(v[name]['verdict'],'auto')
+            self.assertTrue(any('children' in s for s in v[name]['blockers']))
+        self.agent('same-recent',same,status='idle',hours_ago=2,**{'paseo.parent-agent-id':'same-parent'})
+        row=self.rows()[same.name]
+        self.assertEqual(row['verdict'],'keep')
+        self.assertFalse(any('children' in s for s in row['blockers']))
+
+    def test_quiet_uses_head_and_latest_agent(self):
+        fresh = self.worktree('fresh'); self.commit(fresh, old=False)
+        self.agent('old', fresh, hours_ago=240)
+        self.assertEqual(self.rows()['fresh']['verdict'], 'keep')
+        old = self.worktree('older'); self.agent('one', old, hours_ago=240); self.agent('two', old, hours_ago=2)
+        self.assertEqual(self.rows()['older']['verdict'], 'keep')
+
+    def test_pr_states_squash_merge_and_head_identity(self):
+        for state in ('MERGED', 'CLOSED', 'OPEN'):
+            wt = self.worktree(state.lower()); self.commit(wt, state); self.pr(wt, state)
+        # A branch name reused after its PR must not inherit its old merged evidence.
+        reused = self.worktree('reused'); old = git(reused, 'rev-parse', 'HEAD')
+        self.commit(reused, 'new work'); self.pr(reused, 'MERGED', old)
+        ancestor = self.worktree('ancestor'); head = git(ancestor, 'rev-parse', 'HEAD')
+        future = self.commit(ancestor, 'future'); self.pr(ancestor, 'MERGED', future)
+        git(ancestor, 'reset', '--hard', head)
+        v = self.rows('--no-pr-days', '99999')
+        self.assertEqual(v['merged']['verdict'], 'auto')
+        self.assertEqual(v['closed']['verdict'], 'auto')
+        self.assertEqual(v['open']['verdict'], 'review')
+        self.assertNotEqual(v['reused']['verdict'], 'auto')
+        self.assertEqual(v['ancestor']['verdict'], 'auto')
+        self.assertEqual(self.calls.read_text().splitlines().count('gh'), 1)
+
+    def test_gh_failure_falls_back_to_git_with_warning(self):
+        self.binary('gh', 'raise SystemExit(1)\n')
+        self.worktree('merged'); unmerged = self.worktree('unmerged'); self.commit(unmerged)
+        data = self.scan()
+        self.assertTrue(data['warnings'])
+        v={Path(r['path']).name:r for r in data['worktrees']}
+        self.assertEqual(v['merged']['verdict'], 'auto')
+        self.assertNotEqual(v['unmerged']['verdict'], 'auto')
+
+    def test_truncated_pr_results_keep_matches_without_claiming_no_pr(self):
+        merged=self.worktree('bounded-merged'); sha=self.commit(merged,'squash merge')
+        unmatched=self.worktree('bounded-unmatched'); self.commit(unmatched,'unpublished')
+        self.agent('recent-merged',merged,hours_ago=48)
+        prs=[{'headRefName':'other-'+str(i),'headRefOid':sha,'state':'CLOSED'} for i in range(999)]
+        prs.append({'headRefName':merged.name,'headRefOid':sha,'state':'MERGED'})
+        self.prs.write_text(json.dumps(prs))
+        report=self.scan(); rows={Path(r['path']).name:r for r in report['worktrees']}
+        self.assertTrue(report['warnings'])
+        self.assertEqual(rows[merged.name]['verdict'],'auto')
+        self.assertNotEqual(rows[unmatched.name]['verdict'],'auto')
+
+    def test_disposable_overlay_and_path_matching(self):
+        # Overlay lives on the canonical checkout; shared configuration follows repo entry.
+        (self.repo/'agent-kit.toml').write_text('project="fixture"\ndisposable=["qa-artifacts/**", ".env.local"]\n')
+        wt = self.worktree('disposable')
+        (wt/'qa-artifacts').mkdir(); (wt/'qa-artifacts/run.txt').write_text('cache')
+        (wt/'.env.local').write_text('fixture')
+        self.assertEqual(self.rows()['disposable']['verdict'], 'auto')
+        (wt/'.env.production').write_text('fixture')
+        self.assertNotEqual(self.rows()['disposable']['verdict'], 'auto')
+
+    def test_error_isolation_and_detached_reachability(self):
+        good = self.worktree('good'); bad = self.worktree('bad')
+        (bad/'.git').write_text('gitdir: /missing/janitor-test-git\n')
+        detached = self.worktree('detached', detached=True); self.commit(detached)
+        result=self.cli(self.repo,'--json',ok=False)
+        self.assertEqual(result.returncode,0)
+        v={Path(r['path']).name:r for r in json.loads(result.stdout)['worktrees']}
+        self.assertEqual(v['good']['verdict'], 'auto')
+        self.assertEqual(v['bad']['verdict'], 'error')
+        self.assertNotEqual(v['detached']['verdict'], 'auto')
+
+    def test_dry_run_and_cap_with_no_force(self):
+        for n in range(3): self.worktree(f'clean{n}')
+        self.scan('--archive', '--dry-run', '--limit', '1', '--audit-log', self.audit)
+        self.assertTrue(all((self.base/f'clean{n}').exists() for n in range(3)))
+        self.assertFalse(self.audit.exists())
+        self.scan('--archive', '--limit', '1', '--audit-log', self.audit)
+        self.assertEqual(sum((self.base/f'clean{n}').exists() for n in range(3)), 2)
+        records=[json.loads(s) for s in self.audit.read_text().splitlines()]
+        self.assertEqual(sum(r['outcome']=='archived' for r in records),1)
+        self.assertIn('test-actor', json.dumps(records))
+
+    def test_workspace_uses_paseo_and_audits(self):
+        wt=self.worktree('owned')
+        self.spaces.write_text(json.dumps([{'cwd':str(wt),'workspaceId':'wks_fixture'}]))
+        self.scan('--archive','--audit-log',self.audit)
+        calls=self.calls.read_text()
+        self.assertIn('["workspace", "archive", "wks_fixture"]',calls)
+        self.assertTrue(wt.exists())  # Fake archive records argv, deliberately never deletes.
+        self.assertTrue(self.audit.exists())
+
+    def test_abandoned_snapshot_recovers_staged_unstaged_untracked_without_head_move(self):
+        wt=self.worktree('snapshot'); before=git(wt,'rev-parse','HEAD')
+        (wt/'tracked.txt').write_text('staged\n'); git(wt,'add','tracked.txt')
+        (wt/'tracked.txt').write_text('latest\n'); (wt/'new.txt').write_text('untracked\n')
+        self.abandon(wt)
+        refs=git(self.repo,'for-each-ref','--format=%(refname)','refs/agent-kit/abandoned/').splitlines()
+        self.assertEqual(len(refs),1)
+        self.assertEqual(git(self.repo,'rev-parse','snapshot'), before)
+        self.assertEqual(git(self.repo,'show',refs[0]+':tracked.txt'),'latest')
+        self.assertEqual(git(self.repo,'show',refs[0]+':new.txt'),'untracked')
+        self.assertEqual(git(self.repo,'show',refs[0]+'^:tracked.txt'),'staged')
+        recovered=self.base/'recovered'; git(self.repo,'worktree','add','-b','rescue',str(recovered),refs[0])
+        self.assertEqual((recovered/'new.txt').read_text(),'untracked\n')
+        self.assertFalse(wt.exists())
+
+    def test_snapshot_preserves_new_ignored_force_added_file_latest_content(self):
+        wt=self.worktree('ignored-staged')
+        (wt/'.env.local').write_text('staged fixture')
+        git(wt,'add','-f','.env.local')
+        (wt/'.env.local').write_text('latest fixture')
+        self.abandon(wt)
+        ref=git(self.repo,'for-each-ref','--format=%(refname)','refs/agent-kit/abandoned/')
+        self.assertEqual(git(self.repo,'show',ref+':.env.local'),'latest fixture')
+        self.assertEqual(git(self.repo,'show',ref+'^:.env.local'),'staged fixture')
+
+    def test_same_branch_open_pr_blocks_local_ahead_head(self):
+        wt=self.worktree('open-ahead'); self.pr(wt,'OPEN'); self.commit(wt,'not yet pushed')
+        row=self.rows()['open-ahead']
+        self.assertNotEqual(row['verdict'],'auto')
+        self.assertTrue(any('open' in s.lower() for s in row['reasons']))
+
+    def test_abandoned_detached_gets_recovery_ref(self):
+        wt=self.worktree('detached', detached=True); head=self.commit(wt)
+        out=self.abandon(wt).stdout
+        refs=git(self.repo,'for-each-ref','--format=%(refname)','refs/agent-kit/abandoned/').splitlines()
+        self.assertEqual(len(refs),1)
+        git(self.repo,'merge-base','--is-ancestor',head,refs[0])
+        self.assertIn(refs[0],out)
+
+    def test_abandoned_refuses_blockers_and_unknown_ignored_unless_discarded(self):
+        busy=self.worktree('busy'); self.agent('busy',busy,status='running')
+        self.assertNotEqual(self.abandon(busy,ok=False).returncode,0)
+        unknown=self.worktree('unknown'); (unknown/'logs').mkdir(); (unknown/'logs/run.log').write_text('fixture')
+        self.assertNotEqual(self.abandon(unknown,ok=False).returncode,0)
+        self.assertTrue(unknown.exists())
+        self.assertNotEqual(self.abandon(unknown,'--discard','other/**',ok=False).returncode,0)
+        # Git remove without --force refuses ignored files; owned removal is fake here.
+        self.spaces.write_text(json.dumps([{'cwd':str(unknown),'workspaceId':'wks_discard'}]))
+        self.abandon(unknown,'--discard','logs/**')
+        self.assertIn('wks_discard',self.calls.read_text())
+
+    def test_abandoned_dry_run_does_not_create_snapshot(self):
+        wt=self.worktree('dry'); (wt/'notes').write_text('fixture')
+        self.abandon(wt,'--dry-run')
+        self.assertTrue(wt.exists())
+        self.assertEqual(git(self.repo,'for-each-ref','refs/agent-kit/abandoned/'),'')
+        self.assertFalse(self.audit.exists())
+
+    def test_snapshot_recheck_detects_same_path_content_change(self):
+        wt=self.worktree('snapshot-race'); (wt/'tracked.txt').write_text('snapshot content')
+        self.spaces.write_text(json.dumps([{'cwd':str(wt),'workspaceId':'wks_race'}]))
+        real_git=shutil.which('git')
+        self.binary('git', f"""import pathlib, subprocess, sys
+result=subprocess.run([{real_git!r}]+sys.argv[1:])
+if 'update-ref' in sys.argv and any('refs/agent-kit/abandoned/' in a for a in sys.argv):
+    pathlib.Path({str(wt/'tracked.txt')!r}).write_text('new content during snapshot')
+raise SystemExit(result.returncode)
+""")
+        self.assertNotEqual(self.abandon(wt,ok=False).returncode,0)
+        self.assertEqual((wt/'tracked.txt').read_text(),'new content during snapshot')
+        self.assertNotIn('["workspace", "archive", "wks_race"]',self.calls.read_text())
+
+    def test_hidden_index_changes_block_archive(self):
+        wt=self.worktree('assume-unchanged')
+        git(wt,'update-index','--assume-unchanged','tracked.txt')
+        (wt/'tracked.txt').write_text('hidden change')
+        self.assertNotEqual(self.rows()['assume-unchanged']['verdict'],'auto')
+        self.assertNotEqual(self.abandon(wt,ok=False).returncode,0)
+        self.assertEqual((wt/'tracked.txt').read_text(),'hidden change')
+
+    def test_refused_abandoned_dry_run_does_not_audit(self):
+        wt=self.worktree('refused-preview'); (wt/'.env.local').write_text('fixture')
+        self.assertNotEqual(self.abandon(wt,'--dry-run',ok=False).returncode,0)
+        self.assertFalse(self.audit.exists())
+
+    def test_abandoned_refuses_untracked_nested_repository(self):
+        wt=self.worktree('embedded'); nested=wt/'nested'; nested.mkdir()
+        git(nested,'init','-q','-b','main')
+        (nested/'inner.txt').write_text('inner original'); git(nested,'add','.')
+        git(nested,'commit','-qm','inner')
+        (nested/'inner.txt').write_text('valuable inner modification')
+        self.spaces.write_text(json.dumps([{'cwd':str(wt),'workspaceId':'wks_nested'}]))
+        self.assertNotEqual(self.abandon(wt,ok=False).returncode,0)
+        self.assertEqual((nested/'inner.txt').read_text(),'valuable inner modification')
+        self.assertNotIn('["workspace", "archive", "wks_nested"]',self.calls.read_text())
+
+    def test_pr_and_no_pr_quiet_thresholds(self):
+        merged=self.worktree('threshold-merged'); self.pr(merged,'MERGED')
+        no_pr=self.worktree('threshold-no-pr')
+        self.agent('m',merged,hours_ago=48); self.agent('n',no_pr,hours_ago=48)
+        v=self.rows()
+        self.assertEqual(v['threshold-merged']['verdict'],'auto')
+        self.assertEqual(v['threshold-no-pr']['verdict'],'keep')
+        v=self.rows('--auto-hours','72','--no-pr-days','1','--review-days','1')
+        self.assertEqual(v['threshold-merged']['verdict'],'review')
+        self.assertEqual(v['threshold-no-pr']['verdict'],'auto')
+
+    def test_refuses_main_checkout_and_unknown_path(self):
+        self.assertNotEqual(self.abandon(self.repo,ok=False).returncode,0)
+        self.assertNotEqual(self.abandon(self.base,ok=False).returncode,0)
+
+    def test_auto_rechecks_dirty_state_immediately_before_action(self):
+        wt=self.worktree('changed-during-scan')
+        real_git=shutil.which('git')
+        counter=self.base/'status-count'
+        self.binary('git', f"""import os, pathlib, sys
+args=sys.argv[1:]
+if 'status' in args and {str(wt)!r} in args:
+    p=pathlib.Path({str(counter)!r})
+    count=int(p.read_text())+1 if p.exists() else 1
+    p.write_text(str(count))
+    if count>=2: pathlib.Path({str(wt/'late-work.txt')!r}).write_text('new work')
+os.execv({real_git!r}, [{real_git!r}]+args)
+""")
+        self.scan('--archive','--audit-log',self.audit)
+        self.assertTrue((wt/'late-work.txt').exists())
+        self.assertFalse(self.audit.exists())
+
+    def test_abandoned_audit_failure_preserves_original_work(self):
+        wt=self.worktree('audit-failure'); (wt/'notes').write_text('save me')
+        self.audit.mkdir()
+        self.assertNotEqual(self.abandon(wt,ok=False).returncode,0)
+        self.assertEqual((wt/'notes').read_text(),'save me')
+
+    def test_kit_directory_does_not_mask_unknown_ignored_data(self):
+        with (self.repo/'.git/info/exclude').open('a') as f: f.write('/.claude/\n')
+        wt=self.worktree('mixed-kit')
+        (wt/'.claude/skills/agent-kit-lead').mkdir(parents=True)
+        (wt/'.claude/skills/agent-kit-lead/SKILL.md').write_text('generated')
+        (wt/'.claude/personal-notes').write_text('valuable')
+        row=self.rows()['mixed-kit']
+        self.assertNotEqual(row['verdict'],'auto')
+        self.assertTrue(any('personal-notes' in path for path in row['ignored_data']))
+
+    def test_user_excludes_after_kit_marker_are_not_kit_outputs(self):
+        with (self.repo/'.git/info/exclude').open('a') as f: f.write('/valuable-private-data\n')
+        wt=self.worktree('custom-exclude'); (wt/'valuable-private-data').write_text('valuable')
+        row=self.rows()['custom-exclude']
+        self.assertNotEqual(row['verdict'],'auto')
+        self.assertIn('valuable-private-data',row['ignored_data'])
+
+    def test_detached_head_with_surviving_ref_can_auto_archive(self):
+        wt=self.worktree('referenced',detached=True); head=self.commit(wt)
+        git(self.repo,'update-ref','refs/agent-kit/recoverable',head)
+        self.assertEqual(self.rows()['referenced']['verdict'],'auto')
+
+    def test_ownership_discovery_failure_prevents_archive(self):
+        wt=self.worktree('safe'); self.binary('paseo','raise SystemExit(1)\n')
+        self.scan('--archive','--audit-log',self.audit)
+        self.assertTrue(wt.exists())
+        self.assertFalse(self.audit.exists())
 
 
 if __name__ == '__main__':

@@ -88,6 +88,13 @@
           "minimum": 1
         }
       }
+    },
+    "disposable": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
     }
   }
 }

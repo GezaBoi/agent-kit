@@ -235,6 +235,17 @@ class KitTests(unittest.TestCase):
         self.assertNotEqual(context(self.repo)['id'],context(other)['id'])
         private_overlay.write_text(private_overlay.read_text().replace('project_max = 1','project_max = 0'))
         self.assertEqual(context(self.repo)['max'],0)
+    def test_disposable_overlay_validation(self):
+        from tools.machine import disposable
+        for value in ('cache', [1], [''], ['../outside'], ['/absolute']):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                disposable({'disposable': value})
+        self.assertEqual(disposable({'disposable': ['qa-artifacts/**', '.env.local']}),
+                         ['qa-artifacts/**', '.env.local'])
+        config=self.base/'disposable.toml'
+        config.write_text('disposable=["qa-artifacts/**"]\n'+(ROOT/'core/templates/agent-kit.toml').read_text())
+        self.assertEqual(generate.overlay(config)['disposable'], ['qa-artifacts/**'])
+
     def test_overlay_project_cap_validation(self):
         config=self.base/'overlay.toml'; text=(ROOT/'core/templates/agent-kit.toml').read_text()
         for value in ('-1','true','"1"'):
