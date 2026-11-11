@@ -1,3 +1,8 @@
+# 0.5.0
+
+- Add opt-in `[pr_size]` budgets and `agent-kit pr-size [--base REF] [--pr N] [--json] [--strict]`.
+- Exclude lockfiles, snapshots, minified assets, binary files, generated attributes and overlay globs; render size guidance only for opted-in projects.
+
 # 0.4.2
 
 - Enforce private evidence directories (0700) and evacuated regular files and manifests (0600), without following symlinks or chmodding evidence-root parents.

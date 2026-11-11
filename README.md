@@ -475,3 +475,26 @@ other `.env` and `.env.*` paths remain refused. Overlay `never_evacuate` still w
 
 Built-in secret patterns match only regular file basenames, not directory
 or symlink names. Symlinks move as links and are never followed. Overlay `never_evacuate` still applies to full relative paths and directories.
+
+### PR size budgets (0.5.0)
+
+Opt in by adding `[pr_size]` to the overlay (see the commented template).
+`target = 400` is the soft goal; `split_above = 1000` requires splitting or a
+`## Size` justification. Both count additions plus deletions in committed changes.
+Keep mechanical changes in separate PRs and plan large work as reviewable slices.
+
+Run `agent-kit pr-size` before opening or updating a PR. `--base REF` overrides
+`--pr N`'s `origin/<baseRefName>`, then overlay `base`, then `origin/HEAD`.
+With `--pr`, locally available PR head refs are used; no refs are fetched.
+`--json` reports counts, exclusions by reason, file counts and the five largest
+counted files. Status is `ok` at or below target, `large` through split_above,
+`split` above it, or `exempt` when the head matches `exempt_branches`.
+Exit is warn-only (0), with `--strict` returning 1 for `split`; errors return 2.
+Without the table the command uses defaults and notes the project has not opted in;
+no size rules are added to project instructions.
+
+`exclude` accepts repository-relative globs. Built-in exclusions always cover common
+lockfiles, `**/__snapshots__/**`, `*.snap`, `*.min.js`, `*.min.css`, and paths
+marked `linguist-generated` in `.gitattributes`; binaries count zero.
+`exempt_branches = ["release/*", "sync/*", "integration/*"]` exempts integration work.
+Thresholds must be nonnegative integers and split_above must be at least target.

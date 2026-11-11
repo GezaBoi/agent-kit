@@ -19,3 +19,11 @@ heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test",
 # proposal_occurrences = 3
 # proposal_lost_minutes = 120
 # proposal_human_interruptions = 1
+
+# Opt-in PR size budget (additions + deletions of hand-written code).
+# [pr_size]
+# target = 400
+# split_above = 1000
+# exclude = ["translations/**", "migrations/**"]
+# exempt_branches = ["release/*", "sync/*", "integration/*"]
+# base = "origin/staging"

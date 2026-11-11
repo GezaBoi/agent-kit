@@ -154,6 +154,51 @@
           }
         ]
       }
+    },
+    "pr_size": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 400
+        },
+        "split_above": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1000
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "allOf": [
+              {
+                "pattern": "\\S"
+              },
+              {
+                "not": {
+                  "pattern": "^(?:[/~!]|[A-Za-z]:)|(?:^|/)\\.\\.(?:/|$)|[\\\\\\u0000]"
+                }
+              }
+            ]
+          }
+        },
+        "exempt_branches": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "base": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "$comment": "split_above >= target is checked by tools.machine.pr_size (cross-property constraint)."
     }
   }
 }

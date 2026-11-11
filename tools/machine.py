@@ -91,6 +91,7 @@ def project_context(cwd=None):
         raise ValueError('auto_evacuate must be a boolean')
     if 'evidence_dir' in data:
         evidence_directory(data, root)
+    pr_size(data)
     if 'heavy' in data: project_max(data)
     limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)
@@ -141,3 +142,22 @@ def evidence_directory(data, repo=None):
             if destination.is_relative_to(root):
                 raise ValueError('evidence_dir must be outside every repository worktree')
     return destination
+
+
+def pr_size(data):
+    table = data.get('pr_size', {})
+    keys = {'target', 'split_above', 'exclude', 'exempt_branches', 'base'}
+    if not isinstance(table, dict) or set(table) - keys:
+        raise ValueError('pr_size must contain only target, split_above, exclude, exempt_branches, base')
+    result = {'target':400, 'split_above':1000, 'exclude':[], 'exempt_branches':[], **table}
+    for key in ('target', 'split_above'):
+        if type(result[key]) is not int or result[key] < 0:
+            raise ValueError(f'pr_size.{key} must be a nonnegative integer')
+    if result['split_above'] < result['target']:
+        raise ValueError('pr_size.split_above must be >= target')
+    janitor_paths({'exclude':result['exclude']}, 'exclude')
+    if not isinstance(result['exempt_branches'], list) or any(not isinstance(x,str) or not x.strip() or '\x00' in x for x in result['exempt_branches']):
+        raise ValueError('pr_size.exempt_branches must be a list of nonempty globs')
+    if 'base' in result and (not isinstance(result['base'],str) or not result['base'].strip() or result['base'].startswith('-') or '\x00' in result['base']):
+        raise ValueError('pr_size.base must be a nonempty ref')
+    return result

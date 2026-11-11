@@ -7,7 +7,7 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
+FIELDS = {'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
@@ -22,6 +22,8 @@ def overlay(path):
     if not isinstance(data.get('profiles', {}), dict) or not all(isinstance(x, str) for x in data.get('profiles', {}).values()):
         raise ValueError('profiles must map roles to names')
     from tools.machine import project_max, janitor_paths
+    from tools.machine import pr_size
+    pr_size(data)
     project_max(data)
     for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
@@ -50,6 +52,9 @@ def outputs(repo, kit, config, private=False):
     repo, kit = Path(repo), Path(kit)
     data = overlay(config)
     rules = {p.stem: p.read_text().strip() for p in sorted((kit/'core/rules').glob('*.md'))}
+    if 'pr_size' in data:
+        for role in ('lead', 'implementer', 'reviewer'):
+            rules[role] += '\n\n' + (kit/f'core/pr-size/{role}.md').read_text().strip()
     rendered_overlay = '\n'.join(f'{key}: {json.dumps(value, ensure_ascii=False)}' for key, value in data.items())
     tools = str(kit/'tools') if private else '.agent-kit/tools'
     body = (kit/'core/templates/AGENTS-section.md').read_text().format(rules='\n\n'.join(rules.values()), overlay=rendered_overlay, tools=tools)
