@@ -146,18 +146,20 @@ def evidence_directory(data, repo=None):
 
 def pr_size(data):
     table = data.get('pr_size', {})
-    keys = {'target', 'split_above', 'exclude', 'exempt_branches', 'base'}
+    keys = {'target', 'split_above', 'exclude', 'separate', 'exempt_branches', 'exempt_bases', 'base'}
     if not isinstance(table, dict) or set(table) - keys:
-        raise ValueError('pr_size must contain only target, split_above, exclude, exempt_branches, base')
-    result = {'target':400, 'split_above':1000, 'exclude':[], 'exempt_branches':[], **table}
+        raise ValueError('pr_size must contain only target, split_above, exclude, separate, exempt_branches, exempt_bases, base')
+    result = {'target':400, 'split_above':1000, 'exclude':[], 'separate':[], 'exempt_branches':[], 'exempt_bases':[], **table}
     for key in ('target', 'split_above'):
         if type(result[key]) is not int or result[key] < 0:
             raise ValueError(f'pr_size.{key} must be a nonnegative integer')
     if result['split_above'] < result['target']:
         raise ValueError('pr_size.split_above must be >= target')
-    janitor_paths({'exclude':result['exclude']}, 'exclude')
-    if not isinstance(result['exempt_branches'], list) or any(not isinstance(x,str) or not x.strip() or '\x00' in x for x in result['exempt_branches']):
-        raise ValueError('pr_size.exempt_branches must be a list of nonempty globs')
+    for key in ('exclude', 'separate'):
+        janitor_paths({key:result[key]}, key)
+    for key in ('exempt_branches', 'exempt_bases'):
+        if not isinstance(result[key], list) or any(not isinstance(x,str) or not x.strip() or '\x00' in x for x in result[key]):
+            raise ValueError(f'pr_size.{key} must be a list of nonempty globs')
     if 'base' in result and (not isinstance(result['base'],str) or not result['base'].strip() or result['base'].startswith('-') or '\x00' in result['base']):
         raise ValueError('pr_size.base must be a nonempty ref')
     return result

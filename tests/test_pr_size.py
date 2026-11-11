@@ -77,4 +77,73 @@ class PrSizeTests(unittest.TestCase):
         self.assertEqual(r['excluded_lines']['default'],5)
         self.assertEqual(r['top_files'][0]['path'],'line\nname.py')
 
+    def test_new_config_validation(self):
+        good={'exempt_bases':['main','project/*'], 'separate':['docs/**','openspec/changes/**']}
+        self.assertEqual(machine.pr_size({'pr_size':good})['separate'],good['separate'])
+        for value in ({'exempt_bases':True},{'exempt_bases':[1]},{'exempt_bases':['']},
+                      {'separate':False},{'separate':['../docs']},{'separate':['/docs']}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                machine.pr_size({'pr_size':value})
+
+    def test_separate_subtotal_and_messages_count(self):
+        contents={'docs/guide.md':'a\nb\n', 'openspec/changes/idea.md':'c\n',
+                  'messages/chat.py':'d\ne\nf\n', 'docs/ignored.md':'excluded\n',
+                  'docs/binary':'\x00binary'}
+        for name,text in contents.items():
+            path=self.repo/name; path.parent.mkdir(parents=True,exist_ok=True); path.write_text(text)
+        self.commit()
+        (self.repo/'agent-kit.toml').write_text('[pr_size]\nseparate=["docs/**","docs/*.md","openspec/changes/**"]\nexclude=["docs/ignored.md"]\n')
+        r=json.loads(self.size('--json').stdout)
+        self.assertEqual(r['counted_lines'],6)
+        self.assertEqual(r['separate'],{'patterns':['docs/**','docs/*.md','openspec/changes/**'],'lines':3,'files':2})
+        self.assertIn('of which separate (docs/** docs/*.md openspec/changes/**): 3 lines in 2 files',self.size().stdout)
+
+    def test_adopter_exemptions(self):
+        config=self.repo/'agent-kit.toml'
+        config.write_text('[pr_size]\nexempt_branches=["staging","project/*","feature/*-sync-*"]\nexempt_bases=["main"]\n')
+        for head,base in (('staging','main'),('project/my-long-slug','staging'),
+                          ('feature/my-long-slug-sync-2026-11','project/my-long-slug'),
+                          ('feature/ordinary-work','main')):
+            run('git','branch','-f',head,'HEAD',cwd=self.repo)
+            run('git','update-ref','refs/remotes/origin/'+base,'HEAD',cwd=self.repo)
+            run('git','checkout',head,cwd=self.repo)
+            self.assertEqual(json.loads(self.size('--base','origin/'+base,'--json','--strict').stdout)['status'],'exempt')
+        run('git','checkout','feature/ordinary-work',cwd=self.repo)
+        self.assertEqual(json.loads(self.size('--base','origin/staging','--json').stdout)['status'],'ok')
+        # Default origin/HEAD must normalize to main as well.
+        self.assertEqual(json.loads(self.size('--json').stdout)['status'],'exempt')
+
+    def test_pr_exemption_uses_metadata_even_with_base_override(self):
+        from unittest.mock import patch
+        from tools.pr_size import report
+        import os, subprocess
+        old=os.getcwd(); self.addCleanup(os.chdir,old); os.chdir(self.repo)
+        (self.repo/'agent-kit.toml').write_text('[pr_size]\nexempt_bases=["main"]\n')
+        run('git','branch','pr-head',cwd=self.repo)
+        real=subprocess.run
+        def gh(args,**kwargs):
+            if args[0]=='gh':
+                return subprocess.CompletedProcess(args,0,json.dumps({'baseRefName':'main','headRefName':'pr-head'}),'')
+            return real(args,**kwargs)
+        with patch('tools.pr_size.subprocess.run',side_effect=gh):
+            self.assertEqual(report(base='HEAD',pr=1)['status'],'exempt')
+
+    def test_generated_attributes_are_batched(self):
+        from unittest.mock import patch
+        from tools.pr_size import report
+        import os, subprocess
+        for name in ('one.py','two.py','generated.py'):
+            (self.repo/name).write_text('changed\n')
+        (self.repo/'.gitattributes').write_text('generated.py linguist-generated\n')
+        self.commit()
+        old=os.getcwd(); self.addCleanup(os.chdir,old); os.chdir(self.repo)
+        real=subprocess.run
+        with patch('tools.pr_size.subprocess.run',side_effect=real) as calls:
+            r=report(base='origin/main')
+        attrs=[call for call in calls.call_args_list if call.args[0][:2]==['git','check-attr']]
+        self.assertEqual(len(attrs),1)
+        self.assertIn('--stdin',attrs[0].args[0])
+        self.assertIn(b'generated.py\0',attrs[0].kwargs['input'])
+        self.assertEqual(r['excluded_lines']['generated'],1)
+
 del _Fixture

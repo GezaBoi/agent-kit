@@ -196,6 +196,30 @@
         "base": {
           "type": "string",
           "minLength": 1
+        },
+        "separate": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "allOf": [
+              {
+                "pattern": "\\S"
+              },
+              {
+                "not": {
+                  "pattern": "^(?:[/~!]|[A-Za-z]:)|(?:^|/)\\.\\.(?:/|$)|[\\\\\\u0000]"
+                }
+              }
+            ]
+          }
+        },
+        "exempt_bases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "$comment": "split_above >= target is checked by tools.machine.pr_size (cross-property constraint)."

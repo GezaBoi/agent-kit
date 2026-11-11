@@ -498,3 +498,15 @@ lockfiles, `**/__snapshots__/**`, `*.snap`, `*.min.js`, `*.min.css`, and paths
 marked `linguist-generated` in `.gitattributes`; binaries count zero.
 `exempt_branches = ["release/*", "sync/*", "integration/*"]` exempts integration work.
 Thresholds must be nonnegative integers and split_above must be at least target.
+
+`separate = ["docs/**", "openspec/changes/**"]` reports a subtotal of counted
+changes matching any of these globs (overlaps count once). These lines remain in
+the total; excluded and binary files do not enter the subtotal. JSON exposes
+`separate` with `patterns`, `lines`, and `files`; human output adds one subtotal line.
+
+`exempt_bases` matches base branch names as an alternative to `exempt_branches`.
+With `--pr`, exemptions use the PR's base and head names, even with a `--base`
+comparison override. Locally the resolved base loses its `origin/` prefix.
+For example, project-a can use `exempt_branches = ["staging", "project/*",
+"feature/*-sync-*"]` and `exempt_bases = ["main"]`. Stars span hyphenated branch
+names. Translation paths are configured per project; `messages/**` counts by default.

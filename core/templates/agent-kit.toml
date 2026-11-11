@@ -25,5 +25,7 @@ heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test",
 # target = 400
 # split_above = 1000
 # exclude = ["translations/**", "migrations/**"]
+# separate = ["docs/**", "openspec/changes/**"]
 # exempt_branches = ["release/*", "sync/*", "integration/*"]
+# exempt_bases = ["main"]
 # base = "origin/staging"

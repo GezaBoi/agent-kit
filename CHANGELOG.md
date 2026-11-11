@@ -1,5 +1,8 @@
 # 0.5.0
 
+- Batch generated-file attribute checks into one Git call per comparison.
+- Add base-branch exemptions (`exempt_bases`) and counted path subtotals (`separate`); translation exclusions remain project-configured.
+
 - Add opt-in `[pr_size]` budgets and `agent-kit pr-size [--base REF] [--pr N] [--json] [--strict]`.
 - Exclude lockfiles, snapshots, minified assets, binary files, generated attributes and overlay globs; render size guidance only for opted-in projects.
 
