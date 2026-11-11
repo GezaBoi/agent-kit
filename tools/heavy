@@ -12,7 +12,7 @@ import time
 from machine import heavy_mode, project_context
 import notifications
 
-CLASSES=('xcode','browser-e2e','container','next-build','unit-test','install')
+CLASSES=('xcode','browser-e2e','container','next-build','unit-test','install','batch')
 def main():
     # Split before argparse: options after -- belong entirely to the command.
     args=sys.argv[1:]; command=[]

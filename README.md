@@ -160,7 +160,8 @@ and retains FIFO within each project/class. Projects at their cap or blocked on 
 class/memory/legacy resource are skipped so eligible projects can run. A project's
 backlog cannot monopolize subsequent admissions. Caps are enforced with inherited
 kernel leases across all classes, including `container` (Docker/OrbStack build or
-smoke, one memory-heavy slot). Status keeps the per-class data and adds `projects`,
+smoke, one memory-heavy slot) and `batch` (multi-hour sweeps and backtests: one
+at a time, not memory-heavy-exclusive, background QoS). Status keeps the per-class data and adds `projects`,
 keyed by identity, with name, effective max, holders and queue. A limit of 0 means
 unlimited. If concurrent worktrees supply different limits, the smallest nonzero
 limit among queued/active requests applies until those requests finish.

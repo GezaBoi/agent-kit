@@ -1,3 +1,7 @@
+# 0.5.1
+
+- Add heavy class `batch` for multi-hour sweeps and backtests (scheduler: one slot, not memory-heavy-exclusive, background QoS). Memory-heavy classes would block Xcode, browser-e2e and container jobs machine-wide for the whole run.
+
 # 0.5.0
 
 - Add opt-in `[pr_size]` budgets and `agent-kit pr-size [--base REF] [--pr N] [--json] [--strict]`.
