@@ -414,3 +414,58 @@ directory outside repositories. They check shared drift/idempotence, private
 cleanliness/exclusions, plain worktrees and Husky chaining, release tampering,
 conflict preservation, checkpoint safety and one-shot background notification.
 Live no-tools instruction discovery probes are recorded in `docs/probes.md`.
+
+### Durable evidence (0.4.0)
+
+Worktrees are disposable after merge. Commit durable reports or write logs,
+receipts, proof JSON and lasting design scratch outside worktrees from the start:
+
+```toml
+evidence_dir = "${HOME}/agent-evidence"
+auto_evacuate = false
+never_evacuate = ["private/**"]
+```
+
+`evidence_dir` accepts an absolute path, `~/...`, or `${VAR}` expansion.
+Unset variables are configuration errors. The resolved directory must be outside
+all registered worktrees, including the main checkout. `never_evacuate` uses the
+same repository-relative glob syntax as `preserve`.
+
+```sh
+agent-kit evidence path deliverable --run run-id --create
+agent-kit worktrees evacuate /path/to/worktree --reason "retain run evidence" --dry-run
+```
+
+The evidence command prints `<evidence_dir>/<deliverable>/<run-id>/`; omitted run
+IDs use UTC timestamps. New directories are mode 0700. Reference paths in PRs
+and reports. Evacuation moves only non-disposable ignored data, including
+`preserve` matches, retaining relative paths under
+`_evacuated/<repo>/<branch-or-detached>-<UTC timestamp>/`. It does not archive.
+`MANIFEST.sha256` contains hash, byte size and a JSON-quoted relative path per
+file; link hashes cover the link target text, never its referent. Same-device
+moves use rename; cross-device copies require size plus 10% free space and are
+hash-verified before source deletion. Secret-like paths (`.env`, `.env.*`,
+`*.pem`, `*.key`, `*.p12`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `*credentials*`, `*secret*`) and
+`never_evacuate` matches refuse the whole evacuation and remain blocking.
+Agents, processes, locks and uncertain discovery also block evacuation.
+
+With `auto_evacuate = true` and `evidence_dir`, janitor `--archive` first
+evacuates candidates whose only remaining reason is ignored data, reclassifies,
+and archives only `auto` candidates. `--max-evacuate-bytes` defaults to 50 GB
+(decimal) per run. Report-only and `--dry-run` print planned files and GB without
+moving files. Evacuations and byte counts go to the existing janitor JSONL audit.
+
+Regenerable components also include `uv-cache`, `.uv-cache`, `site-packages`,
+and `__pypackages__` anywhere in an ignored path (as with `.venv` and `venv`).
+`preserve` still wins. Never write caches or virtualenvs into the evidence
+directory; leave `UV_CACHE_DIR` at its shared default. Evacuation leaves disposable
+ignored trees in the worktree for archive deletion and records them under
+`# discarded: reproducible environment` in the manifest, with byte sizes and the
+nearest lockfile path and HEAD when available. Dry-run output includes discarded
+bytes alongside moved bytes; a blocked dry run can estimate but cannot move data.
+
+`.env.example`, `.env.sample` and `.env.template` are non-secret templates;
+other `.env` and `.env.*` paths remain refused. Overlay `never_evacuate` still wins.
+
+Built-in secret patterns match only regular file basenames, not directory
+or symlink names. Symlinks move as links and are never followed. Overlay `never_evacuate` still applies to full relative paths and directories.

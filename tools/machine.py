@@ -85,8 +85,12 @@ def project_context(cwd=None):
         if (canonical/'agent-kit.toml').exists():
             config = canonical/'agent-kit.toml'
     data = tomllib.loads(config.read_text()) if config.exists() else {}
-    for key in ('disposable', 'preserve', 'disposable_if_identical'):
+    for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
+    if 'auto_evacuate' in data and type(data['auto_evacuate']) is not bool:
+        raise ValueError('auto_evacuate must be a boolean')
+    if 'evidence_dir' in data:
+        evidence_directory(data, root)
     if 'heavy' in data: project_max(data)
     limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)
@@ -107,3 +111,30 @@ def registered_project(name):
         if path.exists():
             if tomllib.loads(path.read_text()).get('project')==name: return True
     return False
+
+
+def evidence_directory(data, repo):
+    import subprocess
+    value = data.get('evidence_dir')
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('project has no valid evidence_dir configured')
+    def expand(match):
+        key = match[1]
+        if key not in os.environ:
+            raise ValueError('evidence_dir environment variable is unset: '+key)
+        return os.environ[key]
+    value = os.path.expanduser(re.sub(r'\$\{([^}]+)\}', expand, value))
+    if not Path(value).is_absolute():
+        raise ValueError('evidence_dir must expand to an absolute path')
+    raw = Path(value)
+    if any(part.is_symlink() for part in (raw, *raw.parents)):
+        raise ValueError('evidence_dir cannot contain symlinks')
+    destination = raw.resolve()
+    result = subprocess.run(['git', '-C', str(repo), 'worktree', 'list', '--porcelain', '-z'],
+                            capture_output=True, text=True, check=True)
+    for field in result.stdout.split('\0'):
+        if field.startswith('worktree '):
+            root = Path(field[9:]).resolve()
+            if destination.is_relative_to(root):
+                raise ValueError('evidence_dir must be outside every repository worktree')
+    return destination

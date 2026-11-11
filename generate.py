@@ -7,7 +7,7 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical'}
+FIELDS = {'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
@@ -23,8 +23,13 @@ def overlay(path):
         raise ValueError('profiles must map roles to names')
     from tools.machine import project_max, janitor_paths
     project_max(data)
-    for key in ('disposable', 'preserve', 'disposable_if_identical'):
+    for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
+    if 'auto_evacuate' in data and type(data['auto_evacuate']) is not bool:
+        raise ValueError('auto_evacuate must be a boolean')
+    if 'evidence_dir' in data:
+        from tools.machine import evidence_directory
+        evidence_directory(data, Path(path).parent)
     from tools.friction_store import validate_config
     validate_config(data)
     return data

@@ -1,3 +1,7 @@
+# 0.4.0
+
+- Keep durable evidence outside disposable worktrees; add evidence paths and guarded ignored-data evacuation with manifests, audit and opt-in janitor integration.
+
 # Changelog
 
 ## 0.3.1 — 2026-11-10

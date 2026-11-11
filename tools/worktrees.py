@@ -20,7 +20,7 @@ from .machine import disposable, janitor_paths, project_context
 REGENERABLE = {'.venv', 'venv', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache',
                '.mypy_cache', '.next', '.turbo', 'dist', 'build', 'coverage', '.DS_Store',
                '.build', 'DerivedData', '.cache', '.nuxt', '.svelte-kit', '.vite',
-               '.parcel-cache', '.gradle', '.swiftpm', 'htmlcov', '.coverage', 'target'}
+               '.parcel-cache', '.gradle', '.swiftpm', 'htmlcov', '.coverage', 'target', 'uv-cache', '.uv-cache', 'site-packages', '__pypackages__'}
 RECENT_HOURS = 24
 PR_LIMIT = 1000
 TIMEOUT = 30
@@ -711,6 +711,7 @@ def parser(abandoned=False):
     else:
         p.add_argument('--base', help='Git fallback integration ref (default origin/HEAD or origin/main)')
         p.add_argument('--sizes', action='store_true')
+        p.add_argument('--max-evacuate-bytes', type=positive, default=50*10**9)
         p.add_argument('--archive', action='store_true', help='archive auto candidates after immediate reclassification')
         p.add_argument('--limit', type=int, default=20, help='maximum archives (1–20, default 20)')
         p.add_argument('--auto-hours', type=positive, default=24)
@@ -721,6 +722,26 @@ def parser(abandoned=False):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    evacuation = bool(argv and argv[0] == 'evacuate')
+    if evacuation:
+        from .evacuate import evacuate
+        p = argparse.ArgumentParser(prog='agent-kit worktrees evacuate')
+        p.add_argument('repo', type=Path)
+        p.add_argument('--reason', default=None)
+        p.add_argument('--dry-run', action='store_true')
+        p.add_argument('--audit-log', type=Path)
+        args = p.parse_args(argv[1:])
+        repo = args.repo.resolve()
+        overlay = project_context(repo)['overlay']
+        listed = worktrees(repo, include_main=True)
+        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+        info = evacuate(repo, linked_row(repo, repo), args, overlay, base='origin/main',
+                        kit=kit_paths(common), prs=[], extra=disposable(overlay), cwds=None,
+                        preserve=janitor_paths(overlay, 'preserve'),
+                        identical=set(janitor_paths(overlay, 'disposable_if_identical')),
+                        main=None if 'bare' in listed[0] else Path(listed[0]['worktree']).resolve())
+        print(info.get('evidence', info['action']))
+        return int(bool(info['blockers']))
     abandoned = bool(argv and argv[0] == 'archive')
     p = parser(abandoned)
     args = p.parse_args(argv[1:] if abandoned else argv)
@@ -756,6 +777,8 @@ def main(argv=None):
         warnings += errors
         rows = []
         attempted = 0
+        evacuated_bytes = 0
+        args.reason = None
         for row in listed[1:]:
             try:
                 info = classify(row, base, kit, agents, owners, args.sizes, prs=prs, extra=extra, errors=errors, cwds=cwds,
@@ -763,12 +786,45 @@ def main(argv=None):
                                 auto_hours=args.auto_hours, no_pr_days=args.no_pr_days, review_days=args.review_days)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 info = error_info(row, exc)
+            only_data = (info.get('ignored_data') and not info['blockers'] and
+                         all(reason.startswith('ignored data: ') for reason in info['reasons']))
+            if only_data and overlay.get('evidence_dir') and overlay.get('auto_evacuate') is True:
+                from .evacuate import evacuate
+                try:
+                    args.evacuate_remaining = args.max_evacuate_bytes - evacuated_bytes
+                    saved_dry = args.dry_run
+                    args.dry_run = args.dry_run or not args.archive
+                    try:
+                        planned = evacuate(repo, row, args, overlay, base=base, kit=kit, prs=prs,
+                                           extra=extra, cwds=cwds, **ignored_policy)
+                    finally:
+                        args.dry_run = saved_dry
+                    evacuated_bytes += planned['evacuated_bytes']
+                    if args.archive and not args.dry_run:
+                        agents, owners, errors = discover(auto_hours=args.auto_hours)
+                        info = classify(row, base, kit, agents, owners, prs=prs, extra=extra,
+                                        errors=errors, cwds=process_cwds(), **ignored_policy,
+                                        auto_hours=args.auto_hours, no_pr_days=args.no_pr_days,
+                                        review_days=args.review_days)
+                        info.update({k: planned[k] for k in ('evidence', 'evacuated_bytes', 'evacuated_files')})
+                    else:
+                        info.update(action=planned['action'], evacuated_bytes=planned['evacuated_bytes'],
+                                    evacuated_files=planned['evacuated_files'])
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    info = error_info(row, exc)
             if args.archive and info['verdict'] == 'auto' and attempted < args.limit:
                 attempted += 1
+                evidence_metadata = {k: info[k] for k in ('evidence', 'evacuated_bytes', 'evacuated_files') if k in info}
                 info = archive_one(repo, row, args, base=base, kit=kit, prs=prs, extra=extra, cwds=cwds, **ignored_policy)
+                info.update(evidence_metadata)
             rows.append(info)
+    total_evacuated = sum(info.get('evacuated_bytes', 0) for info in rows)
+    if not abandoned and args.archive and not args.dry_run and total_evacuated:
+        audit(audit_path(args.audit_log), {'repo': common, 'evacuated_bytes': total_evacuated,
+              'max_evacuate_bytes': args.max_evacuate_bytes}, 'evacuation-run-summary')
     if args.json:
-        print(json.dumps({'base': base, 'worktrees': rows, 'warnings': warnings}, indent=2))
+        print(json.dumps({'base': base, 'worktrees': rows, 'warnings': warnings,
+                          'evacuated_bytes': total_evacuated}, indent=2))
     else:
         for warning in warnings:
             print('warning: '+warning, file=sys.stderr)

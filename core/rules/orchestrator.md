@@ -28,3 +28,6 @@ Paseo closes idle agents after 60 minutes to save resources; closed is not archi
 When a heartbeat run finds the same blocker as the previous run, escalate it once instead of recording it again: to the owner for a human gate, otherwise to your orchestrator, stating what you need. Delete your heartbeats when their goal is reached and before a handoff. Only the target agent can delete its heartbeat; archiving the target also stops it.
 
 Follow `context-hygiene.md` for every tool call.
+
+Durable evidence (logs, receipts, proof JSON and lasting design scratch) belongs in committed docs/reports or, from the start, under `agent-kit evidence path <deliverable> --create`. Reference its path in PRs and reports. Worktrees are disposable after merge.
+Never write caches or virtualenvs into the evidence directory; keep `UV_CACHE_DIR` at its shared default.

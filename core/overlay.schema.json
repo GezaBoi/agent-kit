@@ -129,6 +129,31 @@
           }
         ]
       }
+    },
+    "evidence_dir": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?:/|~/|.*\\$\\{[^}]+\\})"
+    },
+    "auto_evacuate": {
+      "type": "boolean"
+    },
+    "never_evacuate": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "allOf": [
+          {
+            "pattern": "\\S"
+          },
+          {
+            "not": {
+              "pattern": "^(?:[/~!]|[A-Za-z]:)|(?:^|/)\\.\\.(?:/|$)|[\\\\\\u0000]"
+            }
+          }
+        ]
+      }
     }
   }
 }
