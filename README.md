@@ -437,12 +437,18 @@ agent-kit worktrees evacuate /path/to/worktree --reason "retain run evidence" --
 ```
 
 The evidence command prints `<evidence_dir>/<deliverable>/<run-id>/`; omitted run
-IDs use UTC timestamps. New directories are mode 0700. Reference paths in PRs
+IDs use UTC timestamps. With `--create`, the evidence root and every traversed
+directory below it are set to mode 0700, including existing directories; parents
+of the evidence root are not chmodded. Files agents write themselves should use
+`umask 077`. Reference paths in PRs
 and reports. Evacuation moves only non-disposable ignored data, including
 `preserve` matches, retaining relative paths under
 `_evacuated/<repo>/<branch-or-detached>-<UTC timestamp>/`. It does not archive.
+Evacuated directories are set to 0700 and regular files to 0600, including
+`MANIFEST.sha256`; symlinks are untouched and never followed.
 `MANIFEST.sha256` contains hash, byte size and a JSON-quoted relative path per
-file; link hashes cover the link target text, never its referent. Same-device
+file; verification compares content hashes and sizes, independent of modes.
+Link hashes cover the link target text, never its referent. Same-device
 moves use rename; cross-device copies require size plus 10% free space and are
 hash-verified before source deletion. Secret-like paths (`.env`, `.env.*`,
 `*.pem`, `*.key`, `*.p12`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `*credentials*`, `*secret*`) and

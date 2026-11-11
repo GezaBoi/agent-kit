@@ -49,6 +49,17 @@ def inventory(path, names, forbidden, rejected=None):
     return rows
 
 
+def private_tree(path):
+    """Tighten evacuated data without following or changing symlinks."""
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        path.chmod(0o700)
+        for child in path.iterdir():
+            private_tree(child)
+    elif stat.S_ISREG(mode):
+        path.chmod(0o600)
+
+
 def same_device(source, destination):
     return source.stat().st_dev == destination.stat().st_dev
 
@@ -91,7 +102,7 @@ def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, **policy
     repo_name = common.parent.name if common.name == '.git' else common.name
     safe = lambda name: re.sub(r'[^A-Za-z0-9_-]+', '-', name).strip('-') or 'detached'
     destination = root/'_evacuated'/safe(repo_name)/(safe(info['branch'])+'-'+stamp())
-    private_dirs(destination)
+    private_dirs(destination, root)
     info['evidence'] = str(destination)
     log = w.audit_path(args.audit_log)
     w.audit(log, info, 'evacuation-started', args.reason)
@@ -107,7 +118,7 @@ def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, **policy
         raise ValueError('evacuation blocked: '+blocker)
     for name in names:
         source, target = path/name.rstrip('/'), destination/name.rstrip('/')
-        private_dirs(target.parent)
+        private_dirs(target.parent, root)
         if cross:
             if source.is_symlink():
                 target.symlink_to(os.readlink(source))
@@ -117,11 +128,14 @@ def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, **policy
                 shutil.copy2(source, target, follow_symlinks=False)
         else:
             source.rename(target)
+    private_tree(destination)
     copied = inventory(destination, names, ())
     if copied != files:
         raise ValueError('evacuation verification failed; source retained for copied files')
     manifest = destination/'MANIFEST.sha256'
-    with manifest.open('x') as stream:
+    fd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        os.fchmod(stream.fileno(), 0o600)
         for name, (digest, size) in sorted(files.items()):
             stream.write(f'{digest} {size} {json.dumps(name)}\n')
         stream.write('# discarded: reproducible environment (left in worktree for archive deletion)\n')

@@ -1,3 +1,7 @@
+# 0.4.2
+
+- Enforce private evidence directories (0700) and evacuated regular files and manifests (0600), without following symlinks or chmodding evidence-root parents.
+
 # 0.4.0
 
 - Keep durable evidence outside disposable worktrees; add evidence paths and guarded ignored-data evacuation with manifests, audit and opt-in janitor integration.

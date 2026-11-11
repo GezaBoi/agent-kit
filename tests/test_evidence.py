@@ -48,11 +48,64 @@ class EvidenceTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 evidence.main(['path','delivery','--run','test','--create'])
             target = Path(out.getvalue().strip())
-            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+            for directory in (target, target.parent, target.parent.parent):
+                self.assertEqual(directory.stat().st_mode & 0o7777, 0o700)
             with self.assertRaises(ValueError):
                 evidence.main(['path','../escape'])
         with self.assertRaises(ValueError):
             evidence_directory({}, self.repo)
+
+    def test_existing_evidence_directories_are_private(self):
+        parent = self.base/'public-parent'
+        root = parent/'evidence'
+        target = root/'delivery'/'test'
+        target.mkdir(parents=True)
+        for directory in (parent, root, target.parent, target):
+            directory.chmod(0o755)
+        data = self.overlay(evidence_dir=str(root))
+        with patch('tools.evidence.project_context', return_value={'overlay': data}), patch('tools.evidence.Path.cwd', return_value=self.repo), contextlib.redirect_stdout(io.StringIO()):
+            evidence.main(['path', 'delivery', '--run', 'test', '--create'])
+        for directory in (root, target.parent, target):
+            self.assertEqual(directory.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(parent.stat().st_mode & 0o7777, 0o755)
+        target.rmdir()
+        target.symlink_to(parent, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            evidence.private_dirs(target, root)
+        self.assertEqual(parent.stat().st_mode & 0o7777, 0o755)
+
+    def test_evacuated_permissions_for_rename_and_copy(self):
+        data = self.overlay()
+        external = self.base/'external'
+        external.mkdir()
+        external.chmod(0o755)
+        referent = external/'proof.txt'
+        referent.write_text('outside')
+        referent.chmod(0o644)
+        for cross in (False, True):
+            with self.subTest(cross=cross):
+                tree = self.worktree('permissions-'+str(cross))
+                self.logs(tree)
+                nested = tree/'logs/nested'
+                nested.mkdir()
+                (nested/'empty').mkdir()
+                (nested/'executable').write_text('proof')
+                (nested/'executable').chmod(0o777)
+                (tree/'logs/run.txt').chmod(0o644)
+                (tree/'logs').chmod(0o755)
+                (nested/'link').symlink_to(external, target_is_directory=True)
+                before = ev.inventory(tree, ['logs/'], ())
+                with patch.dict(os.environ, self.env), patch.object(ev, 'same_device', return_value=not cross):
+                    info = self.direct(tree, data)
+                destination = Path(info['evidence'])
+                self.assertEqual(ev.inventory(destination, ['logs/'], ()), before)
+                for path in (destination, *destination.rglob('*')):
+                    if not path.is_symlink():
+                        self.assertEqual(path.stat().st_mode & 0o7777,
+                                         0o700 if path.is_dir() else 0o600)
+                self.assertEqual(os.readlink(destination/'logs/nested/link'), str(external))
+                self.assertEqual(external.stat().st_mode & 0o7777, 0o755)
+                self.assertEqual(referent.stat().st_mode & 0o7777, 0o644)
 
     def test_rename_manifest_symlink_dry_run(self):
         self.overlay()
