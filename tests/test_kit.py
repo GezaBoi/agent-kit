@@ -98,6 +98,16 @@ class KitTests(unittest.TestCase):
         local=self.repo/'AGENTS.override.md'; text=local.read_text()+'\nOwner edit\n'; local.write_text(text)
         self.assertNotEqual(self.sync_failure('private').returncode,0)
         self.assertEqual(local.read_text(),text)
+    def test_private_hook_with_evidence_dir_materializes_new_worktree(self):
+        # Overlay validation runs on a temporary copy outside any repository.
+        self.sync('private')
+        overlay=next((self.base/'config'/'overlays').glob('*.toml'))
+        overlay.write_text(overlay.read_text().replace('\n','\nevidence_dir = "'+str(self.base.resolve()/'evidence')+'"\n',1))
+        self.sync('private')
+        worktree=self.base/'hooked'
+        run('git','worktree','add','-b','hooked',worktree,cwd=self.repo,env=self.env)
+        self.assertIn('Project rules stay here.',(worktree/'AGENTS.override.md').read_text())
+        self.cli('doctor',worktree)
     def test_private_install_materializes_all_existing_worktrees(self):
         first=self.base/'existing one'; second=self.base/'existing-two'
         run('git','worktree','add','-b','first',first,cwd=self.repo)

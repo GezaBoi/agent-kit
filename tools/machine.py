@@ -113,7 +113,8 @@ def registered_project(name):
     return False
 
 
-def evidence_directory(data, repo):
+def evidence_directory(data, repo=None):
+    """Expand and validate evidence_dir; with a repo, also reject paths inside its worktrees."""
     import subprocess
     value = data.get('evidence_dir')
     if not isinstance(value, str) or not value.strip():
@@ -130,6 +131,8 @@ def evidence_directory(data, repo):
     if any(part.is_symlink() for part in (raw, *raw.parents)):
         raise ValueError('evidence_dir cannot contain symlinks')
     destination = raw.resolve()
+    if repo is None:
+        return destination
     result = subprocess.run(['git', '-C', str(repo), 'worktree', 'list', '--porcelain', '-z'],
                             capture_output=True, text=True, check=True)
     for field in result.stdout.split('\0'):

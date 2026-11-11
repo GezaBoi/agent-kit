@@ -28,8 +28,10 @@ def overlay(path):
     if 'auto_evacuate' in data and type(data['auto_evacuate']) is not bool:
         raise ValueError('auto_evacuate must be a boolean')
     if 'evidence_dir' in data:
+        # Overlays are validated from temporary copies outside any repository;
+        # the worktree check runs where the directory is used.
         from tools.machine import evidence_directory
-        evidence_directory(data, Path(path).parent)
+        evidence_directory(data)
     from tools.friction_store import validate_config
     validate_config(data)
     return data

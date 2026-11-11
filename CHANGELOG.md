@@ -4,6 +4,13 @@
 
 # Changelog
 
+## 0.4.1 — 2026-11-11
+
+Fix: private-mode sync and the post-checkout hook failed when an overlay set
+`evidence_dir`, because validation ran `git worktree list` in a temporary copy
+outside any repository. Validation now checks the path only; the worktree check
+runs where the directory is used.
+
 ## 0.3.1 — 2026-11-10
 
 Workspace janitor: preserve ignored data inside regenerable paths, allow
