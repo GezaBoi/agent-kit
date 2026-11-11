@@ -223,6 +223,17 @@
         }
       },
       "$comment": "split_above >= target is checked by tools.machine.pr_size (cross-property constraint)."
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool"],
+      "properties": {
+        "tool": {"type": "string", "minLength": 1},
+        "changes_dir": {"type": "string", "minLength": 1},
+        "archive_dir": {"type": "string", "minLength": 1},
+        "tasks_file": {"type": "string", "minLength": 1}
+      }
     }
   }
 }

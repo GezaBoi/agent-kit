@@ -29,3 +29,10 @@ heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test",
 # exempt_branches = ["release/*", "sync/*", "integration/*"]
 # exempt_bases = ["main"]
 # base = "origin/staging"
+
+# Opt in to specification change hygiene and project-specific spec guidance.
+# [spec]
+# tool = "openspec"
+# changes_dir = "openspec/changes"
+# archive_dir = "openspec/changes/archive"
+# tasks_file = "tasks.md"

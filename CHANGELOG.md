@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add acceptance-scenario rules, optional spec-tool guidance, and read-only `agent-kit spec-hygiene [--json] [--ref REF]` reporting.
+
 # 0.5.0
 
 - Add opt-in `[pr_size]` budgets and `agent-kit pr-size [--base REF] [--pr N] [--json] [--strict]`.

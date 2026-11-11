@@ -510,3 +510,29 @@ comparison override. Locally the resolved base loses its `origin/` prefix.
 For example, project-a can use `exempt_branches = ["staging", "project/*",
 "feature/*-sync-*"]` and `exempt_bases = ["main"]`. Stars span hyphenated branch
 names. Translation paths are configured per project; `messages/**` counts by default.
+
+### Specification contracts and hygiene
+
+For Change- and Project-sized work, plans name acceptance scenarios with stable
+IDs and each slice lists the scenarios it covers. Implementers name those IDs in
+the PR body; reviewers check the named scenarios. Task lists contain only
+implementation and verification work; commit, push, CI, deploy and publish are
+delivery actions rather than tasks.
+
+Projects can opt in with `[spec]` by naming their spec tool and change paths:
+
+```toml
+[spec]
+tool = "openspec"
+changes_dir = "openspec/changes"
+archive_dir = "openspec/changes/archive"
+tasks_file = "tasks.md"
+```
+
+Opted-in project guidance directs Change and Project work to that tool and
+requires archiving as part of the PR that completes the change. Run
+`agent-kit spec-hygiene [--json] [--ref REF]` to summarize task completion,
+delivery-only tasks, last-touched dates, and complete changes that remain
+unarchived. The default reads the working tree; `--ref` reads committed content
+without fetching refs. Archived changes are excluded. Without `[spec]`, default
+OpenSpec paths are used and the command prints a note.

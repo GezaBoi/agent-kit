@@ -92,6 +92,7 @@ def project_context(cwd=None):
     if 'evidence_dir' in data:
         evidence_directory(data, root)
     pr_size(data)
+    spec(data)
     if 'heavy' in data: project_max(data)
     limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)
@@ -162,4 +163,26 @@ def pr_size(data):
             raise ValueError(f'pr_size.{key} must be a list of nonempty globs')
     if 'base' in result and (not isinstance(result['base'],str) or not result['base'].strip() or result['base'].startswith('-') or '\x00' in result['base']):
         raise ValueError('pr_size.base must be a nonempty ref')
+    return result
+
+
+def spec(data):
+    """Validate the optional spec-tool paths and return their effective defaults."""
+    table = data.get('spec', {})
+    keys = {'tool', 'changes_dir', 'archive_dir', 'tasks_file'}
+    if not isinstance(table, dict) or set(table) - keys:
+        raise ValueError('spec must contain only tool, changes_dir, archive_dir, tasks_file')
+    result = {'tool': '', 'changes_dir': 'openspec/changes',
+              'archive_dir': None, 'tasks_file': 'tasks.md', **table}
+    for key in keys - {'archive_dir'}:
+        if not isinstance(result[key], str):
+            raise ValueError(f'spec.{key} must be a string')
+    if result['archive_dir'] is None:
+        result['archive_dir'] = result['changes_dir'].rstrip('/') + '/archive'
+    if not isinstance(result['archive_dir'], str):
+        raise ValueError('spec.archive_dir must be a string')
+    if ('spec' in data and not result['tool'].strip()) or '\x00' in result['tool']:
+        raise ValueError('spec.tool must be a nonempty string')
+    for key in ('changes_dir', 'archive_dir', 'tasks_file'):
+        janitor_paths({key: [result[key]]}, key)
     return result
