@@ -1,3 +1,8 @@
+# 0.6.0 (unreleased)
+
+- Add opt-in pr-watch on-demand Codex requests with per-host idempotency, own-diff refresh detection and `--no-post`.
+- Add repository-verified review carry-over with original provenance, exact-head fallback and fresh current blocker checks.
+
 # 0.5.1
 
 - Add heavy class `batch` for multi-hour sweeps and backtests (scheduler: one slot, not memory-heavy-exclusive, background QoS). Memory-heavy classes would block Xcode, browser-e2e and container jobs machine-wide for the whole run.

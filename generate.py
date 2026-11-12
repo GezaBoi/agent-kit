@@ -7,7 +7,7 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
+FIELDS = {'pr_watch', 'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
@@ -24,6 +24,8 @@ def overlay(path):
     from tools.machine import project_max, janitor_paths
     from tools.machine import pr_size
     pr_size(data)
+    from tools.machine import pr_watch
+    pr_watch(data)
     project_max(data)
     for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)

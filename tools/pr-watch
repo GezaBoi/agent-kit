@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import notifications
+import machine
+import pr_watch_policy as policy
 
 
 def duration(value):
@@ -36,6 +38,7 @@ def parser():
     p.add_argument("--interval", type=int, default=60)
     p.add_argument("--background", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-post", action="store_true", help="do not post on-demand Codex requests")
     return p
 
 
@@ -186,6 +189,10 @@ def main():
 
 
 def watch(opts,identifier):
+    config = machine.pr_watch(machine.project_context()['overlay'])
+    enabled = config['codex_request'] == 'on-demand' or 'review_carryover_verifier' in config
+    root = policy.git(Path.cwd(), 'rev-parse', '--show-toplevel') if enabled else None
+    notes = []; carried = None
     interval = max(60, opts.interval)
     head = opts.head or get_head(opts.repo, opts.pr)
     started = time.monotonic()
@@ -223,7 +230,7 @@ def watch(opts,identifier):
             break
         time.sleep(min(interval, remaining))
     findings = []; state = (False, None)
-    if status in ("pass", "fail") and opts.review_wait > 0:
+    if (status in ("pass", "fail") and opts.review_wait > 0) or (enabled and status != "superseded head"):
         review_deadline = time.monotonic() + opts.review_wait
         while True:
             if get_head(opts.repo, opts.pr) != head:
@@ -233,10 +240,52 @@ def watch(opts,identifier):
                 findings, state = review_findings(opts.repo, opts.pr, head)
             except (subprocess.CalledProcessError, ValueError):
                 findings, state = [], (False, None)
-            if review_done(findings, state) or time.monotonic() >= review_deadline:
+            if enabled:
+                if not review_done(findings, state) and 'review_carryover_verifier' in config:
+                    try:
+                        completed, _, _ = policy.history(opts.repo, opts.pr)
+                        earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
+                        if earlier:
+                            carried, reason = policy.verify(config['review_carryover_verifier'], root,
+                                                            opts.repo, opts.pr, head, earlier)
+                            if reason: notes.append('Review carry-over declined: '+reason)
+                    except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+                        notes.append('Review carry-over unavailable: '+str(exc))
+                carry_eligible = bool(carried)
+                if carried:
+                    # Verification is not a current-head review or a PASS. Refresh
+                    # all mutable blockers after the verifier has returned.
+                    try:
+                        findings, state = review_findings(opts.repo, opts.pr, head)
+                        current = state[1] or {}
+                        blocked = (any(priority in ('P0', 'P1', 'CRITICAL', 'HIGH') for _, priority in findings)
+                                   or policy.unresolved(opts.repo, opts.pr)
+                                   or policy.negative_current_state(policy.api(opts.repo, f'issues/{opts.pr}/comments'), head)
+                                   or current.get('has_unresolved_findings') is True
+                                   or current.get('has_any_findings') is True
+                                   or current.get('status') not in (None, 'completed')
+                                   or current.get('revoked') is True)
+                        if blocked: status = 'blocked'
+                    except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
+                        carried = None
+                        notes.append('Review carry-over declined: current blockers unavailable')
+                if config['codex_request'] == 'on-demand':
+                    try:
+                        note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, carry_eligible)
+                        if note: notes.append(note)
+                    except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+                        notes.append('codex request undetermined: '+str(exc))
+                if get_head(opts.repo, opts.pr) != head:
+                    status = 'superseded head'; carried = None
+                    break
+            if carried or review_done(findings, state) or time.monotonic() >= review_deadline:
                 break
             time.sleep(min(interval, review_deadline - time.monotonic()))
     report = make_report(opts.repo, opts.pr, head, status, failures, findings, opts.review_wait, state)
+    if carried:
+        report += '\nCodex review: review carried from '+carried['carried_from']
+        report += '\nOriginal review provenance: '+json.dumps(carried['original_review_provenance'], sort_keys=True)
+    if notes: report += '\n'+'\n'.join(dict.fromkeys(notes))
     if opts.dry_run:
         print(report)
     else:

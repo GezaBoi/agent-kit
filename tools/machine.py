@@ -92,6 +92,7 @@ def project_context(cwd=None):
     if 'evidence_dir' in data:
         evidence_directory(data, root)
     pr_size(data)
+    pr_watch(data)
     if 'heavy' in data: project_max(data)
     limit = project_max(data) if 'project_max' in data.get('heavy', {}) else default
     name = data.get('project') or (Path(common).parent.name if Path(common).name == '.git' else Path(common).name)
@@ -162,4 +163,18 @@ def pr_size(data):
             raise ValueError(f'pr_size.{key} must be a list of nonempty globs')
     if 'base' in result and (not isinstance(result['base'],str) or not result['base'].strip() or result['base'].startswith('-') or '\x00' in result['base']):
         raise ValueError('pr_size.base must be a nonempty ref')
+    return result
+
+
+def pr_watch(data):
+    table = data.get('pr_watch', {})
+    if not isinstance(table, dict) or set(table) - {'codex_request', 'review_carryover_verifier'}:
+        raise ValueError('pr_watch must contain only codex_request and review_carryover_verifier')
+    result = {'codex_request': 'off', **table}
+    if result['codex_request'] not in ('off', 'on-demand'):
+        raise ValueError('pr_watch.codex_request must be off or on-demand')
+    if 'review_carryover_verifier' in result:
+        argv = result['review_carryover_verifier']
+        if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x.strip() or '\x00' in x for x in argv):
+            raise ValueError('pr_watch.review_carryover_verifier must be a nonempty argv list')
     return result
