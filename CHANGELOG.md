@@ -1,3 +1,7 @@
+# 0.5.2
+
+- When GitHub's bulk PR list is truncated, look up unmatched worktree branches individually (up to 50) so older PRs still inform classification.
+
 # 0.5.1
 
 - Add heavy class `batch` for multi-hour sweeps and backtests (scheduler: one slot, not memory-heavy-exclusive, background QoS). Memory-heavy classes would block Xcode, browser-e2e and container jobs machine-wide for the whole run.

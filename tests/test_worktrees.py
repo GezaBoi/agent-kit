@@ -44,10 +44,19 @@ class WorktreeTests(unittest.TestCase):
         self.prs = self.base/'prs.json'; self.prs.write_text('[]')
         self.spaces = self.base/'spaces.json'; self.spaces.write_text('[]')
         self.calls = self.base/'calls.jsonl'
+        self.gh_targets = self.base/'gh-targets.jsonl'
         self.binary('gh', """import os, pathlib
 p=pathlib.Path(os.environ['FAKE_CALLS'])
 with p.open('a') as f: f.write('gh\\n')
-print(pathlib.Path(os.environ['FAKE_PRS']).read_text())
+import json, sys
+rows=json.loads(pathlib.Path(os.environ['FAKE_PRS']).read_text())
+if '--head' in sys.argv:
+    branch=sys.argv[sys.argv.index('--head')+1]
+    with pathlib.Path(os.environ['FAKE_GH_TARGETS']).open('a') as f: f.write(branch+'\\n')
+    rows=[row for row in rows if row.get('headRefName')==branch][:5]
+else:
+    rows=rows[:int(sys.argv[sys.argv.index('--limit')+1])]
+print(json.dumps(rows))
 """)
         self.binary('paseo', """import json, os, pathlib, sys
 with pathlib.Path(os.environ['FAKE_CALLS']).open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
@@ -59,6 +68,7 @@ else: raise SystemExit(0)
         self.binary('lsof', "print('p1\\0\\nfcwd\\0n/\\0')")
         self.env = {**os.environ, 'PASEO_HOME': str(self.paseo), 'PATH': f'{self.bin}:{os.environ["PATH"]}',
                     'FAKE_PRS': str(self.prs), 'FAKE_SPACES': str(self.spaces), 'FAKE_CALLS': str(self.calls),
+                    'FAKE_GH_TARGETS': str(self.gh_targets),
                     'AGENT_KIT_CONFIG_HOME': str(self.base/'config'), 'PASEO_AGENT_ID': 'test-actor',
                     'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@example.test',
                     'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@example.test'}
@@ -206,6 +216,44 @@ else: raise SystemExit(0)
         self.assertTrue(report['warnings'])
         self.assertEqual(rows[merged.name]['verdict'],'auto')
         self.assertNotEqual(rows[unmatched.name]['verdict'],'auto')
+
+    def test_truncated_pr_targeted_lookup_classifies_unmatched_branch(self):
+        merged=self.worktree('target-merged'); sha=self.commit(merged,'squash merge')
+        prs=[{'headRefName':'other-'+str(i),'headRefOid':sha,'state':'CLOSED'} for i in range(1000)]
+        prs.append({'headRefName':merged.name,'headRefOid':sha,'state':'MERGED'})
+        self.prs.write_text(json.dumps(prs))
+        report=self.scan('--no-pr-days','99999')
+        row={Path(r['path']).name:r for r in report['worktrees']}[merged.name]
+        self.assertEqual(row['verdict'],'auto')
+        self.assertIn('resolved 1 unmatched branches', ' '.join(report['warnings']))
+        self.assertEqual(self.gh_targets.read_text().splitlines(),[merged.name])
+
+    def test_targeted_pr_failure_uses_git_only_with_warning(self):
+        merged=self.worktree('target-fail'); sha=self.commit(merged,'squash merge')
+        prs=[{'headRefName':'other-'+str(i),'headRefOid':sha,'state':'CLOSED'} for i in range(1000)]
+        self.prs.write_text(json.dumps(prs))
+        self.binary('gh', """import os, pathlib, sys
+with pathlib.Path(os.environ['FAKE_CALLS']).open('a') as f: f.write('gh\\n')
+if '--head' in sys.argv: raise SystemExit(1)
+print(pathlib.Path(os.environ['FAKE_PRS']).read_text())
+""")
+        report=self.scan('--no-pr-days','99999')
+        row={Path(r['path']).name:r for r in report['worktrees']}[merged.name]
+        self.assertNotEqual(row['verdict'],'auto')
+        self.assertTrue(any('targeted PR lookup failed' in warning for warning in report['warnings']))
+
+    def test_targeted_pr_lookup_cap_is_50(self):
+        trees=[self.worktree('cap-'+str(i)) for i in range(51)]
+        sha=git(trees[0],'rev-parse','HEAD')
+        self.prs.write_text(json.dumps([{'headRefName':'other-'+str(i),'headRefOid':sha,'state':'CLOSED'} for i in range(1000)]))
+        report=self.scan()
+        self.assertEqual(len(self.gh_targets.read_text().splitlines()),50)
+        self.assertTrue(any('cap reached at 50' in warning for warning in report['warnings']))
+
+    def test_complete_pr_results_do_not_make_targeted_calls(self):
+        self.worktree('complete')
+        self.scan()
+        self.assertFalse(self.gh_targets.exists())
 
     def test_disposable_overlay_and_path_matching(self):
         # Overlay lives on the canonical checkout; shared configuration follows repo entry.

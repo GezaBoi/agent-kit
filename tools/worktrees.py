@@ -23,6 +23,7 @@ REGENERABLE = {'.venv', 'venv', 'node_modules', '__pycache__', '.pytest_cache', 
                '.parcel-cache', '.gradle', '.swiftpm', 'htmlcov', '.coverage', 'target', 'uv-cache', '.uv-cache', 'site-packages', '__pypackages__'}
 RECENT_HOURS = 24
 PR_LIMIT = 1000
+PR_TARGET_LIMIT = 50
 TIMEOUT = 30
 
 
@@ -211,7 +212,7 @@ def discover(auto_hours=RECENT_HOURS):
     return agents, owners, errors
 
 
-def pull_requests(repo, warnings):
+def pull_requests(repo, warnings, branches=()):
     """One bounded request per repository per invocation, reused for every worktree."""
     try:
         result = run(['gh', 'pr', 'list', '--state', 'all', '--limit', str(PR_LIMIT),
@@ -226,9 +227,34 @@ def pull_requests(repo, warnings):
                     or row.get('state') not in ('OPEN', 'MERGED', 'CLOSED')):
                 raise ValueError('invalid PR metadata')
         complete = len(rows) < PR_LIMIT
+        resolved = 0
         if not complete:
-            warnings.append(f'GitHub PR results truncated at {PR_LIMIT}; retaining matched evidence, '
-                            'using Git-only merge checks for unmatched worktrees')
+            matched = {row['headRefName'] for row in rows}
+            unmatched = list(dict.fromkeys(branch for branch in branches
+                                           if branch and branch != 'detached' and branch not in matched))
+            for branch in unmatched[:PR_TARGET_LIMIT]:
+                try:
+                    targeted = run(['gh', 'pr', 'list', '--state', 'all', '--head', branch,
+                                    '--limit', '5', '--json', 'headRefName,headRefOid,state'],
+                                   env={**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_PAGER': 'cat'},
+                                   timeout=20, cwd=repo)
+                    found = json.loads(targeted.stdout)
+                    if not isinstance(found, list):
+                        raise ValueError('invalid PR response')
+                    for row in found:
+                        if (not isinstance(row, dict) or not isinstance(row.get('headRefName'), str)
+                                or not re.fullmatch(r'[0-9a-fA-F]{40,64}', str(row.get('headRefOid', '')))
+                                or row.get('state') not in ('OPEN', 'MERGED', 'CLOSED')):
+                            raise ValueError('invalid PR metadata')
+                    rows.extend(found)
+                    resolved += 1
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    warnings.append(f'GitHub targeted PR lookup failed for {branch}; using Git-only merge checks: {exc}')
+            if len(unmatched) > PR_TARGET_LIMIT:
+                warnings.append(f'GitHub targeted PR lookup cap reached at {PR_TARGET_LIMIT}; '
+                                f'{len(unmatched) - PR_TARGET_LIMIT} branches use Git-only merge checks')
+            warnings.append(f'GitHub PR results truncated at {PR_LIMIT}; resolved {resolved} unmatched branches '
+                            'with targeted lookups; remaining branches use Git-only merge checks')
         return PullRequests(rows, complete=complete)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         warnings.append('GitHub PR lookup unavailable; using Git-only merge checks: '+str(exc))
@@ -772,7 +798,8 @@ def main(argv=None):
         rows = [archive_one(repo, original, args, base=base, kit=kit, prs=[], extra=extra, cwds=cwds, abandoned=True, **ignored_policy)]
     else:
         # gh operates in the repository cwd; the parent process cwd stays unchanged.
-        prs = pull_requests_in(repo, warnings)
+        prs = pull_requests_in(repo, warnings, [str(row.get('branch', '')).removeprefix('refs/heads/')
+                                                for row in listed[1:]])
         agents, owners, errors = discover(auto_hours=args.auto_hours)
         warnings += errors
         rows = []
@@ -836,7 +863,7 @@ def main(argv=None):
     return int((abandoned or args.archive) and any(info['verdict'] == 'error' for info in rows))
 
 
-def pull_requests_in(repo, warnings):
+def pull_requests_in(repo, warnings, branches=()):
     # gh uses cwd to discover the forge. Passing cwd avoids a process-global chdir.
     # Keep the helper API easy to replace in temporary-repository tests.
-    return pull_requests(repo, warnings)
+    return pull_requests(repo, warnings, branches)
