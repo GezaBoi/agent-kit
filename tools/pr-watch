@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait for PR checks on the current head and notify a Paseo agent once."""
+"""Wait for PR checks on the current head and notify a Paseo agent."""
 import argparse
 import datetime as dt
 import json
@@ -38,16 +38,43 @@ def parser():
     p.add_argument("--interval", type=int, default=60)
     p.add_argument("--background", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-fail-fast", action="store_true", help="wait for all checks even after a failure")
     p.add_argument("--no-post", action="store_true", help="do not post on-demand Codex requests")
     return p
 
 
+COMMAND_TIMEOUT = 30
+
+
 def run(args, check=True):
-    return subprocess.run(args, check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return subprocess.run(args, check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=COMMAND_TIMEOUT)
 
 
 def json_cmd(args):
-    return json.loads(run(args).stdout)
+    # gh pr checks uses exit 8 for pending and 1 for failed checks, with JSON.
+    proc = run(args, check=False)
+    if proc.returncode and not (args[:3] == ['gh', 'pr', 'checks'] and proc.returncode in (1, 8) and proc.stdout.strip()):
+        raise subprocess.CalledProcessError(proc.returncode, args, proc.stdout, proc.stderr)
+    return json.loads(proc.stdout)
+
+
+def poll_error(exc):
+    # Never include argv operands (POST bodies, credentials) or arbitrary exception text.
+    args = getattr(exc, 'cmd', [])
+    if isinstance(args, str): args = shlex.split(args)
+    operation = ' '.join(str(x) for x in args[:2]) if args else 'GitHub poll'
+    stderr = getattr(exc, 'stderr', '') or ''
+    if isinstance(stderr, bytes): stderr = stderr.decode(errors='replace')
+    stderr = re.sub(r'(?i)(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+', '[REDACTED]', stderr)
+    stderr = re.sub(r'(?i)(authorization:|bearer|token[=:]?)\s*\S+', r'\1 [REDACTED]', stderr)
+    detail = 'timed out' if isinstance(exc, subprocess.TimeoutExpired) else 'failed'
+    return f"{operation} {detail}" + (': '+stderr.splitlines()[0][:200] if stderr else '')
+
+
+def progress(phase, head, detail, deadline=None):
+    now = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    until = deadline.strftime('%Y-%m-%dT%H:%M:%SZ') if deadline else '-'
+    print(f"{now} {phase} {(head or 'unknown')[:8]} {detail} review_deadline={until}", flush=True)
 
 
 def get_head(repo, pr):
@@ -122,17 +149,27 @@ def review_done(findings, state):
     return bool(findings)
 
 
-def make_report(repo, pr, head, status, failures, findings, review_wait, state=(False, None)):
+def make_report(repo, pr, head, status, failures, findings, review_wait, state=(False, None), skip_review=False, pending=()):
     lines = [f"PR watch: {repo}#{pr}", f"Head: {head}", f"Overall: {status}"]
     for check in failures:
         lines.append(f"Failing check: {check.get('name', 'unknown')} — {check.get('link', '')}")
+    if pending:
+        lines.append('Remaining checks were not awaited: '+', '.join(c.get('name', 'unknown') for c in pending))
+    if skip_review:
+        lines.append('Codex review phase skipped for red head.')
+    for check in failures:
         link = check.get("link", "")
         # GitHub's run URL is the only supported route to a failed log here. Keep it bounded.
         match = re.search(r"/actions/runs/(\d+)", link)
         if match:
-            proc = run(["gh", "run", "view", match[1], "-R", repo, "--log-failed"], check=False)
+            try:
+                proc = run(["gh", "run", "view", match[1], "-R", repo, "--log-failed"], check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                lines.append('  Failed log unavailable: '+poll_error(exc))
+                continue
             relevant = [line for line in proc.stdout.splitlines() if line.strip()][:20]
             lines.extend("  " + line[:300] for line in relevant)
+    if skip_review: return '\n'.join(lines)[:3900]
     issues = [f for f in findings if f[1] != "summary"]
     summaries = [f for f in findings if f[1] == "summary"]
     seen, current = state
@@ -203,94 +240,132 @@ def watch(opts,identifier):
         notes.append('codex request undetermined: '+str(exc))
         enabled = False
     interval = max(60, opts.interval)
-    head = opts.head or get_head(opts.repo, opts.pr)
+    head = opts.head
     started = time.monotonic()
     deadline = started + opts.timeout
-    status, failures = "timeout", []
+    status, failures, pending = "timeout", [], []
+    failed_polls = 0
     while True:
-        current = get_head(opts.repo, opts.pr)
-        if current != head:
-            status = "superseded head"
-            break
-        cmd = ["gh", "pr", "checks", str(opts.pr), "-R", opts.repo, "--json", "name,state,bucket,link,workflow"]
-        if opts.required_only:
-            cmd.insert(6, "--required")
         try:
-            checks = json_cmd(cmd)
-        except subprocess.CalledProcessError as e:
-            # gh exits non-zero while checks are pending or when none are reported yet; both mean keep waiting.
-            error = (e.stderr or "").lower()
-            checks = [] if "no checks reported" in error or "no required checks reported" in error else None
-        if checks is not None:
-            # An empty set is never a pass: CI may not have registered its runs yet.
-            if not checks:
-                if time.monotonic() - started >= opts.no_checks_grace:
-                    status = "no checks"
-                    break
-            else:
-                pending = [c for c in checks if c.get("bucket") == "pending"]
-                failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
-                if not pending:
-                    status = "fail" if failures else "pass"
-                    break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            status = "timeout"
-            break
-        time.sleep(min(interval, remaining))
-    findings = []; state = (False, None)
-    if (status in ("pass", "fail") and opts.review_wait > 0) or (enabled and status != "superseded head"):
-        review_deadline = time.monotonic() + opts.review_wait
-        while True:
-            if get_head(opts.repo, opts.pr) != head:
+            if head is None: head = get_head(opts.repo, opts.pr)
+            current = get_head(opts.repo, opts.pr)
+            if current != head:
+                progress('checks', head, 'superseded')
                 status = "superseded head"
                 break
+            cmd = ["gh", "pr", "checks", str(opts.pr), "-R", opts.repo, "--json", "name,state,bucket,link,workflow"]
+            if opts.required_only: cmd.insert(6, "--required")
             try:
-                findings, state = review_findings(opts.repo, opts.pr, head)
-            except (subprocess.CalledProcessError, ValueError):
-                findings, state = [], (False, None)
-            if enabled:
-                if not review_done(findings, state) and 'review_carryover_verifier' in config:
-                    try:
-                        completed, _, _ = policy.history(opts.repo, opts.pr)
-                        earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
-                        if earlier:
-                            carried, reason = policy.verify(config['review_carryover_verifier'], root,
-                                                            opts.repo, opts.pr, head, earlier)
-                            if reason: notes.append('Review carry-over declined: '+reason)
-                    except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                        notes.append('Review carry-over unavailable: '+str(exc))
-                carry_eligible = bool(carried)
-                if carried:
-                    # Verification is not a current-head review or a PASS. Refresh
-                    # all mutable blockers after the verifier has returned.
-                    try:
-                        findings, state = review_findings(opts.repo, opts.pr, head)
-                        current = state[1] or {}
-                        blocked = (any(priority in ('P0', 'P1', 'CRITICAL', 'HIGH') for _, priority in findings)
-                                   or policy.unresolved(opts.repo, opts.pr)
-                                   or policy.negative_current_state(policy.api(opts.repo, f'issues/{opts.pr}/comments'), head)
-                                   or current.get('has_unresolved_findings') is True
-                                   or current.get('has_any_findings') is True
-                                   or current.get('status') not in (None, 'completed')
-                                   or current.get('revoked') is True)
-                        if blocked: status = 'blocked'
-                    except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
-                        carried = None
-                        notes.append('Review carry-over declined: current blockers unavailable')
-                if config['codex_request'] == 'on-demand':
-                    try:
-                        note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, carry_eligible)
-                        if note: notes.append(note)
-                    except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                        notes.append('codex request undetermined: '+str(exc))
+                checks = json_cmd(cmd)
+            except subprocess.CalledProcessError as exc:
+                error = (exc.stderr or "").lower()
+                if "no checks reported" in error or "no required checks reported" in error:
+                    checks = []
+                else: raise
+            pending = [c for c in checks if c.get("bucket") == "pending"]
+            failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
+            passed = sum(c.get('bucket') in ('pass', 'skipping') for c in checks)
+            progress('checks', head, f'pending={len(pending)} fail={len(failures)} pass={passed}')
+            failed_polls = 0
+            if failures and not opts.no_fail_fast:
+                status = 'fail'
+                break
+            if checks and not pending:
+                status = 'fail' if failures else 'pass'
+                break
+            if not checks and time.monotonic() - started >= opts.no_checks_grace:
+                status = 'no checks'
+                break
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+            failed_polls += 1
+            error = poll_error(exc)
+            progress('checks', head, f'error={failed_polls}/5 {error}')
+            if failed_polls >= 5:
+                status = 'polling failed'
+                notes.append('Checks polling failed: '+error)
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: break
+        time.sleep(min(interval, remaining))
+    findings = []; state = (False, None)
+    if status == "pass" and (opts.review_wait > 0 or enabled):
+        review_deadline = time.monotonic() + opts.review_wait
+        review_until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=opts.review_wait)
+        update = f"CI PASS on {head[:8]}; waiting up to {opts.review_wait / 60:g} min for Codex review ({opts.repo}#{opts.pr})"
+        if opts.dry_run:
+            print(update, flush=True)
+        else:
+            try:
+                if not notifications.interim(identifier, update):
+                    print('pr-watch: interim notification failed; continuing', flush=True)
+            except Exception:
+                print('pr-watch: interim notification failed; continuing', flush=True)
+        failed_polls = 0
+        while True:
+            try:
                 if get_head(opts.repo, opts.pr) != head:
-                    status = 'superseded head'; carried = None
+                    progress('review', head, 'superseded', review_until)
+                    status = "superseded head"
                     break
+                findings, state = review_findings(opts.repo, opts.pr, head)
+                if enabled:
+                    if not review_done(findings, state) and 'review_carryover_verifier' in config:
+                        try:
+                            completed, _, _ = policy.history(opts.repo, opts.pr)
+                            earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
+                            if earlier:
+                                carried, reason = policy.verify(config['review_carryover_verifier'], root,
+                                                                opts.repo, opts.pr, head, earlier)
+                                if reason: notes.append('Review carry-over declined: '+reason)
+                        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+                            notes.append('Review carry-over unavailable: '+str(exc))
+                    carry_eligible = bool(carried)
+                    if carried:
+                        # Verification is not a current-head review or a PASS. Refresh
+                        # all mutable blockers after the verifier has returned.
+                        try:
+                            findings, state = review_findings(opts.repo, opts.pr, head)
+                            current = state[1] or {}
+                            blocked = (any(priority in ('P0', 'P1', 'CRITICAL', 'HIGH') for _, priority in findings)
+                                       or policy.unresolved(opts.repo, opts.pr)
+                                       or policy.negative_current_state(policy.api(opts.repo, f'issues/{opts.pr}/comments'), head)
+                                       or current.get('has_unresolved_findings') is True
+                                       or current.get('has_any_findings') is True
+                                       or current.get('status') not in (None, 'completed')
+                                       or current.get('revoked') is True)
+                            if blocked: status = 'blocked'
+                        except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
+                            carried = None
+                            notes.append('Review carry-over declined: current blockers unavailable')
+                    if config['codex_request'] == 'on-demand':
+                        try:
+                            note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, carry_eligible)
+                            if note: notes.append(note)
+                        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+                            notes.append('codex request undetermined: '+str(exc))
+                    if get_head(opts.repo, opts.pr) != head:
+                        progress('review', head, 'superseded', review_until)
+                        status = 'superseded head'; carried = None
+                        break
+                failed_polls = 0
+                review_status = (state[1] or {}).get('status', 'no-current-state') if state[0] else ('received' if findings else 'waiting')
+                progress('review', head, str(review_status), review_until)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+                failed_polls += 1
+                error = poll_error(exc)
+                progress('review', head, f'error={failed_polls}/5 {error}', review_until)
+                if failed_polls >= 5:
+                    status = 'polling failed'; carried = None
+                    notes.append('Review polling failed: '+error)
+                    break
+                if time.monotonic() >= review_deadline: break
+                time.sleep(min(interval, max(0, review_deadline - time.monotonic())))
+                continue
             if carried or review_done(findings, state) or time.monotonic() >= review_deadline:
                 break
             time.sleep(min(interval, review_deadline - time.monotonic()))
-    report = make_report(opts.repo, opts.pr, head, status, failures, findings, opts.review_wait, state)
+    report = make_report(opts.repo, opts.pr, head or "unknown", status, failures, findings, opts.review_wait, state, skip_review=status == 'fail',
+                         pending=pending if status == 'fail' else ())
     if carried:
         report += '\nCodex review: review carried from '+carried['carried_from']
         report += '\nOriginal review provenance: '+json.dumps(carried['original_review_provenance'], sort_keys=True)

@@ -91,18 +91,25 @@ def orphan(identifier,reason):
         row.update(state='orphaned',reason=reason,updated_at=time.time()); save(path,row)
 
 
-def deliver(identifier,report):
+def interim(identifier,report):
+    """Route an update without consuming the terminal delivery reservation."""
+    return deliver(identifier,report,terminal=False)
+
+
+def deliver(identifier,report,*,terminal=True):
     with record(identifier) as (path,row):
         if row['state']!='pending': return row['state']=='accepted'
-        row['report']=report
-        row['attempts']=[]
+        delivery=row if terminal else {'at':time.time()}
+        if not terminal: row.setdefault('interim',[]).append(delivery)
+        delivery['report']=report
+        delivery['attempts']=[]
         for route,recipient in (('target',row['target']),('fallback',row.get('fallback'))):
             current=inspect(recipient)
             if not reachable(current): continue
             outgoing=report if route=='target' else ('Completion for '+row['target']+'; primary unavailable or recovery uncertain. Routed to submit-time fallback.\n'+report)
             attempt={'recipient':recipient,'route':route,'at':time.time(),'state':'sending'}
-            row['attempts'].append(attempt)
-            row.update(state='sending',recipient=recipient,route=route,updated_at=time.time())
+            delivery['attempts'].append(attempt)
+            delivery.update(state='sending',recipient=recipient,route=route,updated_at=time.time())
             save(path,row)  # Reserve before side effects; interrupted sends are not retried.
             try:
                 sent=subprocess.run(['paseo','send',recipient,outgoing[:4000],'--no-wait'],capture_output=True,text=True,timeout=30)
@@ -123,14 +130,14 @@ def deliver(identifier,report):
                 if not available(recovered):
                     success=False; reason='recipient inactive after send acknowledgement; delivery uncertain'
             attempt.update(state='accepted' if success else 'uncertain',reason=reason)
-            row.update(state='accepted' if success else 'sending',reason=reason,updated_at=time.time())
+            delivery.update(state='accepted' if success else 'sending',reason=reason,updated_at=time.time())
             save(path,row)
             if success:
-                print('notification accepted: '+identifier+' -> '+recipient,flush=True)
+                print(('notification accepted: ' if terminal else 'interim notification accepted: ')+identifier+' -> '+recipient,flush=True)
                 return True
-        row.update(state='orphaned',reason=row.get('reason') or 'target and submit-time fallback archived/closed/unavailable',updated_at=time.time())
+        delivery.update(state='orphaned',reason=delivery.get('reason') or 'target and submit-time fallback archived/closed/unavailable',updated_at=time.time())
         save(path,row)
-        print('notification orphaned: '+identifier,flush=True)
+        print(('notification orphaned: ' if terminal else 'interim notification failed: ')+identifier,flush=True)
         return False
 
 

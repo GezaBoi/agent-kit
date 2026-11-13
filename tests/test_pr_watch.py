@@ -29,7 +29,7 @@ class WatchTests(unittest.TestCase):
         out=io.StringIO()
         with patch.object(sys,'argv',args), patch.object(watch,'get_head',return_value='exact-head'), patch.object(watch,'json_cmd',side_effect=fake_json), patch.object(watch.time,'monotonic',side_effect=lambda:clock[0]), patch.object(watch.time,'sleep',side_effect=sleep), contextlib.redirect_stdout(out):
             self.assertEqual(watch.main(),0)
-        return out.getvalue(),calls,sleeps
+        return out.getvalue()[out.getvalue().index('PR watch:'):],calls,sleeps
     def test_empty_set_is_not_pass(self):
         out,calls,sleeps=self.invoke([[]])
         self.assertIn('Overall: timeout',out); self.assertNotIn('Overall: pass',out)
@@ -141,7 +141,7 @@ class CarryWatchTests(unittest.TestCase):
              patch.object(policy,'verify',return_value=(EVIDENCE,None)),patch.object(policy,'unresolved',return_value=thread),patch.object(policy,'api',return_value=[]), \
              contextlib.redirect_stdout(out):
             self.assertEqual(watch.watch(opts,None),0)
-        return out.getvalue()
+        return out.getvalue()[out.getvalue().index('PR watch:'):]
     def test_carried_report_has_original_provenance(self):
         report=self.invoke(); self.assertIn('review carried from '+OLD,report)
         self.assertIn('"reviewedHeadSha": "'+OLD+'"',report)
@@ -361,3 +361,150 @@ class DiffSignatureTests(unittest.TestCase):
         for old,new in ((b'a b',b'ab'),(b') \r',b')\r'),(b' \r',b' ')):
             with self.subTest(old=old):
                 self.assertNotEqual(policy.patch_signature(before),policy.patch_signature(before.replace(old,new)))
+
+class FailFastAndPhaseTests(unittest.TestCase):
+    def invoke(self, checks, extra=(), overlay=None, reviews=None, interim_error=None, heads=None):
+        opts=watch.parser().parse_args(['--repo','owner/repo','--pr','7','--notify','agent',
+                                      '--timeout','10m','--review-wait','10m',*extra])
+        clock=[0]; out=io.StringIO(); events=[]
+        def sleep(seconds): clock[0]+=seconds
+        def update(*args):
+            events.append('interim')
+            if interim_error: raise interim_error
+            return True
+        def final(*args): events.append('final'); return True
+        with patch.object(machine,'project_overlay',return_value=overlay or {}), \
+             patch.object(watch,'get_head',side_effect=heads,return_value=HEAD), \
+             patch.object(watch,'json_cmd',side_effect=checks) as gh, \
+             patch.object(watch,'review_findings',side_effect=reviews,return_value=([('clean','summary')],(False,None))) as review, \
+             patch.object(policy,'git',return_value='/repo'), \
+             patch.object(policy,'verify') as verify, patch.object(policy,'request_review',return_value=None) as request, \
+             patch.object(watch.notifications,'interim',side_effect=update) as interim, \
+             patch.object(watch.notifications,'deliver',side_effect=final) as deliver, \
+             patch.object(watch.time,'sleep',side_effect=sleep), \
+             patch.object(watch.time,'monotonic',side_effect=lambda:clock[0]),contextlib.redirect_stdout(out):
+            self.assertEqual(watch.watch(opts,'record'),0)
+        return SimpleNamespace(report=deliver.call_args.args[1], gh=gh, review=review, verify=verify,
+                               request=request, interim=interim, deliver=deliver, events=events, log=out.getvalue())
+
+    def test_red_delivers_once_without_review_or_post(self):
+        for bucket in ('fail','cancel'):
+            with self.subTest(bucket=bucket):
+                result=self.invoke([[{'name':'unit','bucket':bucket},PENDING]],
+                                   overlay={'pr_watch':{'codex_request':'on-demand','review_carryover_verifier':['verify']}})
+                self.assertIn('Overall: fail',result.report)
+                self.assertIn('Failing check: unit',result.report)
+                self.assertIn('Remaining checks were not awaited: E2E',result.report)
+                self.assertEqual(result.events,['final']); self.assertEqual(result.gh.call_count,1)
+                result.review.assert_not_called(); result.verify.assert_not_called(); result.request.assert_not_called()
+                self.assertIn('pending=1 fail=1 pass=0',result.log)
+
+    def test_no_fail_fast_waits_but_skips_review_on_red(self):
+        red={'name':'unit','bucket':'fail'}
+        result=self.invoke([[red,PENDING],[red,PASS]],['--no-fail-fast'])
+        self.assertEqual(result.gh.call_count,2); self.assertEqual(result.events,['final'])
+        result.review.assert_not_called(); self.assertNotIn('not awaited',result.report)
+
+    def test_green_interim_then_final(self):
+        result=self.invoke([[PASS]])
+        self.assertEqual(result.events,['interim','final'])
+        self.assertIn('CI PASS on '+HEAD[:8],result.interim.call_args.args[1])
+        self.assertIn('waiting up to 10 min',result.interim.call_args.args[1])
+        self.assertIn('review_deadline=',result.log); self.assertIn(' review ',result.log)
+
+    def test_no_review_phase_final_only(self):
+        result=self.invoke([[PASS]],['--review-wait','0s'])
+        self.assertEqual(result.events,['final']); result.review.assert_not_called()
+
+    def test_enabled_policy_runs_even_with_zero_wait(self):
+        result=self.invoke([[PASS]],['--review-wait','0s'],overlay={'pr_watch':{'codex_request':'on-demand'}})
+        self.assertEqual(result.events,['interim','final']); result.request.assert_called_once()
+
+    def test_interim_exception_does_not_abort(self):
+        result=self.invoke([[PASS]],interim_error=OSError('unavailable'))
+        self.assertEqual(result.events,['interim','final']); self.assertIn('interim notification failed',result.log)
+
+    def test_check_timeouts_retry_five_then_report(self):
+        error=subprocess.TimeoutExpired(['gh','pr','checks'],30,stderr='token=secret ghp_abc123')
+        result=self.invoke([error]*5)
+        self.assertEqual(result.gh.call_count,5); self.assertEqual(result.events,['final'])
+        self.assertIn('Overall: polling failed',result.report); self.assertIn('gh pr timed out',result.report)
+        self.assertNotIn('secret',result.log+result.report); self.assertNotIn('ghp_abc123',result.log+result.report)
+
+    def test_review_timeouts_retry_five_then_report(self):
+        error=subprocess.TimeoutExpired(['gh','api','reviews'],30)
+        result=self.invoke([[PASS]],reviews=[error]*5)
+        self.assertEqual(result.review.call_count,5); self.assertEqual(result.events,['interim','final'])
+        self.assertIn('Review polling failed: gh api timed out',result.report)
+
+    def test_success_resets_consecutive_errors(self):
+        error=subprocess.TimeoutExpired(['gh','pr'],30)
+        result=self.invoke([error,error,[PENDING],error,error,[PASS]])
+        self.assertIn('Overall: pass',result.report); self.assertEqual(result.gh.call_count,6)
+
+    def test_head_poll_timeouts_retry(self):
+        error=subprocess.TimeoutExpired(['gh','pr','view'],30)
+        result=self.invoke([],heads=[error]*5)
+        self.assertIn('Overall: polling failed',result.report); result.gh.assert_not_called()
+
+    def test_superseded_head_exits_before_checks(self):
+        result=self.invoke([],heads=[HEAD,OLD])
+        self.assertEqual(result.events,['final']); result.gh.assert_not_called()
+        result.review.assert_not_called(); self.assertIn('Overall: superseded head',result.report)
+
+    def test_hung_gh_executable_retries_and_delivers(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            gh=Path(directory)/'gh'
+            gh.write_text('#!'+sys.executable+'\nimport time\ntime.sleep(60)\n'); gh.chmod(0o755)
+            original=watch.json_cmd
+            with patch.dict(os.environ,{'PATH':directory+os.pathsep+os.environ['PATH']}), \
+                 patch.object(watch,'COMMAND_TIMEOUT',0.05):
+                # The harness calls these functions as mocked gh responses; each
+                # executes the real hanging gh through the bounded runner.
+                class Hung:
+                    def __iter__(self): return self
+                    def __next__(self): return original(['gh','pr','checks','7'])
+                result=self.invoke(Hung())
+            self.assertEqual(result.gh.call_count,5)
+            self.assertIn('Overall: polling failed',result.report)
+            self.assertEqual(result.events,['final'])
+
+    def test_hung_executable_is_bounded(self):
+        with self.assertRaises(subprocess.TimeoutExpired), patch.object(watch.subprocess,'run',side_effect=subprocess.TimeoutExpired(['gh'],30)) as run:
+            watch.get_head('owner/repo',7)
+        self.assertEqual(run.call_args.kwargs['timeout'],30)
+
+    def test_pending_and_failed_gh_json_exit_codes(self):
+        for code in (1,8):
+            with patch.object(watch.subprocess,'run',return_value=SimpleNamespace(returncode=code,stdout=json.dumps([PENDING]),stderr='')):
+                self.assertEqual(watch.json_cmd(['gh','pr','checks','7']),[PENDING])
+
+class InterimRecordTests(unittest.TestCase):
+    def test_interim_routes_without_consuming_final_delivery(self):
+        import os
+        notify=watch.notifications
+        for failed,archived in ((False,False),(True,False),(False,True)):
+            with self.subTest(failed=failed,archived=archived), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ,{'HEAVY_STATE_DIR':directory,'AGENT_KIT_NOTIFY_RESUME_WAIT':'0'}):
+                sends=[]
+                def inspect(agent):
+                    return {'id':agent,'status':'closed' if archived and agent=='agent' else 'idle',
+                            'archived':archived and agent=='agent','capabilities':{'persistence':archived}}
+                def send(args,**kwargs):
+                    sends.append(args)
+                    return SimpleNamespace(returncode=1 if failed else 0)
+                with patch.object(notify,'inspect',side_effect=inspect),patch.object(notify.subprocess,'run',side_effect=send):
+                    identifier=notify.register('pr-watch','agent','parent')
+                    self.assertEqual(notify.interim(identifier,'CI PASS'),not failed)
+                    with notify.record(identifier) as (_,row):
+                        self.assertEqual(row['state'],'pending'); self.assertIsNone(row['report'])
+                        self.assertEqual(len(row['interim']),1)
+                        self.assertEqual(row['interim'][0]['state'],'orphaned' if failed else 'accepted')
+                        if archived and not failed: self.assertEqual(row['interim'][0]['recipient'],'parent')
+                    self.assertEqual(len(notify.status(probe=False)['pending']),1)
+                    with patch.object(notify.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+                        self.assertTrue(notify.deliver(identifier,'final report'))
+                    with notify.record(identifier) as (_,row):
+                        self.assertEqual(row['state'],'accepted'); self.assertEqual(row['report'],'final report')
+                    self.assertEqual(notify.status(probe=False),{'pending':[],'orphaned':[]})
