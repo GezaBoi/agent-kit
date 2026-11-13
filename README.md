@@ -544,14 +544,21 @@ carry-over.
 On-demand mode posts `@codex review` for an open, non-draft PR with no Codex review
 and no earlier pr-watch request. It requests another review only after the PR's
 own changes differ from its most recently reviewed head. Git fetches the PR head
-and base into reusable `refs/agent-kit/pr-watch/N/` refs through an existing remote;
-it never checks out files or changes remote configuration. Stable patch IDs of
-complete merge-base-to-head diffs (without context lines) compare own changes,
-including binary files and modes; merge remerge-diffs detect changed conflict
-resolutions. Patch IDs ignore whitespace and line offsets. Clean base refreshes
+and base into per-invocation `refs/agent-kit/pr-watch/N/<id>/` refs through an
+existing remote, without applying its refmap or writing FETCH_HEAD. These refs
+are deleted after success or failure; other refs and the working tree stay
+unchanged. Per-file hashes of complete merge-base-to-head diffs compare own
+changes, preserving every byte of added/deleted lines, including whitespace
+inside code and strings. Hunk coordinates and blob IDs are excluded; paths,
+modes and binary payloads are retained. Merge remerge-diffs detect changed
+conflict resolutions. Clean base refreshes
 and carry-over-eligible heads do not request reviews. Failed fetches, unavailable
 old commits or unsupported comparisons report `codex request undetermined` and
-do not post.
+do not post. Policy gh calls time out after 30 seconds, local git calls after
+30 seconds and fetches after 120 seconds. Timeouts report an undetermined
+request and release the request lock. Unavailable or malformed local config
+discovery leaves remote-only legacy watching available; unrelated machine and
+overlay settings are not validated by the watcher.
 
 Each request has a hidden `pr-watch-codex-request:v1 {"head":"<sha>"}` marker.
 A per-repository/PR host lock and a fresh marker read prevent duplicate posts

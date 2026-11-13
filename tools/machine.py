@@ -178,3 +178,30 @@ def pr_watch(data):
         if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x.strip() or '\x00' in x for x in argv):
             raise ValueError('pr_watch.review_carryover_verifier must be a nonempty argv list')
     return result
+
+
+
+def project_overlay(cwd=None):
+    """Discover only the overlay; unrelated machine settings are not required.
+
+    Used by optional PR-watch policy. Discovery failures are handled by its
+    caller, while an explicitly discovered pr_watch table is still validated.
+    """
+    import hashlib
+    import subprocess
+    cwd = Path(cwd or Path.cwd()).resolve()
+    def git(*args):
+        return subprocess.run(['git', '-C', str(cwd), *args], text=True, timeout=30,
+                              check=True, capture_output=True).stdout.strip()
+    common = str(Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve())
+    root = Path(git('rev-parse', '--show-toplevel'))
+    registry = config_dir()/'repos.toml'
+    entry = tomllib.loads(registry.read_text()).get('repos', {}).get(common, {}) if registry.exists() else {}
+    if entry.get('mode') == 'private':
+        config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
+        return tomllib.loads(config.read_text())
+    config = root/'agent-kit.toml'
+    if not config.exists():
+        canonical = Path(entry['repo']) if entry.get('repo') else Path(common).parent
+        config = canonical/'agent-kit.toml'
+    return tomllib.loads(config.read_text()) if config.exists() else {}

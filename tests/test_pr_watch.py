@@ -103,6 +103,7 @@ class RequestTests(unittest.TestCase):
         comments=[]; posts=[]
         def history(repo,pr): return ([("2026",OLD)] if reviewed else [],reviewed,comments)
         def run(argv,**kwargs):
+            self.assertEqual(kwargs['timeout'],30)
             if argv[:3]==['gh','pr','view']:
                 return SimpleNamespace(stdout=json.dumps({'state':'OPEN','isDraft':draft,'headRefOid':HEAD}))
             self.assertEqual(argv[:3],['gh','api','repos/owner/repo/issues/7/comments'])
@@ -132,7 +133,7 @@ class CarryWatchTests(unittest.TestCase):
                                       '--review-wait','0s','--no-post','--dry-run'])
         overlay={'pr_watch':config} if config is not None else {'pr_watch':{'review_carryover_verifier':['verify']}}
         out=io.StringIO()
-        with patch.object(watch.machine,'project_context',return_value={'overlay':overlay}), \
+        with patch.object(watch.machine,'project_overlay',return_value=overlay), \
              patch.object(policy,'git',return_value='/repo'),patch.object(watch,'get_head',return_value=HEAD), \
              patch.object(watch,'json_cmd',return_value=[PASS]), \
              patch.object(watch,'review_findings',side_effect=[([],state),(list(findings),state)]), \
@@ -152,29 +153,99 @@ class CarryWatchTests(unittest.TestCase):
         self.assertEqual(self.invoke(config={}),f'PR watch: owner/repo#7\nHead: {HEAD}\nOverall: pass\nNo Codex review within 0 min\n')
 
 class GitComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)/'work'; self.root.mkdir()
+        self.remote = Path(self.directory.name)/'owner/repo'; self.remote.parent.mkdir()
+        self.git('init','-b','main'); self.git('config','user.email','test@example.org'); self.git('config','user.name','Test')
+        (self.root/'base').write_text('base\n'); self.git('add','.'); self.git('commit','-m','base')
+        self.base = self.git('rev-parse','HEAD')
+        self.git('checkout','-b','feature'); (self.root/'own').write_text('print("a b")\nif True:\n    print("code")\n')
+        self.git('add','.'); self.git('commit','-m','own'); self.old=self.git('rev-parse','HEAD')
+        self.git('checkout','main'); (self.root/'base').write_text('refreshed\n')
+        self.git('commit','-am','advance base'); self.git('checkout','feature'); self.git('merge','main','--no-edit')
+        self.git('clone','--bare',str(self.root),str(self.remote)); self.git('remote','add','origin',str(self.remote))
+        # This intentionally stale remote-tracking ref reproduces the refmap
+        # side effect. A normal fetch would advance it to the remote main.
+        self.git('update-ref','refs/remotes/origin/main',self.base)
+        self.fetch_head = self.root/'.git/FETCH_HEAD'
+        self.fetch_head.write_bytes(b'leave this fetch record alone\n')
+        self.real_run = subprocess.run
+
+    def git(self,*args): return policy.git(self.root,*args)
+
+    def changed(self, original=None, fail_diff=False, hang_fetch=False, through_request=False):
+        import os
+        head=self.git('rev-parse','HEAD')
+        self.git('push',str(self.remote),'HEAD:refs/pull/7/head','main:main')
+        self.git('update-ref','refs/remotes/origin/main',self.base)
+        before=self.git('show-ref'); before_fetch_head=self.fetch_head.read_bytes()
+        namespaces=[]
+        def run(argv,**kwargs):
+            if argv[0]=='gh':
+                self.assertEqual(kwargs['timeout'],30)
+                self.assertNotIn('POST',argv,'a timeout must not post a request')
+                return SimpleNamespace(stdout=json.dumps({'baseRefName':'main','headRefOid':head,'state':'OPEN','isDraft':False}))
+            if argv[:4]==['git','-C',str(self.root),'fetch']:
+                self.assertIn('--refmap=',argv); self.assertIn('--no-write-fetch-head',argv)
+                self.assertEqual(kwargs['timeout'],0.1 if hang_fetch else 120)
+                namespaces.append(argv[-1].split(':',1)[1].rsplit('/',1)[0])
+                result=self.real_run(argv,**kwargs) # Create refs even on the failure path.
+                if hang_fetch:
+                    # A real hanging executable after refs exist, exercising
+                    # timeout conversion, finally cleanup and lock release.
+                    return self.real_run([sys.executable,'-c','import time; time.sleep(60)'],**kwargs)
+                return result
+            if argv[:4]==['git','-C',str(self.root),'diff'] and fail_diff:
+                raise subprocess.CalledProcessError(1,argv,stderr='injected diff failure')
+            return self.real_run(argv,**kwargs)
+        try:
+            with patch.object(policy.subprocess,'run',side_effect=run), \
+                 patch.object(policy,'FETCH_TIMEOUT',0.1 if hang_fetch else 120):
+                if through_request:
+                    with patch.dict(os.environ,{'XDG_STATE_HOME':str(self.root/'state')}), \
+                         patch.object(policy,'history',return_value=([('2026',self.old)],True,[])):
+                        return policy.request_review(self.root,'owner/repo',7,head,False)
+                return policy.own_diff_changed(self.root,'owner/repo',7,original or self.old,head)
+        finally:
+            self.assertEqual(self.git('show-ref'),before,'no ref outside the temporary namespace may move')
+            self.assertEqual(self.fetch_head.read_bytes(),before_fetch_head)
+            self.assertEqual(self.git('for-each-ref','--format=%(refname)','refs/agent-kit/pr-watch/'),'')
+            self.namespaces=getattr(self,'namespaces',[])+namespaces
+
     def test_complete_diff_refresh_and_own_change(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory)/'work'; root.mkdir()
-            remote=Path(directory)/'owner/repo'; remote.parent.mkdir()
-            def git(*args): return policy.git(root,*args)
-            git('init','-b','main'); git('config','user.email','test@example.org'); git('config','user.name','Test')
-            (root/'base').write_text('base\n'); git('add','.'); git('commit','-m','base')
-            git('checkout','-b','feature'); (root/'own').write_text('own\n')
-            git('add','.'); git('commit','-m','own'); old=git('rev-parse','HEAD')
-            git('checkout','main'); (root/'base').write_text('refreshed\n')
-            git('commit','-am','advance base'); git('checkout','feature'); git('merge','main','--no-edit')
-            git('clone','--bare',str(root),str(remote)); git('remote','add','origin',str(remote))
-            real_run=subprocess.run
-            def changed():
-                head=git('rev-parse','HEAD'); git('push','origin','HEAD:refs/pull/7/head','main:main')
-                def run(argv,**kwargs):
-                    if argv[0]=='gh': return SimpleNamespace(stdout=json.dumps({'baseRefName':'main','headRefOid':head}))
-                    return real_run(argv,**kwargs)
-                with patch.object(policy.subprocess,'run',side_effect=run):
-                    return policy.own_diff_changed(root,'owner/repo',7,old,head)
-            self.assertFalse(changed(), 'base-only merge must not request another review')
-            (root/'own').write_text('own changed\n'); git('commit','-am','change own work')
-            self.assertTrue(changed())
+        self.assertFalse(self.changed(), 'base-only merge must not request another review')
+        (self.root/'own').write_text('own changed\n'); self.git('commit','-am','change own work')
+        self.assertTrue(self.changed())
+        self.assertEqual(len(set(self.namespaces)),2,'each comparison needs its own namespace')
+
+    def test_whitespace_inside_string_requests_review(self):
+        (self.root/'own').write_text('print("ab")\nif True:\n    print("code")\n')
+        self.git('commit','-am','change string whitespace')
+        self.assertTrue(self.changed())
+
+    def test_whitespace_inside_code_requests_review(self):
+        (self.root/'own').write_text('print("a b")\nif True:\n  print("code")\n')
+        self.git('commit','-am','change code indentation')
+        self.assertTrue(self.changed())
+
+    def test_cleanup_after_diff_failure(self):
+        with self.assertRaises(subprocess.CalledProcessError): self.changed(fail_diff=True)
+
+    def test_cleanup_after_fetch_timeout(self):
+        with self.assertRaisesRegex(ValueError,'git fetch timed out'):
+            self.changed(hang_fetch=True,through_request=True)
+        self.assert_lock_released(self.root/'state')
+
+    def assert_lock_released(self, directory):
+        for path in (directory/'pr-watch/locks').glob('*.lock'):
+            with path.open('a') as handle:
+                policy.fcntl.flock(handle,policy.fcntl.LOCK_EX | policy.fcntl.LOCK_NB)
+
+    def test_cleanup_after_failed_fetch(self):
+        self.git('config','remote.origin.url',str(self.remote.parent/'missing'/'owner/repo'))
+        with self.assertRaises(subprocess.CalledProcessError): self.changed()
 
 class VerifierExecutableTests(unittest.TestCase):
     def test_external_verifier_contract(self):
@@ -228,3 +299,65 @@ print(json.dumps(value))
                     self.assertIn(expected,proc.stdout)
                     if code or output=='not JSON' or 'invalid' in expected:
                         self.assertNotIn('review carried from',proc.stdout)
+
+class TimeoutAndDiscoveryTests(WatchTests):
+    def test_opt_out_unavailable_config_is_legacy(self):
+        expected='PR watch: owner/repo#7\nHead: exact-head\nOverall: pass\nNo Codex review within 0 min\n'
+        for failure in (ValueError('bad unrelated overlay'), FileNotFoundError('private overlay missing'),
+                        subprocess.TimeoutExpired(['git'],30)):
+            with self.subTest(failure=failure), patch.object(machine,'project_overlay',side_effect=failure):
+                self.assertEqual(self.invoke([[PASS]])[0],expected)
+
+    def test_unrelated_machine_and_overlay_validation_not_required(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); config=root/'config'; config.mkdir()
+            subprocess.run(['git','init',str(root)],check=True,capture_output=True)
+            (config/'machine.toml').write_text('this is not valid TOML = [')
+            (root/'agent-kit.toml').write_text('heavy = "invalid unrelated settings"\n')
+            cwd=Path.cwd()
+            try:
+                os.chdir(root)
+                with patch.dict(os.environ,{'AGENT_KIT_CONFIG_HOME':str(config)}):
+                    self.assertEqual(machine.project_overlay(),{'heavy':'invalid unrelated settings'})
+                    out,_,_=self.invoke([[PASS]])
+                    self.assertIn('Overall: pass',out)
+                    (root/'agent-kit.toml').write_text('invalid TOML [')
+                    self.assertEqual(self.invoke([[PASS]])[0],out)
+                    (root/'agent-kit.toml').unlink()
+                    common=policy.git(root,'rev-parse','--path-format=absolute','--git-common-dir')
+                    (config/'repos.toml').write_text('[repos.'+json.dumps(common)+']\nmode="private"\n')
+                    self.assertEqual(self.invoke([[PASS]])[0],out)
+            finally:
+                os.chdir(cwd)
+
+    def test_hanging_gh_is_undetermined_and_releases_lock(self):
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); gh=root/'gh'
+            gh.write_text('#!'+sys.executable+'\nimport time\ntime.sleep(60)\n'); gh.chmod(0o755)
+            opts=watch.parser().parse_args(['--repo','owner/repo','--pr','7','--notify','agent',
+                                          '--review-wait','0s','--dry-run'])
+            out=io.StringIO(); started=time.monotonic()
+            with patch.dict(os.environ,{'PATH':str(root)+os.pathsep+os.environ['PATH'],'XDG_STATE_HOME':str(root)}), \
+                 patch.object(machine,'project_overlay',return_value={'pr_watch':{'codex_request':'on-demand'}}), \
+                 patch.object(policy,'git',return_value=str(root)),patch.object(policy,'GH_TIMEOUT',0.1), \
+                 patch.object(watch,'get_head',return_value=HEAD),patch.object(watch,'json_cmd',return_value=[PASS]), \
+                 patch.object(watch,'review_findings',return_value=([],(False,None))),contextlib.redirect_stdout(out):
+                self.assertEqual(watch.watch(opts,None),0)
+            self.assertLess(time.monotonic()-started,3)
+            self.assertIn('codex request undetermined: gh api timed out',out.getvalue())
+            self.assertNotIn('codex request: owner/repo',out.getvalue())
+            paths=list((root/'pr-watch/locks').glob('*.lock')); self.assertEqual(len(paths),1)
+            with paths[0].open('a') as handle:
+                policy.fcntl.flock(handle,policy.fcntl.LOCK_EX | policy.fcntl.LOCK_NB)
+
+class DiffSignatureTests(unittest.TestCase):
+    def test_offsets_and_base_blob_ids_ignored_but_all_whitespace_preserved(self):
+        before=b'diff --git a/x b/x\nindex 111..222 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@ label\n-old\n+print("a b") \r\n'
+        moved=before.replace(b'111..222',b'333..444').replace(b'@@ -1 +1 @@ label',b'@@ -10 +40 @@ other')
+        self.assertEqual(policy.patch_signature(before),policy.patch_signature(moved))
+        for old,new in ((b'a b',b'ab'),(b') \r',b')\r'),(b' \r',b' ')):
+            with self.subTest(old=old):
+                self.assertNotEqual(policy.patch_signature(before),policy.patch_signature(before.replace(old,new)))

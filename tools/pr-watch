@@ -189,10 +189,19 @@ def main():
 
 
 def watch(opts,identifier):
-    config = machine.pr_watch(machine.project_context()['overlay'])
+    try:
+        overlay = machine.project_overlay()
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
+        # Watching a remote PR never requires an enrolled, valid local project.
+        overlay = {}
+    config = machine.pr_watch(overlay)
     enabled = config['codex_request'] == 'on-demand' or 'review_carryover_verifier' in config
-    root = policy.git(Path.cwd(), 'rev-parse', '--show-toplevel') if enabled else None
-    notes = []; carried = None
+    notes = []; carried = None; root = None
+    try:
+        if enabled: root = policy.git(Path.cwd(), 'rev-parse', '--show-toplevel')
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        notes.append('codex request undetermined: '+str(exc))
+        enabled = False
     interval = max(60, opts.interval)
     head = opts.head or get_head(opts.repo, opts.pr)
     started = time.monotonic()

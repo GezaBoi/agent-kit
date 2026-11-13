@@ -1,5 +1,7 @@
 # 0.6.0 (unreleased)
 
+- Preserve whitespace when detecting PR edits; bound review-policy commands, isolate and clean fetch refs, and keep legacy remote watching independent of local configuration.
+
 - Add opt-in pr-watch on-demand Codex requests with per-host idempotency, own-diff refresh detection and `--no-post`.
 - Add repository-verified review carry-over with original provenance, exact-head fallback and fresh current blocker checks.
 

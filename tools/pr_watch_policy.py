@@ -7,6 +7,22 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import uuid
+
+GH_TIMEOUT = 30
+GIT_TIMEOUT = 30
+FETCH_TIMEOUT = 120
+
+
+def command(args, *, timeout=None, text=True, **kwargs):
+    """Bound every policy command; callers report unknown rather than posting."""
+    if timeout is None: timeout = GH_TIMEOUT
+    try:
+        return subprocess.run(args, timeout=timeout, check=True, capture_output=True,
+                              text=text, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        operation = args[3] if args[0] == "git" and args[1] == "-C" else args[1]
+        raise ValueError(f"{args[0]} {operation} timed out ({timeout} s)") from exc
 
 SHA = re.compile(r'[0-9a-f]{40}')
 MARKER = re.compile(r'<!--\s*pr-watch-codex-request:v1\s*(\{.*?\})\s*-->', re.S)
@@ -14,8 +30,7 @@ STATE = re.compile(r'<!--\s*codex-review-state:v1\s*(\{.*?\})\s*-->', re.S)
 
 
 def api(repo, suffix):
-    proc = subprocess.run(['gh', 'api', f'repos/{repo}/{suffix}', '--paginate', '--slurp'],
-                          check=True, capture_output=True, text=True)
+    proc = command(['gh', 'api', f'repos/{repo}/{suffix}', '--paginate', '--slurp'])
     return [item for page in json.loads(proc.stdout) for item in page]
 
 
@@ -80,27 +95,42 @@ def unresolved(repo, pr):
     query = '''query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
       repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){
         nodes{isResolved} pageInfo{hasNextPage endCursor}}}}}'''
-    proc = subprocess.run(['gh', 'api', 'graphql', '--paginate', '--slurp', '-f', 'query='+query,
-                           '-f', 'owner='+owner, '-f', 'name='+name, '-F', 'pr='+str(pr)],
-                          check=True, capture_output=True, text=True)
+    proc = command(['gh', 'api', 'graphql', '--paginate', '--slurp', '-f', 'query='+query,
+                           '-f', 'owner='+owner, '-f', 'name='+name, '-F', 'pr='+str(pr)])
     pages = json.loads(proc.stdout)
     return any(not node['isResolved'] for page in pages for node in
                page['data']['repository']['pullRequest']['reviewThreads']['nodes'])
 
 
-def git(root, *args, input=None):
-    return subprocess.run(['git', '-C', str(root), *args], input=input, capture_output=True,
-                          text=True, check=True).stdout.strip()
+def git(root, *args, raw=False):
+    output = command(['git', '-C', str(root), *args], text=not raw,
+                     timeout=FETCH_TIMEOUT if args[0] == 'fetch' else GIT_TIMEOUT).stdout
+    return output if raw else output.rstrip('\n')
 
 
-def patch_id(root, patch):
-    return git(root, 'patch-id', '--stable', input=patch+'\n').split()
+def patch_signature(patch):
+    """Hash per-file diff bytes, preserving whitespace, CRs and missing newlines.
+
+    Blob IDs change on unrelated base edits, so omit index metadata. Normalize
+    hunk coordinates and section labels; -U0 provides actual +/- lines without
+    surrounding base context. Retain paths, modes and binary patch payloads.
+    """
+    files = []; lines = []
+    for line in patch.split(b'\n'):
+        if line.startswith(b'diff --git '):
+            if lines: files.append(hashlib.sha256(b'\n'.join(lines)).hexdigest())
+            lines = []
+        if line.startswith(b'index '): continue
+        if line.startswith(b'@@ '): line = b'@@'
+        lines.append(line)
+    if lines and any(lines): files.append(hashlib.sha256(b'\n'.join(lines)).hexdigest())
+    return sorted(files)
 
 
 def own_diff_changed(root, repo, pr, original, head):
     """Complete local diffs, never GitHub's potentially truncated patch fields."""
-    info = json.loads(subprocess.run(['gh', 'pr', 'view', str(pr), '-R', repo, '--json',
-                                      'baseRefName,headRefOid'], check=True, capture_output=True, text=True).stdout)
+    info = json.loads(command(['gh', 'pr', 'view', str(pr), '-R', repo, '--json',
+                                      'baseRefName,headRefOid']).stdout)
     if info['headRefOid'] != head:
         raise ValueError('PR head moved')
     # Only use an existing remote belonging to the requested repository.
@@ -112,29 +142,35 @@ def own_diff_changed(root, repo, pr, original, head):
             break
     if remote is None:
         raise ValueError('no existing remote for '+repo)
-    namespace = f'refs/agent-kit/pr-watch/{pr}'
-    git(root, 'fetch', '--no-tags', remote,
-        f'+refs/pull/{pr}/head:{namespace}/head',
-        f'+refs/heads/{info["baseRefName"]}:{namespace}/base')
-    if git(root, 'rev-parse', namespace+'/head') != head:
-        raise ValueError('fetched PR head moved')
-    git(root, 'cat-file', '-e', original+'^{commit}')
-    def signature(sha):
-        base = git(root, 'merge-base', namespace+'/base', sha)
-        diff = git(root, 'diff', '--binary', '--no-ext-diff', '--no-textconv', '-U0', base, sha)
-        # patch-id ignores line offsets and whitespace. Paths, modes, additions,
-        # deletions and binary changes remain part of the signature.
-        patches = patch_id(root, diff)[:1]
-        resolutions = []
-        for merge in git(root, 'rev-list', '--merges', base+'..'+sha).splitlines():
-            if len(git(root, 'rev-list', '--parents', '-n', '1', merge).split()) != 3:
-                raise ValueError('cannot compare octopus merge resolutions')
-            patch = git(root, 'show', '--remerge-diff', '--format=', '--binary', '--no-ext-diff',
-                        '--no-textconv', '-U0', merge)
-            if patch:
-                resolutions.extend(patch_id(root, patch)[:1])
-        return patches, sorted(resolutions)
-    return signature(original) != signature(head)
+    namespace = f'refs/agent-kit/pr-watch/{pr}/{uuid.uuid4().hex}'
+    try:
+        git(root, 'fetch', '--no-tags', '--refmap=', '--no-write-fetch-head', remote,
+            f'+refs/pull/{pr}/head:{namespace}/head',
+            f'+refs/heads/{info["baseRefName"]}:{namespace}/base')
+        if git(root, 'rev-parse', namespace+'/head') != head:
+            raise ValueError('fetched PR head moved')
+        git(root, 'cat-file', '-e', original+'^{commit}')
+        def signature(sha):
+            base = git(root, 'merge-base', namespace+'/base', sha)
+            diff = git(root, 'diff', '--binary', '--no-ext-diff', '--no-textconv',
+                       '--no-color', '-U0', base, sha, raw=True)
+            patches = patch_signature(diff)
+            resolutions = []
+            for merge in git(root, 'rev-list', '--merges', base+'..'+sha).splitlines():
+                if len(git(root, 'rev-list', '--parents', '-n', '1', merge).split()) != 3:
+                    raise ValueError('cannot compare octopus merge resolutions')
+                patch = git(root, 'show', '--remerge-diff', '--format=', '--binary', '--no-ext-diff',
+                            '--no-textconv', '--no-color', '-U0', merge, raw=True)
+                resolutions.extend(patch_signature(patch))
+            return patches, sorted(resolutions)
+        return signature(original) != signature(head)
+    finally:
+        # Both deletes are safe even when a failed or timed-out fetch wrote only
+        # one ref (or none). Never leave private refs after either outcome.
+        try:
+            git(root, 'update-ref', '-d', namespace+'/head')
+        finally:
+            git(root, 'update-ref', '-d', namespace+'/base')
 
 
 @contextlib.contextmanager
@@ -165,8 +201,8 @@ def request_review(root, repo, pr, head, no_post, carried=False):
         prior = requests(comments)
         if carried or head in prior or any(sha == head for _, sha in completed):
             return None
-        info = json.loads(subprocess.run(['gh', 'pr', 'view', str(pr), '-R', repo, '--json',
-                                          'state,isDraft,headRefOid'], check=True, capture_output=True, text=True).stdout)
+        info = json.loads(command(['gh', 'pr', 'view', str(pr), '-R', repo, '--json',
+                                          'state,isDraft,headRefOid']).stdout)
         if info['state'] != 'OPEN' or info['isDraft'] or info['headRefOid'] != head:
             return None
         if not any_review:
@@ -181,8 +217,7 @@ def request_review(root, repo, pr, head, no_post, carried=False):
         if no_post:
             return 'Would post '+log
         body = '@codex review\n\n<!-- pr-watch-codex-request:v1 '+json.dumps({'head':head}, separators=(',', ':'))+' -->'
-        subprocess.run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-X', 'POST', '-f', 'body='+body],
-                       check=True, capture_output=True, text=True)
+        command(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-X', 'POST', '-f', 'body='+body])
         import sys
         print(log, file=sys.stderr)
         return log
