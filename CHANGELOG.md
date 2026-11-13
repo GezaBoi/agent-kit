@@ -1,3 +1,9 @@
+# 0.6.2 (unreleased)
+
+- Fail fast on failed/cancelled PR checks, report remaining checks, and skip review work for red heads; `--no-fail-fast` restores waiting for all checks.
+- Notify immediately when green CI enters the review phase, then send the final report; durable interim attempts reuse recovery/fallback routing without consuming terminal delivery.
+- Bound pr-watch gh/git calls, retry transient polling failures with a five-consecutive-error limit, and log flushed UTC progress for both phases.
+
 # 0.6.1
 
 - Exclude archived changes, discover private and linked-worktree spec overlays, and classify configurable leading delivery actions without matching implementation keywords.

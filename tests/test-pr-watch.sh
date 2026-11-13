@@ -13,6 +13,10 @@ case "$*" in
     head=aaaaaaaa; [ "${MODE:-}" = superseded ] && [ "$n" -ge 2 ] && head=bbbbbbbb
     printf '{"headRefOid":"%s"}\n' "$head" ;;
   "pr checks 7 -R owner/repo --json name,state,bucket,link,workflow" | "pr checks 7 -R owner/repo --required --json name,state,bucket,link,workflow")
+    if [ "${MODE:-}" = red ]; then
+      printf '[{"name":"unit","bucket":"fail"},{"name":"slow","bucket":"pending"}]\n'
+      exit 1
+    fi
     printf '[{"name":"CI","state":"IN_PROGRESS","bucket":"pending","link":"https://example.test/run"}]\n' ;;
   *) echo "unexpected gh args: $*" >&2; exit 2 ;;
 esac
@@ -38,6 +42,15 @@ MODE=superseded python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify
 grep -q 'Overall: superseded head' "$TMP/superseded"
 
 rm -f "$TMP/head-count"
+MODE=red python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify agent \
+  --review-wait 30m --dry-run > "$TMP/red"
+grep -q 'Overall: fail' "$TMP/red"
+grep -q 'Remaining checks were not awaited: slow' "$TMP/red"
+grep -q 'review phase skipped for red head' "$TMP/red"
+MODE=red python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify agent \
+  --no-fail-fast --timeout 0s --review-wait 0s --dry-run > "$TMP/no-fail-fast"
+grep -q 'Overall: timeout' "$TMP/no-fail-fast"
+
 python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify agent \
   --timeout 0s --review-wait 0s --dry-run > "$TMP/timeout"
 grep -q 'Overall: timeout' "$TMP/timeout"

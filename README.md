@@ -372,7 +372,20 @@ project-orchestrator confirmation.
   `--required-only` opts into protected-branch requirements. An empty check list
   waits for registration until `--no-checks-grace` (10 minutes by default), then
   reports `no checks`; it never reports an empty set as passing. `--dry-run` prints
-  without sending.
+  without sending. Failures/cancellations notify immediately, listing pending
+  checks that were not awaited; `--no-fail-fast` waits for all checks. Red heads
+  always skip the Codex review phase, including requests and carry-over verification.
+  Passing CI sends an immediate interim update when a review phase will run
+  (`--review-wait` defaults to 30m, or an enabled `[pr_watch]` policy), followed by
+  the final report. With `--review-wait 0s` and policy disabled, only the final
+  report is sent. Interim updates use the same target/fallback recovery routing,
+  record attempts under `interim`, and leave the notification pending for final
+  delivery; an interim send failure is logged and does not stop the watcher.
+  Every gh/git command is bounded to 30 seconds (policy fetch/verifier: 120s).
+  Polling errors, including timeouts, retry at the next interval; five consecutive
+  errors in either phase produce a final polling-failed report with a redacted
+  error summary. Flushed UTC progress lines show phase, head, check counts or
+  review state, and review deadline on each poll.
   Logs default to `$XDG_STATE_HOME/pr-watch` (fallback `~/.local/state/pr-watch`);
   override with `PR_WATCH_LOG_DIR`. `gh` and `paseo` are optional until invoked.
 * `tools/heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
