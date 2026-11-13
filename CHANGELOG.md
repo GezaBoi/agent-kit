@@ -1,3 +1,9 @@
+# 0.6.0
+
+- Add opt-in pr-watch on-demand Codex requests (`[pr_watch] codex_request = "on-demand"`): one request when a PR is open, ready and unreviewed, then only when the PR's own diff or conflict resolution changes. Per-host idempotency, `--no-post`, undetermined change detection never posts.
+- Add repository-verified review carry-over (`[pr_watch] review_carryover_verifier`): only verifier exit 0 with matching version-1 provenance carries a review; current blockers are re-read; everything else falls back to exact-head review.
+- Own-diff detection hashes raw per-file diffs (whitespace preserved); fetches use private per-invocation refs (`--refmap=`, no FETCH_HEAD) that are always removed; gh/git/verifier calls are time-bounded. Repositories without `[pr_watch]` keep the legacy path, independent of local configuration.
+
 # 0.5.2
 
 - When GitHub's bulk PR list is truncated, look up unmatched worktree branches individually (up to 50) so older PRs still inform classification.

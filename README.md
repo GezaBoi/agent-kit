@@ -511,3 +511,59 @@ comparison override. Locally the resolved base loses its `origin/` prefix.
 For example, project-a can use `exempt_branches = ["staging", "project/*",
 "feature/*-sync-*"]` and `exempt_bases = ["main"]`. Stars span hyphenated branch
 names. Translation paths are configured per project; `messages/**` counts by default.
+
+
+### Optional PR review requests and carry-over
+
+Run `tools/pr-watch` from the enrolled repository. Shared and private project
+overlays can opt in with these independently optional keys (unknown keys and
+invalid values are rejected):
+
+```toml
+[pr_watch]
+codex_request = "on-demand" # default "off"
+review_carryover_verifier = ["node", "--import", "tsx", "scripts/agent-work-routing/delivery.ts", "verify-refresh-carryover"]
+```
+
+Without these keys the check/review report retains its existing behavior.
+The verifier argv runs without a shell, in the repository root, with
+`--repository OWNER/REPO --pr N --head CURRENT_FULL_SHA --reviewed-source ORIGINAL_FULL_SHA`.
+It runs only when the current head lacks a completed review and a previous head
+has one; the most recently reviewed full SHA is the source. It must return
+exit 0 and exactly one JSON object with `version: 1`, `eligible: true`,
+`carried_from` equal to the source SHA, `original_review_provenance` containing
+that same `reviewedHeadSha`, and `reason: null`. Exit 2 means verified ineligible;
+exit 1 means invalid, unavailable or refused. Either exit, invalid evidence,
+a missing executable or a 120-second timeout falls back to ordinary exact-head
+review evidence and records the reason. Accepted carry-over reports the original
+SHA and provenance, never a synthetic current-head review PASS or an exhaustive
+protected-path guarantee. Current P1 findings, unresolved threads, revocations
+and newer negative review state still block; unavailable blocker data declines
+carry-over.
+
+On-demand mode posts `@codex review` for an open, non-draft PR with no Codex review
+and no earlier pr-watch request. It requests another review only after the PR's
+own changes differ from its most recently reviewed head. Git fetches the PR head
+and base into per-invocation `refs/agent-kit/pr-watch/N/<id>/` refs through an
+existing remote, without applying its refmap or writing FETCH_HEAD. These refs
+are deleted after success or failure; other refs and the working tree stay
+unchanged. Per-file hashes of complete merge-base-to-head diffs compare own
+changes, preserving every byte of added/deleted lines, including whitespace
+inside code and strings. Hunk coordinates and blob IDs are excluded; paths,
+modes and binary payloads are retained. Merge remerge-diffs detect changed
+conflict resolutions. Clean base refreshes
+and carry-over-eligible heads do not request reviews. Failed fetches, unavailable
+old commits or unsupported comparisons report `codex request undetermined` and
+do not post. Policy gh calls time out after 30 seconds, local git calls after
+30 seconds and fetches after 120 seconds. Timeouts report an undetermined
+request and release the request lock. Unavailable or malformed local config
+discovery leaves remote-only legacy watching available; unrelated machine and
+overlay settings are not validated by the watcher.
+
+Each request has a hidden `pr-watch-codex-request:v1 {"head":"<sha>"}` marker.
+A per-repository/PR host lock and a fresh marker read prevent duplicate posts
+across watcher restarts and concurrent watchers **on the same host**. GitHub has
+no atomic create-if-absent comment API, so separate hosts must coordinate
+externally. Posts record repository, PR, head and reason in stderr and the report.
+Use `--no-post` to suppress requests in tests and smoke runs; combine it with
+`--dry-run` to print the report without delivering a notification.

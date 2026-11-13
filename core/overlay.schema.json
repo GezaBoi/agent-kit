@@ -223,6 +223,27 @@
         }
       },
       "$comment": "split_above >= target is checked by tools.machine.pr_size (cross-property constraint)."
+    },
+    "pr_watch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codex_request": {
+          "enum": [
+            "off",
+            "on-demand"
+          ],
+          "default": "off"
+        },
+        "review_carryover_verifier": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
   }
 }
