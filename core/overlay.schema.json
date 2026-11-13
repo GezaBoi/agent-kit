@@ -244,6 +244,61 @@
           }
         }
       }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool"
+      ],
+      "properties": {
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "changes_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "archive_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tasks_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "delivery_actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [
+            "open PR",
+            "open a PR",
+            "open the PR",
+            "create PR",
+            "create a PR",
+            "create the PR",
+            "open pull request",
+            "open a pull request",
+            "open the pull request",
+            "create pull request",
+            "create a pull request",
+            "create the pull request",
+            "merge",
+            "deploy",
+            "release",
+            "tag",
+            "push branch",
+            "push the branch",
+            "run CI",
+            "wait for CI",
+            "request review"
+          ]
+        }
+      }
     }
   }
 }

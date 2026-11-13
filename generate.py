@@ -7,7 +7,7 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'pr_watch', 'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
+FIELDS = {'spec', 'pr_watch', 'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
@@ -22,10 +22,11 @@ def overlay(path):
     if not isinstance(data.get('profiles', {}), dict) or not all(isinstance(x, str) for x in data.get('profiles', {}).values()):
         raise ValueError('profiles must map roles to names')
     from tools.machine import project_max, janitor_paths
-    from tools.machine import pr_size
+    from tools.machine import pr_size, spec
     pr_size(data)
     from tools.machine import pr_watch
     pr_watch(data)
+    spec(data)
     project_max(data)
     for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
@@ -57,6 +58,10 @@ def outputs(repo, kit, config, private=False):
     if 'pr_size' in data:
         for role in ('lead', 'implementer', 'reviewer'):
             rules[role] += '\n\n' + (kit/f'core/pr-size/{role}.md').read_text().strip()
+    if 'spec' in data:
+        from tools.machine import spec as machine_spec
+        for role in ('lead', 'implementer', 'reviewer'):
+            rules[role] += '\n\n' + (kit/f'core/spec/{role}.md').read_text().strip().format(**machine_spec(data))
     rendered_overlay = '\n'.join(f'{key}: {json.dumps(value, ensure_ascii=False)}' for key, value in data.items())
     tools = str(kit/'tools') if private else '.agent-kit/tools'
     body = (kit/'core/templates/AGENTS-section.md').read_text().format(rules='\n\n'.join(rules.values()), overlay=rendered_overlay, tools=tools)

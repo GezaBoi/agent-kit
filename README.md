@@ -567,3 +567,49 @@ no atomic create-if-absent comment API, so separate hosts must coordinate
 externally. Posts record repository, PR, head and reason in stderr and the report.
 Use `--no-post` to suppress requests in tests and smoke runs; combine it with
 `--dry-run` to print the report without delivering a notification.
+
+### Specification contracts and hygiene
+
+For Change- and Project-sized work, plans name acceptance scenarios with stable
+IDs and each slice lists the scenarios it covers. With `[spec]`, implementers
+name those IDs in the PR body and reviewers check the named scenarios. Patch
+work is exempt from scenario requirements. Task lists contain only
+implementation and verification work; commit, push, CI, deploy and publish are
+delivery actions rather than tasks.
+
+Projects can opt in with `[spec]` by naming their spec tool and change paths:
+
+```toml
+[spec]
+tool = "openspec"
+changes_dir = "openspec/changes"
+archive_dir = "openspec/changes/archive"
+tasks_file = "tasks.md"
+```
+
+Opted-in project guidance directs Change and Project work to that tool and
+requires archiving as part of the PR that completes the change. Run
+`agent-kit spec-hygiene [--json] [--ref REF]` to summarize task completion,
+delivery-only tasks, last committed dates, and complete changes that remain
+unarchived. The default reads the working tree; `--ref` reads committed content
+without fetching refs. Archived changes are excluded. Without `[spec]`, default
+OpenSpec paths are used and the command prints a note.
+
+The command discovers shared, private and linked-worktree overlays through the
+same registry discovery as other tools. Markdown tasks support `-`, `*`, `+`,
+`1.` and `1)` list markers with `[ ]` or `[x]` checkboxes (case-insensitive).
+Fenced code examples are ignored. Malformed or unsupported checkbox rows fail
+with a file and line error instead of reporting completion.
+
+Delivery detection matches only a leading action phrase, case-insensitively.
+Defaults are open/create PR or pull request (with optional "a" or "the"), merge,
+deploy, release, tag, push branch (or push the branch), run CI, wait for CI, and
+request review. Override the list with `[spec] delivery_actions`, for example
+`delivery_actions = ["Create pull request", "Run CI", "Publish artifact"]`;
+an empty list disables delivery classification. Implementation text such as
+"Implement deploy retries" is not a delivery action.
+
+JSON exposes `last_committed`; human output labels the oldest complete changes
+as "last committed". This is the last commit date for the change directory,
+even when tasks have local edits; untracked directories have no committed date.
+It does not measure the age of working-tree edits.

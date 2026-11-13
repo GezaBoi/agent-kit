@@ -1,3 +1,9 @@
+# 0.6.1
+
+- Exclude archived changes, discover private and linked-worktree spec overlays, and classify configurable leading delivery actions without matching implementation keywords.
+- Parse mixed Markdown task markers, ignore fenced examples, reject malformed checkbox rows, and label dates as last committed. Gate scenario-ID rules on `[spec]` and exempt Patch work.
+- Add acceptance-scenario rules, optional spec-tool guidance, and read-only `agent-kit spec-hygiene [--json] [--ref REF]` reporting.
+
 # 0.6.0
 
 - Add opt-in pr-watch on-demand Codex requests (`[pr_watch] codex_request = "on-demand"`): one request when a PR is open, ready and unreviewed, then only when the PR's own diff or conflict resolution changes. Per-host idempotency, `--no-post`, undetermined change detection never posts.
