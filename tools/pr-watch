@@ -149,6 +149,75 @@ def review_done(findings, state):
     return bool(findings)
 
 
+# gh prefixes each payload with job, step and an ISO timestamp. Strip these
+# before interpreting indentation; otherwise env entries look like ordinary logs.
+LOG_PREFIX = re.compile(r"^.*?\t.*?\t\d{4}-\d\d-\d\dT\S+ ?")
+SECRET_PAIR = re.compile(
+    r"(?i)(?<![\w-])((?=[A-Z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|PASS|AUTH|DSN|DATABASE_URL|_URL))[A-Z_][A-Z0-9_]*)(\s*[=:]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s]+)")
+FAILURE_LINE = re.compile(
+    r"##\[error\]|\bFAIL(?:ED)?\b|[✕×]|AssertionError|\b\w*Error:|"
+    r"\bTest Files\s+\d|\bTests\s+\d|\bexit code\b|\b\d+ failed\b", re.I)
+
+
+def redact_failure(line):
+    def pair(match):
+        key, _, value = match.groups()
+        secret = re.search(r'SECRET|TOKEN|KEY|PASSWORD|PASS|AUTH|DSN|DATABASE_URL', key, re.I)
+        credential_url = key.upper().endswith('_URL') and re.search(r'://[^/\s]*@', value)
+        return key + '=<redacted>' if secret or credential_url else match[0]
+    line = SECRET_PAIR.sub(pair, line)
+    return re.sub(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@', r'\1<redacted>@', line)
+
+
+def failure_excerpt(log):
+    """Select bounded diagnostics only after removing Actions run/env preambles.
+
+    Context and fallback operate on sanitized payloads, so neither can resurrect
+    an env block. Redact before truncation to avoid leaving partial credentials.
+    """
+    safe = []
+    groups = []
+    env_indent = None
+    for raw in log.splitlines():
+        line = LOG_PREFIX.sub('', raw)
+        line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
+        stripped = line.strip()
+        if stripped.startswith('##[group]'):
+            header = stripped[len('##[group]'):].strip()
+            groups.append(any(groups) or bool(re.match(r'(?i)(run\b|env\s*:|shell\s*:)', header)))
+            continue
+        if stripped.startswith('##[endgroup]'):
+            if groups: groups.pop()
+            env_indent = None
+            continue
+        if any(groups):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if env_indent is not None:
+            if not stripped or indent > env_indent:
+                continue
+            env_indent = None
+        if re.match(r'(?i)^env\s*:', stripped):
+            env_indent = indent
+            continue
+        if re.match(r'(?i)^shell\s*:', stripped):
+            continue
+        if stripped:
+            safe.append(line)
+    anchors = [i for i, line in enumerate(safe) if FAILURE_LINE.search(line)]
+    selected = set(anchors[:20])
+    for i, line in enumerate(safe):
+        if FAILURE_LINE.search(line):
+            # Two preceding lines and up to six following lines retain assertion
+            # context and short stack traces without copying unbounded output.
+            for context in range(max(0, i - 2), min(len(safe), i + 7)):
+                if len(selected) < 20:
+                    selected.add(context)
+    lines = [safe[i] for i in sorted(selected)] if selected else safe[-20:]
+    return [redact_failure(line)[:300] for line in lines[:20]]
+
+
 def make_report(repo, pr, head, status, failures, findings, review_wait, state=(False, None), skip_review=False, pending=()):
     lines = [f"PR watch: {repo}#{pr}", f"Head: {head}", f"Overall: {status}"]
     for check in failures:
@@ -167,7 +236,7 @@ def make_report(repo, pr, head, status, failures, findings, review_wait, state=(
             except (OSError, subprocess.SubprocessError) as exc:
                 lines.append('  Failed log unavailable: '+poll_error(exc))
                 continue
-            relevant = [line for line in proc.stdout.splitlines() if line.strip()][:20]
+            relevant = failure_excerpt(proc.stdout)
             lines.extend("  " + line[:300] for line in relevant)
     if skip_review: return '\n'.join(lines)[:3900]
     issues = [f for f in findings if f[1] != "summary"]

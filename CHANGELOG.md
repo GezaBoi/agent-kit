@@ -1,3 +1,7 @@
+# 0.6.3
+
+- Filter pr-watch failure excerpts to bounded diagnostics, omitting Actions run/env/shell preambles; redact stray secret assignments and URL credentials, including in fallback output.
+
 # 0.6.2
 
 - Fail fast on failed/cancelled PR checks, report remaining checks, and skip review work for red heads; `--no-fail-fast` restores waiting for all checks.
