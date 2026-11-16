@@ -1,3 +1,7 @@
+# 0.6.4
+
+- Add shared guidance to use declared repository entry points instead of ad-hoc source imports, and validate heavy-job inputs and arguments before queueing.
+
 # 0.6.3
 
 - Filter pr-watch failure excerpts to bounded diagnostics, omitting Actions run/env/shell preambles; redact stray secret assignments and URL credentials, including in fallback output.
