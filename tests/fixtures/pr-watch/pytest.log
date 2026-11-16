@@ -1,0 +1,11 @@
+unit	Run tests	2026-11-16T10:00:00.000Z ##[group]Run pytest
+unit	Run tests	2026-11-16T10:00:00.000Z pytest -q
+unit	Run tests	2026-11-16T10:00:00.000Z shell: /bin/bash -e {0}
+unit	Run tests	2026-11-16T10:00:00.000Z ##[endgroup]
+unit	Run tests	2026-11-16T10:00:00.000Z ________________ test_login ________________
+unit	Run tests	2026-11-16T10:00:00.000Z     assert response.status_code == 200
+unit	Run tests	2026-11-16T10:00:00.000Z E   AssertionError: assert 401 == 200
+unit	Run tests	2026-11-16T10:00:00.000Z tests/test_auth.py:12: AssertionError
+unit	Run tests	2026-11-16T10:00:00.000Z FAILED tests/test_auth.py::test_login - AssertionError
+unit	Run tests	2026-11-16T10:00:00.000Z 1 failed in 0.12s
+unit	Run tests	2026-11-16T10:00:00.000Z ##[error]Process completed with exit code 1.

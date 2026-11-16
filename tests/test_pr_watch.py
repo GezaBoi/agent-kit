@@ -508,3 +508,74 @@ class InterimRecordTests(unittest.TestCase):
                     with notify.record(identifier) as (_,row):
                         self.assertEqual(row['state'],'accepted'); self.assertEqual(row['report'],'final report')
                     self.assertEqual(notify.status(probe=False),{'pending':[],'orphaned':[]})
+
+
+class FailureExcerptTests(unittest.TestCase):
+    def fixture(self, name):
+        return (TOOL.parents[1]/'tests/fixtures/pr-watch'/f'{name}.log').read_text()
+
+    def test_report_omits_env_and_keeps_vitest_failure(self):
+        from types import SimpleNamespace
+        with patch.object(watch, 'run', return_value=SimpleNamespace(stdout=self.fixture('env'))):
+            report = watch.make_report('o/r', 7, 'abc', 'fail',
+                [{'link': 'https://github.com/o/r/actions/runs/123'}], [], 0, skip_review=True)
+        for expected in ('FAIL', 'AssertionError', 'auth.test.ts:42', 'Test Files', 'Tests', 'exit code 1'):
+            self.assertIn(expected, report)
+        for excluded in ('fake-', '5432', 'env:', 'shell:', 'npm test', '##[group]'):
+            self.assertNotIn(excluded, report)
+
+    def test_pytest_and_exit(self):
+        for name in ('pytest', 'exit'):
+            excerpt = '\n'.join(watch.failure_excerpt(self.fixture(name)))
+            self.assertIn('exit code', excerpt)
+            if name == 'pytest':
+                self.assertIn('AssertionError', excerpt)
+                self.assertIn('assert response', excerpt)
+                self.assertIn('tests/test_auth.py:12', excerpt)
+
+    def test_stray_pairs_and_url_credentials(self):
+        raw = 'Error: AUTH_SECRET=fake-one TOKEN: fake-two API_KEY="fake three" PASSWORD=fake-four PASS: fake-five AUTH=fake-six DSN=fake-seven DATABASE_URL=fake-eight SERVICE_URL=https://user:pass@host/db other=https://u:p@host/path'
+        excerpt = '\n'.join(watch.failure_excerpt(raw))
+        self.assertIn('Error:', excerpt)
+        self.assertNotIn('fake', excerpt)
+        self.assertNotIn('user:pass', excerpt)
+        self.assertNotIn('u:p@', excerpt)
+        self.assertIn('TOKEN=<redacted>', excerpt)
+
+    def test_fallback_excludes_ungrouped_env_and_is_bounded(self):
+        raw = 'env:\n  PORT: fake-port\n  AUTH_SECRET: fake-env\nshell: /bin/bash\n' + '\n'.join('ordinary '+str(i) for i in range(30))
+        excerpt = watch.failure_excerpt(raw)
+        self.assertEqual(len(excerpt), 20)
+        self.assertIn('ordinary 29', excerpt[-1])
+        self.assertNotIn('fake', '\n'.join(excerpt))
+        self.assertEqual(watch.failure_excerpt('env:\n  TOKEN: fake-only'), [])
+        self.assertLessEqual(len(watch.failure_excerpt('Error: '+ 'x'*1000)[0]), 300)
+
+    def test_fallback_redaction_and_nested_preamble(self):
+        raw = ('##[group]Run setup\n##[group]nested\nTOKEN=fake-nested\n'
+               '##[endgroup]\nPORT: fake-port\n##[endgroup]\n'
+               'diagnostic TOKEN=fake-fallback url=https://user:pass@host/path')
+        excerpt = '\n'.join(watch.failure_excerpt(raw))
+        self.assertIn('diagnostic TOKEN=<redacted>', excerpt)
+        self.assertNotIn('fake', excerpt)
+        self.assertNotIn('user:pass', excerpt)
+
+    def test_diagnostic_group_keeps_errors_and_bounds_stack(self):
+        raw = '##[group]Test results\nError: broken\n' + '\n'.join(
+            '    at file.js:'+str(i) for i in range(100)) + '\n##[endgroup]'
+        excerpt = watch.failure_excerpt(raw)
+        self.assertIn('Error: broken', excerpt)
+        self.assertIn('    at file.js:0', excerpt)
+        self.assertLessEqual(len(excerpt), 20)
+        self.assertNotIn('file.js:99', '\n'.join(excerpt))
+
+    def test_password_punctuation_is_fully_redacted(self):
+        self.assertEqual(watch.failure_excerpt('Error: PASSWORD=fake,password;tail'),
+                         ['Error: PASSWORD=<redacted>'])
+
+    def test_context_cannot_crowd_out_failure(self):
+        raw = '\n'.join('Tests running\n' + '\n'.join('info' for _ in range(7)) for _ in range(3))
+        raw += '\nAssertionError: actual failure\n##[error]Process completed with exit code 1.'
+        excerpt = '\n'.join(watch.failure_excerpt(raw))
+        self.assertIn('AssertionError: actual failure', excerpt)
+        self.assertIn('exit code 1', excerpt)
