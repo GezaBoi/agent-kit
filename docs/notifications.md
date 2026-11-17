@@ -10,18 +10,27 @@ Records are private JSON files under `$HEAVY_STATE_DIR/notifications` (default
 `~/.local/state/heavy/notifications`), alongside scheduler state. They retain
 worker PID, log path, report, recipient, each send attempt, routing and reason.
 Writes are locked and atomically replaced. `heavy status` lists pending and
-orphaned notifications, including dead workers. Raw scheduler status includes the
+orphaned notifications, including dead workers. A warning on stderr lists the
+orphan count and each id, target, age and reason; stdout remains JSON. Raw scheduler status includes the
 same records without probing Paseo; portable heavy additionally checks recipients.
 
 Before delivery the notifier inspects the target through `paseo inspect --json`.
-Normal `paseo send ID REPORT --no-wait` can load persistent closed runtimes and
-unarchive persistent agents in the installed Paseo 0.15.3. There is no standalone
-CLI unarchive command. The notifier uses normal send, preserving agent provenance;
-it does not restart providers with reload or impersonate a human sender.
+Probe errors (CLI failure, timeout or invalid JSON) retry with exponential backoff
+in a shared 600-second retry window (`AGENT_KIT_NOTIFY_PROBE_WINDOW` overrides it).
+Each recipient still gets an initial probe bounded to 15 seconds, even if that
+window is exhausted. Every skipped or attempted route records its reason and
+probe count, including the last probe error. Archived recipients are never sent
+to, even when persistent: normal send can revive archived agents.
+Normal `paseo send ID REPORT --no-wait` can load closed persistent runtimes while
+preserving provenance; the notifier does not restart providers or impersonate a
+human sender.
 After queue acknowledgement it checks for an active recipient, allowing ten
 seconds for recovery (`AGENT_KIT_NOTIFY_RESUME_WAIT` overrides this worker wait).
 Unavailable/nonpersistent recipients, failed sends or unconfirmed recovery route
-once to the recorded fallback, which follows the same checks.
+once to the recorded fallback, which follows the same checks. Terminal failures
+then walk up to three parent hops from that fallback (or target when absent),
+skipping already tried recipients. Escalated reports carry an ORPHANED prefix.
+Interim updates use probe retries and fallback but never parent escalation.
 
 Each recipient gets at most one attempt, reserved durably before sending. A queue
 acknowledgement plus active status is **not** a model-delivery receipt. If primary
@@ -30,7 +39,12 @@ Interrupted attempts are not automatically retried; a crash after reservation ha
 an uncertain outcome. No extra daemon or token-spending polling agent is created.
 SIGKILL/host failure cannot execute completion handling: the pending report/log
 remains visible as orphaned. After reviewing `heavy status`, an orchestrator can
-inspect the saved report/log and explicitly deliver it to the appropriate owner.
+inspect the saved report/log and run `heavy notify-redeliver ID`. This resets an
+persisted `orphaned` report to pending and runs delivery once, retaining prior
+attempts in redelivery history. Accepted reports cannot be redelivered. Status
+also warns about dead workers and interrupted sends whose persisted state is
+`pending` or `sending`; those require manual inspection and delivery, since an
+interrupted send may already have reached its recipient.
 Do not delete active state or infer that a queued send completed the original job.
 
 ## Archive investigation: Project-c, 2026-11-09

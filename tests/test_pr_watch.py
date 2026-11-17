@@ -488,7 +488,7 @@ class InterimRecordTests(unittest.TestCase):
             with self.subTest(failed=failed,archived=archived), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(os.environ,{'HEAVY_STATE_DIR':directory,'AGENT_KIT_NOTIFY_RESUME_WAIT':'0'}):
                 sends=[]
-                def inspect(agent):
+                def inspect(agent,**kwargs):
                     return {'id':agent,'status':'closed' if archived and agent=='agent' else 'idle',
                             'archived':archived and agent=='agent','capabilities':{'persistence':archived}}
                 def send(args,**kwargs):
