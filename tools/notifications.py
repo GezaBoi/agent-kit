@@ -1,7 +1,7 @@
 """Durable completion notifications, shared by heavy and pr-watch.
 
 Normal Paseo send can restore persistent recipients. Reserve one attempt per
-recipient; uncertain recovery routes once to the recorded submit-time fallback.
+recipient; failed probes retry before fallback and terminal parent escalation.
 """
 import contextlib
 import fcntl
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -18,19 +19,40 @@ def root():
     return Path(os.environ.get('HEAVY_STATE_DIR') or Path.home()/'.local/state/heavy')/'notifications'
 
 
-def inspect(agent):
+class ProbeError(Exception): pass
+
+
+def inspect(agent,*,timeout=15):
     if not agent: return None
     try:
-        result=subprocess.run(['paseo','inspect',agent,'--json'],capture_output=True,text=True,timeout=15)
-        if result.returncode: return None
+        result=subprocess.run(['paseo','inspect',agent,'--json'],capture_output=True,text=True,timeout=timeout)
+        if result.returncode: raise ProbeError(f'exit {result.returncode}: '+(result.stderr.strip() or result.stdout.strip())[:500])
         row=json.loads(result.stdout)
-        if not isinstance(row,dict): return None
+        if not isinstance(row,dict) or not row: raise ValueError('expected nonempty agent row')
         return {str(k).lower():v for k,v in row.items()}
-    except (OSError,ValueError,subprocess.TimeoutExpired): return None
+    except (OSError,ValueError,subprocess.TimeoutExpired) as exc: raise ProbeError(str(exc)) from exc
+
+
+def archived(row):
+    return bool(row and (row.get('archived') or row.get('archivedat') or row.get('archived_at')))
+
+
+def probe(agent,deadline,attempt):
+    delay=1
+    while True:
+        attempt['probes']=attempt.get('probes',0)+1
+        try:
+            return inspect(agent,timeout=15 if attempt['probes']==1 else min(15,max(.05,deadline-time.monotonic())))
+        except ProbeError as exc:
+            attempt['last_error']=str(exc)
+            if time.monotonic()>=deadline:
+                attempt.update(state='skipped',reason=f"probe failed after {attempt['probes']} tries: {exc}")
+                return None
+            time.sleep(min(delay,max(0,deadline-time.monotonic()))); delay=min(30,delay*2)
 
 
 def available(row):
-    if not row or row.get('archived') or row.get('archivedat') or row.get('archived_at'): return False
+    if not row or archived(row): return False
     state=str(row.get('status','')).lower()
     return state in ('idle','running','waiting','waiting_for_input','error','initializing','starting')
 
@@ -41,7 +63,7 @@ def resumable(row):
 
 
 def reachable(row):
-    return available(row) or resumable(row)
+    return not archived(row) and (available(row) or resumable(row))
 
 
 def save(path,row):
@@ -66,7 +88,8 @@ def record(identifier):
 
 
 def register(kind,target,fallback=None,log=None):
-    current=inspect(target)
+    try: current=inspect(target)
+    except ProbeError: current=None
     target=(current or {}).get('id') or target
     parent=(current or {}).get('parentagentid') or (current or {}).get('parent_agent_id')
     explicit=bool(fallback)
@@ -103,39 +126,66 @@ def deliver(identifier,report,*,terminal=True):
         if not terminal: row.setdefault('interim',[]).append(delivery)
         delivery['report']=report
         delivery['attempts']=[]
-        for route,recipient in (('target',row['target']),('fallback',row.get('fallback'))):
-            current=inspect(recipient)
-            if not reachable(current): continue
-            outgoing=report if route=='target' else ('Completion for '+row['target']+'; primary unavailable or recovery uncertain. Routed to submit-time fallback.\n'+report)
-            attempt={'recipient':recipient,'route':route,'at':time.time(),'state':'sending'}
+        deadline=time.monotonic()+max(0,float(os.environ.get('AGENT_KIT_NOTIFY_PROBE_WINDOW','600')))
+        routes=[('target',row['target']),('fallback',row.get('fallback'))]
+        tried=set(); rows={}; hops=0; anchor=row.get('fallback') or row['target']
+        while routes:
+            route,recipient=routes.pop(0)
+            if recipient in tried: continue
+            tried.add(recipient)
+            attempt={'recipient':recipient,'route':route,'at':time.time(),'state':'probing','probes':0}
             delivery['attempts'].append(attempt)
-            delivery.update(state='sending',recipient=recipient,route=route,updated_at=time.time())
-            save(path,row)  # Reserve before side effects; interrupted sends are not retried.
-            try:
-                sent=subprocess.run(['paseo','send',recipient,outgoing[:4000],'--no-wait'],capture_output=True,text=True,timeout=30)
-                success=sent.returncode==0
-                attempt['exit']=sent.returncode
-                reason='accepted by Paseo (not a model-delivery receipt)' if success else 'send failed'
-            except (OSError,subprocess.TimeoutExpired) as exc:
-                success=False; reason='send outcome unavailable: '+str(exc)
-            if success:
-                # Admission is asynchronous. Persistent archived agents may take
-                # several seconds to load; do not confuse queue ack with recovery.
-                deadline=time.monotonic()+max(0,float(os.environ.get('AGENT_KIT_NOTIFY_RESUME_WAIT','10')))
-                while True:
-                    recovered=inspect(recipient)
-                    if available(recovered): break
-                    if time.monotonic()>=deadline: break
-                    time.sleep(min(.25,max(0,deadline-time.monotonic())))
-                if not available(recovered):
-                    success=False; reason='recipient inactive after send acknowledgement; delivery uncertain'
-            attempt.update(state='accepted' if success else 'uncertain',reason=reason)
-            delivery.update(state='accepted' if success else 'sending',reason=reason,updated_at=time.time())
-            save(path,row)
-            if success:
-                print(('notification accepted: ' if terminal else 'interim notification accepted: ')+identifier+' -> '+recipient,flush=True)
-                return True
-        delivery.update(state='orphaned',reason=delivery.get('reason') or 'target and submit-time fallback archived/closed/unavailable',updated_at=time.time())
+            if not recipient:
+                current=None; attempt.update(state='skipped',reason='no recipient configured')
+            else:
+                save(path,row)
+                current=probe(recipient,deadline,attempt)
+                rows[recipient]=current
+                if current is not None and not reachable(current):
+                    attempt.update(state='skipped',reason='archived' if archived(current) else 'not available and not persistent')
+            if not reachable(current):
+                save(path,row)
+            else:
+                outgoing=report if route=='target' else (
+                    'ORPHANED completion for '+row['target']+', escalated: '+recipient+'\n'+report if route=='escalation' else
+                    'Completion for '+row['target']+'; primary unavailable or recovery uncertain. Routed to submit-time fallback.\n'+report)
+                attempt['state']='sending'
+                delivery.update(state='sending',recipient=recipient,route=route,updated_at=time.time())
+                save(path,row)  # Reserve before side effects; interrupted sends are not retried.
+                try:
+                    sent=subprocess.run(['paseo','send',recipient,outgoing[:4000],'--no-wait'],capture_output=True,text=True,timeout=30)
+                    success=sent.returncode==0
+                    attempt['exit']=sent.returncode
+                    reason='accepted by Paseo (not a model-delivery receipt)' if success else 'send failed'
+                except (OSError,subprocess.TimeoutExpired) as exc:
+                    success=False; reason='send outcome unavailable: '+str(exc)
+                if success:
+                    # Admission is asynchronous. Closed persistent agents may take
+                    # several seconds to load; do not confuse queue ack with recovery.
+                    resume_deadline=time.monotonic()+max(0,float(os.environ.get('AGENT_KIT_NOTIFY_RESUME_WAIT','10')))
+                    while True:
+                        try: recovered=inspect(recipient)
+                        except ProbeError: recovered=None
+                        if available(recovered): break
+                        if time.monotonic()>=resume_deadline: break
+                        time.sleep(min(.25,max(0,resume_deadline-time.monotonic())))
+                    if not available(recovered):
+                        success=False; reason='recipient inactive after send acknowledgement; delivery uncertain'
+                attempt.update(state='accepted' if success else 'uncertain',reason=reason)
+                delivery.update(state='accepted' if success else 'sending',reason=reason,updated_at=time.time())
+                save(path,row)
+                if success:
+                    print(('notification accepted: ' if terminal else 'interim notification accepted: ')+identifier+' -> '+recipient,flush=True)
+                    return True
+            if terminal and not routes and hops<3:
+                # The submit-time fallback anchors the chain even when it is archived.
+                parent=(rows.get(anchor) or {}).get('parentagentid') or (rows.get(anchor) or {}).get('parent_agent_id')
+                while parent and parent in tried and hops<3:
+                    hops+=1; anchor=parent
+                    parent=(rows.get(anchor) or {}).get('parentagentid') or (rows.get(anchor) or {}).get('parent_agent_id')
+                if parent and hops<3:
+                    hops+=1; anchor=parent; routes.append(('escalation',parent))
+        delivery.update(state='orphaned',reason='; '.join(str(a['recipient'])+': '+a['reason'] for a in delivery['attempts']),updated_at=time.time())
         save(path,row)
         print(('notification orphaned: ' if terminal else 'interim notification failed: ')+identifier,flush=True)
         return False
@@ -154,7 +204,26 @@ def status(probe=True):
         if row['state']=='pending':
             try: os.kill(row['worker_pid'],0)
             except (OSError,TypeError): orphaned=True; observed['reason']='notification worker no longer exists'
-            if probe and not reachable(inspect(row['target'])) and not reachable(inspect(row.get('fallback'))):
-                orphaned=True; observed['reason']='target and submit-time fallback inactive/unavailable'
+            if probe:
+                try:
+                    if not reachable(inspect(row['target'])) and not reachable(inspect(row.get('fallback'))):
+                        orphaned=True; observed['reason']='target and submit-time fallback inactive/unavailable'
+                except ProbeError: pass  # A failed status probe is not evidence of an orphan.
         result['orphaned' if orphaned else 'pending'].append(observed)
+    if result['orphaned']:
+        print(f"WARNING: {len(result['orphaned'])} orphaned notification(s)",file=sys.stderr)
+        for row in result['orphaned']:
+            age=max(0,time.time()-row.get('created_at',time.time()))
+            print(f"  {row['id']} target={row.get('target','unknown')} age={age:.0f}s: {row.get('reason')}",file=sys.stderr)
     return result
+
+
+def redeliver(identifier):
+    with record(identifier) as (path,row):
+        if not row: raise ValueError('notification not found: '+identifier)
+        if row['state']!='orphaned': raise ValueError('only orphaned notifications can be redelivered')
+        if not row.get('report'): raise ValueError('notification has no stored report')
+        report=row['report']
+        row.setdefault('redeliveries',[]).append({k:row.get(k) for k in ('attempts','reason','updated_at')})
+        row.update(state='pending',recipient=None,reason=None,worker_pid=os.getpid()); save(path,row)
+    return deliver(identifier,report)

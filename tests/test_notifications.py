@@ -26,6 +26,11 @@ from pathlib import Path
 args=sys.argv[1:]
 with open(os.environ['NOTIFY_CALLS'],'a') as f: f.write(json.dumps(args)+'\\n')
 if args[0]=='inspect':
+    failures=Path(os.environ['NOTIFY_AGENTS']+'.fail')
+    if failures.exists():
+        count=int(failures.read_text())
+        if count:
+            failures.write_text(str(count-1)); print('daemon unavailable',file=sys.stderr); raise SystemExit(1)
     data=json.loads(Path(os.environ['NOTIFY_AGENTS']).read_text()).get(args[1])
     if data is None: raise SystemExit(1)
     print(json.dumps(data))
@@ -38,7 +43,7 @@ else: raise SystemExit(2)
 '''); stub.chmod(0o755)
         self.env={**os.environ,'PATH':str(self.bin)+':'+os.environ['PATH'],'HEAVY_STATE_DIR':str(self.base/'state'),
             'NOTIFY_CALLS':str(self.calls),'NOTIFY_AGENTS':str(self.agents),'HEAVY_SCHEDULER':'',
-            'AGENT_KIT_NOTIFY_RESUME_WAIT':'0','HEAVY_LOG_DIR':str(self.base/'logs'),'AGENT_KIT_CONFIG_HOME':str(self.base/'config')}
+            'AGENT_KIT_NOTIFY_RESUME_WAIT':'0','AGENT_KIT_NOTIFY_PROBE_WINDOW':'.15','HEAVY_LOG_DIR':str(self.base/'logs'),'AGENT_KIT_CONFIG_HOME':str(self.base/'config')}
         self.patch=patch.dict(os.environ,self.env); self.patch.start(); self.addCleanup(self.patch.stop)
     def module(self):
         import notifications
@@ -101,15 +106,95 @@ print(json.dumps({'headRefOid':'abc'}) if sys.argv[1:3]==['pr','view'] else json
         rows=[json.loads(p.read_text()) for p in (self.base/'state/notifications').glob('*.json')]
         self.assertEqual(rows[0]['kind'],'pr-watch'); self.assertEqual(rows[0]['state'],'accepted')
 
-    def test_archived_persistent_recipient_is_restored_via_normal_send(self):
+    def test_archived_persistent_recipient_is_never_sent(self):
         mod=self.module(); self.change('target',Status='closed',Archived=True,Capabilities={'Persistence':True})
         identifier=mod.register('heavy','target')
         with patch.dict(os.environ,{'NOTIFY_RESUME_SUPPORTED':'1'}): self.assertTrue(mod.deliver(identifier,'Restore and receive'))
-        self.assertEqual([x[1] for x in self.sends()],['target'])
-    def test_failed_archive_recovery_routes_to_fallback_and_logs_both_attempts(self):
+        self.assertEqual([x[1] for x in self.sends()],['owner'])
+    def test_archived_skip_routes_to_fallback_and_logs_both_outcomes(self):
         mod=self.module(); self.change('target',Status='closed',Archived=True,Capabilities={'Persistence':True})
         identifier=mod.register('heavy','target')
         self.assertTrue(mod.deliver(identifier,'Result after failed recovery'))
-        self.assertEqual([x[1] for x in self.sends()],['target','owner'])
+        self.assertEqual([x[1] for x in self.sends()],['owner'])
         row=json.loads((self.base/'state/notifications'/(identifier+'.json')).read_text())
         self.assertEqual(len(row['attempts']),2); self.assertEqual(row['recipient'],'owner')
+
+    def row(self,identifier):
+        return json.loads((self.base/'state/notifications'/(identifier+'.json')).read_text())
+    def test_probe_failure_then_success_delivers(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        Path(str(self.agents)+'.fail').write_text('1')
+        with patch.dict(os.environ,{'AGENT_KIT_NOTIFY_PROBE_WINDOW':'1.5'}):
+            self.assertTrue(mod.deliver(identifier,'Transient result'))
+        self.assertEqual(self.sends()[0][1],'target')
+        self.assertGreaterEqual(self.row(identifier)['attempts'][0]['probes'],2)
+    def test_probe_failure_orphan_records_errors(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        Path(str(self.agents)+'.fail').write_text('1000')
+        self.assertFalse(mod.deliver(identifier,'Keep this report'))
+        row=self.row(identifier)
+        self.assertEqual(row['state'],'orphaned'); self.assertFalse(self.sends())
+        self.assertEqual([a['route'] for a in row['attempts']],['target','fallback'])
+        for attempt in row['attempts']:
+            self.assertIn('probe failed after',attempt['reason']); self.assertIn('daemon unavailable',attempt['reason'])
+        self.assertIn('daemon unavailable',row['reason'])
+    def test_escalation_walks_archived_parent_to_grandparent(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.change('target',Archived=True,Capabilities={'Persistence':True})
+        self.change('owner',Archived=True,ParentAgentId='grandparent')
+        self.change('grandparent',Status='idle',ParentAgentId='higher')
+        self.assertTrue(mod.deliver(identifier,'Successful build'))
+        self.assertEqual([a[1] for a in self.sends()],['grandparent'])
+        self.assertIn('ORPHANED completion for target, escalated:',self.sends()[0][2])
+        self.assertEqual(self.row(identifier)['attempts'][-1]['route'],'escalation')
+    def test_interim_does_not_escalate(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.change('target',Archived=True); self.change('owner',Archived=True,ParentAgentId='grandparent')
+        self.change('grandparent',Status='idle')
+        self.assertFalse(mod.interim(identifier,'Interim'))
+        self.assertFalse(self.sends()); self.assertEqual(self.row(identifier)['state'],'pending')
+    def test_status_warning_and_redeliver_cli(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.change('target',Archived=True); self.change('owner',Archived=True)
+        self.assertFalse(mod.deliver(identifier,'Stored report'))
+        path=self.base/'state/notifications'/(identifier+'.json'); before=path.read_bytes()
+        result=subprocess.run([str(ROOT/'tools/heavy'),'status'],env=self.env,text=True,capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('WARNING: 1 orphaned notification(s)',result.stderr)
+        for text in (identifier,'target','age','archived'): self.assertIn(text,result.stderr)
+        self.assertEqual(path.read_bytes(),before); json.loads(result.stdout)
+        self.change('target',Archived=False)
+        result=subprocess.run([str(ROOT/'tools/heavy'),'notify-redeliver',identifier],env=self.env,text=True,capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(self.row(identifier)['state'],'accepted')
+        self.assertEqual(self.sends()[0][2],'Stored report')
+
+    def test_probe_errors_are_distinct_from_agent_rows(self):
+        mod=self.module()
+        for text in ('broken json','[]','{}'):
+            with self.subTest(text=text), patch.object(mod.subprocess,'run',return_value=subprocess.CompletedProcess([],0,text,'')):
+                with self.assertRaises(mod.ProbeError): mod.inspect('target')
+        for error in (OSError('unavailable'),subprocess.TimeoutExpired('paseo',15)):
+            with self.subTest(error=error), patch.object(mod.subprocess,'run',side_effect=error):
+                with self.assertRaises(mod.ProbeError): mod.inspect('target')
+    def test_escalation_stops_at_three_hops_and_skips_nonpersistent(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.change('target',Archived=True)
+        self.change('owner',Status='closed',ParentAgentId='one')
+        for name,parent in (('one','two'),('two','three'),('three','four')):
+            self.change(name,Status='closed',ParentAgentId=parent)
+        self.change('four',Status='idle')
+        self.assertFalse(mod.deliver(identifier,'Result'))
+        self.assertFalse(self.sends())
+        attempts=self.row(identifier)['attempts']
+        self.assertEqual([a['recipient'] for a in attempts],['target','owner','one','two','three'])
+        self.assertIn('not persistent',attempts[-1]['reason'])
+    def test_status_probe_failure_does_not_declare_orphan(self):
+        mod=self.module(); mod.register('heavy','target')
+        Path(str(self.agents)+'.fail').write_text('1000')
+        self.assertEqual(len(mod.status()['pending']),1)
+    def test_redeliver_rejects_accepted_record(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.assertTrue(mod.deliver(identifier,'Result'))
+        with self.assertRaises(ValueError): mod.redeliver(identifier)
+        self.assertEqual(len(self.sends()),1)

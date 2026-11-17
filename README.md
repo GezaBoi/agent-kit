@@ -403,9 +403,10 @@ project-orchestrator confirmation.
   a durable completion notification, including command launch failures. Reports
   include exit code, wall duration (including queue wait), log path and bounded
   tail. Both heavy and pr-watch accept `--notify-fallback AGENT_ID`; absent that,
-  the target’s parent is captured at submit time. Normal send restores persistent
-  recipients; failed recovery routes once to the fallback. `heavy status` shows
-  pending/orphaned reports. See [notification recovery](docs/notifications.md) for
+  the target’s parent is captured at submit time. Normal send restores closed persistent
+  recipients; archived recipients are skipped. Failed probes retry before fallback
+  and terminal parent escalation. `heavy status` warns about orphaned reports;
+  `heavy notify-redeliver ID` retries a stored orphan report. See [notification recovery](docs/notifications.md) for
   delivery limits, archive precautions and manual orphan handling.
   No wrapper can send after its own SIGKILL or host failure. Commands are executed
   as argument arrays, never through an implicit shell.
