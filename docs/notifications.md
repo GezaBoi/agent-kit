@@ -5,14 +5,18 @@ register a report before work starts. Both accept `--notify-fallback AGENT_ID`.
 Without it, the target’s parent agent is inspected and recorded at submission;
 a later parent change does not silently redirect ownership. Pass an explicit
 orchestrator fallback for root agents or when ancestry cannot be inspected.
+A leading `paseo:` is stripped from target and fallback IDs, including legacy
+records when they are read; status normalizes only its in-memory view.
 
 Records are private JSON files under `$HEAVY_STATE_DIR/notifications` (default
 `~/.local/state/heavy/notifications`), alongside scheduler state. They retain
 worker PID, log path, report, recipient, each send attempt, routing and reason.
 Writes are locked and atomically replaced. `heavy status` lists pending and
 orphaned notifications, including dead workers. A warning on stderr lists the
-orphan count and each id, target, age and reason; stdout remains JSON. Raw scheduler status includes the
-same records without probing Paseo; portable heavy additionally checks recipients.
+orphan count and each recent id, target, age and reason; orphans aged 72 hours
+or more are summarized in one line with a dismissal hint. JSON stdout still
+contains every undismissed orphan. Status never changes saved records. Raw scheduler
+status includes the same records without probing Paseo; portable heavy additionally checks recipients.
 
 Before delivery the notifier inspects the target through `paseo inspect --json`.
 Probe errors (CLI failure, timeout or invalid JSON) retry with exponential backoff
@@ -39,12 +43,19 @@ Interrupted attempts are not automatically retried; a crash after reservation ha
 an uncertain outcome. No extra daemon or token-spending polling agent is created.
 SIGKILL/host failure cannot execute completion handling: the pending report/log
 remains visible as orphaned. After reviewing `heavy status`, an orchestrator can
-inspect the saved report/log and run `heavy notify-redeliver ID`. This resets an
+inspect the saved report/log and run `heavy notify-redeliver ID`. This resets a
 persisted `orphaned` report to pending and runs delivery once, retaining prior
 attempts in redelivery history. Accepted reports cannot be redelivered. Status
 also warns about dead workers and interrupted sends whose persisted state is
 `pending` or `sending`; those require manual inspection and delivery, since an
 interrupted send may already have reached its recipient.
+`heavy notify-dismiss ID` marks that record `dismissed` with `dismissed_at`,
+retaining its report and attempts. Dismissed records disappear from status and
+cannot deliver or redeliver. Repeating a dismissal leaves the timestamp intact.
+`heavy notify-dismiss --older-than HOURS` dismisses orphans at least that old
+(by creation time), including dead-worker and interrupted-send records; accepted
+reports and live pending workers remain untouched. Each record is checked and
+updated under its lock. Unknown ages remain visible for manual review.
 Do not delete active state or infer that a queued send completed the original job.
 
 ## Archive investigation: Project-c, 2026-11-09
