@@ -1,5 +1,7 @@
 """Stubbed Paseo boundary tests; never message or change real agents."""
 import importlib.util
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -131,7 +133,8 @@ print(json.dumps({'headRefOid':'abc'}) if sys.argv[1:3]==['pr','view'] else json
     def test_probe_failure_orphan_records_errors(self):
         mod=self.module(); identifier=mod.register('heavy','target')
         Path(str(self.agents)+'.fail').write_text('1000')
-        self.assertFalse(mod.deliver(identifier,'Keep this report'))
+        with patch.dict(os.environ,{'AGENT_KIT_NOTIFY_PROBE_WINDOW':'0'}):
+            self.assertFalse(mod.deliver(identifier,'Keep this report'))
         row=self.row(identifier)
         self.assertEqual(row['state'],'orphaned'); self.assertFalse(self.sends())
         self.assertEqual([a['route'] for a in row['attempts']],['target','fallback'])
@@ -198,3 +201,124 @@ print(json.dumps({'headRefOid':'abc'}) if sys.argv[1:3]==['pr','view'] else json
         self.assertTrue(mod.deliver(identifier,'Result'))
         with self.assertRaises(ValueError): mod.redeliver(identifier)
         self.assertEqual(len(self.sends()),1)
+
+    def rewrite(self,identifier,**values):
+        row=self.row(identifier); row.update(values)
+        (self.base/'state/notifications'/(identifier+'.json')).write_text(json.dumps(row))
+    def cli(self,*args):
+        return subprocess.run([str(ROOT/'tools/heavy'),*args],env=self.env,text=True,capture_output=True)
+    def test_register_normalizes_paseo_prefix_and_captures_parent(self):
+        mod=self.module()
+        identifier=mod.register('heavy','paseo:target')
+        self.assertEqual(self.row(identifier)['target'],'target')
+        self.assertEqual(self.row(identifier)['fallback'],'owner')
+        identifier=mod.register('heavy','paseo:target','paseo:owner')
+        self.assertEqual(self.row(identifier)['fallback'],'owner')
+        identifier=mod.register('heavy','target','paseo:target')
+        self.assertIsNone(self.row(identifier)['fallback'])
+        self.assertFalse(any(call[1].startswith('paseo:') for call in map(json.loads,self.calls.read_text().splitlines())))
+    def test_legacy_prefixed_delivery_uses_normalized_fallback(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.rewrite(identifier,target='paseo:target',fallback='paseo:owner')
+        self.change('target',Archived=True)
+        self.assertTrue(mod.deliver(identifier,'Legacy report'))
+        self.assertEqual(self.sends()[0][1],'owner')
+        self.assertEqual(self.row(identifier)['target'],'target')
+        self.assertEqual(self.row(identifier)['fallback'],'owner')
+    def test_legacy_status_normalizes_without_writes_and_redelivers(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.rewrite(identifier,target='paseo:target',fallback='paseo:owner')
+        path=self.base/'state/notifications'/(identifier+'.json'); before=path.read_bytes()
+        result=mod.status()
+        self.assertEqual(len(result['pending']),1)
+        self.assertEqual(result['pending'][0]['target'],'target')
+        self.assertEqual(result['pending'][0]['fallback'],'owner')
+        self.assertEqual(path.read_bytes(),before)
+        self.rewrite(identifier,state='orphaned',report='Legacy redelivery')
+        self.assertTrue(mod.redeliver(identifier))
+        self.assertEqual(self.sends()[0][1],'target')
+        self.assertEqual(self.row(identifier)['fallback'],'owner')
+    def test_dismiss_id_keeps_record_and_suppresses_status_and_delivery(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.rewrite(identifier,state='orphaned',report='Preserved report',attempts=[{'reason':'archived'}])
+        result=self.cli('notify-dismiss',identifier)
+        self.assertEqual(result.returncode,0,result.stderr)
+        row=self.row(identifier)
+        self.assertEqual(row['state'],'dismissed'); self.assertGreater(row['dismissed_at'],0)
+        self.assertEqual(row['report'],'Preserved report'); self.assertEqual(row['attempts'],[{'reason':'archived'}])
+        self.assertEqual(mod.status(),{'pending':[],'orphaned':[]})
+        self.assertFalse(mod.deliver(identifier,'Do not send')); self.assertFalse(self.sends())
+        with self.assertRaises(ValueError): mod.redeliver(identifier)
+        self.assertEqual(self.cli('notify-dismiss',identifier).returncode,0)
+        self.assertEqual(self.row(identifier)['dismissed_at'],row['dismissed_at'])
+    def test_dismiss_older_than_only_old_orphans_under_lock(self):
+        mod=self.module(); now=time.time(); identifiers={}
+        for name,state,hours in (('old','orphaned',100),('recent','orphaned',1),('accepted','accepted',100),
+                                 ('live','pending',100),('dead','pending',100),('interrupted','sending',100)):
+            identifier=mod.register('heavy','target'); identifiers[name]=identifier
+            self.rewrite(identifier,state=state,created_at=now-hours*3600,report='Keep me')
+        self.rewrite(identifiers['dead'],worker_pid=None)
+        result=self.cli('notify-dismiss','--older-than','72')
+        self.assertEqual(result.returncode,0,result.stderr)
+        for name in ('old','dead','interrupted'):
+            self.assertEqual(self.row(identifiers[name])['state'],'dismissed',name)
+        for name,state in (('recent','orphaned'),('accepted','accepted'),('live','pending')):
+            self.assertEqual(self.row(identifiers[name])['state'],state,name)
+        self.assertFalse(self.sends())
+    def test_status_summarizes_old_orphans_and_keeps_recent_details(self):
+        mod=self.module(); now=time.time()
+        old=mod.register('heavy','target'); recent=mod.register('heavy','target')
+        self.rewrite(old,state='orphaned',created_at=now-177*3600,reason='old reason')
+        self.rewrite(recent,state='orphaned',created_at=now-3600,reason='recent reason')
+        paths=list((self.base/'state/notifications').glob('*.json')); before={p:p.read_bytes() for p in paths}
+        output=io.StringIO()
+        with contextlib.redirect_stderr(output): result=mod.status()
+        text=output.getvalue()
+        self.assertIn('WARNING: 2 orphaned notification(s)',text)
+        self.assertIn(recent,text); self.assertIn('recent reason',text)
+        self.assertNotIn(old,text); self.assertNotIn('old reason',text)
+        self.assertIn('1 orphaned notification(s) aged 72 h or more',text)
+        self.assertIn('heavy notify-dismiss --older-than 72',text)
+        self.assertEqual(len(result['orphaned']),2)
+        self.assertEqual({p:p.read_bytes() for p in paths},before)
+    def test_dismiss_cli_rejects_invalid_arguments(self):
+        for args in ((),('--older-than','-1'),('--older-than','nan'),('--older-than','inf'),
+                     ('abc','--older-than','72'),('not-an-id',)):
+            with self.subTest(args=args): self.assertNotEqual(self.cli('notify-dismiss',*args).returncode,0)
+
+    def test_bulk_dismiss_waits_for_record_lock_and_rechecks_state(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.rewrite(identifier,state='orphaned',created_at=time.time()-100*3600)
+        with mod.record(identifier) as (path,row):
+            proc=subprocess.Popen([str(ROOT/'tools/heavy'),'notify-dismiss','--older-than','72'],
+                                  env=self.env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            self.addCleanup(lambda: proc.poll() is None and proc.kill())
+            with self.assertRaises(subprocess.TimeoutExpired): proc.communicate(timeout=.2)
+            self.assertEqual(self.row(identifier)['state'],'orphaned')
+            row['state']='accepted'; mod.save(path,row)
+        stdout,stderr=proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode,0,stderr)
+        self.assertIn('dismissed 0',stdout)
+        self.assertEqual(self.row(identifier)['state'],'accepted')
+
+    def test_legacy_duplicate_fallback_still_escalates(self):
+        mod=self.module(); identifier=mod.register('heavy','target')
+        self.rewrite(identifier,fallback='paseo:target')
+        self.change('target',Archived=True)
+        self.assertTrue(mod.deliver(identifier,'Escalate legacy report'))
+        self.assertEqual([call[1] for call in self.sends()],['owner'])
+        self.assertEqual(self.row(identifier)['route'],'escalation')
+        self.assertIsNone(self.row(identifier)['fallback'])
+    def test_bulk_dismiss_skips_unreadable_and_unknown_age_records(self):
+        mod=self.module(); old=mod.register('heavy','target'); unknown=mod.register('heavy','target')
+        self.rewrite(old,state='orphaned',created_at=time.time()-100*3600)
+        self.rewrite(unknown,state='orphaned')
+        with mod.record(unknown) as (path,row):
+            row.pop('created_at'); mod.save(path,row)
+        corrupt=mod.root()/'0000.json'; corrupt.write_text('broken json')
+        result=self.cli('notify-dismiss','--older-than','72')
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('0000',result.stderr)
+        self.assertEqual(self.row(old)['state'],'dismissed')
+        self.assertEqual(self.row(unknown)['state'],'orphaned')
+        self.assertEqual(corrupt.read_text(),'broken json')

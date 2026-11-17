@@ -406,7 +406,9 @@ project-orchestrator confirmation.
   the target’s parent is captured at submit time. Normal send restores closed persistent
   recipients; archived recipients are skipped. Failed probes retry before fallback
   and terminal parent escalation. `heavy status` warns about orphaned reports;
-  `heavy notify-redeliver ID` retries a stored orphan report. See [notification recovery](docs/notifications.md) for
+  `heavy notify-redeliver ID` retries a stored orphan report.
+  `heavy notify-dismiss ID` hides a retained record; `heavy notify-dismiss
+  --older-than 72` dismisses old orphans. See [notification recovery](docs/notifications.md) for
   delivery limits, archive precautions and manual orphan handling.
   No wrapper can send after its own SIGKILL or host failure. Commands are executed
   as argument arrays, never through an implicit shell.

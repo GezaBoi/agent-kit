@@ -19,9 +19,15 @@ def main():
     if '--' in args:
         split=args.index('--'); args,command=args[:split],args[split+1:]
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument('job_class',choices=(*CLASSES,'status','notify-redeliver')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--notify-fallback'); p.add_argument('--_notification',help=argparse.SUPPRESS); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
+    p.add_argument('job_class',choices=(*CLASSES,'status','notify-redeliver','notify-dismiss')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--notify-fallback'); p.add_argument('--_notification',help=argparse.SUPPRESS); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
     p.add_argument('notification_id',nargs='?')
+    p.add_argument('--older-than',type=float,metavar='HOURS')
     a=p.parse_args(args)
+    if a.job_class=='notify-dismiss':
+        if bool(a.notification_id)==(a.older_than is not None): p.error('provide a notification id or --older-than HOURS')
+        count=notifications.dismiss_older_than(a.older_than) if a.older_than is not None else int(notifications.dismiss(a.notification_id))
+        print(f'dismissed {count} notification(s)'); return 0
+    if a.older_than is not None: p.error('--older-than requires notify-dismiss')
     if a.job_class=='notify-redeliver':
         if not a.notification_id: p.error('notification id required')
         return 0 if notifications.redeliver(a.notification_id) else 1

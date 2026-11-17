@@ -6,6 +6,7 @@ recipient; failed probes retry before fallback and terminal parent escalation.
 import contextlib
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -17,6 +18,18 @@ import uuid
 
 def root():
     return Path(os.environ.get('HEAVY_STATE_DIR') or Path.home()/'.local/state/heavy')/'notifications'
+
+
+def agent_id(value):
+    return value[6:] if value and value.startswith('paseo:') else value
+
+
+def normalize(row):
+    if row:
+        for key in ('target','fallback'):
+            if key in row: row[key]=agent_id(row[key])
+        if row.get('fallback') and row.get('fallback')==row.get('target'): row['fallback']=None
+    return row
 
 
 class ProbeError(Exception): pass
@@ -84,16 +97,17 @@ def record(identifier):
     with os.fdopen(fd,'a') as guard:
         fcntl.flock(guard,fcntl.LOCK_EX)
         path=directory/(identifier+'.json')
-        yield path,json.loads(path.read_text()) if path.exists() else None
+        yield path,normalize(json.loads(path.read_text())) if path.exists() else None
 
 
 def register(kind,target,fallback=None,log=None):
+    target=agent_id(target); fallback=agent_id(fallback)
     try: current=inspect(target)
     except ProbeError: current=None
-    target=(current or {}).get('id') or target
+    target=agent_id((current or {}).get('id') or target)
     parent=(current or {}).get('parentagentid') or (current or {}).get('parent_agent_id')
     explicit=bool(fallback)
-    fallback=fallback or parent
+    fallback=agent_id(fallback or parent)
     if fallback==target: fallback=None
     identifier=uuid.uuid4().hex
     row={'id':identifier,'kind':kind,'target':target,'fallback':fallback,
@@ -179,10 +193,10 @@ def deliver(identifier,report,*,terminal=True):
                     return True
             if terminal and not routes and hops<3:
                 # The submit-time fallback anchors the chain even when it is archived.
-                parent=(rows.get(anchor) or {}).get('parentagentid') or (rows.get(anchor) or {}).get('parent_agent_id')
+                parent=agent_id((rows.get(anchor) or {}).get('parentagentid') or (rows.get(anchor) or {}).get('parent_agent_id'))
                 while parent and parent in tried and hops<3:
                     hops+=1; anchor=parent
-                    parent=(rows.get(anchor) or {}).get('parentagentid') or (rows.get(anchor) or {}).get('parent_agent_id')
+                    parent=agent_id((rows.get(anchor) or {}).get('parentagentid') or (rows.get(anchor) or {}).get('parent_agent_id'))
                 if parent and hops<3:
                     hops+=1; anchor=parent; routes.append(('escalation',parent))
         delivery.update(state='orphaned',reason='; '.join(str(a['recipient'])+': '+a['reason'] for a in delivery['attempts']),updated_at=time.time())
@@ -194,10 +208,10 @@ def deliver(identifier,report,*,terminal=True):
 def status(probe=True):
     result={'pending':[],'orphaned':[]}
     for path in sorted(root().glob('*.json')):
-        try: row=json.loads(path.read_text())
+        try: row=normalize(json.loads(path.read_text()))
         except (OSError,ValueError):
             result['orphaned'].append({'id':path.stem,'reason':'unreadable notification record'}); continue
-        if row['state']=='accepted': continue
+        if row['state'] in ('accepted','dismissed'): continue
         observed=dict(row)
         orphaned=row['state'] in ('orphaned','sending')
         if row['state']=='sending': observed['reason']='send attempt interrupted/ongoing; outcome uncertain; no automatic retry'
@@ -212,9 +226,13 @@ def status(probe=True):
         result['orphaned' if orphaned else 'pending'].append(observed)
     if result['orphaned']:
         print(f"WARNING: {len(result['orphaned'])} orphaned notification(s)",file=sys.stderr)
+        older=0
         for row in result['orphaned']:
             age=max(0,time.time()-row.get('created_at',time.time()))
+            if age>=72*3600:
+                older+=1; continue
             print(f"  {row['id']} target={row.get('target','unknown')} age={age:.0f}s: {row.get('reason')}",file=sys.stderr)
+        if older: print(f"  {older} orphaned notification(s) aged 72 h or more; dismiss: heavy notify-dismiss --older-than 72",file=sys.stderr)
     return result
 
 
@@ -227,3 +245,28 @@ def redeliver(identifier):
         row.setdefault('redeliveries',[]).append({k:row.get(k) for k in ('attempts','reason','updated_at')})
         row.update(state='pending',recipient=None,reason=None,worker_pid=os.getpid()); save(path,row)
     return deliver(identifier,report)
+
+
+def dismiss(identifier,*,before=None):
+    with record(identifier) as (path,row):
+        if not row: raise ValueError('notification not found: '+identifier)
+        if row['state']=='dismissed': return False
+        if before is not None:
+            created=row.get('created_at')
+            if not isinstance(created,(int,float)) or not math.isfinite(created) or created>before: return False
+            if row['state']=='pending':
+                try: os.kill(row.get('worker_pid'),0); return False
+                except (OSError,TypeError): pass
+            elif row['state'] not in ('orphaned','sending'): return False
+        row.update(state='dismissed',dismissed_at=time.time()); save(path,row)
+        return True
+
+
+def dismiss_older_than(hours):
+    if not math.isfinite(hours) or hours<0: raise ValueError('hours must be finite and nonnegative')
+    before=time.time()-hours*3600; count=0
+    for path in sorted(root().glob('*.json')):
+        try: count+=dismiss(path.stem,before=before)
+        except (OSError,ValueError):
+            print('could not dismiss '+path.stem+': unreadable notification record',file=sys.stderr)
+    return count

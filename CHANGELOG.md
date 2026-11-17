@@ -1,3 +1,8 @@
+# Unreleased
+
+- Normalize `paseo:` recipient IDs for new and legacy notifications.
+- Add `heavy notify-dismiss ID` and `heavy notify-dismiss --older-than HOURS`; preserve dismissed records, hide them from status, and summarize orphans aged 72 hours or more.
+
 # 0.6.5
 
 - Retry failed completion probes with bounded backoff, record every recipient outcome, never send to archived agents, and escalate terminal failures up to three parents.
