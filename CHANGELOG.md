@@ -1,4 +1,4 @@
-# Unreleased (0.6.5)
+# 0.6.5
 
 - Retry failed completion probes with bounded backoff, record every recipient outcome, never send to archived agents, and escalate terminal failures up to three parents.
 - Warn prominently about orphaned notifications in read-only heavy status; add `heavy notify-redeliver ID` to retry stored orphan reports.
