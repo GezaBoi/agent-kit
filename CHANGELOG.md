@@ -1,3 +1,7 @@
+# Unreleased
+
+- Find Python 3.11+ when entry points start with an older Python, or report how to configure it.
+
 # 0.6.6
 
 - Normalize `paseo:` recipient IDs for new and legacy notifications.

@@ -1,2 +1,12 @@
 #!/bin/sh
-exec python3 "$(dirname "$0")/sync.py" "$@"
+found='no usable python3'
+for candidate in "${AGENT_KIT_PYTHON:-}" "$(command -v python3)" /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    case "$candidate" in */*) ;; *) candidate=./$candidate ;; esac
+    if version=$("$candidate" -c 'import sys; print("{}.{} at {}".format(*sys.version_info[:2], sys.executable)); sys.exit(sys.version_info < (3, 11))' 2>/dev/null); then
+        exec "$candidate" "$(dirname "$0")/sync.py" "$@"
+    fi
+    if [ "$found" = 'no usable python3' ] && [ -n "$version" ]; then found=$version; fi
+done
+printf '%s\n' "agent-kit needs Python 3.11+ (found $found); set AGENT_KIT_PYTHON or put Homebrew python3 on PATH" >&2
+exit 2
