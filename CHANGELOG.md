@@ -1,3 +1,7 @@
+# 0.6.8
+
+- token-policy: waits must use a durable notifier (`heavy --background --notify`); polling exec cells die with idle runtime collection.
+
 # 0.6.7
 
 - Find Python 3.11+ when entry points start with an older Python (child tools too), or report how to configure it.
