@@ -8,6 +8,7 @@ if sys.version_info < (3, 11):
                 try: os.execve(candidate, [candidate, __file__, *sys.argv[1:]], dict(os.environ, AGENT_KIT_PY_REEXEC='1'))
                 except OSError: continue
     sys.stderr.write(f'agent-kit needs Python 3.11+ (found {sys.version_info.major}.{sys.version_info.minor} at {sys.executable}); set AGENT_KIT_PYTHON or put Homebrew python3 on PATH\n'); sys.exit(2)
+os.environ.pop('AGENT_KIT_PY_REEXEC', None)
 import argparse
 import json
 from pathlib import Path

@@ -57,3 +57,12 @@ class PythonGuardTests(unittest.TestCase):
                 result = self.invoke(entry, '--help')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('usage:', result.stdout)
+
+    def test_reexec_marker_does_not_reach_children(self):
+        self.env['AGENT_KIT_PYTHON'] = sys.executable
+        log = Path(self.id().replace('.', '-')).with_suffix('.log')
+        log = Path('/tmp')/log.name
+        self.addCleanup(lambda: log.unlink(missing_ok=True))
+        result = self.invoke(SYSTEM_PYTHON, ROOT/'tools/run-quiet', '--log', log, '--label', 'chain', '--',
+                             SYSTEM_PYTHON, ROOT/'tools/friction', '--help')
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
