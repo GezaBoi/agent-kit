@@ -1,3 +1,7 @@
+# 0.6.9
+
+- token-policy: a turn started by a heavy/pr-watch notice must report to the parent itself; Paseo finish callbacks are one-shot and not armed by CLI sends.
+
 # 0.6.8
 
 - token-policy: waits must use a durable notifier (`heavy --background --notify`); polling exec cells die with idle runtime collection.
