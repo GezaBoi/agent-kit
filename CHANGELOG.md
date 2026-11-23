@@ -1,4 +1,4 @@
-# Unreleased
+# 0.6.10
 
 - Pass `heavy hold` and `heavy release` through in scheduler mode and check active holds before headed UI work.
 
