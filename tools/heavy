@@ -20,12 +20,24 @@ from machine import heavy_mode, project_context
 import notifications
 
 CLASSES=('xcode','browser-e2e','container','next-build','unit-test','install','batch')
+def scheduler_invocation(scheduler, args):
+    project = project_context()
+    return [scheduler, '--project', project['id'], '--project-name', project['name'],
+            '--project-max', str(project['max']), *args]
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('hold', 'release'):
+        scheduler = heavy_mode()['path']
+        if not scheduler:
+            print(f'heavy: {sys.argv[1]} requires scheduler mode', file=sys.stderr)
+            return 2
+        os.execvpe(scheduler, scheduler_invocation(scheduler, sys.argv[1:]), os.environ)
     # Split before argparse: options after -- belong entirely to the command.
     args=sys.argv[1:]; command=[]
     if '--' in args:
         split=args.index('--'); args,command=args[:split],args[split+1:]
-    p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    p=argparse.ArgumentParser(description=__doc__, epilog='Scheduler controls: heavy hold --help and heavy release --help.', allow_abbrev=False)
     p.add_argument('job_class',choices=(*CLASSES,'status','notify-redeliver','notify-dismiss')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--notify-fallback'); p.add_argument('--_notification',help=argparse.SUPPRESS); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
     p.add_argument('notification_id',nargs='?')
     p.add_argument('--older-than',type=float,metavar='HOURS')
@@ -72,8 +84,7 @@ def main():
         notifications.attach(a._notification,os.getpid())
     def invocation():
         if scheduler:
-            project=project_context()
-            return [scheduler,'--project',project['id'],'--project-name',project['name'],'--project-max',str(project['max']),a.job_class,'--',*command]
+            return scheduler_invocation(scheduler, [a.job_class, '--', *command])
         return command
     if not a._worker:
         args=invocation()

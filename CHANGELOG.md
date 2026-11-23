@@ -1,3 +1,7 @@
+# Unreleased
+
+- Pass `heavy hold` and `heavy release` through in scheduler mode and check active holds before headed UI work.
+
 # 0.6.9
 
 - token-policy: a turn started by a heavy/pr-watch notice must report to the parent itself; Paseo finish callbacks are one-shot and not armed by CLI sends.
