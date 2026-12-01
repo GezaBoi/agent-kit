@@ -57,6 +57,71 @@ class FrictionTests(unittest.TestCase):
         self.assertEqual(self.items()[0]['count'],2)
         self.add('--cause','A separate flaky test')
         self.assertEqual(len(self.items()),2)
+    def test_amend_updates_only_the_selected_occurrence_and_rebuilds_totals(self):
+        self.add('--id', 'slow', '--occurrence-id', 'first')
+        self.add('--id', 'slow', '--occurrence-id', 'second', '--lost-minutes', '15')
+        before = self.items()[0]
+        path = self.base/'state/agent-kit/friction/alpha.jsonl'
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        events[-1]['item'].update(lost_minutes=100, estimated_tokens=200, estimated_usd=3)
+        path.write_text(''.join(json.dumps(event)+'\n' for event in events))
+        self.cli('--project', 'alpha', 'amend', 'slow', '--occurrence', 'first',
+                 '--lost-minutes', '25.5', '--note', 'Recovered from timestamps')
+        item = self.items()[0]
+        self.assertEqual(item['lost_minutes'], 40.5)
+        self.assertIsNone(item['estimated_tokens'])
+        self.assertIsNone(item['estimated_usd'])
+        self.assertEqual(item['occurrences'][1], before['occurrences'][1])
+        first = item['occurrences'][0]
+        self.assertEqual(first['lost_minutes'], 25.5)
+        audit, = first['amended']
+        datetime.fromisoformat(audit['at'])
+        self.assertEqual({key: value for key, value in audit.items() if key != 'at'},
+                         {'field': 'lost_minutes', 'old': None, 'new': 25.5, 'note': 'Recovered from timestamps'})
+
+        self.cli('--project', 'alpha', 'amend', 'slow', '--occurrence', 'first',
+                 '--lost-minutes', '0', '--estimated-tokens', '500', '--estimated-usd', '1.25')
+        item = self.items()[0]
+        self.assertEqual((item['lost_minutes'], item['estimated_tokens'], item['estimated_usd']), (15, 500, 1.25))
+        first = item['occurrences'][0]
+        self.assertEqual((first['lost_minutes'], first['estimated_tokens'], first['estimated_usd']), (0, 500, 1.25))
+        self.assertEqual(first['amended'][0], audit)
+        self.assertEqual([(entry['field'], entry['old'], entry['new']) for entry in first['amended'][1:]],
+                         [('lost_minutes', 25.5, 0), ('estimated_tokens', None, 500), ('estimated_usd', None, 1.25)])
+        self.assertEqual({k: v for k, v in item.items() if k not in
+                          ('occurrences', 'lost_minutes', 'estimated_tokens', 'estimated_usd')},
+                         {k: v for k, v in before.items() if k not in
+                          ('occurrences', 'lost_minutes', 'estimated_tokens', 'estimated_usd')})
+
+    def test_amend_rejects_unknown_ids_and_invalid_estimates(self):
+        self.add('--id', 'slow', '--occurrence-id', 'first')
+        before = self.items()
+        cases = [
+            ('missing', 'first', ('--lost-minutes', '5'), 'unknown friction id: missing'),
+            ('slow', 'missing', ('--lost-minutes', '5'), 'unknown occurrence id for friction slow: missing'),
+            ('slow', 'first', ('--note', 'note only'), 'requires at least one numeric estimate field'),
+            ('slow', 'first', ('--lost-minutes=-1',), 'lost_minutes must be a finite nonnegative number'),
+            ('slow', 'first', ('--estimated-usd=nan',), 'estimated_usd must be a finite nonnegative number'),
+            ('slow', 'first', ('--estimated-tokens=1.5',), 'invalid int value'),
+        ]
+        for record_id, occurrence_id, args, error in cases:
+            with self.subTest(args=args, record_id=record_id, occurrence_id=occurrence_id):
+                result = self.cli('--project', 'alpha', 'amend', record_id,
+                                  '--occurrence', occurrence_id, *args, ok=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+        self.assertEqual(self.items(), before)
+
+    def test_add_hints_once_for_new_merged_occurrence_without_minutes(self):
+        self.assertEqual(self.add('--id', 'slow', '--occurrence-id', 'first').stderr, '')
+        merged = self.add()
+        occurrence_id = json.loads(merged.stdout)['occurrences'][-1]['id']
+        self.assertEqual(merged.stderr.splitlines(), [
+            f'no --lost-minutes recorded; use `friction amend slow --occurrence {occurrence_id} --lost-minutes N` to correct',
+        ])
+        self.assertEqual(self.add('--occurrence-id', occurrence_id).stderr, '')
+        self.assertEqual(self.add('--lost-minutes', '0').stderr, '')
+
     def test_thresholds_unknown_costs_and_scope(self):
         self.assertNotIn('FIX PROPOSAL DUE',self.add().stdout)
         self.assertNotIn('FIX PROPOSAL DUE',self.add().stdout)

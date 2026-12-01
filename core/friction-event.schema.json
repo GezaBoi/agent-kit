@@ -28,7 +28,8 @@
         "add",
         "import",
         "set-state",
-        "auto-archive"
+        "auto-archive",
+        "amend"
       ]
     },
     "evidence": {
@@ -350,6 +351,47 @@
         },
         "extra": {
           "type": "object"
+        },
+        "amended": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "field",
+              "old",
+              "new",
+              "note"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "field": {
+                "enum": [
+                  "lost_minutes",
+                  "estimated_tokens",
+                  "estimated_usd"
+                ]
+              },
+              "old": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "new": {
+                "type": "number",
+                "minimum": 0
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          }
         }
       },
       "required": [

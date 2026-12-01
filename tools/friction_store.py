@@ -14,6 +14,7 @@ import subprocess
 import uuid
 
 STATES = ('open', 'fix-agreed', 'solved', 'archived')
+ESTIMATE_FIELDS = ('lost_minutes', 'estimated_tokens', 'estimated_usd')
 DEFAULTS = {'proposal_occurrences': 3, 'proposal_lost_minutes': 120,
             'proposal_human_interruptions': 1}
 
@@ -55,6 +56,12 @@ def strings(value, name):
     if not isinstance(value, list) or not all(isinstance(x,str) and x.strip() for x in value):
         raise ValueError(name+' must be a list of nonempty strings')
     return list(dict.fromkeys(value))
+
+def recompute_estimates(item):
+    for field in ESTIMATE_FIELDS:
+        values = [entry[field] for entry in item['occurrences'] if entry.get(field) is not None]
+        item[field] = sum(values) if values else None
+
 
 def normalize(value): return ' '.join(re.findall(r'\w+', value.casefold()))
 
@@ -136,7 +143,7 @@ class Store:
             (item['lost_minutes'] or 0) >= self.config['proposal_lost_minutes'] or
             item['human_interruptions'] >= self.config['proposal_human_interruptions'])
 
-    def add(self, data, historical=False, validate_only=False):
+    def add(self, data, historical=False, validate_only=False, *, on_merge=None):
         data = copy.deepcopy(data)
         allowed = {'id','what','cause','confidence','kind','scope','fix_idea','owner','lost_minutes',
             'estimated_tokens','estimated_usd','agent_ids','links','human_interruptions','count',
@@ -152,7 +159,7 @@ class Store:
         confidence = data.get('confidence','unknown')
         if confidence not in ('unknown','low','medium','high'): raise ValueError('invalid cause confidence')
         if data.get('scope','project') not in ('project','kit'): raise ValueError('scope must be project or kit')
-        for field in ('lost_minutes','estimated_tokens','estimated_usd'):
+        for field in ESTIMATE_FIELDS:
             if data.get(field) is not None: numeric(data[field],field,integer=field=='estimated_tokens')
         count = numeric(data.get('count',1),'count',integer=True)
         if count < 1: raise ValueError('count must be positive')
@@ -182,6 +189,7 @@ class Store:
             item = items.get(data.get('id')) if data.get('id') else next((x for x in items.values() if similar(x,{'what':what,'cause':cause})),None)
             if item and any(x['id']==occurrence['id'] for x in item['occurrences']):
                 return copy.deepcopy(item), self.due(item)
+            merged = item is not None
             if not item:
                 item = {'id':data.get('id') or uuid.uuid4().hex[:12], 'project':self.project,
                     'first_seen':iso(first),'last_seen':iso(at),'what':what,'cause':cause,'confidence':confidence,
@@ -206,13 +214,38 @@ class Store:
                 item['notes']='\n\n'.join(filter(None,(item.get('notes',''),notes)))
             item.setdefault('extra',{}).update(data.get('extra',{}))
             item['count']+=count; item['human_interruptions']+=human
-            for field in ('lost_minutes','estimated_tokens','estimated_usd'):
-                if occurrence[field] is not None: item[field]=(item[field] or 0)+occurrence[field]
             item['agent_ids']=list(dict.fromkeys(item['agent_ids']+agents))
             for key in links: item['links'][key]=list(dict.fromkeys(item['links'][key]+links[key]))
             item['occurrences'].append(occurrence)
+            recompute_estimates(item)
             self.append(stream,item,'import' if historical else 'add')
-            return copy.deepcopy(item),self.due(item)
+        if merged and on_merge is not None:
+            on_merge(item['id'], occurrence['id'])
+        return copy.deepcopy(item), self.due(item)
+
+    def amend(self, identifier, occurrence_id, estimates, note=''):
+        if not estimates or estimates.keys() - set(ESTIMATE_FIELDS):
+            raise ValueError('amend requires at least one numeric estimate field')
+        for field, value in estimates.items():
+            numeric(value, field, integer=field == 'estimated_tokens')
+        note = text(note, 'note')
+        with self.transaction() as (stream, items):
+            if identifier not in items:
+                raise ValueError('unknown friction id: '+identifier)
+            item = items[identifier]
+            occurrence = next((entry for entry in item['occurrences'] if entry['id'] == occurrence_id), None)
+            if occurrence is None:
+                raise ValueError(f'unknown occurrence id for friction {identifier}: {occurrence_id}')
+            at = iso(self.clock())
+            for field, value in estimates.items():
+                old = occurrence.get(field)
+                if old != value:
+                    occurrence[field] = value
+                    occurrence.setdefault('amended', []).append(
+                        {'at': at, 'field': field, 'old': old, 'new': value, 'note': note})
+            recompute_estimates(item)
+            self.append(stream, item, 'amend')
+            return copy.deepcopy(item)
 
     def set_state(self, identifier, state, evidence='', owner=None):
         if state not in STATES: raise ValueError('invalid state')

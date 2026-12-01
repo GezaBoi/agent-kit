@@ -33,6 +33,8 @@ Inspect ambiguous matches and use explicit ids for distinct causes. Reusing an
 occurrence id on the same item is a no-op, retaining original evidence/costs.
 Use the same episode id across retries/resumes and distinct ids for real recurrence.
 
+Use `friction amend <id> --occurrence <occ> --lost-minutes N` to correct an episode. `--estimated-tokens`, `--estimated-usd` and `--note` are also available. Corrections are audited on the episode and refresh record totals.
+
 Lifecycle: open → fix-agreed → solved → archived. `set-state` requires explicit
 nonempty authorization evidence for fix-agreed and verification evidence for solved.
 It cannot grant or verify authority itself. Solved starts a 14-day watch; an add to

@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 import re
 from machine import project_context, registered_project
-from friction_store import (Store, digest, import_json, import_md, project_file,
+from friction_store import (ESTIMATE_FIELDS, Store, digest, import_json, import_md, project_file,
                             safe_directory, validate_config, known_directories, directory_items, json_payload)
 
 
@@ -58,8 +58,16 @@ def main():
     add.add_argument('--kind',choices=('one-off','systemic'))
     add.add_argument('--scope',choices=('project','kit'))
     add.add_argument('--confidence',choices=('unknown','low','medium','high'))
-    for key in ('lost-minutes','estimated-usd'): add.add_argument('--'+key,type=float)
-    for key in ('estimated-tokens','count'): add.add_argument('--'+key,type=int)
+    amend = sub.add_parser('amend', help='correct estimates on an existing occurrence')
+    amend.add_argument('id')
+    amend.add_argument('--occurrence', required=True)
+    amend.add_argument('--note', default='')
+    for field in ESTIMATE_FIELDS:
+        flag = '--'+field.replace('_', '-')
+        field_type = int if field == 'estimated_tokens' else float
+        add.add_argument(flag, type=field_type)
+        amend.add_argument(flag, type=field_type)
+    add.add_argument('--count', type=int)
     for key in ('agent-id','commit','link'): add.add_argument('--'+key,action='append',default=[])
     add.add_argument('--pr',dest='pr_number',action='append',default=[])
     add.add_argument('--human-interruption',action='store_true')
@@ -106,9 +114,16 @@ def main():
               'lost_minutes','estimated_tokens','estimated_usd','count','occurrence_id') if getattr(a,key) is not None}
         data.update(agent_ids=a.agent_id,human_interruptions=int(a.human_interruption),
                     links={'prs':a.pr_number,'commits':a.commit,'other':a.link})
-        item,due=store.add(data)
+        def hint(record_id, occurrence_id):
+            print(f"no --lost-minutes recorded; use `friction amend {record_id} "
+                  f"--occurrence {occurrence_id} --lost-minutes N` to correct", file=sys.stderr)
+
+        item,due=store.add(data, on_merge=hint if a.lost_minutes is None else None)
         print(json.dumps(item,ensure_ascii=False,indent=2))
         if due: print('FIX PROPOSAL DUE: '+item['id']+' — evidence and smallest useful fix; obtain required authority.')
+    elif a.action == 'amend':
+        estimates = {field: getattr(a, field) for field in ESTIMATE_FIELDS if getattr(a, field) is not None}
+        print(json.dumps(store.amend(a.id, a.occurrence, estimates, a.note), ensure_ascii=False, indent=2))
     elif a.action in ('list','export','show'):
         items=store.items()
         if a.action=='show':

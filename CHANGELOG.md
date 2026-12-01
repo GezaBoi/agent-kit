@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add `friction amend` for audited episode estimate corrections and prompt for missing minutes when a new episode merges into a record.
+
 # 0.6.12
 
 - `sync`: skip Git-prunable worktrees when materializing a private install (no more exit 2 on stale temp worktrees).
