@@ -1,3 +1,7 @@
+# 0.6.12
+
+- `sync`: skip Git-prunable worktrees when materializing a private install (no more exit 2 on stale temp worktrees).
+
 # 0.6.11
 
 - `worktrees`: report Git-prunable worktrees as verdict `prunable` (with git's reason) instead of an error.

@@ -118,6 +118,14 @@ class KitTests(unittest.TestCase):
         for repo in (self.repo,first,second):
             self.cli('doctor',repo)
             self.assertEqual(run('git','status','--porcelain',cwd=repo).stdout,'')
+    def test_private_install_skips_prunable_worktrees(self):
+        stale=self.base/'stale-tmp'; good=self.base/'good-two'
+        run('git','worktree','add','-b','stale',stale,cwd=self.repo)
+        run('git','worktree','add','-b','good2',good,cwd=self.repo)
+        (stale/'.git').unlink()  # e.g. macOS tmp cleanup removed the gitdir file
+        result=self.sync('private')
+        self.assertNotIn(str(stale.resolve()),result.stdout)
+        self.cli('doctor',good)
     def test_existing_worktree_conflict_is_preserved_and_reported(self):
         bad=self.base/'conflicting'; good=self.base/'good'
         run('git','worktree','add','-b','bad',bad,cwd=self.repo)

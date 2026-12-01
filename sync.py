@@ -164,7 +164,7 @@ def existing_worktrees(repo):
     records = git(repo,'worktree','list','--porcelain','-z').split('\0\0')
     for record in records:
         fields = record.split('\0')
-        if 'bare' in fields: continue
+        if 'bare' in fields or any(f == 'prunable' or f.startswith('prunable ') for f in fields): continue  # stale registration; nothing to materialize
         for field in fields:
             if field.startswith('worktree '): yield Path(field[len('worktree '):]).resolve()
 
