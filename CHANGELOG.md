@@ -1,4 +1,4 @@
-# Unreleased
+# 0.6.13
 
 - Add `friction amend` for audited episode estimate corrections and prompt for missing minutes when a new episode merges into a record.
 
