@@ -465,6 +465,11 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
              auto_hours=24, no_pr_days=7, review_days=3,
              preserve=(), identical=(), main=None, cwds=None, abandoned=False):
     info = empty_info(row)
+    if 'prunable' in row:
+        reason = row['prunable']
+        message = 'prunable' if reason is True else f'prunable: {reason}'
+        info.update(verdict='prunable', reasons=[message], blockers=[message])
+        return info
     path = Path(info['path'])
     if not path.is_dir():
         raise ValueError('worktree directory missing; inspect git worktree prune manually')
@@ -475,8 +480,8 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     blockers = list(errors)
     if blocker := process_blocker(path, cwds):
         blockers.append(blocker)
-    if 'locked' in row or 'prunable' in row:
-        blockers.append('worktree locked or prunable')
+    if 'locked' in row:
+        blockers.append('worktree locked')
     index = git(path, 'ls-files', '-v', '-z').stdout.split('\0')
     if any(entry and (entry[0] == 'S' or entry[0].islower()) for entry in index):
         blockers.append('index has skip-worktree or assume-unchanged entries; hidden changes cannot be verified')

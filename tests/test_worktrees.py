@@ -144,6 +144,20 @@ else: raise SystemExit(0)
         self.assertTrue(v['env']['ignored_data'])
         self.assertFalse(v['kit-only']['ignored_data'])
 
+    def test_prunable_worktree_is_reported_and_left_in_place(self):
+        path = self.worktree('stale')
+        leftover = path/'notes.txt'
+        leftover.write_text('keep this')
+        (path/'.git').unlink()
+
+        for flags in ((), ('--archive',)):
+            with self.subTest(flags=flags):
+                row = self.rows(*flags)['stale']
+                self.assertEqual(row['verdict'], 'prunable')
+                self.assertEqual(row['reasons'], ['prunable: gitdir file points to non-existent location'])
+                self.assertEqual(leftover.read_text(), 'keep this')
+        self.assertIn(str(path), git(self.repo, 'worktree', 'list', '--porcelain'))
+
     def test_child_blockers_use_workspace_status_and_activity(self):
         same=self.worktree('same-workspace')
         self.agent('same-parent',same,hours_ago=240)
