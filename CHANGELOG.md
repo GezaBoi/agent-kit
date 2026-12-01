@@ -1,3 +1,7 @@
+# 0.6.11
+
+- `worktrees`: report Git-prunable worktrees as verdict `prunable` (with git's reason) instead of an error.
+
 # 0.6.10
 
 - Pass `heavy hold` and `heavy release` through in scheduler mode and check active holds before headed UI work.
