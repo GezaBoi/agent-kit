@@ -236,5 +236,4 @@ rollout, daemon installation or profile changes.
 
 ## Unreleased
 
-- Add a fresh-start project onboarding guide, including current CLI prerequisites,
-  profile-free kickoff rendering, and the unimplemented machine-setup flow.
+- Add a fresh-start onboarding guide for profile-free project kickoff and approved machine setup.
