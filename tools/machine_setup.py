@@ -43,6 +43,10 @@ CODEX_DEFAULT_WINDOWS = {
 }
 UNAVAILABLE = {'unavailable', 'disabled', 'not-installed', 'not installed', 'error'}
 THINKING = ('high', 'medium', 'low')
+DISCOVERY_LIMITS = (
+    'Discovery uses Paseo provider and model availability or local CLI installation. '
+    'Login, subscription entitlements, and model access are unverified.'
+)
 
 
 class SetupError(ValueError):
@@ -571,8 +575,6 @@ def rollback(root, paths, stamp, result):
 
     result['preset'] = manifest['preset']
     result['reason'] = 'restore the verified state before setup'
-    # A previous invocation may already have restored Paseo before failing.
-    result['reload_required'] = 'paseo' in files and manifest['state'] == 'applied'
     try:
         for name, change in reversed(list(pending.items())):
             if snapshot(change.path) != change.before:
@@ -617,7 +619,8 @@ def report(result, changes, as_json):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='agent-kit machine-setup', description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog='agent-kit machine-setup', description=__doc__,
+                                     epilog=DISCOVERY_LIMITS, allow_abbrev=False)
     parser.add_argument('--preset', choices=('auto', 'claude', 'codex', 'mixed'), default='auto')
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--dry-run', action='store_true', help='preview managed changes (default)')
@@ -643,6 +646,7 @@ def main(argv=None):
             with transaction_lock(root):
                 rollback(root, paths, args.rollback, result)
         else:
+            result['discovery_limits'] = DISCOVERY_LIMITS
             preset, reason, proposed, changes = plan(paths, args.preset)
             result.update(preset=preset, reason=reason, proposed_values=proposed)
             if args.apply and changes:

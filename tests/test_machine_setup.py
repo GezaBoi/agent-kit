@@ -105,6 +105,7 @@ print(json.dumps(data[key]))
         self.assertEqual(preview['action'], 'dry-run')
         self.assertEqual(preview['preset'], 'claude')
         self.assertIn('availability', preview['reason'])
+        self.assertIn('subscription', preview['discovery_limits'])
         self.assertTrue(preview['reload_required'])
         self.assertEqual(preview['proposed_values']['claude']['autoCompactWindow'], 130_000)
         self.assertEqual(set(preview['changed_files']), {str(self.paths[name]) for name in ('paseo', 'claude')})
@@ -318,6 +319,19 @@ print(json.dumps(data[key]))
         retry = self.command('--rollback', stamp)
         self.assertEqual(retry['changed_files'], [str(self.paths['paseo'])])
         self.assertTrue(retry['reload_required'])
+
+    def test_rollback_retry_after_files_restored_reports_no_changes(self):
+        stamp = self.command('--apply')['backup_stamp']
+        with patch.object(machine_setup, 'save_manifest', side_effect=OSError):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(machine_setup.main(['--rollback', stamp, '--json']), 2)
+        first = json.loads(output.getvalue())
+        self.assertTrue(first['reload_required'])
+        self.assertFalse(any(path.exists() for path in self.paths.values()))
+        retry = self.command('--rollback', stamp)
+        self.assertEqual(retry['changed_files'], [])
+        self.assertFalse(retry['reload_required'])
 
 
 if __name__ == '__main__':
