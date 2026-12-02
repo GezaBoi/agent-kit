@@ -104,6 +104,19 @@ const recipient = z.object({
   title: z.string(),
 });
 
+export const boardChatRpc = defineRpc({
+  name: "board.chat",
+  input: z.strictObject({
+    ...target,
+    destination: z.discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("owner") }),
+      z.strictObject({ kind: z.literal("designer") }),
+      z.strictObject({ kind: z.literal("checklist"), checkId: slug }),
+    ]),
+  }),
+  output: z.object({ agentId: id, title: z.string() }),
+});
+
 export const boardListRpc = defineRpc({
   name: "board.list",
   input: z.strictObject({

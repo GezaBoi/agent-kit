@@ -2,12 +2,13 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
 import {
   boardActionRpc,
+  boardChatRpc,
   boardListRpc,
   boardPreviewRpc,
   boardShowRpc,
 } from "../shared/board";
 import { BoardCli } from "./cli";
-import { openQuestion, resolveRecipients } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveRecipients } from "./recipients";
 import { projects, resolveScope, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
@@ -90,6 +91,13 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   server.handle(boardShowRpc, async (input, { paseo }) => {
     const { item } = await readTarget(paseo, await BoardCli.fromDaemonPath(), input);
     return { item };
+  });
+
+  server.handle(boardChatRpc, async (input, { paseo }) => {
+    const cli = await BoardCli.fromDaemonPath();
+    const { item, location } = await readTarget(paseo, cli, input);
+    const { agentId, title } = await resolveBoardChat(paseo, cli, location, item, input.destination);
+    return { agentId, title };
   });
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {

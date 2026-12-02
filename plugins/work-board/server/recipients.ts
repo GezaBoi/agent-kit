@@ -1,5 +1,5 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import type { BoardItem, boardPreviewRpc } from "../shared/board";
+import type { BoardItem, boardChatRpc, boardPreviewRpc } from "../shared/board";
 import type { BoardCli } from "./cli";
 import { workspace, type Daemon, type Location } from "./scope";
 
@@ -22,9 +22,7 @@ export function openQuestion(item: BoardItem, questionId: string) {
   return question;
 }
 
-export async function resolveRecipients(
-  paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem, action: Preview,
-) {
+function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem) {
   const repositoryChecks = new Map<string, Promise<string>>();
   async function checkRepository(cwd: string) {
     let check = repositoryChecks.get(cwd);
@@ -36,7 +34,7 @@ export async function resolveRecipients(
     if (await check !== item.repository_key) throw new Error("The recipient is outside this board repository.");
   }
 
-  async function resolveAgent(id: string | null) {
+  return async function resolveAgent(id: string | null) {
     if (!id || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) {
       throw new Error("The board does not identify a valid Paseo recipient.");
     }
@@ -74,11 +72,18 @@ export async function resolveRecipients(
       route: { handle, agentId: id, workspaceId, title: agent.title?.trim() || id },
     };
   }
+}
 
+type ResolveAgent = ReturnType<typeof agentResolver>;
+
+export async function resolveRecipients(
+  paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem, action: Preview,
+) {
+  const resolveAgent = agentResolver(paseo, cli, location, item);
   if (action.kind === "answer") {
     const asker = await resolveAgent(openQuestion(item, action.questionId).asked_by);
     if (asker.agent.archivedAt) throw new Error("The asking agent is archived.");
-    return { primary: asker.route };
+    return { primary: asker.route, notice: undefined, ownerTitle: undefined };
   }
   if (action.kind === "claim" && (item.claim || item.status === "done")) {
     throw new Error("Only an active, unclaimed deliverable can be claimed.");
@@ -87,7 +92,12 @@ export async function resolveRecipients(
     throw new Error("The deliverable has no claim to resume.");
   }
 
-  const owner = await resolveAgent(item.owner);
+  return ownerRoute(resolveAgent, item.owner);
+}
+
+async function ownerRoute(resolveAgent: ResolveAgent, ownerId: string | null, chatOnly = false) {
+  const owner = await resolveAgent(ownerId);
+  if (chatOnly && !owner.agent.archivedAt) return { primary: owner.route, notice: undefined, ownerTitle: owner.route.title };
   let primary: Route | undefined = owner.agent.archivedAt ? undefined : owner.route;
   let notice: Route | undefined;
   let current = owner;
@@ -107,6 +117,7 @@ export async function resolveRecipients(
     current = await resolveAgent(parentId);
     if (current.agent.archivedAt) continue;
     primary ??= current.route;
+    if (chatOnly) break;
     if (current.agent.labels.role?.toLowerCase() === "orchestrator") {
       if (primary.agentId !== current.agent.id) notice = current.route;
       break;
@@ -115,4 +126,46 @@ export async function resolveRecipients(
 
   if (!primary) throw new Error("The archived owner has no live recipient in this project.");
   return { primary, notice, ownerTitle: owner.route.title };
+}
+
+export async function resolveBoardChat(
+  paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem,
+  destination: RpcInput<typeof boardChatRpc>["destination"],
+) {
+  const resolveAgent = agentResolver(paseo, cli, location, item);
+  if (destination.kind === "owner" && item.owner) {
+    return (await ownerRoute(resolveAgent, item.owner, true)).primary;
+  }
+  if (destination.kind === "checklist") {
+    const check = item.checklist.find(({ id }) => id === destination.checkId);
+    const target = await resolveAgent(check?.assignee ?? null);
+    if (target.agent.archivedAt) throw new Error("The checklist assignee is archived.");
+    return target.route;
+  }
+
+  const designer = destination.kind === "designer";
+  if (designer && !item.design) throw new Error("This deliverable has no linked mockups.");
+  const roles = designer ? ["Designer", "designer"] : ["Orchestrator", "orchestrator"];
+  const matches = new Set<string>();
+  for (const role of roles) {
+    const labels: Record<string, string> = designer ? { role, deliverable: item.deliverable } : { role };
+    const { entries, pageInfo } = await paseo.agents.list({
+      filter: { projectKeys: [location.projectId], labels, includeArchived: false },
+      page: { limit: 3 },
+    });
+    if (pageInfo.hasMore) throw new Error("More than one matching agent was found in this project.");
+    for (const { agent } of entries) {
+      if (!agent.archivedAt && agent.labels.role === role
+        && (!designer || agent.labels.deliverable === item.deliverable)) matches.add(agent.id);
+    }
+  }
+  const [id] = matches;
+  if (matches.size !== 1) {
+    throw new Error(designer
+      ? "No unique Designer is available for this deliverable."
+      : "No unique Orchestrator is available for this project.");
+  }
+  const target = await resolveAgent(id);
+  if (target.agent.archivedAt) throw new Error("The selected agent is archived.");
+  return target.route;
 }

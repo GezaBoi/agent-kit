@@ -11,6 +11,7 @@ import type { input, output, ZodType } from "zod";
 import contribute from "../index.server";
 import {
   boardActionRpc,
+  boardChatRpc,
   boardListRpc,
   boardPreviewRpc,
   boardRepository,
@@ -116,6 +117,13 @@ async function fixture(t: TestContext) {
   const hooks = { onRefresh: (_id: string) => {} };
   const paseo = {
     agents: {
+      list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => ({
+        entries: [...agents.values()].filter((agent) => !agent.archivedAt
+          && filter.projectKeys.includes(workspaces.get(agent.workspaceId)?.projectId ?? "")
+          && Object.entries(filter.labels).every(([key, value]) => agent.labels[key] === value)
+        ).map((agent) => ({ agent })),
+        pageInfo: { hasMore: false },
+      }),
       ref: (id: string) => ({
         address: { serverId: "fixture", agentId: id },
         refresh: async () => {
@@ -218,6 +226,7 @@ test("archived owner follows persisted project placement and sends one message t
   f.workspaces.delete("linked");
   execFileSync("git", ["worktree", "remove", f.linked], { cwd: f.repo, stdio: "pipe" });
   const scope = { kind: "project", projectId: "project" } as const;
+  assert.equal((await f.rpc(boardChatRpc, { ...f.target, scope, destination: { kind: "owner" } })).agentId, "parent");
   const { item } = await f.rpc(boardShowRpc, { ...f.target, scope });
   const claim = { ...f.target, scope, revision: item.updated_at, kind: "claim" } as const;
   const preview = await f.rpc(boardPreviewRpc, claim);
@@ -228,6 +237,23 @@ test("archived owner follows persisted project placement and sends one message t
     ["parent", 'Casey is handling "Milestone 6 — staging rollout" himself. Pause or work around it — don\'t ask again until he resumes it.'],
     ["parent", 'Casey is done handling "Milestone 6 — staging rollout". Please resume.'],
   ]);
+});
+
+test("board chat resolves the owner, unassigned fallback and same-deliverable designer without sending", async (t) => {
+  const f = await fixture(t);
+  const owner = { kind: "owner" } as const;
+  assert.equal((await f.rpc(boardChatRpc, { ...f.target, destination: owner })).agentId, "lead");
+  f.cli(f.repo, "add", "Unassigned", "--deliverable", "unassigned");
+  assert.equal((await f.rpc(boardChatRpc, { ...f.target, deliverable: "unassigned", destination: owner })).agentId, "parent");
+
+  const directory = join(f.linked, "design");
+  await mkdir(directory);
+  await writeFile(join(directory, "canvas.json"), JSON.stringify({ slug: "work", artboards: ["Queue list"] }));
+  const designer = { kind: "designer" } as const;
+  await assert.rejects(f.rpc(boardChatRpc, { ...f.target, destination: designer }), /No unique Designer/);
+  f.agents.get("reviewer")!.labels = { role: "Designer", deliverable: "work" };
+  assert.equal((await f.rpc(boardChatRpc, { ...f.target, destination: designer })).agentId, "reviewer");
+  assert.equal(f.messages.length, 0);
 });
 
 test("guards scope, exact agent identity, action fields and recipients before mutation", async (t) => {
