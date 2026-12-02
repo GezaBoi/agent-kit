@@ -1,6 +1,8 @@
-# Unreleased
+# 0.8.0
 
-- Document the work-board workflow, CLI contract, private state model and Paseo plugin trust/delivery boundaries for Leads, Orchestrators and workers.
+- Add `agent-kit board`: a machine-local work board (state outside worktrees, keyed by repository) that Orchestrators and Leads maintain: deliverables, checklist, next step, blockers, owner questions (`board ask`), claims, design links. Project, owner agent, role and deliverable are filled in automatically.
+- Add the Work board Paseo plugin (`plugins/work-board`): cross-project overview with owner questions first, project board, role-aware agent panel, Board composer pill, Command Center item and `/board`, Open chat, Mockups row. Answers, "I'll take this" and "Done, resume" are delivered to the owning agent with an orchestrator notice; sending is off unless `[work_board] send = true` in machine.toml (read per request, no restart).
+- Rules: when Orchestrators and Leads update the board; workers only check their own items.
 
 # 0.7.0
 
