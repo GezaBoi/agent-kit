@@ -1,3 +1,8 @@
+# 0.8.1
+
+- Work board: the Board pill and `/board` work for Main Orchestrator chats (`role=main-orchestrator`) and show for orchestrator and Lead chats before a project has board items; worker access requires an existing parent deliverable.
+- Work board: answers and claims are attributed to the overlay `[orchestrator] owner`, then `machine.toml` `[work_board] owner_name`, then "Owner" (was a fixed name).
+
 # 0.8.0
 
 - Add `agent-kit board`: a machine-local work board (state outside worktrees, keyed by repository) that Orchestrators and Leads maintain: deliverables, checklist, next step, blockers, owner questions (`board ask`), claims, design links. Project, owner agent, role and deliverable are filled in automatically.
