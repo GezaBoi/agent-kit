@@ -269,14 +269,18 @@ agent-kit orchestrator /path/to/repo                      # print the kickoff
 agent-kit orchestrator /path/to/repo --predecessor OLD_ID --note "..." --launch
 ```
 
-The kickoff is rendered from the enrolled overlay (`core/templates/orchestrator-kickoff.md`):
+The kickoff uses the project overlay (`core/templates/orchestrator-kickoff.md`):
 safety prelude, workflow, reserved actions, gates, pinned tool paths, operating rules
 (delegation, checkpoints instead of size successions, closed agents, owner versus Main
 Orchestrator routing) and a first turn that reports state without starting work. With
 `--predecessor` it tells the new orchestrator to adopt the old one's children with
 `agents reparent` instead of reading an oversized transcript. Unenrolled repositories are
-refused. `--launch` runs `paseo run --no-wait` in the single local workspace at the
-repository root (or `--workspace`), labelled `role=Orchestrator` and `predecessor=`. It drops
+bootstrapped by setting `[orchestrator] audience = "non-technical"` and
+`owner = "<name/github login>"`; see the [fresh-start onboarding guide](docs/onboarding.md).
+`--launch` runs `paseo run --no-wait` in the single local workspace at the
+repository root (or `--workspace`); create a local workspace with
+`paseo workspace create --isolation local --path /path/to/repo` when needed. It is
+labelled `role=Orchestrator` and `predecessor=`. It drops
 `PASEO_AGENT_ID`, so Paseo records no parent and archiving the launcher cannot cascade. Provider, thinking and mode
 come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 

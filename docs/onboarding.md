@@ -47,9 +47,29 @@ Then launch it:
 agent-kit orchestrator . --launch
 ```
 
-The launcher uses the local Paseo workspace for the checkout. If workspace
-selection is ambiguous, pass `--workspace WORKSPACE_ID`. The orchestrator can
-start without a named profile.
+The launcher needs a local Paseo workspace for the checkout. If none exists,
+create one in Paseo's app by adding the project directory as a local workspace,
+or use the CLI:
+
+```sh
+paseo workspace create --isolation local --path /path/to/project --title "Project"
+```
+
+To identify it, list local workspaces and match the `cwd` to your project path;
+use that row's `workspaceId`:
+
+```sh
+paseo workspace ls --json
+```
+
+The launcher selects the sole matching local workspace automatically. If there
+are multiple matches, pass the desired ID explicitly:
+
+```sh
+agent-kit orchestrator . --workspace WORKSPACE_ID --launch
+```
+
+The orchestrator can start without a named profile.
 
 ## Set up the machine
 
