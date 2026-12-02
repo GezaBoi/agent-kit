@@ -92,12 +92,11 @@ def render(repo, predecessor=None, note=None):
     return root, context['name'], prompt, nontechnical
 
 
-def local_paseo_rows(section, home, *, timeout=4, limit=256 * 1024):
-    label = f'paseo {section} ls'
+def bounded_paseo(command, label, *, env=None, after_start='', timeout=4, limit=256 * 1024):
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
-            ['paseo', section, 'ls', '--json', '--home', str(home)],
+            command, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except OSError:
@@ -109,17 +108,17 @@ def local_paseo_rows(section, home, *, timeout=4, limit=256 * 1024):
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
-                    raise ValueError(f'{label} timed out')
+                    raise ValueError(f'{label} timed out{after_start}')
                 chunk = os.read(process.stdout.fileno(), min(65536, limit - len(output) + 1))
                 if not chunk:
                     break
                 output.extend(chunk)
                 if len(output) > limit:
-                    raise ValueError(f'{label} exceeded its output limit')
+                    raise ValueError(f'{label} exceeded its output limit{after_start}')
             try:
                 code = process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                raise ValueError(f'{label} timed out') from None
+                raise ValueError(f'{label} timed out{after_start}') from None
         finally:
             if process.returncode is None:
                 try:
@@ -127,7 +126,13 @@ def local_paseo_rows(section, home, *, timeout=4, limit=256 * 1024):
                 except ProcessLookupError:
                     pass
     if code:
-        raise ValueError(f'{label} failed (exit {code})')
+        raise ValueError(f'{label} failed (exit {code}){after_start}')
+    return output
+
+
+def local_paseo_rows(section, home):
+    label = f'paseo {section} ls'
+    output = bounded_paseo(['paseo', section, 'ls', '--json', '--home', str(home)], label)
     try:
         rows = json.loads(output)
     except (ValueError, RecursionError):
@@ -204,10 +209,21 @@ def main(argv=None):
             command += ['--'+option, str(value)]
     # paseo run labels the calling agent as parent; a project orchestrator stands outside every cascade.
     env = {key: value for key, value in os.environ.items() if key != 'PASEO_AGENT_ID'}
-    result = subprocess.run([*command, prompt], capture_output=True, text=True, env=env)
-    if result.returncode:
-        raise ValueError(f'paseo run failed (exit {result.returncode}): {result.stderr.strip()[:300]}')
-    print(result.stdout.strip())
+    command.append(prompt)
+    if home is None:
+        result = subprocess.run(command, capture_output=True, text=True, env=env)
+        if result.returncode:
+            raise ValueError(f'paseo run failed (exit {result.returncode}): {result.stderr.strip()[:300]}')
+        output = result.stdout
+    else:
+        after_start = (f'. The agent may have started. Check paseo ls --home {shlex.quote(str(home))} '
+                       'before trying again')
+        captured = bounded_paseo(command, 'paseo run', env=env, after_start=after_start)
+        try:
+            output = captured.decode()
+        except UnicodeDecodeError:
+            raise ValueError(f'paseo run returned invalid text{after_start}') from None
+    print(output.strip())
     return 0
 
 

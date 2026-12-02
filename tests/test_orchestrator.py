@@ -43,6 +43,7 @@ class OrchestratorTests(unittest.TestCase):
         bin_dir.mkdir()
         self.calls = self.base/'calls.json'
         self.queries = self.base/'queries.jsonl'
+        self.launches = self.base/'launches'
         workspaces = json.dumps([{'workspaceId': 'wks_demo', 'isolation': 'local', 'cwd': str(self.repo.resolve())}])
         (bin_dir/'paseo').write_text(
             '#!/usr/bin/env python3\nimport json,os,sys,time\n'
@@ -62,7 +63,11 @@ class OrchestratorTests(unittest.TestCase):
             '                      {"provider": "claude", "status": "available", "enabled": "Enabled"}]))\n'
             '    sys.exit(0)\n'
             'assert sys.argv[1] == "run", sys.argv[1:]\n'
-            'import os\n'
+            f'with open({str(self.launches)!r}, "a") as log: print("run", file=log)\n'
+            'if os.environ.get("TEST_LAUNCH_FAILURE"):\n'
+            '    print("private diagnostic", file=sys.stderr)\n'
+            '    if os.environ["TEST_LAUNCH_FAILURE"] == "timeout": time.sleep(6)\n'
+            '    else: print("x" * 2000000)\n'
             f'open({str(self.calls)!r},"w").write(json.dumps([os.environ.get("PASEO_AGENT_ID"), *sys.argv[1:]])); print("agent-new")\n')
         (bin_dir/'paseo').chmod(0o755)
         self.env = {**os.environ, 'PASEO_AGENT_ID': 'launcher-1', 'AGENT_KIT_CONFIG_HOME': str(self.config),
@@ -214,6 +219,21 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('timed out', result.stderr)
         self.assertFalse(self.calls.exists())
+
+    def test_non_technical_launch_timeout_and_overflow_warn_without_retry(self):
+        repo = self.fresh_project()
+        for failure, message in (('timeout', 'timed out'), ('overflow', 'output limit')):
+            with self.subTest(failure=failure):
+                self.env['TEST_LAUNCH_FAILURE'] = failure
+                result = self.run_kit('--launch', '--workspace', 'fresh-workspace', repo=repo, ok=False)
+                self.assertEqual(self.launches.read_text().splitlines(), ['run'])
+                self.launches.unlink()
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(message, result.stderr)
+                self.assertIn('The agent may have started', result.stderr)
+                self.assertIn(f'paseo ls --home {shlex.quote(self.env["PASEO_HOME"])}', result.stderr)
+                self.assertNotIn('private diagnostic', result.stderr)
 
     def test_minimal_overlay_is_accepted_by_generator(self):
         repo = self.fresh_project()
