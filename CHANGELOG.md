@@ -1,3 +1,7 @@
+# Unreleased
+
+- Document the work-board workflow, CLI contract, private state model and Paseo plugin trust/delivery boundaries for Leads, Orchestrators and workers.
+
 # 0.7.0
 
 - Add `agent-kit machine-setup`: discovers Paseo providers, proposes role profiles (presets `auto`, `claude`, `codex`, `mixed`) plus compaction and tool-output limits sized to the Orchestrator/Lead model window. Dry-run by default; `--apply --expect-plan ID` applies an approved plan with backups; `--rollback STAMP` restores; `--json` for agents.

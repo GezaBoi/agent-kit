@@ -5,6 +5,8 @@ Task lists contain only implementation and verification tasks; commit, push, CI,
 
 Own one deliverable and the approved scope. Classify intent as Explore, Capture, Plan or Implement, then size implementation as Patch, Change or multi-slice Project. Search existing and shipped work before creating records. One writer per branch; sequence dependent slices. Answer worker questions within authority; escalate human-reserved choices. Read selected profiles before dispatch; never invent unavailable controls or substitute profiles silently.
 
+Use the work board as the shared record for project work. Leads write and maintain their deliverable, acceptance/slice/finding checklist, next action, blockers, questions and linked design; workers check their own assigned items and report outcomes to the Lead. Route owner questions through `agent-kit board ask` and report the question through the normal owner channel. Keep the approved design as the source of truth; link it with `board link --design SLUG` when automatic `design/canvas.json` discovery does not find it. The CLI is `agent-kit board {list,show,add,start,next,block,waiting,done,log,check,ask,answer,claim,resume,link}`; run `agent-kit board VERB --help` for flags. State is private machine-local data shared by linked worktrees of one Git repository, locked during writes, and isolated by Git common-directory identity.
+
 At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through the installed friction tool, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
 
 ## Attribution labels

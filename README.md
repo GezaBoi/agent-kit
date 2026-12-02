@@ -284,6 +284,37 @@ labelled `role=Orchestrator` and `predecessor=`. It drops
 `PASEO_AGENT_ID`, so Paseo records no parent and archiving the launcher cannot cascade. Provider, thinking and mode
 come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 
+## Work board
+
+`agent-kit board` records project deliverables, status, next action, blockers,
+checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
+`start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `ask`, `answer`,
+`claim`, `resume` and `link`; use `agent-kit board VERB --help` for arguments.
+Run it from any worktree of the repository: linked worktrees share a private
+machine-local board under `$XDG_STATE_HOME/agent-kit/board` (fallback
+`~/.local/state/agent-kit/board`), guarded by a repository lock. Repository
+identity uses Git's common directory, so another repository gets separate state.
+Board JSON and lock files are user-owned mode 0600 in a mode 0700 directory and
+must remain outside every repository/worktree. `board list --all` discovers
+known repository boards; derived status/counts are computed when reading items.
+
+Leads and Orchestrators create and maintain items. Workers check only their own
+assigned checklist items and report outcomes to the Lead. Send owner questions
+with `agent-kit board ask`; report the question through the normal owner channel.
+Link an approved design with `board link DELIVERABLE --design SLUG`. Otherwise,
+the CLI can discover `design/canvas.json` in the item's worktree; without a
+linked or discovered design, Mockups and Designer chat are omitted.
+
+The Paseo plugin invokes the CLI found on the daemon's absolute `PATH`; make the
+agent-kit executable available there. The SDK provides no authenticated caller
+identity, so a client authorized to invoke the plugin acts as Casey. Repository
+keys, project membership, recipient worktrees and parent routing are checked
+before actions or messages. Archived owners route to the first live parent in
+the verified chain, with an Orchestrator notice when available; an archived
+question asker cannot receive an answer. Delivery `accepted` means the SDK
+accepted the send, while `unconfirmed` means delivery could not be confirmed;
+the plugin does not claim recipient acknowledgement.
+
 ## Worktree cleanup
 
 ```sh
