@@ -250,7 +250,11 @@ def resume(item, args, stamp, by):
     if previous is None:
         raise ValueError('deliverable has no claim to resume')
     item['claim'] = None
-    return 'Resumed work', {'previous_claim': previous}
+    activity = 'Resumed work' if not args.note else 'Resumed work: '+args.note
+    extras = {'previous_claim': previous}
+    if args.note:
+        extras['resume_note'] = args.note
+    return activity, extras
 
 
 def snapshot(value, keys, label):
@@ -362,6 +366,9 @@ def parser():
     take.add_argument('--note', type=nonempty)
     release = mutation('resume', resume)
     release.add_argument('--by', type=nonempty)
+    release.add_argument('--note', type=nonempty)
+    for action in (reply, take, release):
+        action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
     links = mutation('link', link)
     links.add_argument('--design', type=slug)
     links.add_argument('--pr', help='import a dev-insights PR JSON snapshot')
@@ -401,6 +408,9 @@ def mutate(args, directory, root, common, repo):
             note, extras = 'Added deliverable', {}
         else:
             item = locate(items, deliverable)
+            revision = getattr(args, 'if_updated_at', None)
+            if revision is not None and revision != item['updated_at']:
+                raise ValueError('deliverable changed; refresh the board before acting')
             args.project_owner = repo['project_owner']
             note, extras = args.handler(item, args, stamp, by)
         store.refresh_design(item, repo)
