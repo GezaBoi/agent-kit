@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · How agents update it — proposal</title>
+<style>
+  :root{
+    --bg0:#0b0d10; --bg1:#15181d; --bg2:#1c2026; --bg3:#262b32;
+    --border:#2a2f37; --border-soft:#1e2229;
+    --fg:#e9ebee; --fg-muted:#9aa2ac; --fg-faint:#6d7580;
+    --accent:#d97757;
+    --space-unit:8px;
+    --danger:#f0756f; --danger-bg:rgba(240,117,111,.14);
+    --warning:#e3b341; --warning-bg:rgba(227,179,65,.16);
+    --success:#6fcf8e; --success-bg:rgba(111,207,142,.14);
+    --info:#6ea8fe; --info-bg:rgba(110,168,254,.14);
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:13.5px;line-height:1.45;}
+  .screen{width:980px;padding:calc(var(--space-unit)*2.5) calc(var(--space-unit)*2.5) calc(var(--space-unit)*6);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2.5);}
+  h1{font-size:20px;margin:0;font-weight:700;}
+  h2{font-size:12px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .muted{color:var(--fg-muted);}
+  .proposal-badge{display:inline-flex;align-items:center;gap:6px;background:var(--warning-bg);color:var(--warning);border:1px solid var(--warning);border-radius:999px;padding:4px 12px;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;}
+  .columns{display:flex;gap:calc(var(--space-unit)*2.5);align-items:flex-start;}
+  .col{flex:1;display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.5);}
+  .panel{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);padding:calc(var(--space-unit)*1.75);display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);}
+  .term{background:#07090b;border:1px solid var(--border);border-radius:var(--radius-sm);padding:calc(var(--space-unit)*1.5);font-family:var(--mono);font-size:12px;color:#d7f0d7;display:flex;flex-direction:column;gap:9px;overflow-x:auto;}
+  .term .cmd{color:#e9ebee;}
+  .term .cmd b{color:var(--accent);}
+  .term .note{color:var(--fg-faint);font-family:var(--font);font-size:11.5px;padding-left:2px;}
+  table{width:100%;border-collapse:collapse;font-size:12px;}
+  th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--border-soft);vertical-align:top;}
+  th{color:var(--fg-muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.03em;}
+  td.field{font-family:var(--mono);color:var(--accent);white-space:nowrap;}
+  .rules{display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);}
+  .rule{display:flex;gap:10px;border-top:1px solid var(--border-soft);padding-top:calc(var(--space-unit)*1);}
+  .rule:first-child{border-top:none;padding-top:0;}
+  .rule .k{flex:0 0 190px;font-weight:600;font-size:12.5px;}
+  .rule .v{flex:1;font-size:12.5px;color:var(--fg);}
+  .rule .v i{color:var(--fg-muted);font-style:normal;}
+  .tag{display:inline-flex;background:var(--bg2);border:1px solid var(--border);border-radius:5px;padding:1px 6px;font-size:10.5px;color:var(--fg-muted);font-family:var(--mono);}
+
+  .msg{background:var(--bg2);border-left:3px solid var(--accent);border-radius:0 var(--radius-sm) var(--radius-sm) 0;padding:8px 10px;font-family:var(--mono);font-size:11.5px;color:var(--fg);}
+  .msg-to{font-family:var(--font);font-size:11px;color:var(--fg-muted);margin-bottom:4px;}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="update-contract">
+
+  <div data-dc-id="header" style="display:flex;flex-direction:column;gap:8px;">
+    <div class="proposal-badge" data-dc-id="proposal-badge">Proposal — not yet built, for discussion</div>
+    <h1>How agents update it</h1>
+    <div class="faint">A small CLI (`agent-kit board ...`) that orchestrators and Leads call as they work. Every other screen in this design reads only what these calls write — nothing is inferred from chat transcripts.</div>
+  </div>
+
+  <div class="columns" data-dc-id="cols-cli-schema">
+
+    <div class="col" data-dc-id="col-cli">
+      <h2>Update contract — CLI sketch</h2>
+      <div class="term" data-dc-id="term-cli">
+        <div class="cmd"><b>board add</b> project-a "Forum moderation queue" --owner f000000c --deliverable project-a-forum</div>
+        <div class="note">creates the item · status → planned</div>
+        <div class="cmd"><b>board start</b> project-a-forum --next "spec review with Casey before slicing"</div>
+        <div class="note">status → in progress</div>
+        <div class="cmd"><b>board check add</b> project-a-forum "S1 — moderators can flag a post" --kind acceptance</div>
+        <div class="cmd"><b>board check done</b> project-a-forum s1 --by f0000006</div>
+        <div class="cmd"><b>board check flag</b> project-a-forum s5-review --by f000000b --note "rate limit reads stale cache on burst"</div>
+        <div class="note">review finding · status → in review, blocked on fix</div>
+        <div class="cmd"><b>board block</b> project-a-forum --text "wait for release sign-off before rollout" --severity high</div>
+        <div class="cmd"><b>board waiting</b> project-a-forum --for casey --reason "approve staging→main merge, deploys prod"</div>
+        <div class="note">status → waiting on owner · surfaced on the overview immediately</div>
+        <div class="cmd"><b>board next</b> project-a-forum --next "re-request review once cache fix lands"</div>
+        <div class="cmd"><b>board done</b> project-a-forum</div>
+        <div class="note">each call appends one activity-trail line automatically; <b style="color:var(--accent);">board log</b> adds a manual one</div>
+
+        <div class="cmd"><b>board ask</b> project-a-forum "Should the rate limit apply per-IP or per-account?" --choice "Per-IP" --choice "Per-account" --free-text</div>
+        <div class="note">queues a question; the asking agent keeps working on other items while it waits</div>
+        <div class="cmd"><b>board answer</b> project-a-forum q-ratelimit --by casey --text "Per-account"</div>
+        <div class="note">what a tap on a choice (or a typed answer + Send) calls on the board; records who/when and delivers the message below</div>
+
+        <div class="cmd"><b>board claim</b> project-a-forum --by casey --note "reviewing logs myself today"</div>
+        <div class="note">status badge → "Casey is on it"; drops out of attention ordering until resumed</div>
+        <div class="cmd"><b>board resume</b> project-a-forum</div>
+        <div class="note">clears the claim and delivers the resume message below</div>
+
+        <div class="cmd"><b>board link</b> project-a-forum --design forum-mod-queue</div>
+        <div class="note">attaches a design; or auto-detected from <span style="color:var(--fg-muted);">design/canvas.json</span> in the deliverable's worktree the next time any <span style="color:var(--accent);">board</span> call runs there</div>
+      </div>
+      <div class="panel" data-dc-id="panel-identity">
+        <h2 style="color:var(--fg-muted);">Identity, for free</h2>
+        <div class="faint">Every call fills <span class="tag">project</span> from cwd (the git repository), <span class="tag">owner</span> from <span class="tag">$PASEO_AGENT_ID</span>, and <span class="tag">role</span> / <span class="tag">deliverable</span> from the attribution labels agent-kit already requires on every agent — no new label scheme, nothing typed by hand.</div>
+      </div>
+
+      <div class="panel" data-dc-id="panel-routing">
+        <h2 style="color:var(--fg-muted);">Routing — who gets what</h2>
+        <div class="faint">Answers go to the asking agent (<span class="tag">questions[].asked_by</span>), not necessarily the item's owner.</div>
+        <div class="faint">"I'll take this" and "Done, resume" go to the item's <span class="tag">owner</span>, plus a short notice to the project orchestrator (found by walking the owner's parent chain to the nearest live orchestrator).</div>
+        <div class="faint">If the owner is archived, routing falls back to the next live agent up that same chain — usually the orchestrator itself. When the fallback recipient already is the orchestrator, no separate notice is sent — one message, not two.</div>
+      </div>
+      <div class="panel" data-dc-id="panel-message-delivery">
+        <h2 style="color:var(--fg-muted);">Message delivery — exact wording</h2>
+        <div class="msg-to">→ Lead-Forum, on answer</div>
+        <div class="msg">Board answer — project-a-forum: "Should the rate limit apply per-IP or per-account?" → Casey: "Per-account". Resume from here.</div>
+        <div class="msg-to">→ Lead-Sample-Milestone, on claim</div>
+        <div class="msg">Casey is handling "Milestone 6 — staging rollout" himself. Pause or work around it — don't ask again until he resumes it. Note: "reviewing soak-test logs myself today".</div>
+        <div class="msg-to">→ Lead-Sample-Milestone, on resume</div>
+        <div class="msg">Casey is done handling "Milestone 6 — staging rollout". Please resume.</div>
+        <div class="msg-to">→ PO-project-b, orchestrator notice on claim</div>
+        <div class="msg">FYI — Casey claimed "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless he asks.</div>
+        <div class="faint">Each is a normal targeted send, not a broadcast — Paseo resumes the same closed/idle provider thread automatically, so the Lead picks it up without anyone reopening it by hand.</div>
+      </div>
+
+      <div class="panel" data-dc-id="panel-checkpoint-link">
+        <h2 style="color:var(--fg-muted);">Relationship to checkpoint</h2>
+        <div class="faint">Reuses <span class="tag">tools/checkpoint</span>'s fields rather than a parallel state file: <span class="tag">objective</span> → goal, <span class="tag">remaining</span> → next/blockers, non-empty <span class="tag">questions</span> → a waiting-on-owner trigger. A checkpoint write can emit a board update as a side effect; Leads don't author two documents.</div>
+      </div>
+
+      <div class="panel" data-dc-id="panel-storage">
+        <h2 style="color:var(--fg-muted);">Storage</h2>
+        <div class="faint">Items live in machine-local state outside any worktree — the same place as agent-kit's other machine-local records (friction log, evidence index) — so a deliverable's board entry survives worktree cleanup even after its branch is merged and the worktree archived.</div>
+      </div>
+
+      <div class="panel" data-dc-id="panel-mockups-note">
+        <h2 style="color:var(--fg-muted);">Mockups outlive the worktree</h2>
+        <div class="faint">The board only stores a pointer (<span class="tag">design.slug</span>, artboard titles). The design files themselves should be committed with the deliverable's branch (merged into the repo, not left in a disposable worktree) or, for designs with no natural home repo, kept in a location outside any worktree — same rule as evidence. Otherwise "Open canvas" links break once the worktree is gone.</div>
+      </div>
+    </div>
+
+    <div class="col" data-dc-id="col-schema">
+      <h2>Item fields</h2>
+      <div class="panel" data-dc-id="panel-schema">
+        <table data-dc-id="schema-table">
+          <tr><th>Field</th><th>Meaning</th></tr>
+          <tr><td class="field">project, deliverable</td><td>repo name + stable slug (the id everything else references) — <span class="tag">project</span> auto-filled from cwd</td></tr>
+          <tr><td class="field">title, owner, role</td><td>one line; owning agent id + its role — <span class="tag">owner</span> from <span class="tag">$PASEO_AGENT_ID</span>, <span class="tag">role</span> from its label</td></tr>
+          <tr><td class="field">status</td><td>planned · in_progress · in_review · waiting_on_owner · blocked · done</td></tr>
+          <tr><td class="field">next</td><td>single next action, required whenever not done</td></tr>
+          <tr><td class="field">owner_wait</td><td><span class="tag">{for, reason, since}</span> — who the decision is for, set by <span class="tag">board waiting</span></td></tr>
+          <tr><td class="field">blockers[]</td><td><span class="tag">{text, severity, since}</span></td></tr>
+          <tr><td class="field">checklist[]</td><td><span class="tag">{id, kind, text, status, assignee}</span> — kind: acceptance · slice · finding</td></tr>
+          <tr><td class="field">pr</td><td><span class="tag">{number, url, ci, review}</span> — mirrored from dev-insights, not re-fetched</td></tr>
+          <tr><td class="field">jobs[]</td><td><span class="tag">{label, kind, status}</span> — heavy jobs, watchers, crons linked to this deliverable</td></tr>
+          <tr><td class="field">questions[]</td><td><span class="tag">{id, text, choices[], free_text_allowed, asked_by, asked_at, answer}</span> — <span class="tag">answer</span> is <span class="tag">{text, by, at}</span> or null until answered</td></tr>
+          <tr><td class="field">claim</td><td><span class="tag">{by, note, since}</span> or null — set by <span class="tag">board claim</span>, cleared by <span class="tag">board resume</span></td></tr>
+          <tr><td class="field">design</td><td><span class="tag">{slug, artboards[], source}</span> — <span class="tag">source</span>: linked (explicit <span class="tag">board link</span>) or detected (from the worktree's <span class="tag">design/canvas.json</span>)</td></tr>
+          <tr><td class="field">updated_at</td><td>bumped by every verb; drives staleness</td></tr>
+          <tr><td class="field">activity[]</td><td><span class="tag">{at, agent, text}</span> — bounded trail, newest first, last 10</td></tr>
+        </table>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="panel" data-dc-id="panel-derivation">
+    <h2>Staleness &amp; waiting-on-owner — how they're derived, not typed in</h2>
+    <div class="rules">
+      <div class="rule" data-dc-id="rule-waiting"><div class="k">waiting_on_owner</div><div class="v">Explicit via <span class="tag">board waiting</span>, <i>or</i> inferred when a Lead's checkpoint has a non-empty <span class="tag">questions</span> list that nothing has since cleared.</div></div>
+      <div class="rule" data-dc-id="rule-owner-resolve"><div class="k">who it's waiting on</div><div class="v">Defaults to Casey; overridden per project from the same registry that already names repo owners (e.g. app → Alex). Casey's overview only promotes items waiting on <i>him</i> into "Waiting on you"; others stay visible but muted.</div></div>
+      <div class="rule" data-dc-id="rule-stale-active"><div class="k">stale · in progress / in review / blocked</div><div class="v">No <span class="tag">updated_at</span> change in 24h.</div></div>
+      <div class="rule" data-dc-id="rule-stale-planned"><div class="k">stale · planned</div><div class="v">No change in 7 days — planned items move slower by nature, so the bar is looser.</div></div>
+      <div class="rule" data-dc-id="rule-overdue-waiting"><div class="k">overdue · waiting on owner</div><div class="v">Always shown prominently from the moment it's set; past 24h it additionally gets an "overdue" badge instead of a plain duration.</div></div>
+      <div class="rule" data-dc-id="rule-done"><div class="k">done</div><div class="v">Never flagged stale; drops out of active views after a short grace window, kept in a Recently done list.</div></div>
+      <div class="rule" data-dc-id="rule-question-visibility"><div class="k">question visibility</div><div class="v">Any item with an open <span class="tag">questions[]</span> entry surfaces in "Questions for you", regardless of its <span class="tag">status</span> — asking a question doesn't by itself move the item to waiting_on_owner.</div></div>
+      <div class="rule" data-dc-id="rule-claim-suppresses"><div class="k">claim suppresses attention</div><div class="v">While <span class="tag">claim</span> is set, the item is excluded from the urgency ordering of Waiting-on-you/Blocked (no more nagging) but stays visible there, muted, as "Casey is on it" — so it can still be found to resume.</div></div>
+    </div>
+  </div>
+
+  <div class="faint" data-dc-id="open-questions">Open for Casey: is a CLI the right surface, or should this be a design_*-style tool call like the ones used here? Does the owner-override registry live in docs/projects.md or move into the board's own config?</div>
+
+</div>
+</body>
+</html>

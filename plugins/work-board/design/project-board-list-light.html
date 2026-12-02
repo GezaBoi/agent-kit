@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · Project board — B: Grouped list (light theme spot-check)</title>
+<style>
+  :root{
+    --bg0:#f5f5f3; --bg1:#ffffff; --bg2:#eceae5; --bg3:#e2dfd9;
+    --border:#ddd9d1; --border-soft:#e7e4de;
+    --fg:#201e1b; --fg-muted:#716d66; --fg-faint:#948f86;
+    --accent:#d97757;
+    --space-unit:8px;
+    --danger:#c0392b; --danger-bg:rgba(192,57,43,.10);
+    --warning:#9a6b00; --warning-bg:rgba(154,107,0,.12);
+    --success:#1e7a42; --success-bg:rgba(30,122,66,.10);
+    --info:#1d5fd6; --info-bg:rgba(29,95,214,.10);
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:14px;line-height:1.4;}
+  .screen{width:430px;padding:calc(var(--space-unit)*2) calc(var(--space-unit)*2) calc(var(--space-unit)*6);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2.5);}
+  h1{font-size:19px;margin:0;font-weight:700;}
+  h2{font-size:11px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .muted{color:var(--fg-muted);}
+  .row{display:flex;align-items:center;gap:calc(var(--space-unit));}
+  .between{justify-content:space-between;}
+  .wrap{flex-wrap:wrap;}
+  .chip{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:5px 10px;font-size:12px;color:var(--fg);}
+  .count{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:11px;font-weight:700;color:var(--fg-muted);}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;}
+  .pill-waiting{background:var(--warning-bg);color:var(--warning);}
+  .pill-success{background:var(--success-bg);color:var(--success);}
+  .pill-info{background:var(--info-bg);color:var(--info);}
+  .pill-neutral{background:var(--bg2);color:var(--fg-muted);border:1px solid var(--border);}
+  .pill-stale{background:transparent;color:var(--warning);border:1px dashed var(--warning);}
+  a.link,.link{color:var(--accent);text-decoration:none;font-weight:600;font-size:12px;}
+  .section{display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.25);}
+  .sec-head{display:flex;justify-content:space-between;align-items:center;}
+  .card{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);padding:calc(var(--space-unit)*1.75);display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);box-shadow:0 1px 2px rgba(0,0,0,.04);}
+  .title{font-size:14px;font-weight:600;}
+  .next{font-size:13px;}
+  .next b{color:var(--fg-muted);font-weight:600;}
+  .meta{font-size:12px;color:var(--fg-muted);display:flex;gap:calc(var(--space-unit));flex-wrap:wrap;align-items:center;}
+  .badges{display:flex;gap:5px;flex-wrap:wrap;}
+
+  .btn{border-radius:var(--radius-sm);padding:8px 12px;font-size:12px;font-weight:700;min-height:36px;border:1px solid var(--border);background:var(--bg2);color:var(--fg);}
+  .btn-accent{background:var(--accent);border-color:var(--accent);color:#2a1407;}
+  .btn-ghost{background:transparent;border:1px solid var(--border);color:var(--fg-muted);}
+  .qblock{border-top:1px solid var(--border-soft);padding-top:calc(var(--space-unit)*1);display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);}
+  .qtext{font-size:13.5px;font-weight:600;}
+  .qchoices{display:flex;gap:8px;flex-wrap:wrap;}
+  .choice{min-height:36px;padding:8px 14px;border-radius:999px;border:1px solid var(--border);background:var(--bg2);color:var(--fg);font-size:12.5px;font-weight:600;}
+  .qinput{min-height:36px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg0);color:var(--fg);padding:0 10px;font-size:12.5px;width:100%;}
+  .route{color:var(--fg-muted);font-weight:600;}
+  .notice{color:var(--accent);}
+  .mockups{border-top:1px solid var(--border-soft);padding-top:calc(var(--space-unit)*1);display:flex;flex-direction:column;gap:6px;}
+  .mock-thumbs{display:flex;gap:6px;flex-wrap:wrap;}
+  .mock-thumb{background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:11px;color:var(--fg-muted);}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="project-board-list-light">
+
+  <div data-dc-id="pb-header" style="display:flex;flex-direction:column;gap:4px;">
+    <div class="row between">
+      <div class="row" style="gap:8px;">
+        <a class="link" href="#" data-dc-id="back-to-overview">← All projects</a>
+        <h1>project-a</h1>
+      </div>
+      <a class="link" href="#">dev-insights ↗</a>
+    </div>
+    <div class="faint">Orchestrator: PO-project-a · f0000007</div>
+    <div class="faint">6 deliverables · updated 2m ago · (light theme spot-check)</div>
+  </div>
+
+  <div class="section" data-dc-id="sec-waiting">
+    <div class="sec-head"><h2>Waiting on owner</h2><span class="count">1</span></div>
+    <div class="card" data-dc-id="card-project-a-newsletter">
+      <div class="row between wrap">
+        <span class="title">Newsletter unsubscribe compliance fix</span>
+        <span class="pill pill-waiting">waiting 6h</span>
+      </div>
+      <div class="next"><b>Next:</b> Casey — confirm sending-domain change before merge</div>
+      <div class="meta"><span>Lead-Compliance · f0000003</span><span>·</span><span>4/4 criteria</span><a class="link" style="margin-left:auto;">Open chat</a></div>
+      <div class="badges"><span class="pill pill-neutral">PR #42 open</span><span class="pill pill-success">CI passing</span><span class="pill pill-success">approved</span></div>
+      <div class="faint">updated 6h ago</div>
+
+      <div class="qblock" data-dc-id="q-project-a-newsletter">
+        <div class="qtext">❓ Which sending domain should the compliance footer use?</div>
+        <div class="qchoices">
+          <button class="choice">mail.example.com</button>
+          <button class="choice">notifications.example.com</button>
+        </div>
+        <input class="qinput" placeholder="Or type your own answer…">
+        <div class="row between">
+          <span class="faint route">→ Lead-Compliance · f0000003</span>
+          <button class="btn btn-accent">Send</button>
+        </div>
+      </div>
+
+      <div class="row between" data-dc-id="claim-row-project-a">
+        <span class="faint">Stuck on more than the domain name?</span>
+        <button class="btn btn-ghost">I'll take this</button>
+      </div>
+      <div class="faint route" style="text-align:right;">→ Lead-Compliance · f0000003 <span class="notice">· also notifies PO-project-a</span></div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-review">
+    <div class="sec-head"><h2>In review</h2><span class="count">1</span></div>
+    <div class="card" data-dc-id="card-project-a-forum">
+      <div class="row between wrap">
+        <span class="title">Forum moderation queue (OpenSpec change)</span>
+      </div>
+      <div class="next"><b>Next:</b> address reviewer finding on rate limiting</div>
+      <div class="meta"><span>Lead-Forum · f000000c</span><span>·</span><span>4/6 criteria</span><a class="link" style="margin-left:auto;">Open chat</a></div>
+      <div class="badges"><span class="pill pill-neutral">PR #43 open</span><span class="pill pill-success">CI passing</span><span class="pill pill-waiting">changes requested · Risk-Reviewer</span></div>
+      <div class="faint">updated 3h ago</div>
+      <div class="mockups" data-dc-id="mockups-project-a-forum">
+        <div class="row between"><span class="faint" style="font-weight:600;color:var(--fg-muted);">Mockups · forum-mod-queue · 3 artboards</span></div>
+        <div class="mock-thumbs">
+          <span class="mock-thumb">Queue list</span>
+          <span class="mock-thumb">Flag detail</span>
+          <span class="mock-thumb">Audit log (mobile)</span>
+        </div>
+        <button class="btn btn-ghost" style="align-self:flex-start;">Open canvas</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-progress">
+    <div class="sec-head"><h2>In progress</h2><span class="count">1</span></div>
+    <div class="card" data-dc-id="card-project-a-rsvp">
+      <div class="row between wrap">
+        <span class="title">Event RSVP email templates</span>
+      </div>
+      <div class="next"><b>Next:</b> add unsubscribe link + i18n strings</div>
+      <div class="meta"><span>Lead-RSVP · f0000008</span><span>·</span><span>3/5 criteria</span><a class="link" style="margin-left:auto;">Open chat</a></div>
+      <div class="badges"><span class="pill pill-neutral">PR #44 draft</span><span class="pill pill-success">CI passing</span></div>
+      <div class="faint">updated 45m ago</div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-planned">
+    <div class="sec-head"><h2>Planned</h2><span class="count">2</span></div>
+    <div class="card" data-dc-id="card-project-a-kiosk">
+      <div class="title">Volunteer check-in kiosk mode</div>
+      <div class="next"><b>Next:</b> spec review with Casey before slicing</div>
+      <div class="meta"><span>No Lead assigned</span><a class="link" style="margin-left:auto;">Open chat</a></div>
+      <div class="faint">updated 2d ago</div>
+    </div>
+    <div class="card" data-dc-id="card-project-a-docs">
+      <div class="row between wrap">
+        <span class="title">Curate legacy documentation (OpenSpec)</span>
+        <span class="pill pill-stale">idle 23d</span>
+      </div>
+      <div class="next"><b>Next:</b> resume archiving OpenSpec docs</div>
+      <div class="meta"><span>No Lead assigned</span><span>·</span><span>archive candidate</span><a class="link" style="margin-left:auto;">Open chat</a></div>
+      <div class="row between">
+        <span class="faint route">→ PO-project-a · f0000007 <span style="font-weight:400;">(fallback — Lead archived)</span></span>
+        <button class="btn btn-ghost">I'll take this</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-done">
+    <div class="sec-head"><h2>Done</h2><span class="count">1</span></div>
+    <div class="card" data-dc-id="card-project-a-search">
+      <div class="title">Member directory search index</div>
+      <div class="meta"><span>Lead-Search · archived</span><span>·</span><span>PR #41 merged</span><a class="link" style="margin-left:auto;">Open chat</a></div>
+      <div class="faint">updated 4d ago</div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

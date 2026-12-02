@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · Cross-project overview — A: Attention-first</title>
+<style>
+  :root{
+    --bg0:#0b0d10; --bg1:#15181d; --bg2:#1c2026; --bg3:#262b32;
+    --border:#2a2f37; --border-soft:#1e2229;
+    --fg:#e9ebee; --fg-muted:#9aa2ac; --fg-faint:#6d7580;
+    --accent:#d97757;
+    --space-unit:8px;
+    --danger:#f0756f; --danger-bg:rgba(240,117,111,.14);
+    --warning:#e3b341; --warning-bg:rgba(227,179,65,.16);
+    --success:#6fcf8e; --success-bg:rgba(111,207,142,.14);
+    --info:#6ea8fe; --info-bg:rgba(110,168,254,.14);
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:14px;line-height:1.4;}
+  .screen{width:420px;padding:calc(var(--space-unit)*2) calc(var(--space-unit)*2) calc(var(--space-unit)*6);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2.5);}
+  h1{font-size:19px;margin:0;font-weight:700;}
+  h2{font-size:11px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .muted{color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .card{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);padding:calc(var(--space-unit)*1.75);display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;}
+  .pill-project{background:var(--bg2);color:var(--fg-muted);border:1px solid var(--border);}
+  .pill-waiting{background:var(--warning-bg);color:var(--warning);}
+  .pill-overdue{background:var(--warning);color:#241a03;}
+  .pill-blocked{background:var(--danger-bg);color:var(--danger);}
+  .pill-stale{background:transparent;color:var(--warning);border:1px dashed var(--warning);}
+  .pill-progress{background:var(--info-bg);color:var(--info);}
+  .pill-planned{background:var(--bg2);color:var(--fg-muted);border:1px dashed var(--border);}
+  .pill-done{background:var(--success-bg);color:var(--success);}
+  .row{display:flex;align-items:center;gap:calc(var(--space-unit));}
+  .between{justify-content:space-between;}
+  .wrap{flex-wrap:wrap;}
+  .title{font-size:14px;font-weight:600;}
+  .next{font-size:13px;color:var(--fg);}
+  .next b{color:var(--fg-muted);font-weight:600;}
+  .meta{font-size:12px;color:var(--fg-muted);display:flex;gap:calc(var(--space-unit));flex-wrap:wrap;align-items:center;}
+  a.link,.link{color:var(--accent);text-decoration:none;font-weight:600;font-size:12px;}
+  .sec-head{display:flex;align-items:center;justify-content:space-between;}
+  .count{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:11px;font-weight:700;color:var(--fg-muted);}
+  .count-warning{background:var(--warning-bg);color:var(--warning);border-color:transparent;}
+  .count-danger{background:var(--danger-bg);color:var(--danger);border-color:transparent;}
+  .list{display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.5);}
+  .row-compact{border-top:1px solid var(--border-soft);padding-top:calc(var(--space-unit)*1);display:flex;flex-direction:column;gap:3px;}
+  .row-compact:first-child{border-top:none;padding-top:0;}
+  .chip{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:5px 10px;font-size:12px;color:var(--fg);}
+  .footnote{font-size:12px;color:var(--fg-faint);font-style:italic;padding-top:2px;}
+  .section{display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.25);}
+  .done-row{font-size:12px;color:var(--fg-faint);display:flex;justify-content:space-between;}
+
+  .btn{border-radius:var(--radius-sm);padding:8px 12px;font-size:12px;font-weight:700;min-height:36px;border:1px solid var(--border);background:var(--bg2);color:var(--fg);}
+  .btn-accent{background:var(--accent);border-color:var(--accent);color:#1b1410;}
+  .btn-ghost{background:transparent;border:1px solid var(--border);color:var(--fg-muted);}
+  .qcard{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);padding:calc(var(--space-unit)*1.75);display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);}
+  .qcard.answered{background:var(--bg2);}
+  .qtext{font-size:13.5px;font-weight:600;}
+  .qtext.muted{font-weight:500;color:var(--fg-muted);}
+  .qchoices{display:flex;gap:8px;flex-wrap:wrap;}
+  .choice{min-height:36px;padding:8px 14px;border-radius:999px;border:1px solid var(--border);background:var(--bg2);color:var(--fg);font-size:12.5px;font-weight:600;}
+  .qinput{min-height:36px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg0);color:var(--fg);padding:0 10px;font-size:12.5px;width:100%;}
+  .qanswer{font-size:12.5px;color:var(--fg);}
+  .pill-answered{background:var(--success-bg);color:var(--success);}
+  .pill-claimed{background:var(--bg2);color:var(--accent);border:1px solid var(--accent);}
+  .claim-row{display:flex;justify-content:flex-end;}
+  .claim-sheet{background:var(--bg0);border:1px dashed var(--border);border-radius:var(--radius-sm);padding:calc(var(--space-unit)*1.25);display:flex;flex-direction:column;gap:8px;}
+  .claimed-box{display:flex;flex-direction:column;gap:6px;}
+  .tap-tag{font-size:10.5px;color:var(--fg-faint);font-style:italic;}
+  .route{color:var(--fg-muted);font-weight:600;}
+  .notice{color:var(--accent);}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="overview-attention">
+
+  <div data-dc-id="wb-header" style="display:flex;flex-direction:column;gap:4px;">
+    <div class="row between">
+      <h1>Work board</h1>
+      <span class="pill pill-project">Casey · Dev</span>
+    </div>
+    <div class="faint">8 projects · 15 open deliverables · updated 2m ago</div>
+  </div>
+
+  <div data-dc-id="wb-filter" class="row wrap">
+    <span class="chip">All projects ▾</span>
+    <span class="chip">Owner: Casey</span>
+  </div>
+  <div class="faint" data-dc-id="note-remembered" style="font-style:italic;">Tapping a project opens its board below (same screen, not a new one) — the last project you open is remembered next time you open Work board from the sidebar.</div>
+
+  <div class="section" data-dc-id="sec-questions">
+    <div class="sec-head">
+      <h2>Questions for you</h2>
+      <span class="count count-warning">3</span>
+    </div>
+    <div class="list">
+
+      <div class="qcard" data-dc-id="q-project-a-newsletter">
+        <div class="row between wrap">
+          <span class="pill pill-project">project-a</span>
+          <span class="faint">6h ago</span>
+        </div>
+        <div class="qtext">❓ Which sending domain should the compliance footer use?</div>
+        <div class="qchoices">
+          <button class="choice" data-dc-id="choice-project-a-a">mail.example.com</button>
+          <button class="choice" data-dc-id="choice-project-a-b">notifications.example.com</button>
+        </div>
+        <input class="qinput" data-dc-id="qfree-project-a" placeholder="Or type your own answer…">
+        <div class="row between">
+          <span class="faint route">On: Newsletter unsubscribe compliance fix · → Lead-Compliance · f0000003</span>
+          <button class="btn btn-accent" data-dc-id="qsend-project-a">Send</button>
+        </div>
+      </div>
+
+      <div class="qcard" data-dc-id="q-app-task104">
+        <div class="row between wrap">
+          <span class="pill pill-project">app</span>
+          <span class="faint">1h ago</span>
+        </div>
+        <div class="qtext">❓ Retry backoff: fixed 30s, or exponential?</div>
+        <div class="qchoices">
+          <button class="choice" data-dc-id="choice-app-a">Fixed 30s</button>
+          <button class="choice" data-dc-id="choice-app-b">Exponential (max 5m)</button>
+        </div>
+        <input class="qinput" data-dc-id="qfree-app" placeholder="Or type your own answer…">
+        <div class="row between">
+          <span class="faint route">On: TASK-104 n8n webhook retry · → Lead-TASK104 · f000000a</span>
+          <button class="btn btn-accent" data-dc-id="qsend-app">Send</button>
+        </div>
+      </div>
+
+      <div class="qcard" data-dc-id="q-housesearch-scoring">
+        <div class="row between wrap">
+          <span class="pill pill-project">house-search</span>
+          <span class="faint">3h ago</span>
+        </div>
+        <div class="qtext">❓ Include rental listings in v2 scoring, or house-search only?</div>
+        <div class="qchoices">
+          <button class="choice" data-dc-id="choice-hs-a">House only (as scoped)</button>
+          <button class="choice" data-dc-id="choice-hs-b">Include rentals</button>
+        </div>
+        <input class="qinput" data-dc-id="qfree-hs" placeholder="Or type your own answer…">
+        <div class="row between">
+          <span class="faint route">On: House scoring v2 · → Lead-Scoring · f0000002</span>
+          <button class="btn btn-accent" data-dc-id="qsend-hs">Send</button>
+        </div>
+      </div>
+
+      <div class="qcard answered" data-dc-id="q-project-b-answered">
+        <div class="row between wrap">
+          <span class="pill pill-project">project-b</span>
+          <span class="pill pill-answered">answered</span>
+        </div>
+        <div class="qtext muted">❓ OK to extend the staging validation period by 3 days before requesting release sign-off?</div>
+        <div class="qanswer"><b>Casey:</b> "Yes, extend 3 days" <span class="faint">· answered 20h ago · → Lead-Sample-Milestone · f0000009 (sent)</span></div>
+      </div>
+
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-waiting">
+    <div class="sec-head">
+      <h2>Waiting on you</h2>
+      <span class="count count-warning">3</span>
+    </div>
+    <div class="list">
+
+      <div class="card" data-dc-id="card-waiting-project-a-newsletter">
+        <div class="row between wrap">
+          <span class="pill pill-project">project-a</span>
+          <span class="pill pill-waiting">waiting 6h</span>
+        </div>
+        <div class="title">Newsletter unsubscribe compliance fix</div>
+        <div class="next"><b>Next:</b> confirm sending-domain change before merge</div>
+        <div class="meta">
+          <span>Lead-Compliance · f0000003</span>
+          <span>·</span>
+          <span>PR #42 · CI passing · review approved</span>
+        </div>
+        <div class="row between">
+          <span class="faint">❓ 1 question pending — see above</span>
+          <button class="btn btn-ghost" data-dc-id="claim-project-a-newsletter">I'll take this</button>
+        </div>
+        <div class="faint route" data-dc-id="route-project-a-newsletter">→ Lead-Compliance · f0000003 · also notifies PO-project-a</div>
+        <div class="row between">
+          <a class="link" href="#">Open project board →</a>
+          <button class="btn btn-ghost">Open chat</button>
+        </div>
+      </div>
+
+      <div class="card" data-dc-id="card-waiting-sophietabs-release">
+        <div class="row between wrap">
+          <span class="pill pill-project">sophie-tabs</span>
+          <span class="pill pill-waiting">waiting 3h</span>
+        </div>
+        <div class="title">v1.4 release</div>
+        <div class="next"><b>Next:</b> approve Cloudron deploy window</div>
+        <div class="meta">
+          <span>Lead-Release · f0000004</span>
+          <span>·</span>
+          <span>PR #31 merged to release · CI passing</span>
+        </div>
+        <div class="claim-row" style="flex-direction:column;align-items:flex-end;gap:2px;">
+          <button class="btn btn-ghost" data-dc-id="claim-sophietabs">I'll take this</button>
+          <span class="faint route" data-dc-id="route-sophietabs">→ Lead-Release · f0000004 · also notifies PO-SophieTabs</span>
+        </div>
+        <div class="row between">
+          <a class="link" href="#">Open project board →</a>
+          <button class="btn btn-ghost">Open chat</button>
+        </div>
+      </div>
+
+      <div class="card" data-dc-id="card-waiting-crcls-checkin">
+        <div class="row between wrap">
+          <span class="pill pill-project">crcls</span>
+          <span class="pill pill-overdue">waiting 24h+ · overdue</span>
+        </div>
+        <div class="title">Event check-in flow</div>
+        <div class="next"><b>Next:</b> approve dev→main merge gate</div>
+        <div class="meta">
+          <span>Lead-CheckIn · f0000005</span>
+          <span>·</span>
+          <span>PR #34 approved · CI passing</span>
+        </div>
+        <div class="tap-tag" data-dc-id="tap-tag-crcls">"I'll take this" tapped →</div>
+        <div class="claim-sheet" data-dc-id="claim-sheet-crcls">
+          <div class="faint">Add a short note (optional)</div>
+          <input class="qinput" placeholder="e.g. merging this myself after standup">
+          <div class="faint route" data-dc-id="route-crcls">→ Lead-CheckIn · f0000005 · also notifies PO-CRCLS</div>
+          <div class="row" style="gap:8px;">
+            <button class="btn btn-ghost" data-dc-id="claim-cancel-crcls">Cancel</button>
+            <button class="btn btn-accent" data-dc-id="claim-confirm-crcls">Confirm — I'm on it</button>
+          </div>
+        </div>
+        <div class="row between">
+          <a class="link" href="#">Open project board →</a>
+          <button class="btn btn-ghost">Open chat</button>
+        </div>
+      </div>
+
+      <div class="footnote" data-dc-id="note-other-owner">+1 more waiting — owner: Alex, not you (app · TASK-103) · no claim button shown, it's his call · <a class="link" href="#" style="font-size:12px;">view anyway</a></div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-blocked">
+    <div class="sec-head">
+      <h2>Blocked</h2>
+      <span class="count count-danger">1</span>
+    </div>
+    <div class="list">
+      <div class="card" data-dc-id="card-blocked-project-b-m6">
+        <div class="row between wrap">
+          <span class="pill pill-project">project-b</span>
+          <span class="pill pill-blocked">blocked 2d · stale</span>
+        </div>
+        <div class="title">Milestone 6 — staging rollout</div>
+        <div class="next"><b>Blocker:</b> wait for release sign-off before rollout (project rule)</div>
+        <div class="meta">
+          <span>Lead-Sample-Milestone · f0000009</span>
+          <span>·</span>
+          <span>2/4 scenarios done</span>
+        </div>
+        <div class="meta">
+          <span>Linked job: m16_rest_tail.py — running, long-lived (deliberate, PPID 1)</span>
+        </div>
+        <div class="claimed-box" data-dc-id="claimed-project-b-m6">
+          <div class="row between wrap">
+            <span class="pill pill-claimed">🟠 Casey is on it · 20h ago</span>
+            <button class="btn btn-accent" data-dc-id="resume-project-b-m6">Done, resume</button>
+          </div>
+          <div class="faint">Note: reviewing soak-test logs myself today</div>
+          <div class="faint route" data-dc-id="route-project-b-m6">→ Lead-Sample-Milestone · f0000009 <span class="notice">· orchestrator notified (PO-project-b)</span></div>
+        </div>
+        <div class="row between">
+          <a class="link" href="#">Open project board →</a>
+          <button class="btn btn-ghost">Open chat</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-stale">
+    <div class="sec-head">
+      <h2>Stale — no update in 7d (planned) / 24h (active)</h2>
+      <span class="count count-warning">2</span>
+    </div>
+    <div class="list">
+      <div class="card" data-dc-id="card-stale-project-a-docs">
+        <div class="row between wrap">
+          <span class="pill pill-project">project-a</span>
+          <span class="pill pill-stale">idle 23d</span>
+        </div>
+        <div class="title">Curate legacy documentation (OpenSpec)</div>
+        <div class="next"><b>Next:</b> resume archiving OpenSpec docs</div>
+        <div class="meta"><span>No Lead assigned</span></div>
+        <div class="row between">
+          <span class="faint route" data-dc-id="route-project-a-docs">→ PO-project-a · f0000007 <span style="font-weight:400;">(fallback — Lead archived)</span></span>
+          <button class="btn btn-ghost" data-dc-id="claim-project-a-docs">I'll take this</button>
+        </div>
+      </div>
+      <div class="card" data-dc-id="card-stale-project-c-healthdash">
+        <div class="row between wrap">
+          <span class="pill pill-project">project-c</span>
+          <span class="pill pill-stale">idle 31d</span>
+        </div>
+        <div class="title">Health dashboard</div>
+        <div class="next"><b>Next:</b> decide if feat/health-dashboard resumes or is archived</div>
+        <div class="meta"><span>No Lead assigned</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-rest">
+    <h2>Everything else</h2>
+    <div class="card list" style="gap:0;">
+      <div class="row-compact" data-dc-id="row-project-c-sync">
+        <div class="row between"><span class="title" style="font-size:13px;">project-c · example.com nested repo sync</span><span class="pill pill-progress">in progress</span></div>
+        <div class="row between"><span class="faint">Next: fix path casing in sync script · updated 40m ago</span><a class="link" href="#" style="font-size:11px;">Open chat</a></div>
+      </div>
+      <div class="row-compact" data-dc-id="row-project-a-rsvp">
+        <div class="row between"><span class="title" style="font-size:13px;">project-a · Event RSVP email templates</span><span class="pill pill-progress">in progress</span></div>
+        <div class="row between"><span class="faint">Next: add unsubscribe link + i18n strings · updated 45m ago</span><a class="link" href="#" style="font-size:11px;">Open chat</a></div>
+      </div>
+      <div class="row-compact" data-dc-id="row-app-task104">
+        <div class="row between"><span class="title" style="font-size:13px;">app · TASK-104 n8n webhook retry</span><span class="pill pill-progress">in progress</span></div>
+        <div class="row between"><span class="faint">Next: add retry backoff test · updated 1h ago</span><a class="link" href="#" style="font-size:11px;">Open chat</a></div>
+      </div>
+      <div class="row-compact" data-dc-id="row-housesearch-scoring">
+        <div class="row between"><span class="title" style="font-size:13px;">house-search · House scoring v2</span><span class="pill pill-progress">in progress</span></div>
+        <div class="row between"><span class="faint">Next: wire weight sliders to API · updated 2h ago</span><a class="link" href="#" style="font-size:11px;">Open chat</a></div>
+      </div>
+      <div class="row-compact" data-dc-id="row-crcls-kiosk">
+        <div class="row between"><span class="title" style="font-size:13px;">crcls · Volunteer kiosk mode</span><span class="pill pill-planned">planned</span></div>
+        <div class="row between"><span class="faint">Next: write acceptance scenarios S1–S3 · updated 5d ago</span><a class="link" href="#" style="font-size:11px;">Open chat</a></div>
+      </div>
+      <div class="row-compact" data-dc-id="row-synology-runbook">
+        <div class="row between"><span class="title" style="font-size:13px;">synology · Disk health check runbook update</span><span class="pill pill-planned">planned</span></div>
+        <div class="row between"><span class="faint">Next: draft runbook outline · updated 6d ago</span><a class="link" href="#" style="font-size:11px;">Open chat</a></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="sec-done">
+    <h2>Recently done</h2>
+    <div class="card" style="gap:6px;">
+      <div class="done-row" data-dc-id="row-done-heavy-scheduler"><span>Dev · heavy-scheduler: shared lock + admissions prune</span><span>1d ago</span></div>
+      <div class="done-row" data-dc-id="row-done-janitor-noise"><span>Dev · Workspace janitor report noise reduction</span><span>2d ago</span></div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

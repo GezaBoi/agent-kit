@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · Project board — A: Lanes (project-a)</title>
+<style>
+  :root{
+    --bg0:#0b0d10; --bg1:#15181d; --bg2:#1c2026; --bg3:#262b32;
+    --border:#2a2f37; --border-soft:#1e2229;
+    --fg:#e9ebee; --fg-muted:#9aa2ac; --fg-faint:#6d7580;
+    --accent:#d97757;
+    --space-unit:8px;
+    --danger:#f0756f; --danger-bg:rgba(240,117,111,.14);
+    --warning:#e3b341; --warning-bg:rgba(227,179,65,.16);
+    --success:#6fcf8e; --success-bg:rgba(111,207,142,.14);
+    --info:#6ea8fe; --info-bg:rgba(110,168,254,.14);
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:14px;line-height:1.4;}
+  .screen{width:900px;padding:calc(var(--space-unit)*2) calc(var(--space-unit)*2) calc(var(--space-unit)*5);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2);}
+  h1{font-size:19px;margin:0;font-weight:700;}
+  h2{font-size:11px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .muted{color:var(--fg-muted);}
+  .row{display:flex;align-items:center;gap:calc(var(--space-unit));}
+  .between{justify-content:space-between;}
+  .wrap{flex-wrap:wrap;}
+  .chip{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:5px 10px;font-size:12px;color:var(--fg);}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:600;white-space:nowrap;}
+  .pill-project{background:var(--bg3);color:var(--fg-muted);}
+  .pill-waiting{background:var(--warning-bg);color:var(--warning);}
+  .pill-danger{background:var(--danger-bg);color:var(--danger);}
+  .pill-success{background:var(--success-bg);color:var(--success);}
+  .pill-info{background:var(--info-bg);color:var(--info);}
+  .count{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:11px;font-weight:700;color:var(--fg-muted);}
+  a.link,.link{color:var(--accent);text-decoration:none;font-weight:600;font-size:12px;}
+  .lanes{display:flex;gap:calc(var(--space-unit)*1.5);overflow-x:auto;align-items:flex-start;padding-bottom:4px;}
+  .lane{flex:0 0 250px;display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.25);background:var(--bg1);border:1px solid var(--border-soft);border-radius:var(--radius);padding:calc(var(--space-unit)*1.25);}
+  .lane-head{display:flex;justify-content:space-between;align-items:center;padding:2px 2px 4px;}
+  .card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:calc(var(--space-unit)*1.2);display:flex;flex-direction:column;gap:6px;}
+  .card.stale{border-style:dashed;border-color:var(--warning);}
+  .title{font-size:12.5px;font-weight:600;}
+  .next{font-size:11.5px;color:var(--fg-muted);}
+  .meta{font-size:10.5px;color:var(--fg-faint);display:flex;flex-direction:column;gap:2px;}
+  .lead{font-size:11px;color:var(--fg);}
+  .badges{display:flex;gap:4px;flex-wrap:wrap;}
+  .legend{font-size:12px;color:var(--fg-faint);font-style:italic;}
+  .mockups{border-top:1px solid var(--border-soft);padding-top:6px;display:flex;flex-direction:column;gap:5px;}
+  .mock-thumbs{display:flex;gap:4px;flex-wrap:wrap;}
+  .mock-thumb{background:var(--bg3);border:1px solid var(--border);border-radius:5px;padding:2px 6px;font-size:9.5px;color:var(--fg-muted);}
+  .btn-ghost-sm{background:transparent;border:1px solid var(--border);color:var(--fg-muted);border-radius:6px;padding:4px 8px;font-size:10.5px;font-weight:600;align-self:flex-start;}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="project-board-lanes">
+
+  <div data-dc-id="pb-header" style="display:flex;flex-direction:column;gap:6px;">
+    <div class="row between wrap">
+      <div class="row" style="gap:10px;">
+        <a class="link" href="#" data-dc-id="back-to-overview">← All projects</a>
+        <h1>project-a</h1>
+        <span class="chip">Orchestrator: PO-project-a · f0000007</span>
+      </div>
+      <a class="link" href="#">Agent &amp; PR detail → Projects (dev-insights) ↗</a>
+    </div>
+    <div class="faint">6 deliverables · updated 2m ago · PR-only via feature branches off staging</div>
+  </div>
+
+  <div class="lanes" data-dc-id="pb-lanes">
+
+    <div class="lane" data-dc-id="lane-planned">
+      <div class="lane-head"><h2>Planned</h2><span class="count">2</span></div>
+
+      <div class="card" data-dc-id="card-project-a-kiosk">
+        <div class="title">Volunteer check-in kiosk mode</div>
+        <div class="row between"><span class="lead">No Lead assigned</span><button class="btn-ghost-sm">Open chat</button></div>
+        <div class="next">Next: spec review with Casey before slicing</div>
+        <div class="meta"><span>Not sliced yet</span><span>updated 2d ago</span></div>
+      </div>
+
+      <div class="card stale" data-dc-id="card-project-a-docs">
+        <div class="badges"><span class="pill" style="color:var(--warning);border:1px dashed var(--warning);">stale · idle 23d</span></div>
+        <div class="title">Curate legacy documentation (OpenSpec)</div>
+        <div class="row between"><span class="lead">No Lead assigned</span><button class="btn-ghost-sm">Open chat</button></div>
+        <div class="next">Next: resume archiving OpenSpec docs</div>
+        <div class="meta"><span>Flagged in Casey's registry as archive candidate</span><span>→ PO-project-a (fallback)</span></div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-progress">
+      <div class="lane-head"><h2>In progress</h2><span class="count">1</span></div>
+      <div class="card" data-dc-id="card-project-a-rsvp">
+        <div class="title">Event RSVP email templates</div>
+        <div class="row between"><span class="lead">Lead-RSVP · f0000008</span><button class="btn-ghost-sm">Open chat</button></div>
+        <div class="next">Next: add unsubscribe link + i18n strings</div>
+        <div class="badges"><span class="pill pill-info">3/5 criteria</span><span class="pill" style="background:var(--bg3);color:var(--fg-muted);">PR #44 draft</span><span class="pill pill-success">CI passing</span></div>
+        <div class="meta"><span>Job: none linked</span><span>updated 45m ago</span></div>
+        <div class="mockups" data-dc-id="mockups-project-a-rsvp">
+          <span class="faint" style="font-size:10px;color:var(--fg-muted);">Mockups · rsvp-email-templates · 2 artboards</span>
+          <div class="mock-thumbs"><span class="mock-thumb">Confirmation</span><span class="mock-thumb">Reminder</span></div>
+          <button class="btn-ghost-sm">Open canvas</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-review">
+      <div class="lane-head"><h2>In review</h2><span class="count">1</span></div>
+      <div class="card" data-dc-id="card-project-a-forum">
+        <div class="title">Forum moderation queue (OpenSpec change)</div>
+        <div class="row between"><span class="lead">Lead-Forum · f000000c</span><button class="btn-ghost-sm">Open chat</button></div>
+        <div class="next">Next: address reviewer finding on rate limiting</div>
+        <div class="badges"><span class="pill pill-info">4/6 criteria</span><span class="pill" style="background:var(--bg3);color:var(--fg-muted);">PR #43 open</span><span class="pill pill-success">CI passing</span><span class="pill pill-waiting">changes requested</span></div>
+        <div class="meta"><span>Reviewer: Risk-Reviewer agent</span><span>updated 3h ago</span></div>
+        <div class="mockups" data-dc-id="mockups-project-a-forum">
+          <span class="faint" style="font-size:10px;color:var(--fg-muted);">Mockups · forum-mod-queue · 3 artboards</span>
+          <div class="mock-thumbs"><span class="mock-thumb">Queue list</span><span class="mock-thumb">Flag detail</span><span class="mock-thumb">Audit log</span></div>
+          <button class="btn-ghost-sm">Open canvas</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-waiting">
+      <div class="lane-head"><h2>Waiting on owner</h2><span class="count">1</span></div>
+      <div class="card" data-dc-id="card-project-a-newsletter">
+        <div class="badges"><span class="pill pill-waiting">waiting 6h</span></div>
+        <div class="title">Newsletter unsubscribe compliance fix</div>
+        <div class="row between"><span class="lead">Lead-Compliance · f0000003</span><button class="btn-ghost-sm">Open chat</button></div>
+        <div class="next">Next: Casey — confirm sending-domain change before merge</div>
+        <div class="badges"><span class="pill pill-info">4/4 criteria</span><span class="pill" style="background:var(--bg3);color:var(--fg-muted);">PR #42 open</span><span class="pill pill-success">CI passing · approved</span></div>
+        <div class="meta"><span>Touches prod email config → needs owner sign-off</span><span>updated 6h ago</span></div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-done">
+      <div class="lane-head"><h2>Done</h2><span class="count">1</span></div>
+      <div class="card" data-dc-id="card-project-a-search">
+        <div class="title">Member directory search index</div>
+        <div class="row between"><span class="lead">Lead-Search · archived</span><button class="btn-ghost-sm">Open chat</button></div>
+        <div class="badges"><span class="pill" style="background:var(--bg3);color:var(--fg-muted);">PR #41 merged</span></div>
+        <div class="meta"><span>updated 4d ago</span></div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="legend" data-dc-id="legend">Agent identity, raw PR/CI telemetry and fleet-watch findings stay in dev-insights' Projects screen; this board only shows the Lead-written summary (status, next step, blockers) plus enough of each to act without switching screens.</div>
+
+</div>
+</body>
+</html>

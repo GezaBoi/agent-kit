@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · Cross-project overview — B: Status lanes</title>
+<style>
+  :root{
+    --bg0:#0b0d10; --bg1:#15181d; --bg2:#1c2026; --bg3:#262b32;
+    --border:#2a2f37; --border-soft:#1e2229;
+    --fg:#e9ebee; --fg-muted:#9aa2ac; --fg-faint:#6d7580;
+    --accent:#d97757;
+    --space-unit:8px;
+    --danger:#f0756f; --danger-bg:rgba(240,117,111,.14);
+    --warning:#e3b341; --warning-bg:rgba(227,179,65,.16);
+    --success:#6fcf8e; --success-bg:rgba(111,207,142,.14);
+    --info:#6ea8fe; --info-bg:rgba(110,168,254,.14);
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:14px;line-height:1.4;}
+  .screen{width:860px;padding:calc(var(--space-unit)*2) calc(var(--space-unit)*2) calc(var(--space-unit)*5);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2);}
+  h1{font-size:19px;margin:0;font-weight:700;}
+  h2{font-size:11px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .muted{color:var(--fg-muted);}
+  .row{display:flex;align-items:center;gap:calc(var(--space-unit));}
+  .between{justify-content:space-between;}
+  .wrap{flex-wrap:wrap;}
+  .chip{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:5px 10px;font-size:12px;color:var(--fg);}
+  a.link,.link{color:var(--accent);text-decoration:none;font-weight:600;}
+  .count{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:11px;font-weight:700;color:var(--fg-muted);}
+  .count-warning{background:var(--warning-bg);color:var(--warning);border-color:transparent;}
+  .count-danger{background:var(--danger-bg);color:var(--danger);border-color:transparent;}
+  .lanes{display:flex;gap:calc(var(--space-unit)*1.5);overflow-x:auto;padding-bottom:4px;}
+  .lane{flex:0 0 220px;display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.25);background:var(--bg1);border:1px solid var(--border-soft);border-radius:var(--radius);padding:calc(var(--space-unit)*1.25);}
+  .lane-head{display:flex;justify-content:space-between;align-items:center;padding:2px 2px 4px;}
+  .card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:calc(var(--space-unit)*1.1);display:flex;flex-direction:column;gap:5px;}
+  .card.stale{border-style:dashed;border-color:var(--warning);}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:600;white-space:nowrap;}
+  .pill-project{background:var(--bg3);color:var(--fg-muted);}
+  .title{font-size:12.5px;font-weight:600;}
+  .next{font-size:11.5px;color:var(--fg-muted);}
+  .stale-badge{font-size:10px;color:var(--warning);font-weight:700;}
+  .meta{font-size:10.5px;color:var(--fg-faint);}
+  .legend{font-size:12px;color:var(--fg-faint);font-style:italic;}
+
+  .btn{border-radius:var(--radius-sm);padding:6px 10px;font-size:10.5px;font-weight:700;min-height:32px;border:1px solid var(--border);background:var(--bg3);color:var(--fg);}
+  .btn-accent{background:var(--accent);border-color:var(--accent);color:#1b1410;}
+  .btn-ghost{background:transparent;border:1px solid var(--border);color:var(--fg-muted);}
+  .questions-strip{display:flex;gap:calc(var(--space-unit)*1.25);flex-wrap:wrap;}
+  .qcard{flex:0 0 250px;background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius-sm);padding:calc(var(--space-unit)*1.1);display:flex;flex-direction:column;gap:6px;}
+  .qcard.answered{background:var(--bg2);}
+  .qtext{font-size:11.5px;font-weight:600;}
+  .qtext.muted{font-weight:500;color:var(--fg-muted);}
+  .qchoices{display:flex;gap:5px;flex-wrap:wrap;}
+  .choice{min-height:30px;padding:5px 9px;border-radius:999px;border:1px solid var(--border);background:var(--bg2);color:var(--fg);font-size:10.5px;font-weight:600;}
+  .qinput{min-height:30px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg0);color:var(--fg);padding:0 8px;font-size:10.5px;width:100%;}
+  .qanswer{font-size:10.5px;color:var(--fg);}
+  .pill-answered{background:var(--success-bg);color:var(--success);}
+  .pill-claimed{background:var(--bg2);color:var(--accent);border:1px solid var(--accent);font-size:10px;}
+  .claim-sheet{background:var(--bg0);border:1px dashed var(--border);border-radius:var(--radius-sm);padding:6px;display:flex;flex-direction:column;gap:5px;}
+  .tap-tag{font-size:9.5px;color:var(--fg-faint);font-style:italic;}
+  .route{color:var(--fg-muted);font-weight:600;font-size:9.5px;}
+  .notice{color:var(--accent);}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="overview-lanes">
+
+  <div data-dc-id="wb-header" style="display:flex;flex-direction:column;gap:4px;">
+    <div class="row between">
+      <h1>Work board</h1>
+      <span class="chip">Casey · Dev</span>
+    </div>
+    <div class="faint">8 projects · 15 open deliverables · updated 2m ago</div>
+  </div>
+
+  <div class="row wrap" data-dc-id="wb-filter">
+    <span class="chip">All projects ▾</span>
+    <span class="chip">Owner: Casey</span>
+  </div>
+
+  <div class="section" data-dc-id="sec-questions" style="display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.25);">
+    <div class="row between"><h2>Questions for you</h2><span class="count count-warning">3</span></div>
+    <div class="questions-strip">
+
+      <div class="qcard" data-dc-id="q-project-a-newsletter">
+        <div class="row between wrap"><span class="pill pill-project">project-a</span><span class="faint" style="font-size:10px;">6h ago</span></div>
+        <div class="qtext">❓ Which sending domain should the compliance footer use?</div>
+        <div class="qchoices">
+          <button class="choice">mail.…</button>
+          <button class="choice">notifications.…</button>
+        </div>
+        <input class="qinput" placeholder="Or type your own…">
+        <div class="faint route">→ Lead-Compliance</div>
+        <button class="btn btn-accent" style="align-self:flex-end;">Send</button>
+      </div>
+
+      <div class="qcard" data-dc-id="q-app-task104">
+        <div class="row between wrap"><span class="pill pill-project">app</span><span class="faint" style="font-size:10px;">1h ago</span></div>
+        <div class="qtext">❓ Retry backoff: fixed 30s, or exponential?</div>
+        <div class="qchoices">
+          <button class="choice">Fixed 30s</button>
+          <button class="choice">Exponential</button>
+        </div>
+        <input class="qinput" placeholder="Or type your own…">
+        <div class="faint route">→ Lead-TASK104</div>
+        <button class="btn btn-accent" style="align-self:flex-end;">Send</button>
+      </div>
+
+      <div class="qcard" data-dc-id="q-housesearch-scoring">
+        <div class="row between wrap"><span class="pill pill-project">house-search</span><span class="faint" style="font-size:10px;">3h ago</span></div>
+        <div class="qtext">❓ Include rental listings in v2, or house-search only?</div>
+        <div class="qchoices">
+          <button class="choice">House only</button>
+          <button class="choice">Include rentals</button>
+        </div>
+        <input class="qinput" placeholder="Or type your own…">
+        <div class="faint route">→ Lead-Scoring</div>
+        <button class="btn btn-accent" style="align-self:flex-end;">Send</button>
+      </div>
+
+      <div class="qcard answered" data-dc-id="q-project-b-answered">
+        <div class="row between wrap"><span class="pill pill-project">project-b</span><span class="pill pill-answered">answered</span></div>
+        <div class="qtext muted">❓ Extend staging validation by 3 days before release sign-off?</div>
+        <div class="qanswer"><b>Casey:</b> "Yes, extend 3 days" <span class="faint" style="font-size:10px;">· 20h ago</span></div>
+        <div class="faint route">→ Lead-Sample-Milestone (sent)</div>
+      </div>
+
+    </div>
+  </div>
+
+  <div class="lanes" data-dc-id="lanes-row">
+
+    <div class="lane" data-dc-id="lane-waiting">
+      <div class="lane-head"><h2>Waiting on you</h2><span class="count count-warning">3</span></div>
+
+      <div class="card" data-dc-id="lane-card-waiting-project-a-newsletter">
+        <div class="row between"><span class="pill pill-project">project-a</span><span class="stale-badge">6h</span></div>
+        <div class="title">Newsletter unsubscribe compliance fix</div>
+        <div class="next">Confirm sending-domain change before merge</div>
+        <div class="row between"><span class="meta">PR #42 · CI passing · approved</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div>
+        <div class="row between"><span class="meta">❓ question above</span><button class="btn btn-ghost">I'll take this</button></div>
+        <div class="faint route" style="text-align:right;">→ Lead-Compliance · also notifies PO-project-a</div>
+      </div>
+      <div class="card" data-dc-id="lane-card-waiting-sophietabs">
+        <div class="row between"><span class="pill pill-project">sophie-tabs</span><span class="stale-badge">3h</span></div>
+        <div class="title">v1.4 release</div>
+        <div class="next">Approve Cloudron deploy window</div>
+        <div class="row between"><span class="meta">PR #31 merged to release</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div>
+        <button class="btn btn-ghost" style="align-self:flex-end;">I'll take this</button>
+        <div class="faint route" style="text-align:right;">→ Lead-Release · also notifies PO-SophieTabs</div>
+      </div>
+      <div class="card" data-dc-id="lane-card-waiting-crcls">
+        <div class="row between"><span class="pill pill-project">crcls</span><span class="stale-badge" style="color:var(--danger);">24h+ overdue</span></div>
+        <div class="title">Event check-in flow</div>
+        <div class="next">Approve dev→main merge gate</div>
+        <div class="row between"><span class="meta">PR #34 approved · CI passing</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div>
+        <div class="tap-tag">"I'll take this" tapped →</div>
+        <div class="claim-sheet">
+          <input class="qinput" placeholder="Optional note…">
+          <div class="faint route">→ Lead-CheckIn · also notifies PO-CRCLS</div>
+          <div class="row" style="gap:5px;"><button class="btn btn-ghost">Cancel</button><button class="btn btn-accent">Confirm</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-blocked">
+      <div class="lane-head"><h2>Blocked</h2><span class="count count-danger">1</span></div>
+      <div class="card stale" data-dc-id="lane-card-blocked-project-b">
+        <div class="row between"><span class="pill pill-project">project-b</span><span class="stale-badge">stale · 2d</span></div>
+        <div class="title">Milestone 6 — staging rollout</div>
+        <div class="next">Blocker: no orders before release sign-off</div>
+        <div class="row between"><span class="meta">Job: m16_rest_tail.py running</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div>
+        <div class="row between wrap"><span class="pill pill-claimed">🟠 Casey · 20h</span><button class="btn btn-accent">Resume</button></div>
+        <div class="faint route">→ Lead-Sample-Milestone <span class="notice">· PO-project-b notified</span></div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-progress">
+      <div class="lane-head"><h2>In progress</h2><span class="count">5</span></div>
+      <div class="card" data-dc-id="lane-card-progress-project-c"><div class="title">project-c · example.com sync</div><div class="next">Fix path casing in sync script</div><div class="row between"><span class="meta">updated 40m ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card" data-dc-id="lane-card-progress-project-a"><div class="title">project-a · Event RSVP templates</div><div class="next">Add unsubscribe link + i18n</div><div class="row between"><span class="meta">updated 45m ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card" data-dc-id="lane-card-progress-app"><div class="title">app · TASK-104 webhook retry</div><div class="next">Add retry backoff test</div><div class="row between"><span class="meta">updated 1h ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card" data-dc-id="lane-card-progress-housesearch"><div class="title">house-search · Scoring v2</div><div class="next">Wire weight sliders to API</div><div class="row between"><span class="meta">updated 2h ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card stale" data-dc-id="lane-card-progress-project-b-validation">
+        <div class="row between"><span></span><span class="stale-badge">stale · 2d</span></div>
+        <div class="title">project-b · Validation report automation</div>
+        <div class="next">No update since review comment</div>
+        <div class="row between"><span class="meta">updated 48h ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-planned">
+      <div class="lane-head"><h2>Planned</h2><span class="count">4</span></div>
+      <div class="card" data-dc-id="lane-card-planned-synology"><div class="title">synology · Disk health runbook</div><div class="next">Draft runbook outline</div><div class="row between"><span class="meta">updated 6d ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card" data-dc-id="lane-card-planned-crcls"><div class="title">crcls · Volunteer kiosk mode</div><div class="next">Write scenarios S1–S3</div><div class="row between"><span class="meta">updated 5d ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card" data-dc-id="lane-card-planned-project-a-kiosk"><div class="title">project-a · Volunteer check-in kiosk</div><div class="next">Spec review with Casey</div><div class="row between"><span class="meta">updated 2d ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card stale" data-dc-id="lane-card-planned-project-a-docs">
+        <div class="row between"><span></span><span class="stale-badge">stale · 23d</span></div>
+        <div class="title">project-a · Curate legacy docs</div>
+        <div class="next">Resume archiving OpenSpec docs</div>
+        <div class="meta">no Lead assigned</div>
+        <div class="row between"><span class="faint route">→ PO-project-a (fallback)</span><button class="btn btn-ghost">I'll take this</button></div>
+      </div>
+    </div>
+
+    <div class="lane" data-dc-id="lane-done">
+      <div class="lane-head"><h2>Done (recent)</h2><span class="count">2</span></div>
+      <div class="card" data-dc-id="lane-card-done-scheduler"><div class="title">Dev · heavy-scheduler shared lock</div><div class="next">Admissions prune expired holds</div><div class="row between"><span class="meta">merged 1d ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+      <div class="card" data-dc-id="lane-card-done-janitor"><div class="title">Dev · Workspace janitor noise fix</div><div class="next">Report volume reduced</div><div class="row between"><span class="meta">merged 2d ago</span><a class="link" href="#" style="font-size:9.5px;">chat</a></div></div>
+    </div>
+
+  </div>
+
+  <div class="legend" data-dc-id="legend-stale">Dashed outline + badge = stale, shown inline wherever a card appears (not a separate lane). Waiting items that pass 24h get an overdue badge instead of a time.</div>
+
+</div>
+</body>
+</html>

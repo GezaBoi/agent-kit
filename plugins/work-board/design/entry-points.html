@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · Entry points — navigation sketch</title>
+<style>
+  :root{
+    --bg0:#0b0d10; --bg1:#15181d; --bg2:#1c2026; --bg3:#262b32;
+    --border:#2a2f37; --border-soft:#1e2229;
+    --fg:#e9ebee; --fg-muted:#9aa2ac; --fg-faint:#6d7580;
+    --accent:#d97757;
+    --space-unit:8px;
+    --danger:#f0756f; --danger-bg:rgba(240,117,111,.14);
+    --warning:#e3b341; --warning-bg:rgba(227,179,65,.16);
+    --success:#6fcf8e; --success-bg:rgba(111,207,142,.14);
+    --info:#6ea8fe; --info-bg:rgba(110,168,254,.14);
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:13.5px;line-height:1.45;}
+  .screen{width:1100px;padding:calc(var(--space-unit)*2.5) calc(var(--space-unit)*2.5) calc(var(--space-unit)*6);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2.5);}
+  h1{font-size:20px;margin:0;font-weight:700;}
+  h2{font-size:12px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .muted{color:var(--fg-muted);}
+  .sketch-badge{display:inline-flex;align-items:center;gap:6px;background:var(--bg2);color:var(--fg-muted);border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:11px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;align-self:flex-start;}
+  .panel{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);padding:calc(var(--space-unit)*1.75);display:flex;flex-direction:column;gap:calc(var(--space-unit)*1.25);}
+  .row{display:flex;align-items:center;gap:calc(var(--space-unit));}
+  .between{justify-content:space-between;}
+  .wrap{flex-wrap:wrap;}
+  .tag{display:inline-flex;background:var(--bg2);border:1px solid var(--border);border-radius:5px;padding:1px 6px;font-size:10.5px;color:var(--fg-muted);font-family:var(--mono);}
+  table{width:100%;border-collapse:collapse;font-size:12px;}
+  th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--border-soft);vertical-align:top;}
+  th{color:var(--fg-muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.03em;}
+  td.surf{font-family:var(--mono);color:var(--accent);white-space:nowrap;}
+
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+  .step{border:1px dashed var(--border);border-radius:8px;padding:8px 12px;font-size:12px;background:var(--bg2);}
+  .step.solid{border-style:solid;border-color:var(--accent);color:var(--accent);font-weight:600;}
+  .arrow{color:var(--fg-faint);font-size:14px;}
+  .arrow-label{font-size:10.5px;color:var(--fg-faint);text-align:center;}
+  .flowcol{display:flex;flex-direction:column;align-items:center;gap:2px;}
+
+  .columns3{display:flex;gap:calc(var(--space-unit)*1.5);align-items:stretch;}
+  .chat-mock{flex:1;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px;display:flex;flex-direction:column;gap:8px;}
+  .chat-head{display:flex;flex-direction:column;gap:2px;}
+  .chat-role{font-size:10px;color:var(--fg-faint);text-transform:uppercase;letter-spacing:.04em;}
+  .chat-name{font-size:13px;font-weight:700;}
+  .bubble{background:var(--bg3);border-radius:8px;padding:7px 9px;font-size:11px;color:var(--fg-muted);}
+  .composer{display:flex;flex-direction:column;gap:6px;}
+  .pill-row{display:flex;}
+  .board-pill{display:inline-flex;align-items:center;gap:5px;background:var(--bg1);border:1px solid var(--accent);color:var(--accent);border-radius:999px;padding:5px 10px;font-size:11px;font-weight:700;}
+  .pill-count{background:var(--accent);color:#1b1410;border-radius:999px;padding:0 6px;font-size:10px;}
+  .input-bar{background:var(--bg0);border:1px solid var(--border);border-radius:8px;height:30px;}
+  .opens-to{font-size:11px;color:var(--fg-muted);}
+  .opens-to b{color:var(--fg);}
+
+  .cmdk{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px;display:flex;flex-direction:column;gap:6px;width:360px;}
+  .cmdk-input{background:var(--bg0);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:11.5px;color:var(--fg-faint);}
+  .cmdk-item{display:flex;justify-content:space-between;padding:6px 4px;border-radius:5px;font-size:12px;}
+  .cmdk-item.active{background:var(--bg3);}
+  .slash{background:var(--bg0);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:12px;width:280px;}
+
+  .card-demo{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px;display:flex;flex-direction:column;gap:6px;width:300px;}
+  .card-title{font-size:12.5px;font-weight:600;}
+  .btn{border-radius:var(--radius-sm);padding:7px 11px;font-size:11.5px;font-weight:700;min-height:32px;border:1px solid var(--border);background:var(--bg3);color:var(--fg);}
+  .btn-ghost{background:transparent;border:1px solid var(--border);color:var(--fg-muted);}
+  .caveat{font-size:11.5px;color:var(--warning);background:var(--warning-bg);border:1px dashed var(--warning);border-radius:8px;padding:8px 10px;}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="entry-points">
+
+  <div data-dc-id="header" style="display:flex;flex-direction:column;gap:8px;">
+    <div class="sketch-badge" data-dc-id="sketch-badge">Navigation sketch — not yet built</div>
+    <h1>Entry points</h1>
+    <div class="faint">How the four views are actually reached, given what the Paseo plugin SDK hands each surface. No new screens here — this wires up what's already drawn.</div>
+  </div>
+
+  <div class="panel" data-dc-id="panel-legend">
+    <h2>Paseo surfaces, at a glance</h2>
+    <table data-dc-id="legend-table">
+      <tr><th>Surface</th><th>What it receives</th></tr>
+      <tr><td class="surf">Sidebar screen</td><td>Global — no current workspace or agent, only the params it was opened with</td></tr>
+      <tr><td class="surf">Agent panel</td><td><span class="tag">agentId</span></td></tr>
+      <tr><td class="surf">Workspace panel</td><td><span class="tag">workspaceId</span></td></tr>
+      <tr><td class="surf">Composer pill</td><td>Per agent — rendered once per agent's chat</td></tr>
+      <tr><td class="surf">Command Center item / slash command</td><td>Workspace or agent context, whichever it was invoked from</td></tr>
+      <tr><td class="surf">navigation.openAgent / openWorkspace</td><td>The only documented jumps between screens</td></tr>
+    </table>
+  </div>
+
+  <div class="panel" data-dc-id="panel-sidebar">
+    <h2>1 · Sidebar → global overview</h2>
+    <div class="flow" data-dc-id="flow-sidebar">
+      <div class="flowcol"><div class="step solid">Work board (sidebar, global)</div></div>
+      <div class="flowcol"><span class="arrow">→</span><span class="arrow-label">tap a project chip/card</span></div>
+      <div class="flowcol"><div class="step">Project board · project = tapped project</div></div>
+      <div class="flowcol"><span class="arrow">→</span><span class="arrow-label">"← All projects"</span></div>
+      <div class="flowcol"><div class="step solid">back to global overview</div></div>
+    </div>
+    <div class="faint">One sidebar screen, two internal modes. Filter chips stay visible in both modes so you can flip projects without going back to the overview first.</div>
+    <div class="faint"><b style="color:var(--fg);">Remembered:</b> the last project you opened is kept as a screen param by the host. Reopening "Work board" from the sidebar reopens directly into that project's board, not the global overview — the overview is one tap away via "← All projects".</div>
+  </div>
+
+  <div class="panel" data-dc-id="panel-pill">
+    <h2>2 · "Board" composer pill — per agent chat</h2>
+    <div class="faint">One pill, three resolutions, picked from the chatting agent's <span class="tag">role</span> label (and <span class="tag">paseo.parent-agent-id</span> for workers). Badge count = open questions + blockers in whatever scope the pill opens.</div>
+    <div class="columns3" data-dc-id="pill-examples">
+
+      <div class="chat-mock" data-dc-id="chat-orchestrator">
+        <div class="chat-head"><div class="chat-role">role=orchestrator</div><div class="chat-name">PO-project-a</div></div>
+        <div class="bubble">"Starting the weekly sweep of open deliverables…"</div>
+        <div class="composer">
+          <div class="pill-row"><span class="board-pill">🗂 Board <span class="pill-count">5</span></span></div>
+          <div class="input-bar"></div>
+        </div>
+        <div class="opens-to">Opens: <b>Project board · project-a</b></div>
+        <div class="faint">project = repo at this agent's cwd · count = all open questions + blockers project-wide</div>
+      </div>
+
+      <div class="chat-mock" data-dc-id="chat-lead">
+        <div class="chat-head"><div class="chat-role">role=lead</div><div class="chat-name">Lead-Forum</div></div>
+        <div class="bubble">"Reviewer flagged the rate limiter, fixing now."</div>
+        <div class="composer">
+          <div class="pill-row"><span class="board-pill">🗂 Board <span class="pill-count">2</span></span></div>
+          <div class="input-bar"></div>
+        </div>
+        <div class="opens-to">Opens: <b>Deliverable panel · Forum moderation queue</b></div>
+        <div class="faint">deliverable = this agent's own <span class="tag">deliverable</span> label · count = 1 question + 1 blocker, this deliverable</div>
+      </div>
+
+      <div class="chat-mock" data-dc-id="chat-worker">
+        <div class="chat-head"><div class="chat-role">role=implementer</div><div class="chat-name">Implementer-B</div></div>
+        <div class="bubble">"Working on S5, rate limiter changes."</div>
+        <div class="composer">
+          <div class="pill-row"><span class="board-pill">🗂 Board <span class="pill-count">2</span></span></div>
+          <div class="input-bar"></div>
+        </div>
+        <div class="opens-to">Opens: <b>Deliverable panel · Forum moderation queue</b> <span class="faint">(parent: Lead-Forum)</span></div>
+        <div class="faint">parent found via <span class="tag">paseo.parent-agent-id</span> · this agent's own checklist rows (S3, S4, S5) are outlined/highlighted in the panel</div>
+      </div>
+
+    </div>
+  </div>
+
+  <div class="panel" data-dc-id="panel-cmdk">
+    <h2>3 · Command Center + slash command</h2>
+    <div class="row wrap" style="align-items:flex-start;gap:calc(var(--space-unit)*2);">
+      <div class="cmdk" data-dc-id="cmdk-mock">
+        <div class="cmdk-input">Search commands…</div>
+        <div class="cmdk-item active">Open work board for this project <span class="faint">workspace</span></div>
+        <div class="cmdk-item">Open in GitHub</div>
+        <div class="cmdk-item">Copy workspace path</div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <div class="slash" data-dc-id="slash-mock">/board</div>
+        <div class="faint">typed in an agent's chat</div>
+      </div>
+    </div>
+    <div class="faint"><b style="color:var(--fg);">Command Center item</b> (workspace context): resolve the git repository at the workspace root → that project's board.</div>
+    <div class="faint"><b style="color:var(--fg);">/board in an agent's chat</b> (agent context): same role-based resolution as the composer pill above.</div>
+    <div class="caveat" data-dc-id="caveat-cmdk">Not in the facts given: a documented way for a Command Center item to open a <i>parameterized</i> sidebar screen (only <span class="tag">navigation.openAgent</span> / <span class="tag">openWorkspace</span> are confirmed). Shown here as intent — may need a small SDK addition (e.g. <span class="tag">navigation.openScreen</span>) to land this exactly as drawn.</div>
+  </div>
+
+  <div class="panel" data-dc-id="panel-openchat">
+    <h2>4 · "Open chat" on every card</h2>
+    <div class="row wrap" style="align-items:flex-start;gap:calc(var(--space-unit)*1.5);">
+      <div class="card-demo" data-dc-id="card-demo-normal">
+        <div class="card-title">Newsletter unsubscribe compliance fix</div>
+        <div class="faint">Lead-Compliance · f0000003</div>
+        <div class="row" style="gap:8px;"><button class="btn">Open project board →</button><button class="btn btn-ghost">Open chat</button></div>
+      </div>
+      <div class="card-demo" data-dc-id="card-demo-fallback">
+        <div class="card-title">Curate legacy documentation</div>
+        <div class="faint">No Lead assigned → PO-project-a (fallback)</div>
+        <div class="row" style="gap:8px;"><button class="btn">Open project board →</button><button class="btn btn-ghost">Open chat</button></div>
+      </div>
+    </div>
+    <div class="faint"><span class="tag">navigation.openAgent(ownerAgentId)</span> — the same owner/fallback resolution already used for routing questions and claims (card 2 above): if the owner is archived, "Open chat" opens the fallback agent instead, usually the orchestrator.</div>
+  </div>
+
+</div>
+</body>
+</html>

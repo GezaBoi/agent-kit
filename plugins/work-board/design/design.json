@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "title": "Work board",
+  "kind": "wireframe",
+  "description": "Paseo plugin that orchestrators and Leads maintain (structured items: goal, status, next, blockers) and that Casey and agents read to see what's open and what's next across ~8 projects. Three views — cross-project overview, project board, deliverable panel — plus a proposal for the update contract agents use to write to it.",
+  "artboards": [
+    {
+      "id": "overview-attention",
+      "title": "Cross-project overview — A: Attention-first",
+      "file": "overview-attention.html",
+      "width": 420,
+      "height": 2550,
+      "group": "1. Cross-project overview (Casey)"
+    },
+    {
+      "id": "overview-lanes",
+      "title": "Cross-project overview — B: Status lanes",
+      "file": "overview-lanes.html",
+      "width": 860,
+      "height": 1500,
+      "group": "1. Cross-project overview (Casey)"
+    },
+    {
+      "id": "project-board-lanes",
+      "title": "Project board — A: Lanes (project-a)",
+      "file": "project-board-lanes.html",
+      "width": 900,
+      "height": 1150,
+      "group": "2. Project board (orchestrator)"
+    },
+    {
+      "id": "project-board-list",
+      "title": "Project board — B: Grouped list (project-a)",
+      "file": "project-board-list.html",
+      "width": 430,
+      "height": 2000,
+      "group": "2. Project board (orchestrator)"
+    },
+    {
+      "id": "project-board-list-light",
+      "title": "Project board — B: Grouped list (light theme spot-check)",
+      "file": "project-board-list-light.html",
+      "width": 430,
+      "height": 1800,
+      "group": "2. Project board (orchestrator)"
+    },
+    {
+      "id": "deliverable-panel",
+      "title": "Deliverable panel (Lead view, beside chat)",
+      "file": "deliverable-panel.html",
+      "width": 380,
+      "height": 1900,
+      "group": "3. Deliverable panel (Lead)"
+    },
+    {
+      "id": "update-contract",
+      "title": "How agents update it — proposal",
+      "file": "update-contract.html",
+      "width": 980,
+      "height": 1950,
+      "group": "4. Update contract (proposal)"
+    },
+    {
+      "id": "entry-points",
+      "title": "Entry points — navigation sketch",
+      "file": "entry-points.html",
+      "width": 1100,
+      "height": 1900,
+      "group": "5. Entry points"
+    }
+  ],
+  "tweaks": [
+    {
+      "id": "accent",
+      "label": "Accent",
+      "var": "--accent",
+      "type": "color",
+      "default": "#d97757"
+    },
+    {
+      "id": "density",
+      "label": "Density",
+      "var": "--space-unit",
+      "type": "range",
+      "min": 4,
+      "max": 12,
+      "step": 1,
+      "unit": "px",
+      "default": 8
+    }
+  ]
+}
