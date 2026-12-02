@@ -108,12 +108,16 @@ print(json.dumps(data[key]))
         self.assertIn('subscription', preview['discovery_limits'])
         self.assertTrue(preview['reload_required'])
         self.assertEqual(preview['proposed_values']['claude']['autoCompactWindow'], 130_000)
+        self.assertEqual(preview['proposed_values']['claude']['env'],
+                         {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
         self.assertEqual(set(preview['changed_files']), {str(self.paths[name]) for name in ('paseo', 'claude')})
         self.assertIsNone(preview['backup_stamp'])
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertIn('- [file absent]', self.command('--dry-run', as_json=False))
 
         applied = self.command('--apply')
+        self.assertEqual(json.loads(self.paths['claude'].read_text())['env'],
+                         {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
         roles = self.profiles()
         for role, family in {
             'Orchestrator': 'opus', 'Risk Reviewer': 'opus', 'Lead': 'sonnet',
@@ -155,8 +159,10 @@ print(json.dumps(data[key]))
         claude = {'env': {'ANTHROPIC_AUTH_TOKEN': 'PRIVATE_TOKEN'}, 'autoCompactWindow': 33}
         toml = (
             b'# PRIVATE_COMMENT\r\n"model_auto_compact_token_limit" \t= 14_000 # custom\r\n'
+            b'tool_output_token_limit = 15_000 # keep this comment\r\n'
             b'prompt = """\r\nmodel_auto_compact_token_limit = 17\r\n"""\r\n'
-            b'[profiles.personal]\r\nmodel_auto_compact_token_limit = 22\r\nsecret = "PRIVATE_TOML"\r\n'
+            b'[profiles.personal]\r\nmodel_auto_compact_token_limit = 22\r\n'
+            b'tool_output_token_limit = 7\r\nsecret = "PRIVATE_TOML"\r\n'
         )
         old = {'paseo': json.dumps(paseo).encode(), 'claude': json.dumps(claude).encode(), 'codex': toml}
         for name, value in old.items():
@@ -168,9 +174,13 @@ print(json.dumps(data[key]))
         self.assertEqual(report['preset'], 'mixed')
         self.assertNotIn('PRIVATE_', json.dumps(report))
         self.assertEqual(report['proposed_values']['claude']['autoCompactWindow'], 300_000)
+        self.assertEqual(report['proposed_values']['claude']['env'],
+                         {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
         self.assertEqual(report['proposed_values']['codex']['model_auto_compact_token_limit'], 250_000)
-        self.assertEqual(self.paths['codex'].read_bytes(), toml.replace(b'14_000', b'250000'))
-        self.assertEqual(json.loads(self.paths['claude'].read_text())['env'], claude['env'])
+        self.assertEqual(report['proposed_values']['codex']['tool_output_token_limit'], 12_000)
+        self.assertEqual(self.paths['codex'].read_bytes(), toml.replace(b'14_000', b'250000').replace(b'15_000', b'12000'))
+        self.assertEqual(json.loads(self.paths['claude'].read_text())['env'],
+                         {**claude['env'], 'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
         self.assertEqual(json.loads(self.paths['paseo'].read_text())['daemon']['auth'], paseo['daemon']['auth'])
         roles = self.profiles()
         self.assertEqual(roles['Personal'], custom)
@@ -193,15 +203,15 @@ print(json.dumps(data[key]))
 
     def test_explicit_codex_uses_metadata_and_leaves_claude_uninitialized(self):
         self.discovery(PROVIDERS, codex=[{'id': 'gpt-6.2-sol', 'contextWindow': 200_000}])
-        self.write('codex', b'# keep\n[profiles.work]\nmodel_auto_compact_token_limit = 7\n')
         report = self.command('--preset', 'codex', '--apply')
         self.assertEqual(report['preset'], 'codex')
         self.assertEqual(report['proposed_values']['codex']['model_auto_compact_token_limit'], 120_000)
         self.assertFalse(self.paths['claude'].parent.exists())
         self.assertEqual(set(row['provider'] for row in self.profiles().values()), {'codex'})
         settings = tomllib.loads(self.paths['codex'].read_text())
-        self.assertEqual(settings['profiles']['work']['model_auto_compact_token_limit'], 7)
         self.assertEqual(settings['model_auto_compact_token_limit'], 120_000)
+        self.assertEqual(settings['tool_output_token_limit'], 12_000)
+        self.assertEqual(report['proposed_values']['codex']['tool_output_token_limit'], 12_000)
 
     def test_claude_missing_haiku_falls_back_and_metadata_overrides_known_window(self):
         self.discovery(claude=[
@@ -245,6 +255,28 @@ print(json.dumps(data[key]))
         self.assertIn('symlink', self.command('--apply', status=2)['error'])
         self.assertEqual(sentinel.read_text(), 'leave me alone')
         self.assertFalse(self.paths['paseo'].exists())
+
+    def test_invalid_claude_env_values_are_rejected_without_disclosure(self):
+        for env in ('PRIVATE_ENV', {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': ['PRIVATE_VALUE']}):
+            with self.subTest(env=env):
+                original = json.dumps({'env': env}).encode()
+                path = self.write('claude', original)
+                result = self.command('--apply', status=2)
+                self.assertIn('Claude settings env', result['error'])
+                self.assertNotIn('PRIVATE_', json.dumps(result))
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(self.paths['paseo'].exists())
+                self.assertFalse(self.backups.exists())
+
+    def test_symlink_ancestor_error_suggests_real_paths(self):
+        linked_home = self.base / 'linked-home'
+        linked_home.symlink_to(self.home, target_is_directory=True)
+        with patch.dict(os.environ, {'PASEO_HOME': str(linked_home / 'paseo')}):
+            result = self.command('--apply', status=2)
+        self.assertIn('symlink', result['error'])
+        self.assertIn('real path', result['error'])
+        self.assertNotIn(str(linked_home), result['error'])
+        self.assertEqual(list(self.home.iterdir()), [])
 
     def test_rollback_preflights_conflicts_and_rejects_moved_paths_and_stale_stamps(self):
         report = self.command('--apply')

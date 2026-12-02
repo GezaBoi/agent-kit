@@ -28,6 +28,7 @@ ROLES = {
     'Focused Worker': ('haiku', 'gpt-6-luna', 'medium'),
 }
 SETTINGS = {'claude': 'autoCompactWindow', 'codex': 'model_auto_compact_token_limit'}
+CLAUDE_READ_LIMIT = 'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS'
 DEFAULT_MODES = {'claude': 'auto', 'codex': 'full-access'}
 SAFE_SETTING = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._\[\]-]{0,100}')
 STAMP = re.compile(r'\d{8}T\d{6}\.\d{6}Z')
@@ -258,7 +259,8 @@ def check_parents(path):
         except FileNotFoundError:
             continue
         if not stat.S_ISDIR(mode):
-            raise SetupError('a setup parent path is a symlink or is not a directory')
+            raise SetupError('a setup parent path is a symlink or is not a directory. '
+                             'Use a real path with no symlink components, such as /private/tmp on macOS.')
 
 
 def snapshot(path, private=False):
@@ -266,7 +268,7 @@ def snapshot(path, private=False):
     try:
         entry = path.lstat()
         if not stat.S_ISREG(entry.st_mode):
-            raise SetupError('setup files must be regular files without symlinks')
+            raise SetupError('setup files must be regular files without symlinks. Use the real path.')
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return ABSENT
@@ -387,10 +389,20 @@ def plan(paths, preset):
         data = originals[provider].data
         if provider == 'claude':
             merged = json_object(data, 'Claude settings')
+            env = merged.setdefault('env', {})
+            if not isinstance(env, dict):
+                raise SetupError('Claude settings env must be an object')
+            if CLAUDE_READ_LIMIT in env and not isinstance(env[CLAUDE_READ_LIMIT], str):
+                raise SetupError(f'Claude settings env.{CLAUDE_READ_LIMIT} must be a string')
+            proposed[provider]['env'] = {CLAUDE_READ_LIMIT: '15000'}
+            env.update(proposed[provider]['env'])
             merged[key] = limit
             replacements[provider] = update_json(data, merged, 'Claude settings')
         else:
-            replacements[provider] = update_toml(data, key, limit)
+            proposed[provider]['tool_output_token_limit'] = 12_000
+            for setting, value in proposed[provider].items():
+                data = update_toml(data, setting, value)
+            replacements[provider] = data
     changes = {
         name: Change(paths[name], originals[name], Snapshot(replacements[name], 0o600))
         for name in selected if originals[name].data != replacements[name]
