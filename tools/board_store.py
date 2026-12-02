@@ -1,0 +1,296 @@
+"""Private per-repository state and read-time projections for the work board."""
+from contextlib import contextmanager, suppress
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+
+from .machine import project_overlay
+
+SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}\Z')
+AGENT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
+REPO_KEY = re.compile(r'[a-f0-9]{64}\Z')
+OPTIONAL_FILE_LIMIT = 256 * 1024
+DAY = timedelta(days=1)
+
+
+def text(value):
+    return value.strip() if isinstance(value, str) else ''
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso(value):
+    return value.isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+def git(cwd, *args):
+    env = {key: value for key, value in os.environ.items()
+           if key not in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_CEILING_DIRECTORIES')}
+    result = subprocess.run(['git', '-C', str(cwd), *args], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+    return result.stdout.rstrip('\n') if result.returncode == 0 else None
+
+
+def state_home():
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state').expanduser()
+
+
+def identity(cwd):
+    # Use separate invocations so a newline in a path doesn't split the fields.
+    root = git(cwd, 'rev-parse', '--show-toplevel')
+    common = git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    if not root or not common:
+        raise ValueError('run board from a Git worktree or use board list --all')
+    return Path(root).resolve(), Path(common).resolve()
+
+
+def repository_key(common):
+    return hashlib.sha256(os.fsencode(common)).hexdigest()
+
+
+def context(cwd):
+    root, common = identity(cwd)
+    overlay = project_overlay(identity=(root, common))
+    canonical = common.parent if common.name == '.git' else root
+    orchestrator = overlay.get('orchestrator')
+    owner = text(orchestrator.get('owner')) if isinstance(orchestrator, dict) else ''
+    return root, common, {
+        'repository_key': repository_key(common),
+        'project': text(overlay.get('project')) or canonical.name,
+        'cwd': str(canonical),
+        'project_owner': owner or 'Casey',
+    }
+
+
+def board_directory():
+    directory = state_home()/'agent-kit'/'board'
+    if not directory.is_absolute() or directory.is_symlink() or directory.parent.is_symlink():
+        raise ValueError('board requires an absolute state directory with no redirected agent-kit or board directory')
+    return directory.resolve()
+
+
+def ensure_private(info, mode, kind):
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode or not kind(info.st_mode):
+        raise ValueError('board directory and files must be owned by the current user with modes 0700 and 0600')
+
+
+def read_board(directory, key):
+    if directory.exists():
+        ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
+    path = directory/(key+'.json')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+        ensure_private(os.fstat(stream.fileno()), 0o600, stat.S_ISREG)
+        data = json.load(stream)
+    if (not isinstance(data, dict) or data.get('version') != 1
+            or not isinstance(data.get('repository'), dict)
+            or data['repository'].get('repository_key') != key
+            or not isinstance(data.get('items'), dict)):
+        raise ValueError('invalid board state')
+    return data
+
+
+@contextmanager
+def transaction(directory, repository, root, common):
+    if directory.is_relative_to(common):
+        raise ValueError('board state must be outside Git repositories')
+    worktrees = git(root, 'worktree', 'list', '--porcelain', '-z')
+    if worktrees is None:
+        raise ValueError('cannot verify board state is outside the repository worktrees')
+    if any(directory.is_relative_to(Path(field[9:]).resolve())
+           for field in worktrees.split('\0') if field.startswith('worktree ')):
+        raise ValueError('board state must be outside Git worktrees')
+    ancestor = directory
+    while not ancestor.is_dir() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    if git(ancestor, 'rev-parse', '--absolute-git-dir') is not None:
+        raise ValueError('board state must be outside Git repositories')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
+    key = repository['repository_key']
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(directory/(key+'.lock'), flags, 0o600)
+    with os.fdopen(fd, 'r+') as guard:
+        ensure_private(os.fstat(guard.fileno()), 0o600, stat.S_ISREG)
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        data = read_board(directory, key) or {'version': 1, 'items': {}}
+        data['repository'] = repository
+        yield data['items']
+        fd, tmp = tempfile.mkstemp(prefix='.board-', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(data, stream, ensure_ascii=False)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, directory/(key+'.json'))
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp)
+
+
+def discovery(directory):
+    if not directory.exists():
+        return
+    ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
+    for path in sorted(directory.glob('*.json')):
+        if REPO_KEY.fullmatch(path.stem):
+            data = read_board(directory, path.stem)
+            if data is not None:
+                yield data
+
+
+def optional_json(path):
+    try:
+        # Optional inputs can disappear during worktree cleanup or be updated
+        # atomically. Stat the same inode from which we read.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > OPTIONAL_FILE_LIMIT:
+                return {}, None
+            raw = stream.read(OPTIONAL_FILE_LIMIT + 1)
+        if len(raw) <= OPTIONAL_FILE_LIMIT:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data, iso(datetime.fromtimestamp(info.st_mtime, timezone.utc))
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}, None
+
+
+def same_repository(path, key):
+    try:
+        _, common = identity(path)
+        return repository_key(common) == key
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def design_at(worktree, deliverable, key, slug=None):
+    if slug and SLUG.fullmatch(slug):
+        candidates = [worktree/'design'/slug/'design.json', worktree/'design'/'canvas.json']
+    else:
+        candidates = [worktree/'design'/'canvas.json']
+    if not any(path.is_file() for path in candidates) or not same_repository(worktree, key):
+        return None
+    for path in candidates:
+        data, _ = optional_json(path)
+        artboards = data.get('artboards')
+        if not isinstance(artboards, list):
+            continue
+        detected = text(data.get('slug') or data.get('id')) or (
+            path.parent.name if path.name == 'design.json' else deliverable)
+        if not SLUG.fullmatch(detected) or (slug and detected != slug):
+            continue
+        titles = [text(board.get('title') or board.get('name') or board.get('id'))
+                  if isinstance(board, dict) else text(board) for board in artboards]
+        return {'slug': detected, 'artboards': [title for title in titles if title],
+                'source': 'linked' if slug else 'detected'}
+    return None
+
+
+def refresh_design(item, repository):
+    existing = item['design']
+    slug = existing['slug'] if existing and existing['source'] == 'linked' else None
+    found = design_at(Path(item['worktree']), item['deliverable'], repository['repository_key'], slug)
+    if found:
+        item['design'] = found
+
+
+def checkpoint(item, repository):
+    owner = item.get('owner')
+    if not owner or not AGENT_ID.fullmatch(owner) or (item.get('role') or '').casefold() not in ('lead', ''):
+        return {}, None
+    data, stamp = optional_json(state_home()/'agent-kit'/'checkpoints'/(owner+'.json'))
+    repo_path = Path(text(data.get('repository')))
+    if data.get('branch') != item['branch'] or not repo_path.is_absolute():
+        return {}, None
+    repo_path = repo_path.resolve()
+    if repo_path.exists():
+        if not same_repository(repo_path, repository['repository_key']):
+            return {}, None
+    elif str(repo_path) not in (item['worktree'], repository['cwd']):
+        return {}, None
+    return data, stamp
+
+
+def entries(value):
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, (str, dict))]
+
+
+def entry_text(entry):
+    return text(entry.get('text')) if isinstance(entry, dict) else text(entry)
+
+
+def checkpoint_projection(item, saved, repository):
+    data, stamp = checkpoint(saved, repository)
+    if not stamp:
+        return
+    if not saved.get('_explicit_goal'):
+        item['goal'] = text(data.get('objective')) or item['goal']
+    if item['status'] == 'done':
+        return
+    pending = entries(data.get('remaining'))
+    next_actions = []
+    for entry in pending:
+        description = entry_text(entry)
+        blocked = re.match(r'^block(?:ed|er)\s*:\s*(.+)', description, flags=re.IGNORECASE)
+        if blocked or (description and isinstance(entry, dict) and entry.get('blocked') is True):
+            if stamp >= (saved.get('_status_at') or ''):
+                severity = text(entry.get('severity')) if isinstance(entry, dict) else ''
+                item['blockers'].append({'text': blocked[1] if blocked else description,
+                                         'severity': severity or 'normal', 'since': stamp})
+        elif description:
+            next_actions.append(description)
+    if next_actions and stamp >= (saved.get('_next_at') or ''):
+        item['next'] = next_actions[0]
+    questions = [entry_text(entry) for entry in entries(data.get('questions'))]
+    if not item['owner_wait'] and stamp >= (saved.get('_status_at') or '') and any(questions):
+        item['status'] = 'waiting_on_owner'
+        item['owner_wait'] = {'for': repository['project_owner'],
+                              'reason': next(question for question in questions if question),
+                              'since': stamp}
+
+
+def project_item(saved, repository, timestamp, viewer):
+    item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
+    item['repository_key'] = repository['repository_key']
+    item['project'] = repository['project']
+    refresh_design(item, repository)
+    checkpoint_projection(item, saved, repository)
+    for check in item['checklist']:
+        if check['status'] == 'flagged' and item['status'] != 'done':
+            item['blockers'].append({'text': check['note'], 'severity': 'normal', 'since': check['since']})
+
+    age = timestamp - datetime.fromisoformat(item['updated_at'])
+    status = item['status']
+    wait = item['owner_wait']
+    done_at = item.get('done_at')
+    done_age = timestamp - datetime.fromisoformat(done_at) if done_at else None
+    item['derived'] = {
+        'stale': (status == 'planned' and age >= 7*DAY)
+                 or (status in ('in_progress', 'in_review', 'blocked') and age >= DAY),
+        'overdue': bool(wait and timestamp - datetime.fromisoformat(wait['since']) >= DAY),
+        'waiting_on_you': bool(wait and wait['for'].casefold() == viewer.casefold()),
+        'open_question_count': sum(question['answer'] is None for question in item['questions']),
+        'attention_suppressed': item['claim'] is not None,
+        'active': done_age is None or done_age < DAY,
+        'recently_done': done_age is not None and done_age < 7*DAY,
+    }
+    return item

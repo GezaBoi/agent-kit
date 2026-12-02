@@ -1,0 +1,460 @@
+"""Manage the machine-local work board."""
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import subprocess
+import sys
+import time
+
+from . import board_store as store
+
+KINDS = ('acceptance', 'slice', 'finding')
+
+
+def nonempty(value):
+    clean = value.strip()
+    if not clean:
+        raise argparse.ArgumentTypeError('expected nonempty text')
+    return clean
+
+
+def slug(value):
+    if not store.SLUG.fullmatch(value):
+        raise argparse.ArgumentTypeError('expected a lowercase slug with letters, numbers, hyphens or underscores')
+    return value
+
+
+def agent_id(value):
+    value = value.removeprefix('paseo:')
+    return value if store.AGENT_ID.fullmatch(value) else None
+
+
+def inspect(identifier):
+    """Use only the attribution fields from a size- and time-bounded Paseo probe."""
+    if not identifier:
+        return {}
+    output = bytearray()
+    deadline = time.monotonic() + 1.5
+    try:
+        with subprocess.Popen(['paseo', 'inspect', identifier, '--json'],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while len(output) <= 64 * 1024:
+                        if not selector.select(max(0, deadline - time.monotonic())):
+                            return {}
+                        chunk = os.read(proc.stdout.fileno(), 8192)
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                        if time.monotonic() >= deadline:
+                            return {}
+                    else:
+                        return {}
+                if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                    return {}
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        row = json.loads(output)
+        if isinstance(row, dict):
+            return {key.lower(): value for key, value in row.items()}
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+        pass
+    return {}
+
+
+def attribution(identifier):
+    row = inspect(identifier)
+    labels = row.get('labels')
+    labels = labels if isinstance(labels, dict) else {}
+    deliverable = store.text(labels.get('deliverable'))
+    return (agent_id(store.text(row.get('id'))) or identifier,
+            store.text(labels.get('role')) or None,
+            deliverable if store.SLUG.fullmatch(deliverable) else None)
+
+
+def actor_context(args):
+    specified_by = getattr(args, 'by', None)
+    if specified_by and args.deliverable and args.verb in ('answer', 'claim', 'resume'):
+        return specified_by, None, None, None
+    caller = agent_id(os.environ.get('PASEO_AGENT_ID', ''))
+    explicit = getattr(args, 'owner', None)
+    if explicit and not agent_id(explicit):
+        raise ValueError('invalid owner agent ID')
+    owner = agent_id(explicit) if explicit else caller
+    caller_id, role, deliverable = attribution(caller)
+    if explicit and owner != caller:
+        owner_id, role, owner_deliverable = attribution(owner)
+        deliverable = deliverable or owner_deliverable
+    else:
+        owner_id = caller_id
+    by = specified_by or caller_id
+    if not by and args.verb in ('answer', 'claim', 'resume'):
+        by = 'Casey'
+    return by, owner_id, role, deliverable
+
+
+def add(args, owner, role, root, stamp, deliverable):
+    branch = store.git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD') or 'HEAD'
+    if '\n' in args.title or '\r' in args.title:
+        raise ValueError('title must be one line')
+    return {
+        'deliverable': deliverable, 'title': args.title, 'goal': args.goal or args.title,
+        'owner': owner, 'role': role, 'worktree': str(root), 'branch': branch,
+        'status': 'planned', 'next': args.next or 'Start work', 'done_at': None,
+        'owner_wait': None, 'blockers': [], 'checklist': [], 'pr': None, 'jobs': [],
+        'questions': [], 'claim': None, 'design': None, 'created_at': stamp, 'activity': [],
+        '_explicit_goal': args.goal is not None, '_next_at': stamp if args.next else None,
+    }
+
+
+def transition(item, status, stamp):
+    item.update(status=status, owner_wait=None, done_at=stamp if status == 'done' else None,
+                _status_at=stamp)
+
+
+def require_active(item):
+    if item['status'] == 'done':
+        raise ValueError('deliverable is done; use board start to reopen it')
+
+
+def start(item, args, stamp, by):
+    transition(item, 'in_progress', stamp)
+    item.update(next=args.next, _next_at=stamp, blockers=[])
+    return 'Started work', {}
+
+
+def mark_next(item, args, stamp, by):
+    require_active(item)
+    item.update(next=args.next, _next_at=stamp)
+    return 'Updated next action', {}
+
+
+def block(item, args, stamp, by):
+    require_active(item)
+    transition(item, 'blocked', stamp)
+    item['blockers'].append({'text': args.text, 'severity': args.severity, 'since': stamp})
+    return 'Blocked: '+args.text, {}
+
+
+def waiting(item, args, stamp, by):
+    require_active(item)
+    transition(item, 'waiting_on_owner', stamp)
+    item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
+                          'since': stamp}
+    return 'Waiting on '+item['owner_wait']['for']+': '+args.reason, {}
+
+
+def done(item, args, stamp, by):
+    require_active(item)
+    transition(item, 'done', stamp)
+    item.update(next=None, blockers=[])
+    return 'Marked done', {}
+
+
+def log(item, args, stamp, by):
+    note = args.text or args.note
+    if not note:
+        raise ValueError('provide an activity note')
+    return note, {}
+
+
+def find(rows, identifier, kind):
+    for row in rows:
+        if row['id'] == identifier:
+            return row
+    raise ValueError(f'unknown {kind} ID: {identifier}')
+
+
+def next_id(rows, prefix):
+    used = {row['id'] for row in rows}
+    number = 1
+    while f'{prefix}{number}' in used:
+        number += 1
+    return f'{prefix}{number}'
+
+
+def unique_id(rows, identifier, kind):
+    if any(row['id'] == identifier for row in rows):
+        raise ValueError(f'{kind} already exists: {identifier}')
+    return identifier
+
+
+def check_add(item, args, stamp, by):
+    require_active(item)
+    named = re.match(r'^([a-z]+\d+)\b', args.text, flags=re.IGNORECASE)
+    identifier = args.id or (named[1].lower() if named else next_id(item['checklist'], 'c-'))
+    unique_id(item['checklist'], identifier, 'check')
+    item['checklist'].append({'id': identifier, 'kind': args.kind, 'text': args.text,
+                              'status': 'open', 'assignee': args.assignee})
+    return 'Added check '+identifier, {}
+
+
+def check_done(item, args, stamp, by):
+    check = find(item['checklist'], args.check_id, 'check')
+    check['status'] = 'done'
+    if by:
+        check['completed_by'] = by
+    return 'Completed check '+check['id'], {}
+
+
+def check_flag(item, args, stamp, by):
+    require_active(item)
+    check = next((row for row in item['checklist'] if row['id'] == args.check_id), None)
+    if check is None:
+        check = {'id': args.check_id, 'kind': 'finding', 'text': args.note, 'assignee': None}
+        item['checklist'].append(check)
+    check.update(status='flagged', note=args.note, since=stamp, flagged_by=by)
+    transition(item, 'in_review', stamp)
+    return 'Flagged '+check['id']+': '+args.note, {}
+
+
+def ask(item, args, stamp, by):
+    if not by or not agent_id(by):
+        raise ValueError('asking requires PASEO_AGENT_ID or --by with an agent ID')
+    identifier = unique_id(item['questions'], args.id or next_id(item['questions'], 'q-'), 'question')
+    question = {'id': identifier, 'text': args.text, 'choices': list(dict.fromkeys(args.choice)),
+                'free_text_allowed': args.free_text or not args.choice, 'asked_by': agent_id(by),
+                'asked_at': stamp, 'answer': None}
+    item['questions'].append(question)
+    return 'Asked '+identifier+': '+args.text, {'question': question}
+
+
+def answer(item, args, stamp, by):
+    question = find(item['questions'], args.question_id, 'question')
+    if question['answer'] is not None:
+        raise ValueError('question is already answered')
+    if args.text not in question['choices'] and not question['free_text_allowed']:
+        raise ValueError('answer must be one of the recorded choices')
+    question['answer'] = {'text': args.text, 'by': by, 'at': stamp}
+    return 'Answered '+question['id'], {'question': question}
+
+
+def claim(item, args, stamp, by):
+    require_active(item)
+    if item['claim'] is not None:
+        raise ValueError('deliverable is already claimed')
+    item['claim'] = {'by': by, 'note': args.note or '', 'since': stamp}
+    return 'Claimed by '+item['claim']['by'], {}
+
+
+def resume(item, args, stamp, by):
+    previous = item['claim']
+    if previous is None:
+        raise ValueError('deliverable has no claim to resume')
+    item['claim'] = None
+    return 'Resumed work', {'previous_claim': previous}
+
+
+def snapshot(value, keys, label):
+    try:
+        data = json.loads(value)
+    except ValueError:
+        raise ValueError(f'invalid {label} JSON snapshot') from None
+    if not isinstance(data, dict) or set(data) != set(keys):
+        raise ValueError(f'{label} snapshot needs these fields: '+', '.join(keys))
+    for key in keys:
+        if key == 'number':
+            if type(data[key]) is not int or data[key] < 1:
+                raise ValueError('PR number must be a positive integer')
+        elif data[key] is not None or key not in ('ci', 'review'):
+            if not store.text(data[key]):
+                raise ValueError(f'{label} {key} must be nonempty text')
+    return data
+
+
+def link(item, args, stamp, by):
+    if not (args.design or args.pr or args.job):
+        raise ValueError('provide --design, --pr or --job to link')
+    if args.design:
+        if item['design'] and item['design']['slug'] == args.design:
+            item['design']['source'] = 'linked'
+        else:
+            item['design'] = {'slug': args.design, 'artboards': [], 'source': 'linked'}
+    if args.pr:
+        item['pr'] = snapshot(args.pr, ('number', 'url', 'ci', 'review'), 'PR')
+    for value in args.job:
+        job = snapshot(value, ('label', 'kind', 'status'), 'job')
+        item['jobs'] = [existing for existing in item['jobs']
+                        if (existing['label'], existing['kind']) != (job['label'], job['kind'])]
+        item['jobs'].append(job)
+    return 'Updated links', {}
+
+
+def parser():
+    cli = argparse.ArgumentParser(prog='agent-kit board', description=__doc__, allow_abbrev=False)
+    verbs = cli.add_subparsers(dest='verb', required=True)
+
+    def command(name, parent=verbs, *, viewer=False):
+        cmd = parent.add_parser(name, allow_abbrev=False)
+        cmd.add_argument('--json', action='store_true', help='emit the result as JSON')
+        if viewer:
+            cmd.add_argument('--viewer', type=nonempty, default='Casey', help='name used for waiting_on_you')
+        return cmd
+
+    listing = command('list', viewer=True)
+    listing.add_argument('--all', action='store_true', help='discover all known repositories, from any directory')
+    listing.add_argument('--deliverable', type=slug, help='return only this deliverable')
+    command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
+
+    create = command('add')
+    create.add_argument('title', type=nonempty, help='deliverable title')
+    create.add_argument('legacy_title', type=nonempty, nargs='?', metavar='TITLE',
+                        help='legacy PROJECT TITLE syntax; project is detected from Git')
+    create.add_argument('--deliverable', type=slug)
+    create.add_argument('--owner', type=nonempty)
+    create.add_argument('--goal', type=nonempty)
+    create.add_argument('--next', type=nonempty)
+
+    def mutation(name, handler, parent=verbs):
+        cmd = command(name, parent)
+        cmd.set_defaults(handler=handler)
+        cmd.add_argument('deliverable', type=slug, nargs='?')
+        cmd.add_argument('--repository-key', help='fail if the current repository key differs')
+        return cmd
+
+    mutation('start', start).add_argument('--next', type=nonempty, required=True)
+    mutation('next', mark_next).add_argument('--next', type=nonempty, required=True)
+    blocker = mutation('block', block)
+    blocker.add_argument('--text', type=nonempty, required=True)
+    blocker.add_argument('--severity', type=nonempty, default='normal')
+    wait = mutation('waiting', waiting)
+    wait.add_argument('--for', dest='recipient', type=nonempty)
+    wait.add_argument('--reason', type=nonempty, required=True)
+    mutation('done', done)
+    activity = mutation('log', log)
+    activity.add_argument('note', type=nonempty, nargs='?')
+    activity.add_argument('--text', '--note', type=nonempty)
+
+    checks = verbs.add_parser('check', allow_abbrev=False).add_subparsers(dest='check', required=True)
+    new_check = mutation('add', check_add, checks)
+    new_check.add_argument('text', type=nonempty)
+    new_check.add_argument('--id', type=slug)
+    new_check.add_argument('--kind', choices=KINDS, required=True)
+    new_check.add_argument('--assignee', type=nonempty)
+    complete_check = mutation('done', check_done, checks)
+    complete_check.add_argument('check_id', type=slug)
+    complete_check.add_argument('--by', type=nonempty)
+    flag = mutation('flag', check_flag, checks)
+    flag.add_argument('check_id', type=slug)
+    flag.add_argument('--by', type=nonempty)
+    flag.add_argument('--note', type=nonempty, required=True)
+
+    question = mutation('ask', ask)
+    question.add_argument('text', type=nonempty)
+    question.add_argument('--id', type=slug)
+    question.add_argument('--by', type=nonempty)
+    question.add_argument('--choice', type=nonempty, action='append', default=[])
+    question.add_argument('--free-text', action='store_true')
+    reply = mutation('answer', answer)
+    reply.add_argument('question_id', type=slug)
+    reply.add_argument('--by', type=nonempty)
+    reply.add_argument('--text', type=nonempty, required=True)
+    take = mutation('claim', claim)
+    take.add_argument('--by', type=nonempty)
+    take.add_argument('--note', type=nonempty)
+    release = mutation('resume', resume)
+    release.add_argument('--by', type=nonempty)
+    links = mutation('link', link)
+    links.add_argument('--design', type=slug)
+    links.add_argument('--pr', help='import a dev-insights PR JSON snapshot')
+    links.add_argument('--job', action='append', default=[], help='import a job JSON snapshot; repeatable')
+    return cli
+
+
+def locate(items, deliverable):
+    if not deliverable:
+        raise ValueError('provide a deliverable slug or run from an agent with a deliverable label')
+    if deliverable not in items:
+        raise ValueError('unknown deliverable: '+deliverable)
+    return items[deliverable]
+
+
+def listing(items, repo, args, timestamp):
+    matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
+    return {**repo, 'items': [store.project_item(item, repo, timestamp, args.viewer)
+                               for item in sorted(matches, key=lambda row: row['deliverable'])]}
+
+
+def mutate(args, directory, root, common, repo):
+    expected = getattr(args, 'repository_key', None)
+    if expected is not None and expected != repo['repository_key']:
+        raise ValueError('repository key does not match the current worktree')
+    by, owner, role, label = actor_context(args)
+    deliverable = args.deliverable or label
+    if not deliverable:
+        raise ValueError('provide a deliverable slug or run from an agent with a deliverable label')
+    with store.transaction(directory, repo, root, common) as items:
+        stamp = store.iso(store.now())
+        if args.verb == 'add':
+            if deliverable in items:
+                raise ValueError('deliverable already exists: '+deliverable)
+            args.title = args.legacy_title or args.title
+            item = items[deliverable] = add(args, owner, role, root, stamp, deliverable)
+            note, extras = 'Added deliverable', {}
+        else:
+            item = locate(items, deliverable)
+            args.project_owner = repo['project_owner']
+            note, extras = args.handler(item, args, stamp, by)
+        store.refresh_design(item, repo)
+        item['updated_at'] = stamp
+        item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
+    return {'item': store.project_item(item, repo, datetime.fromisoformat(stamp), 'Casey'), **extras}
+
+
+def emit(result, as_json):
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    if 'repositories' in result:
+        for repository in result['repositories']:
+            print(repository['project'])
+            emit(repository, False)
+    elif 'items' in result:
+        for item in result['items']:
+            print(f"{item['deliverable']}\t{item['status']}\t{item['title']}")
+    else:
+        item = result['item']
+        print(f"{item['deliverable']} · {item['status']} · {item['title']}")
+        if item['next']:
+            print('Next: '+item['next'])
+        if 'question' in result:
+            print('Question: '+result['question']['id'])
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        directory = store.board_directory()
+        timestamp = store.now()
+        if args.verb == 'list' and args.all:
+            result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
+                                       for data in store.discovery(directory)]}
+        else:
+            root, common, repo = store.context(Path.cwd())
+            if args.verb in ('list', 'show'):
+                data = store.read_board(directory, repo['repository_key'])
+                items = data['items'] if data else {}
+                if args.verb == 'list':
+                    result = listing(items, repo, args, timestamp)
+                    result['workspace_root'] = str(root)
+                else:
+                    label = None
+                    if args.deliverable is None:
+                        _, _, _, label = actor_context(args)
+                    item = locate(items, args.deliverable or label)
+                    result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
+            else:
+                result = mutate(args, directory, root, common, repo)
+        emit(result, args.json)
+        return 0
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f'agent-kit board: {exc}', file=sys.stderr)
+        return 2

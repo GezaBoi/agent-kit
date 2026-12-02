@@ -1,0 +1,265 @@
+"""Work-board contract tests through the public runner with isolated local state."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT/'agent-kit'
+
+
+class BoardTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='board-tests-')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.state = self.base/'state'
+        self.bin = self.base/'bin'
+        self.bin.mkdir()
+        self.env = {**os.environ, 'XDG_STATE_HOME': str(self.state),
+                    'AGENT_KIT_CONFIG_HOME': str(self.base/'config'),
+                    'PASEO_HOME': str(self.base/'paseo'), 'PASEO_AGENT_ID': 'lead',
+                    'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+                    'PATH': str(self.bin)+os.pathsep+os.environ['PATH']}
+        paseo = self.bin/'paseo'
+        paseo.write_text("""#!/bin/sh
+[ "$1" = inspect ] && [ "$3" = --json ] || exit 99
+case "$2" in
+  lead) printf '%s' '{"Id":"lead-full","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' ;;
+  reviewer) printf '%s' '{"Id":"reviewer-full","Labels":{"role":"Reviewer","deliverable":"work"}}' ;;
+  slow) sleep 5 ;;
+  malformed) printf 'not json' ;;
+  large) head -c 100000 /dev/zero ;;
+  *) exit 99 ;;
+esac
+""")
+        paseo.chmod(0o700)
+        self.repo = self.make_repo('repo')
+
+    def make_repo(self, name):
+        repo = self.base/name
+        repo.mkdir()
+        self.run_cmd('git', 'init', '-q', '-b', 'main', cwd=repo)
+        (repo/'agent-kit.toml').write_text('project = "Shared title"\n[orchestrator]\nowner = "Alex"\n')
+        self.run_cmd('git', 'add', '--', 'agent-kit.toml', cwd=repo)
+        self.run_cmd('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                     'commit', '-qm', 'Fixture', '--', 'agent-kit.toml', cwd=repo)
+        return repo
+
+    def linked(self):
+        path = self.base/'linked tree'
+        self.run_cmd('git', 'worktree', 'add', '-q', '-b', 'feature', path, cwd=self.repo)
+        return path
+
+    def run_cmd(self, *args, cwd=None, env=None, ok=True, input=None, timeout=12):
+        proc = subprocess.run(args, cwd=cwd or self.repo, env=env or self.env, input=input,
+                              capture_output=True, text=True, timeout=timeout)
+        self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+        return proc
+
+    def board(self, *args, **kwargs):
+        return json.loads(self.run_cmd(CLI, 'board', *args, '--json', **kwargs).stdout)
+
+    def rejected(self, *args, **kwargs):
+        proc = self.run_cmd(CLI, 'board', *args, '--json', ok=False, **kwargs)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, '')
+        return proc.stderr
+
+    def state_file(self):
+        key = self.board('list')['repository_key']
+        return self.state/'agent-kit'/'board'/(key+'.json')
+
+    def test_isolation_read_only_discovery_and_label_attribution(self):
+        self.assertEqual(self.board('list', '--all', cwd=self.base), {'repositories': []})
+        empty = self.board('list')
+        self.assertEqual(empty['items'], [])
+        self.assertFalse(self.state.exists())
+        linked = self.linked()
+        other = self.make_repo('other')
+        item = self.board('add', 'Untrusted project', 'Implement board', cwd=linked)['item']
+        self.assertEqual((item['project'], item['owner'], item['role'], item['deliverable']),
+                         ('Shared title', 'lead-full', 'Lead', 'work'))
+        self.assertEqual(item['next'], 'Start work')
+        self.assertEqual(self.board('show')['item'], item)
+        self.assertEqual(self.board('list', cwd=linked)['workspace_root'], str(linked.resolve()))
+        self.assertEqual(self.board('list', cwd=linked)['repository_key'], empty['repository_key'])
+        self.assertEqual(self.board('list', '--deliverable', 'other')['items'], [])
+        self.assertEqual(self.board('list', cwd=other)['items'], [])
+        other_item = self.board('add', 'Other board', cwd=other)['item']
+        self.assertNotEqual(item['repository_key'], other_item['repository_key'])
+        self.assertIn('repository key', self.rejected('claim', 'work', '--repository-key',
+                                                      item['repository_key'], cwd=other))
+        before = self.state_file().stat().st_mtime_ns
+        repos = self.board('list', '--all', cwd=self.base)['repositories']
+        self.assertEqual({repo['repository_key'] for repo in repos},
+                         {item['repository_key'], other_item['repository_key']})
+        self.assertEqual(self.state_file().stat().st_mtime_ns, before)
+
+    def test_checklist_block_wait_done_and_links(self):
+        self.board('add', 'Implement board')
+        self.assertEqual(self.board('start', '--next', 'Review')['item']['status'], 'in_progress')
+        row = self.board('check', 'add', 'work', 'S1 — pass', '--kind', 'acceptance')['item']
+        self.assertEqual(row['checklist'][0]['id'], 's1')
+        row = self.board('check', 'flag', 's5-review', '--note', 'Fix concurrency')['item']
+        self.assertEqual((row['status'], row['blockers'][0]['text']), ('in_review', 'Fix concurrency'))
+        row = self.board('check', 'done', 's5-review', '--by', 'reviewer')['item']
+        self.assertEqual(row['checklist'][1]['completed_by'], 'reviewer')
+        self.assertEqual(row['blockers'], [])
+        row = self.board('block', 'work', '--text', 'Need access', '--severity', 'high')['item']
+        self.assertEqual((row['status'], row['blockers'][0]['severity']), ('blocked', 'high'))
+        row = self.board('waiting', '--reason', 'Approval')['item']
+        self.assertEqual(row['owner_wait']['for'], 'Alex')
+        self.assertFalse(row['derived']['waiting_on_you'])
+        self.assertTrue(self.board('show', 'work', '--viewer', 'alex')['item']['derived']['waiting_on_you'])
+        self.assertEqual(self.board('next', '--next', 'Push')['item']['next'], 'Push')
+        row = self.board('link', 'work', '--design', 'wireframes',
+                         '--pr', '{"number":4,"url":"https://example.test/4","ci":"green","review":null}',
+                         '--job', '{"label":"unit","kind":"heavy","status":"passed"}')['item']
+        self.assertEqual(row['design'], {'slug': 'wireframes', 'artboards': [], 'source': 'linked'})
+        self.assertEqual(row['pr']['number'], 4)
+        self.assertEqual(row['jobs'][0]['label'], 'unit')
+        row = self.board('done')['item']
+        self.assertIsNone(row['next'])
+        self.assertIsNone(row['owner_wait'])
+        self.assertEqual(row['blockers'], [])
+        self.assertTrue(row['derived']['recently_done'])
+        self.assertFalse(row['derived']['stale'])
+        self.assertEqual(self.board('start', '--next', 'Reopen')['item']['status'], 'in_progress')
+
+    def test_question_and_claim_routing_records(self):
+        self.board('add', 'Implement board')
+        reviewer = {**self.env, 'PASEO_AGENT_ID': 'reviewer'}
+        response = self.board('ask', 'work', 'Which one?', '--choice', 'A', '--choice', 'B',
+                              '--id', 'q-options', env=reviewer)
+        self.assertEqual(response['question']['asked_by'], 'reviewer-full')
+        self.assertEqual(response['item']['owner'], 'lead-full')
+        self.assertEqual(response['item']['status'], 'planned')
+        self.assertEqual(response['item']['derived']['open_question_count'], 1)
+        self.assertIn('recorded choices', self.rejected('answer', 'work', 'q-options', '--text', 'C'))
+        response = self.board('answer', 'work', 'q-options', '--by', 'Casey', '--text', 'A')
+        self.assertEqual(response['question'], response['item']['questions'][0])
+        self.assertEqual(response['question']['answer']['by'], 'Casey')
+        self.assertEqual(response['item']['derived']['open_question_count'], 0)
+        self.assertIn('already answered', self.rejected('answer', 'work', 'q-options', '--text', 'B'))
+        free = self.board('ask', 'Which more?', '--choice', 'A', '--free-text', env=reviewer)['question']
+        self.board('answer', 'work', free['id'], '--text', 'C')
+        row = self.board('claim', 'work', '--by', 'Casey', '--note', 'Reading logs')['item']
+        self.assertTrue(row['derived']['attention_suppressed'])
+        self.assertIn('already claimed', self.rejected('claim', 'work', '--by', 'Casey'))
+        response = self.board('resume', 'work', '--by', 'Casey')
+        self.assertEqual(response['previous_claim'], row['claim'])
+        self.assertIsNone(response['item']['claim'])
+        self.assertFalse(response['item']['derived']['attention_suppressed'])
+        self.assertIn('no claim', self.rejected('resume', 'work'))
+
+    def test_checkpoint_projection_and_canvas_survive_worktree_cleanup(self):
+        linked = self.linked()
+        self.board('add', 'Implement board', cwd=linked)
+        (linked/'design').mkdir()
+        canvas = linked/'design'/'canvas.json'
+        canvas.write_text('{"slug":"mockups","artboards":[{"title":"Project board"}]}')
+        directory = self.state/'agent-kit'/'checkpoints'
+        path = directory/'lead-full.json'
+        cp = json.loads(self.run_cmd(ROOT/'tools'/'checkpoint', 'schema').stdout)
+        cp.update(safety_prelude='Fixture', objective='Deliver the work board',
+                  repository=str(linked), branch='feature', head='abcdef', authority='Fixture',
+                  remaining=['Wire the CLI', 'Blocker: Await lock fix'], questions=['Which host?'])
+        self.run_cmd(ROOT/'tools'/'checkpoint', 'write', path, input=json.dumps(cp))
+        row = self.board('show', 'work')['item']
+        self.assertEqual(row['goal'], cp['objective'])
+        self.assertEqual(row['next'], 'Wire the CLI')
+        self.assertEqual(row['blockers'][0]['text'], 'Await lock fix')
+        self.assertEqual(row['status'], 'waiting_on_owner')
+        self.assertEqual(row['owner_wait']['for'], 'Alex')
+        self.assertEqual(row['design'], {'slug': 'mockups', 'artboards': ['Project board'],
+                                         'source': 'detected'})
+        self.board('start', 'work', '--next', 'Overrides old checkpoint', cwd=linked)
+        self.assertEqual(self.board('show', 'work')['item']['status'], 'in_progress')
+        cp.update(repository=str(self.make_repo('unrelated')), objective='Wrong repo')
+        self.run_cmd(ROOT/'tools'/'checkpoint', 'write', path, input=json.dumps(cp))
+        self.assertEqual(self.board('show', 'work')['item']['goal'], 'Implement board')
+        self.board('link', 'work', '--design', 'other-mockups', cwd=linked)
+        self.assertEqual(self.board('show', 'work')['item']['design']['slug'], 'other-mockups')
+        self.board('link', 'work', '--design', 'mockups', cwd=linked)
+        canvas.unlink()
+        (linked/'design').rmdir()
+        self.run_cmd('git', 'worktree', 'remove', linked)
+        row = self.board('show', 'work')['item']
+        self.assertEqual(row['design'], {'slug': 'mockups', 'artboards': ['Project board'],
+                                         'source': 'linked'})
+        self.assertEqual(row['next'], 'Overrides old checkpoint')
+        self.make_repo(linked.name)
+        (linked/'design').mkdir()
+        canvas.write_text('{"slug":"mockups","artboards":["Different repository"]}')
+        self.assertEqual(self.board('show', 'work')['item']['design'], row['design'])
+
+    def test_stale_overdue_and_completion_windows(self):
+        self.board('add', 'Implement board')
+        path = self.state_file()
+        def age(days):
+            data = json.loads(path.read_text())
+            item = data['items']['work']
+            stamp = (datetime.now(timezone.utc)-timedelta(days=days)).isoformat()
+            item['updated_at'] = stamp
+            if item['owner_wait']:
+                item['owner_wait']['since'] = stamp
+            if item['done_at']:
+                item['done_at'] = stamp
+            path.write_text(json.dumps(data))
+            return self.board('show', 'work')['item']['derived']
+        self.assertFalse(age(2)['stale'])
+        self.assertTrue(age(8)['stale'])
+        self.board('start', '--next', 'Review')
+        self.assertTrue(age(2)['stale'])
+        self.board('waiting', '--for', 'Casey', '--reason', 'Approve')
+        self.assertTrue(age(2)['overdue'])
+        self.assertFalse(age(2)['stale'])
+        self.board('done')
+        self.assertTrue(age(2)['recently_done'])
+        self.assertFalse(age(2)['active'])
+        self.assertFalse(age(8)['recently_done'])
+
+    def test_concurrent_writers_preserve_checks_and_private_permissions(self):
+        linked = self.linked()
+        self.board('add', 'Implement board')
+        def check(index):
+            self.board('check', 'add', 'work', f'Check {index}', '--kind', 'slice',
+                       cwd=linked if index % 2 else self.repo)
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            list(pool.map(check, range(16)))
+        row = self.board('show', 'work')['item']
+        self.assertEqual(len(row['checklist']), 16)
+        self.assertEqual(len({entry['id'] for entry in row['checklist']}), 16)
+        self.assertEqual(len(row['activity']), 10)
+        self.assertEqual(row['activity'], sorted(row['activity'], key=lambda x: x['at'], reverse=True))
+        self.assertEqual(self.board('log', 'work', 'Manual note')['item']['activity'][0]['text'],
+                         'Manual note')
+        path = self.state_file()
+        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        for private in (path, path.with_suffix('.lock')):
+            self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o600)
+        path.chmod(0o644)
+        self.assertIn('0600', self.rejected('show', 'work'))
+        inside = {**self.env, 'XDG_STATE_HOME': str(linked/'state')}
+        self.assertIn('outside Git', self.rejected('add', 'No write', env=inside))
+        self.assertFalse((linked/'state').exists())
+
+    def test_inspect_failure_degrades_to_environment_and_explicit_slug(self):
+        began = time.monotonic()
+        for identifier in ('slow', 'malformed', 'large'):
+            env = {**self.env, 'PASEO_AGENT_ID': identifier}
+            row = self.board('add', f'Test {identifier}', '--deliverable', identifier, env=env)['item']
+            self.assertEqual(row['owner'], identifier)
+            self.assertIsNone(row['role'])
+        self.assertLess(time.monotonic()-began, 5)
+        env = {**self.env, 'PASEO_AGENT_ID': ''}
+        self.assertIn('provide a deliverable', self.rejected('add', 'No label', env=env))
+        self.assertEqual(self.board('add', 'Manual', '--deliverable', 'manual', env=env)['item']['owner'],
+                         None)

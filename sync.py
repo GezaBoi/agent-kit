@@ -272,6 +272,9 @@ def doctor(path):
     return bool(errors)
 
 def main():
+    if len(sys.argv)>1 and sys.argv[1]=='board':
+        from tools.board import main as board_main
+        return board_main(sys.argv[2:])
     if len(sys.argv)>1 and sys.argv[1]=='agents':
         from tools.agents import main as agents_main
         return agents_main(sys.argv[2:])
@@ -306,6 +309,7 @@ def main():
     sub.add_parser('spec-hygiene',help='report specification change hygiene; spec-hygiene --help for options')
     sub.add_parser('run-quiet',help='log command output; run-quiet --help for options')
     sub.add_parser('friction',help='machine-local friction history; friction --help for commands')
+    sub.add_parser('board',help='machine-local work board; board --help for commands')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
     sub.add_parser('worktrees',help='classify or safely archive linked worktrees; worktrees --help')

@@ -54,9 +54,26 @@ def janitor_paths(data, key):
     return list(value)
 
 
+def _project_overlay_for(root, common):
+    import hashlib
+    config = root/'agent-kit.toml'
+    registry = config_dir()/'repos.toml'
+    entry = tomllib.loads(registry.read_text()).get('repos', {}).get(common, {}) if registry.exists() else {}
+    if entry.get('mode') == 'private':
+        config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
+        if not config.exists():
+            raise ValueError('private project overlay is missing; run agent-kit sync')
+    elif not config.exists():
+        # A linked checkout may have no overlay of its own. Prefer the registry's
+        # shared checkout, then the canonical checkout for an ordinary repository.
+        canonical = Path(entry['repo']) if entry.get('repo') else Path(common).parent
+        if (canonical/'agent-kit.toml').exists():
+            config = canonical/'agent-kit.toml'
+    return tomllib.loads(config.read_text()) if config.exists() else {}
+
+
 def project_context(cwd=None):
     """Common Git directory is identity; overlay project is a display name, never a key."""
-    import hashlib
     import subprocess
     cwd = Path(cwd or Path.cwd()).resolve()
     machine = config_dir()/'machine.toml'
@@ -71,20 +88,7 @@ def project_context(cwd=None):
         return {'id': 'directory:'+str(cwd), 'name': cwd.name, 'max': default, 'overlay': {}}
     common = str(Path(common).resolve())
     root = Path(root)
-    config = root/'agent-kit.toml'
-    registry = config_dir()/'repos.toml'
-    entry = tomllib.loads(registry.read_text()).get('repos', {}).get(common, {}) if registry.exists() else {}
-    if entry.get('mode') == 'private':
-        config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
-        if not config.exists():
-            raise ValueError('private project overlay is missing; run agent-kit sync')
-    elif not config.exists():
-        # A linked checkout may have no overlay of its own. Prefer the registry's
-        # shared checkout, then the canonical checkout for an ordinary repository.
-        canonical = Path(entry['repo']) if entry.get('repo') else Path(common).parent
-        if (canonical/'agent-kit.toml').exists():
-            config = canonical/'agent-kit.toml'
-    data = tomllib.loads(config.read_text()) if config.exists() else {}
+    data = _project_overlay_for(root, common)
     for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
     if 'auto_evacuate' in data and type(data['auto_evacuate']) is not bool:
@@ -182,30 +186,23 @@ def pr_watch(data):
 
 
 
-def project_overlay(cwd=None):
+def project_overlay(cwd=None, *, identity=None):
     """Discover only the overlay; unrelated machine settings are not required.
 
     Used by optional PR-watch policy. Discovery failures are handled by its
     caller, while an explicitly discovered pr_watch table is still validated.
     """
-    import hashlib
     import subprocess
+    if identity is not None:
+        root, common = identity
+        return _project_overlay_for(root, str(common))
     cwd = Path(cwd or Path.cwd()).resolve()
     def git(*args):
         return subprocess.run(['git', '-C', str(cwd), *args], text=True, timeout=30,
                               check=True, capture_output=True).stdout.strip()
     common = str(Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve())
     root = Path(git('rev-parse', '--show-toplevel'))
-    registry = config_dir()/'repos.toml'
-    entry = tomllib.loads(registry.read_text()).get('repos', {}).get(common, {}) if registry.exists() else {}
-    if entry.get('mode') == 'private':
-        config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
-        return tomllib.loads(config.read_text())
-    config = root/'agent-kit.toml'
-    if not config.exists():
-        canonical = Path(entry['repo']) if entry.get('repo') else Path(common).parent
-        config = canonical/'agent-kit.toml'
-    return tomllib.loads(config.read_text()) if config.exists() else {}
+    return _project_overlay_for(root, common)
 
 DEFAULT_DELIVERY_ACTIONS = [
     'open PR', 'open a PR', 'open the PR', 'create PR', 'create a PR', 'create the PR',
