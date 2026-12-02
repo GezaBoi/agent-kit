@@ -272,7 +272,7 @@ def routing(home, preset, providers):
     models = {provider: models_for(home, provider) for provider in providers}
     profiles = []
     unknown_thinking = set()
-    windows = {provider: [] for provider in providers}
+    windows = {}
     for role, (family, codex_preference, effort) in ROLES.items():
         provider = preset
         if preset == 'mixed':
@@ -290,9 +290,11 @@ def routing(home, preset, providers):
         if thinking:
             profile['thinkingOptionId'] = thinking
         profiles.append(profile)
-        windows[provider].append(model_window(provider, model, row))
-    # These settings are shared across roles, so respect the smallest chosen window.
-    settings = {provider: compact_limit(provider, min(sizes)) for provider, sizes in windows.items()}
+        if role == 'Orchestrator' or (role == 'Lead' and provider not in windows):
+            windows[provider] = model_window(provider, model, row)
+    # Size each provider's setting for its primary role. The runtime clamps it
+    # to the selected model's context limit when a worker has a smaller window.
+    settings = {provider: compact_limit(provider, window) for provider, window in windows.items()}
     return profiles, settings, unknown_thinking
 
 

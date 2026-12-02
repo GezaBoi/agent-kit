@@ -101,13 +101,14 @@ print(json.dumps(data[key]))
         return {row['name']: row for row in config['daemon']['agentProfiles']}
 
     def test_empty_claude_home_dry_run_apply_and_rollback(self):
+        self.discovery(claude=[*CLAUDE_MODELS[:2], {**CLAUDE_MODELS[2], 'contextWindow': 200_000}])
         preview = self.command()
         self.assertEqual(preview['action'], 'dry-run')
         self.assertEqual(preview['preset'], 'claude')
         self.assertIn('availability', preview['reason'])
         self.assertIn('subscription', preview['discovery_limits'])
         self.assertTrue(preview['reload_required'])
-        self.assertEqual(preview['proposed_values']['claude']['autoCompactWindow'], 130_000)
+        self.assertEqual(preview['proposed_values']['claude']['autoCompactWindow'], 300_000)
         self.assertEqual(preview['proposed_values']['claude']['env'],
                          {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
         self.assertEqual(set(preview['changed_files']), {str(self.paths[name]) for name in ('paseo', 'claude')})
@@ -200,6 +201,21 @@ print(json.dumps(data[key]))
         for name, data in old.items():
             self.assertEqual(self.paths[name].read_bytes(), data)
             self.assertEqual(stat.S_IMODE(self.paths[name].stat().st_mode), 0o640)
+
+    def test_codex_compaction_uses_lead_or_orchestrator_when_luna_window_is_unknown(self):
+        self.discovery(PROVIDERS, codex=[
+            {key: value for key, value in row.items() if key != 'contextWindow'} for row in CODEX_MODELS
+        ])
+        for preset, role, model, limit in (
+            ('mixed', 'Lead', 'gpt-6.2-sol', 250_000),
+            ('codex', 'Orchestrator', 'gpt-6.2-astra', 163_200),
+        ):
+            with self.subTest(preset=preset):
+                proposed = self.command('--preset', preset)['proposed_values']
+                profiles = {row['name']: row['model'] for row in proposed['paseo']['daemon.agentProfiles']}
+                self.assertEqual(profiles[role], model)
+                self.assertEqual(profiles['Watcher'], 'gpt-6-luna')
+                self.assertEqual(proposed['codex']['model_auto_compact_token_limit'], limit)
 
     def test_explicit_codex_uses_metadata_and_leaves_claude_uninitialized(self):
         self.discovery(PROVIDERS, codex=[{'id': 'gpt-6.2-sol', 'contextWindow': 200_000}])
