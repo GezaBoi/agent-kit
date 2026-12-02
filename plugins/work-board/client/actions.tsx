@@ -7,7 +7,7 @@ import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
 import { boardKey, errorText, recipientName, updateBoardItem, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
-import { questionState, questionThreads } from "./view-data";
+import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
 export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> & {
   refreshBadges: () => void;
@@ -42,11 +42,12 @@ export function ChatButton({ target, destination, label = "Open chat" }: {
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
-function useDelivery(preview: ReturnType<typeof usePreview>) {
+function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey?: string) {
   const { host, refreshBadges } = useBoardActions();
   const call = useRpc(boardActionRpc);
   const cache = useQueryClient();
   const mutation = useMutation({
+    mutationKey: overviewQuestionKey ? [...overviewAnswerMutationKey(host.id), overviewQuestionKey] : undefined,
     mutationFn: async (action: Action) => {
       await cache.cancelQueries({ queryKey: [...boardKey(host.id), "list"] });
       return call(action);
@@ -67,7 +68,7 @@ function useDelivery(preview: ReturnType<typeof usePreview>) {
   return mutation;
 }
 
-function DeliveryStatus({ item, questionId, showAccepted = true }: {
+export function DeliveryStatus({ item, questionId, showAccepted = true }: {
   item: BoardItem; questionId?: string; showAccepted?: boolean;
 }) {
   const relevant = item.delivery_receipts.filter((receipt) =>
@@ -116,8 +117,8 @@ function Recipients({ preview }: { preview: ReturnType<typeof usePreview> }) {
   </View>;
 }
 
-export function QuestionCard({ item, question, target, now, showItem, followedUp }: {
-  item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; showItem?: boolean;
+export function QuestionCard({ item, question, target, now, overview, followedUp }: {
+  item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; overview?: boolean;
   now: number; followedUp?: boolean;
 }) {
   const [choice, setChoice] = useState<number | null>(null);
@@ -128,12 +129,12 @@ export function QuestionCard({ item, question, target, now, showItem, followedUp
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
   const preview = usePreview(input);
-  const mutation = useDelivery(preview);
+  const mutation = useDelivery(preview, overview ? questionKey(item, question.id) : undefined);
   const answer = custom || !question.choices.length ? draft.trim()
     : choice === null ? "" : question.choices[choice] ?? "";
   const confirmedRecipients = confirmation(preview);
   const disabled = mutation.isPending || !confirmedRecipients;
-  const askMeta = showItem ? `${item.project} · ${item.title} · ` : "";
+  const askMeta = overview ? `${item.project} · ${item.title} · ` : "";
   const state = questionState(question, now, followedUp);
 
   return <Card muted={Boolean(question.answer)}>
@@ -186,8 +187,10 @@ function FollowedUpQuestion({ item, question, target, now }: {
   </View>;
 }
 
-export function QuestionThreads({ item, target, now }: { item: BoardItem; target: Target | null; now: number }) {
-  return questionThreads(item.questions).map((thread) => (
+export function QuestionThreads({ item, target, now, threads = questionThreads(item.questions) }: {
+  item: BoardItem; target: Target | null; now: number; threads?: ReturnType<typeof questionThreads>;
+}) {
+  return threads.map((thread) => (
     <View key={thread[0].id} style={styles.stack}>
       {thread.map((question, index) => (
         <View key={question.id} style={{ marginStart: Math.min(index, 3) * 8 }}>

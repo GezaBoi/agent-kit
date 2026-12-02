@@ -68,7 +68,7 @@ export function BoardScreen(props: ScreenProps) {
         : selected ? <ProjectView key={key} repo={selected} now={now}
           compact={layout.compact || width < 720} host={host} />
         : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
-        : catalog.data ? <Overview repositories={catalog.data.repositories} now={now} openProject={selectProject} />
+        : catalog.data ? <Overview hostId={host.id} repositories={catalog.data.repositories} now={now} openProject={selectProject} />
         : catalog.isPending && <Copy tone="muted">Loading work board…</Copy>}
     </View>
   </Surface>;

@@ -23,8 +23,23 @@ export function openQuestions(item: BoardItem) {
   return item.questions.filter(({ answer }) => !answer);
 }
 
-export function overdueQuestions(item: BoardItem, now: number) {
-  return item.questions.filter((question) => questionState(question, now) === "overdue");
+export const overviewAnswerMutationKey = (hostId: string) => ["work-board", hostId, "overview-answer"] as const;
+
+export function questionKey(item: BoardItem, questionId: string) {
+  return `${item.repository_key}/${item.deliverable}/${questionId}`;
+}
+
+export function answerFeedback(item: BoardItem, recent: ReadonlySet<unknown>) {
+  const visible = new Map<string, boolean>();
+  for (const receipt of item.delivery_receipts) {
+    const questionId = receipt.question_id;
+    if (receipt.kind !== "answer" || !questionId) continue;
+    const showAccepted = recent.has(questionKey(item, questionId));
+    if (showAccepted || receipt.recipients.some(({ status }) => status !== "accepted")) {
+      visible.set(questionId, showAccepted);
+    }
+  }
+  return Array.from(visible, ([questionId, showAccepted]) => ({ questionId, showAccepted }));
 }
 
 export function questionThreads(questions: Question[]) {
@@ -40,4 +55,9 @@ export function questionThreads(questions: Question[]) {
     return thread;
   });
   return threads.sort((a, b) => Number(Boolean(a.at(-1)?.answer)) - Number(Boolean(b.at(-1)?.answer)));
+}
+
+export function overdueThreads(item: BoardItem, now: number) {
+  return questionThreads(item.questions).filter((thread) =>
+    thread.some((question) => questionState(question, now) === "overdue"));
 }

@@ -7,9 +7,13 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
 import { collectPages } from "../shared/pages";
-import { openQuestions, overdueQuestions, projectItems, questionState, questionThreads, recentlyDone } from "../client/view-data";
+import {
+  answerFeedback, openQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
+  questionKey, questionState, questionThreads, recentlyDone,
+} from "../client/view-data";
 import { canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
@@ -644,6 +648,57 @@ test("project view data honors done grace and overview bounds recent completions
     rows.slice(2).reverse().map(({ item }) => item.deliverable));
 });
 
+test("overview keeps an unconfirmed answer visible when its mutation removes the open question", async (t) => {
+  const f = await fixture(t);
+  const initial = (await f.rpc(boardShowRpc, f.target)).item;
+  const preview = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const action = { ...preview, text: "Per-IP", confirmedRecipients: await f.confirmation(preview) };
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  const board = ["board-test"] as const;
+  const prefix = overviewAnswerMutationKey("host");
+  cache.setQueryData(board, initial);
+  const mutation = new MutationObserver(cache, {
+    mutationKey: [...prefix, questionKey(initial, "q-rate")],
+    mutationFn: () => f.rpc(boardActionRpc, action),
+    onSuccess: ({ item }) => { cache.setQueryData(board, item); },
+  });
+  f.sendFailures.add("reviewer");
+  assert.deepEqual(openQuestions(initial).map(({ id }) => id), ["q-rate"]);
+  const saved = await mutation.mutate();
+  mutation.reset();
+  const updated = cache.getQueryData<typeof initial>(board)!;
+  const successful = new Set(cache.getMutationCache().findAll({ mutationKey: prefix, status: "success" })
+    .map(({ options }) => options.mutationKey?.at(-1)));
+  assert.deepEqual(openQuestions(updated), []);
+  assert.deepEqual(saved.deliveries.map(({ status }) => status), ["unconfirmed"]);
+  assert.deepEqual(answerFeedback(updated, successful), [{ questionId: "q-rate", showAccepted: true }]);
+
+  const refreshed = (await f.rpc(boardShowRpc, f.target)).item;
+  cache.getMutationCache().clear();
+  assert.deepEqual(answerFeedback(refreshed, new Set()), [{ questionId: "q-rate", showAccepted: false }]);
+  const accepted = { ...refreshed, delivery_receipts: refreshed.delivery_receipts.map((receipt) => ({
+    ...receipt, recipients: receipt.recipients.map((recipient) => ({ ...recipient, status: "accepted" as const })),
+  })) };
+  assert.deepEqual(answerFeedback(accepted, successful), [{ questionId: "q-rate", showAccepted: true }]);
+  assert.deepEqual(answerFeedback(accepted, new Set()), []);
+});
+
+test("overview keeps an aged-out Done deliverable’s legacy answer reachable", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  f.cli(f.repo, "done", "work");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const agedOut = { ...item, derived: { ...item.derived, active: false, recently_done: false } };
+  const [legacy] = agedOut.questions;
+  assert.equal(legacy.resolution, undefined);
+  const now = Date.parse(legacy.answer!.at) + 8 * 86_400_000;
+  assert.deepEqual(projectItems([agedOut]), []);
+  assert.deepEqual(recentlyDone([{ item: agedOut }]), []);
+  assert.deepEqual(openQuestions(agedOut), []);
+  assert.deepEqual(overdueThreads(agedOut, now), [[legacy]]);
+});
+
 test("view data keeps thread history and warns at two hours while only open questions need answers", async (t) => {
   const f = await fixture(t);
   const show = async () => (await f.rpc(boardShowRpc, f.target)).item;
@@ -654,9 +709,9 @@ test("view data keeps thread history and warns at two hours while only open ques
   assert.equal(question.follow_up_to, undefined);
   assert.equal(question.resolution, undefined);
   assert.equal(questionState(question, boundary - 1), "waiting");
-  assert.deepEqual(overdueQuestions(legacy, boundary - 1), []);
+  assert.deepEqual(overdueThreads(legacy, boundary - 1), []);
   assert.equal(questionState(question, boundary), "overdue");
-  assert.deepEqual(overdueQuestions(legacy, boundary), [question]);
+  assert.deepEqual(overdueThreads(legacy, boundary), [[question]]);
   assert.deepEqual(openQuestions(legacy), []);
   assert.equal(legacy.derived.open_question_count, 0);
 
@@ -669,7 +724,7 @@ test("view data keeps thread history and warns at two hours while only open ques
   assert.equal(questionState(first, boundary, true), "followed-up");
   assert.equal(questionState(second, boundary, true), "followed-up");
   assert.equal(questionState(third, boundary), "open");
-  assert.deepEqual(overdueQuestions(thread, boundary), []);
+  assert.deepEqual(overdueThreads(thread, boundary), []);
   assert.deepEqual(openQuestions(thread), [third]);
   assert.equal(thread.derived.open_question_count, 1);
 
@@ -678,7 +733,7 @@ test("view data keeps thread history and warns at two hours while only open ques
   const closed = await show();
   assert.equal(closed.questions[2].resolution?.note, "Applied /64");
   assert.equal(questionState(closed.questions[2], boundary), "resolved");
-  assert.deepEqual(overdueQuestions(closed, boundary), []);
+  assert.deepEqual(overdueThreads(closed, boundary), []);
   assert.deepEqual(openQuestions(closed), []);
   assert.equal(closed.derived.open_question_count, 0);
 });

@@ -1,10 +1,10 @@
 import { useAgent, usePaseo, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useQuery } from "@tanstack/react-query";
+import { useMutationState, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
-import { ChatButton, ClaimControl, Mockups, QuestionCard, QuestionThreads } from "./actions";
-import { openQuestions, overdueQuestions, projectItems, recentlyDone } from "./view-data";
+import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads } from "./actions";
+import { answerFeedback, openQuestions, overdueThreads, overviewAnswerMutationKey, projectItems, questionKey, recentlyDone } from "./view-data";
 import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
 import { boardKey, type Repository, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
@@ -237,17 +237,23 @@ export function ProjectView({ repo, scope, now, compact, host }: {
   </>;
 }
 
-export function Overview({ repositories, now, openProject }: {
-  repositories: Repository[]; now: number; openProject: (key: string) => void;
+export function Overview({ hostId, repositories, now, openProject }: {
+  hostId: string; repositories: Repository[]; now: number; openProject: (key: string) => void;
 }) {
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
   const active = rows.filter(({ item }) => item.status !== "done");
   const recent = recentlyDone(rows);
   const toAnswer = rows.flatMap(({ repo, item }) => openQuestions(item).map((question) => ({ repo, item, question })))
     .sort((a, b) => Date.parse(a.question.asked_at) - Date.parse(b.question.asked_at));
+  const recentAnswers = new Set(useMutationState({
+    filters: { mutationKey: overviewAnswerMutationKey(hostId), status: "success" },
+    select: ({ options }) => options.mutationKey?.at(-1),
+  }));
+  const feedback = rows.flatMap(({ repo, item }) => answerFeedback(item, recentAnswers)
+    .map((receipt) => ({ repo, item, ...receipt })));
   const overdue = rows.flatMap(({ repo, item }) => {
-    const questions = overdueQuestions(item, now);
-    return questions.length ? [{ repo, item, questions }] : [];
+    const threads = overdueThreads(item, now);
+    return threads.length ? [{ repo, item, threads }] : [];
   });
   const waiting = active.filter(({ item }) => item.derived.waiting_on_you);
   const othersWaiting = active.filter(({ item }) => item.owner_wait && !item.derived.waiting_on_you);
@@ -285,18 +291,22 @@ export function Overview({ repositories, now, openProject }: {
       <GroupTitle title="Questions for you" count={toAnswer.length} />
       {!toAnswer.length && <Copy tone="muted">No open questions.</Copy>}
       {toAnswer.map(({ repo, item, question }) => <QuestionCard
-        key={`${repo.repository_key}/${item.deliverable}/${question.id}`}
-        item={item} target={scopedTarget(repo, item)} question={question} now={now} showItem />)}
+        key={questionKey(item, question.id)}
+        item={item} target={scopedTarget(repo, item)} question={question} now={now} overview />)}
     </View>
+    {feedback.length > 0 && <View style={styles.section}>
+      <Copy heading="section">Answer delivery</Copy>
+      {feedback.map(({ repo, item, questionId, showAccepted }) => <Card key={questionKey(item, questionId)}>
+        <Copy heading="item">{repo.project} · {item.title} · {questionId}</Copy>
+        <DeliveryStatus item={item} questionId={questionId} showAccepted={showAccepted} />
+      </Card>)}
+    </View>}
     {overdue.length > 0 && <View style={styles.section}>
-      <GroupTitle title="Waiting for agent" count={overdue.reduce((count, row) => count + row.questions.length, 0)} />
-      {overdue.map(({ repo, item, questions }) => <Card key={`${repo.repository_key}/${item.deliverable}`}>
+      <GroupTitle title="Waiting for agent" count={overdue.reduce((count, row) => count + row.threads.length, 0)} />
+      {overdue.map(({ repo, item, threads }) => <Card key={`${repo.repository_key}/${item.deliverable}`}>
         <Copy tone="muted">{repo.project}</Copy>
         <Copy heading="item">{item.title}</Copy>
-        {questions.map(({ id, answer }) => answer && <Copy key={id} tone="warning">
-          {id} · Answered {age(answer.at, now)} · Waiting for agent
-        </Copy>)}
-        <Button label="Open project board" press={() => openProject(repo.repository_key)} />
+        <QuestionThreads item={item} target={scopedTarget(repo, item)} now={now} threads={threads} />
       </Card>)}
     </View>}
     {group("Waiting on you", waiting.sort(urgentFirst), true)}
