@@ -67,24 +67,35 @@ function quote(value: string) {
   });
 }
 
-function messages(item: BoardItem, action: Action, owner?: string) {
+function displayName(value: string) {
+  return /^[\p{L}\p{M}\p{N} _.-]+$/u.test(value) ? value : quote(value);
+}
+
+function messages(item: BoardItem, action: Action, actorName: string, ownerTitle?: string) {
+  const actor = displayName(actorName);
+  const isCasey = actorName === "Casey";
   if (action.kind === "answer") {
     const { text } = openQuestion(item, action.questionId);
-    return { primary: `Board answer — ${item.deliverable}: ${quote(text)} → Casey: ${quote(action.text)}. Resume from here.` };
+    return { primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${quote(action.text)}. Resume from here.` };
   }
   const note = action.note ? ` Note: ${quote(action.note)}.` : "";
   const title = quote(item.title);
-  // Preserve the approved owner format for ordinary names. Quote names containing delimiters.
-  const ownerName = owner && /^[\p{L}\p{M}\p{N} _.-]+$/u.test(owner) ? owner : quote(owner ?? "");
+  const itemOwner = ownerTitle ? displayName(ownerTitle) : "Owner";
   if (action.kind === "claim") {
     return {
-      primary: `Casey is handling ${title} himself. Pause or work around it — don't ask again until he resumes it.${note}`,
-      notice: `FYI — Casey claimed ${title} directly (owner: ${ownerName}). No action needed from you unless he asks.`,
+      primary: isCasey
+        ? `Casey is handling ${title} himself. Pause or work around it — don't ask again until he resumes it.${note}`
+        : `${actor} is handling ${title}. Pause or work around it — don't ask again until they resume it.${note}`,
+      notice: isCasey
+        ? `FYI — Casey claimed ${title} directly (owner: ${itemOwner}). No action needed from you unless he asks.`
+        : `FYI — ${actor} claimed ${title} directly (owner: ${itemOwner}). No action needed from you unless they ask.`,
     };
   }
   return {
-    primary: `Casey is done handling ${title}. Please resume.${note}`,
-    notice: `FYI — Casey finished handling ${title} directly (owner: ${ownerName}). No action needed from you unless he asks.`,
+    primary: isCasey ? `Casey is done handling ${title}. Please resume.${note}` : `${actor} is done handling ${title}. Please resume.${note}`,
+    notice: isCasey
+      ? `FYI — Casey finished handling ${title} directly (owner: ${itemOwner}). No action needed from you unless he asks.`
+      : `FYI — ${actor} finished handling ${title} directly (owner: ${itemOwner}). No action needed from you unless they ask.`,
   };
 }
 
@@ -138,13 +149,14 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
         kind !== confirmed[i].kind || agentId !== confirmed[i].agentId)) {
         throw new Error("The recipients changed. Review the refreshed recipients before confirming again.");
       }
-      const text = messages(item, input, ownerTitle);
+      const ownerName = (await cli.list(location.cwd, input.deliverable)).project_owner;
+      const text = messages(item, input, ownerName, ownerTitle);
       const plan = routes.map(({ handle: _handle, ...recipient }) => {
         const message = text[recipient.kind];
         if (!message) throw new Error("A message for the board action was unavailable.");
         return { ...recipient, message };
       });
-      const result = await cli.mutate(location.cwd, input, plan);
+      const result = await cli.mutate(location.cwd, input, plan, ownerName);
       let updated = result.item;
       const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
       for (const [index, { handle, ...recipient }] of routes.entries()) {

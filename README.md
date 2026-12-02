@@ -328,6 +328,7 @@ these settings into the existing file.
 [work_board]
 send = true
 agent_kit = "/absolute/path/to/agent-kit"
+owner_name = "Configured Owner"
 ```
 
 The plugin reads the file at the start of each request. Changes apply on the
@@ -341,7 +342,16 @@ cause an error before a board action runs.
 
 SDK 0.18.2 exposes no authenticated RPC caller principal, so every RPC-capable
 client on an opted-in host is effectively the configured owner for board actions.
-The parent orchestrator retains transport and deployment approval.
+This describes the host's authorization equivalence, not the action's display
+attribution. The parent orchestrator retains transport and deployment approval.
+
+Action display attribution and saved answer/claim records resolve per repository:
+`[orchestrator].owner` in the project overlay takes precedence over
+`[work_board].owner_name` in the daemon's `machine.toml`; if neither is set, the
+display name is `Owner`. The resolved name is sent with private action data over
+stdin to the board CLI, never as an argument. When the resolved name is `Casey`,
+messages keep the existing Casey-specific wording. Other names use neutral
+singular-they wording, and names containing delimiters are escaped in messages.
 
 The plugin checks project membership, recipient worktrees and parent routing.
 If the confirmed recipient IDs or roles change, review the refreshed preview and

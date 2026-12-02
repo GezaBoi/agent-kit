@@ -11,8 +11,9 @@ import re
 import stat
 import subprocess
 import tempfile
+import tomllib
 
-from .machine import project_overlay
+from .machine import config_dir, project_overlay
 
 SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}\Z')
 AGENT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
@@ -64,11 +65,29 @@ def context(cwd):
     canonical = common.parent if common.name == '.git' else root
     orchestrator = overlay.get('orchestrator')
     owner = text(orchestrator.get('owner')) if isinstance(orchestrator, dict) else ''
+    if not owner:
+        path = config_dir()/'machine.toml'
+        try:
+            with path.open('rb') as stream:
+                data = stream.read(262145)
+        except FileNotFoundError:
+            data = b''
+        if len(data) > 262144:
+            raise ValueError('machine.toml exceeds the work board configuration limit')
+        settings = tomllib.loads(data.decode('utf-8')).get('work_board', {})
+        if not isinstance(settings, dict):
+            raise ValueError('machine.toml work_board must be a table')
+        configured = settings.get('owner_name', '')
+        if not isinstance(configured, str):
+            raise ValueError('machine.toml work_board.owner_name must be a string')
+        owner = text(configured)
+    if len(owner) > 256 or '\0' in owner:
+        raise ValueError('owner display name must be at most 256 characters and contain no NUL')
     return root, common, {
         'repository_key': repository_key(common),
         'project': text(overlay.get('project')) or canonical.name,
         'cwd': str(canonical),
-        'project_owner': owner or 'Casey',
+        'project_owner': owner or 'Owner',
     }
 
 

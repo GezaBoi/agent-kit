@@ -1,7 +1,7 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 import { collectPages } from "../shared/pages";
 import { boardListRpc } from "../shared/board";
-import { agentPanelId, boardRefreshMs, isOrchestrator, parentId, resolveAgentBoard } from "./scope";
+import { agentPanelId, boardRefreshMs, canOpenAgentBoard, isOrchestrator, parentId, resolveAgentBoard } from "./scope";
 
 type Agent = {
   id: string;
@@ -87,6 +87,10 @@ export function registerBoardPills(client: PluginClientContext) {
             const scope = await resolveAgentBoard(client.paseo, agent.labels, hostFor(agent), projectId).catch(() => null);
             if (lifetime.signal.aborted || agents.get(agent.id)?.workspaceId !== workspaceId) continue;
             if (!scope) {
+              remove(agent.id);
+              continue;
+            }
+            if (!canOpenAgentBoard(scope, repo?.items.map((item) => item.deliverable) ?? [])) {
               remove(agent.id);
               continue;
             }

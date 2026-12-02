@@ -10,7 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { input, output, ZodType } from "zod";
 import { collectPages } from "../shared/pages";
 import { projectItems, recentlyDone, visibleQuestion } from "../client/view-data";
-import { isOrchestrator, resolveAgentBoard } from "../client/scope";
+import { canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
@@ -29,21 +29,39 @@ const title = "Milestone 6 — staging rollout";
 const question = "Should the rate limit apply per-IP or per-account?";
 
 test("Main Orchestrator is an orchestrator alias in client scope", () => {
+  assert.equal(isOrchestrator({ role: "main-orchestrator" }), true);
   assert.equal(isOrchestrator({ role: " Main Orchestrator " }), true);
   assert.equal(isOrchestrator({ role: "Lead" }), false);
 });
 
 test("Git workspace role scopes work before board entries exist", async () => {
+  let parentLabels: Record<string, string> = { role: "Lead", deliverable: "work" };
   const paseo = { agents: { ref: () => ({ refresh: async () => ({
-    agent: { id: "parent", internal: false, labels: { role: "Lead" } },
+    agent: { id: "parent", internal: false, labels: parentLabels },
     project: { projectKey: "project" },
   }) }) } } as unknown as Parameters<typeof resolveAgentBoard>[0];
   assert.deepEqual(await resolveAgentBoard(paseo, { role: "Main Orchestrator" }, "host", "project"), { kind: "project" });
   assert.deepEqual(await resolveAgentBoard(paseo, { role: "Lead", deliverable: "work" }, "host", "project"),
     { kind: "deliverable", deliverable: "work", worker: false });
+  const workerScope = await resolveAgentBoard(paseo, {
+    role: "Implementer", "paseo.parent-agent-id": "parent",
+  }, "host", "project");
+  assert.deepEqual(workerScope, { kind: "deliverable", deliverable: "work", worker: true });
+  assert.equal(canOpenAgentBoard(workerScope!, []), false);
+  assert.equal(canOpenAgentBoard(workerScope!, ["work"]), true);
+  parentLabels = { role: "Lead" };
   assert.equal(await resolveAgentBoard(paseo, {
     role: "Implementer", "paseo.parent-agent-id": "parent",
   }, "host", "project"), null);
+});
+
+test("worker navigation requires a matching board item while Leads and Orchestrators keep empty access", () => {
+  const worker = { kind: "deliverable", deliverable: "work", worker: true } as const;
+  assert.equal(canOpenAgentBoard(worker, []), false);
+  assert.equal(canOpenAgentBoard(worker, ["other"]), false);
+  assert.equal(canOpenAgentBoard(worker, ["work"]), true);
+  assert.equal(canOpenAgentBoard({ ...worker, worker: false }, []), true);
+  assert.equal(canOpenAgentBoard({ kind: "project" }, []), true);
 });
 
 type Agent = {
@@ -107,8 +125,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     const cwd = join(base, name);
     await mkdir(cwd);
     execute("git", cwd, "init", "-q");
+    await writeFile(join(cwd, "agent-kit.toml"), '[orchestrator]\nowner = "Casey"\n');
+    execute("git", cwd, "add", "--", "agent-kit.toml");
     execute("git", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.test",
-      "commit", "-qm", "Fixture", "--allow-empty");
+      "commit", "-qm", "Fixture", "--", "agent-kit.toml");
     return cwd;
   }
 
@@ -284,6 +304,44 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   }
 });
 
+test("configured owner precedence drives messages and saved action attribution", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.machine, '[work_board]\nsend = true\nowner_name = "Machine Owner"\n');
+  const overlayOwner = 'Ari "Ops"';
+  await writeFile(join(f.linked, "agent-kit.toml"), '[orchestrator]\nowner = "Ari \\"Ops\\""\n');
+  const listed = await f.rpc(boardListRpc, { scope: f.target.scope });
+  assert.equal(listed.repositories[0].project_owner, overlayOwner);
+
+  const answer = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const answered = await f.rpc(boardActionRpc, {
+    ...answer, text: "Per-account", confirmedRecipients: await f.confirmation(answer),
+  });
+  assert.equal(answered.item.questions[0].answer?.by, overlayOwner);
+  assert.match(f.messages[0][1], /Ari \\\"Ops\\\"/);
+  f.messages.splice(0);
+
+  await writeFile(join(f.linked, "agent-kit.toml"), 'project = "Sample"\n');
+  const claim = { ...await f.actionTarget(), kind: "claim" } as const;
+  const claimed = await f.rpc(boardActionRpc, { ...claim, confirmedRecipients: await f.confirmation(claim) });
+  assert.equal(claimed.item.claim?.by, "Machine Owner");
+  assert.match(f.messages[0][1], /Machine Owner is handling/);
+  assert.match(f.messages[1][1], /FYI — Machine Owner claimed/);
+  f.messages.splice(0);
+
+  await writeFile(f.machine, "[work_board]\nsend = true\n");
+  const resume = { ...await f.actionTarget(), kind: "resume" } as const;
+  const resumed = await f.rpc(boardActionRpc, { ...resume, confirmedRecipients: await f.confirmation(resume) });
+  assert.equal(resumed.item.activity[0].agent, "Owner");
+  assert.equal(f.messages[0][1], `Owner is done handling "${title}". Please resume.`);
+  assert.doesNotMatch(f.messages[0][1], /\b(?:he|she|him|her)\b/i);
+  assert.match(f.messages[1][1], /FYI — Owner finished handling/);
+  assert.match(f.messages[1][1], /unless they ask/);
+  const argv = (await readFile(f.argvLog, "utf8")).split("\0");
+  for (const owner of [overlayOwner, "Machine Owner", "Owner"]) {
+    assert.ok(argv.every((arg) => !arg.includes(owner)), "Configured owner data reached CLI arguments");
+  }
+});
+
 test("archived owner follows persisted project placement and sends one message to the live orchestrator", async (t) => {
   const f = await fixture(t);
   f.agents.get("lead")!.archivedAt = "2026-01-01T00:00:00Z";
@@ -306,6 +364,7 @@ test("archived owner follows persisted project placement and sends one message t
 
 test("board chat resolves the owner, unassigned fallback and same-deliverable designer without sending", async (t) => {
   const f = await fixture(t);
+  f.agents.get("parent")!.labels = { role: "main-orchestrator" };
   const owner = { kind: "owner" } as const;
   assert.equal((await f.rpc(boardChatRpc, { ...f.target, destination: owner })).agentId, "lead");
   f.cli(f.repo, "add", "Unassigned", "--deliverable", "unassigned");
@@ -323,7 +382,7 @@ test("board chat resolves the owner, unassigned fallback and same-deliverable de
 
 test("Main Orchestrator is recognized for archived-owner notice routing", async (t) => {
   const f = await fixture(t);
-  f.agents.get("parent")!.labels = { role: "Main Orchestrator" };
+  f.agents.get("parent")!.labels = { role: "main-orchestrator" };
   f.agents.get("lead")!.archivedAt = new Date().toISOString();
   const preview = { ...await f.actionTarget(), kind: "claim" } as const;
   assert.deepEqual(await f.confirmation(preview), [

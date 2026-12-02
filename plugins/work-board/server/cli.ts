@@ -17,7 +17,7 @@ const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute
 const configResult = z.object({ send: z.boolean().optional(), agent_kit: z.string().optional(), error: z.string().optional() });
 
 // Bootstrap before discovering agent-kit. Use the runner's Python TOML parser and
-// mirror config_dir() in tools/machine.py. Return only the two board settings.
+// mirror config_dir() in tools/machine.py. Return only the two runtime settings.
 const readMachineConfig = String.raw`
 import json, os, sys
 from pathlib import Path
@@ -200,9 +200,9 @@ export class BoardCli {
     }
   }
 
-  mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan) {
+  mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan, ownerName: string) {
     const guard = [
-      "--repository-key", action.repositoryKey, "--if-updated-at", action.revision, "--by", "Casey",
+      "--repository-key", action.repositoryKey, "--if-updated-at", action.revision,
       "--payload-stdin",
     ];
     const failure = "The board action could not be confirmed. Refresh the deliverable to check its state. No messages were sent.";
@@ -210,11 +210,11 @@ export class BoardCli {
     if (kind === "answer") {
       return this.run(
         cwd, [kind, action.deliverable, action.questionId, ...guard],
-        plannedResult, failure, { text: action.text, delivery_plan: plan },
+        plannedResult, failure, { text: action.text, by: ownerName, delivery_plan: plan },
       );
     }
     const args = [kind, action.deliverable, ...guard];
-    return this.run(cwd, args, plannedResult, failure, { note: action.note, delivery_plan: plan });
+    return this.run(cwd, args, plannedResult, failure, { note: action.note, by: ownerName, delivery_plan: plan });
   }
 
   recordDelivery(cwd: string, action: RpcInput<typeof boardActionRpc>, receipt: string, agentId: string,

@@ -3,7 +3,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback } from "react";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardPills } from "./client/pills";
-import { agentPanelId, screenId } from "./client/scope";
+import { agentPanelId, canOpenAgentBoard, resolveAgentBoard, screenId } from "./client/scope";
 import { boardListRpc } from "./shared/board";
 
 export default function contribute(client: PluginClientContext) {
@@ -45,7 +45,19 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSlashCommand({
       name: "board", description: "Open the work board for this agent", argumentHint: "", context: "agent",
-      onSubmit({ workspace, agent }) {
+      async onSubmit({ workspace, agent }) {
+        if (workspace.projectKind === "git" && workspace.projectId) {
+          const hostId = client.paseo.agents.ref(agent.id).address.serverId;
+          const roleScope = await resolveAgentBoard(client.paseo, agent.labels, hostId, workspace.projectId);
+          if (roleScope?.kind === "deliverable" && roleScope.worker) {
+            const { repositories: [repo] } = await client.rpc(boardListRpc, {
+              scope: { kind: "workspace", workspaceId: workspace.id },
+            });
+            if (!canOpenAgentBoard(roleScope, repo?.items.map((item) => item.deliverable) ?? [])) {
+              throw new Error("This worker’s parent Lead deliverable is not on the board yet.");
+            }
+          }
+        }
         client.openPanel(agentPanelId, { workspaceId: workspace.id, agentId: agent.id });
       },
     }),

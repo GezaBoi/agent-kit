@@ -76,6 +76,35 @@ esac
         key = self.board('list')['repository_key']
         return self.state/'agent-kit'/'board'/(key+'.json')
 
+    def test_owner_display_name_precedence_and_default(self):
+        self.assertEqual(self.board('list')['project_owner'], 'Alex')
+        config = Path(self.env['AGENT_KIT_CONFIG_HOME'])
+        config.mkdir(parents=True, exist_ok=True)
+        (config/'machine.toml').write_text('[work_board]\nowner_name = "Machine Owner"\n')
+        self.assertEqual(self.board('list')['project_owner'], 'Alex')
+        (self.repo/'agent-kit.toml').write_text('project = "Shared title"\n')
+        self.assertEqual(self.board('list')['project_owner'], 'Machine Owner')
+        (config/'machine.toml').write_text('[work_board]\nsend = true\n')
+        self.assertEqual(self.board('list')['project_owner'], 'Owner')
+
+    def test_owner_from_stdin_payload_is_saved_for_answers_and_claims(self):
+        self.board('add', 'Implement board')
+        question = self.board('ask', 'work', 'Which one?', '--choice', 'A')['question']
+        item = self.board('show', 'work')['item']
+        plan = [{'kind': 'primary', 'agentId': 'reviewer', 'workspaceId': 'workspace',
+                 'title': 'Reviewer', 'message': 'Private action text'}]
+        answer_payload = json.dumps({'text': 'A', 'by': 'Configured Owner', 'delivery_plan': plan})
+        answered = json.loads(self.run_cmd(
+            CLI, 'board', 'answer', 'work', question['id'], '--payload-stdin',
+            '--repository-key', item['repository_key'], '--if-updated-at', item['updated_at'],
+            '--json', input=answer_payload).stdout)
+        self.assertEqual(answered['question']['answer']['by'], 'Configured Owner')
+        claim_payload = json.dumps({'by': 'Configured Owner', 'delivery_plan': plan})
+        claimed = json.loads(self.run_cmd(
+            CLI, 'board', 'claim', 'work', '--payload-stdin', '--repository-key', item['repository_key'],
+            '--if-updated-at', answered['item']['updated_at'], '--json', input=claim_payload).stdout)
+        self.assertEqual(claimed['item']['claim']['by'], 'Configured Owner')
+
     def test_isolation_read_only_discovery_and_label_attribution(self):
         self.assertEqual(self.board('list', '--all', cwd=self.base), {'repositories': []})
         empty = self.board('list')
@@ -180,7 +209,7 @@ esac
         item = self.board('show', 'work')['item']
         command = ('answer', 'work', item['questions'][0]['id'], '--payload-stdin',
                    '--repository-key', original['repository_key'], '--if-updated-at', item['updated_at'])
-        payload = {'text': 'Private answer', 'delivery_plan': [
+        payload = {'text': 'Private answer', 'by': 'Owner', 'delivery_plan': [
             {'kind': 'primary', 'agentId': 'lead-full', 'workspaceId': 'workspace', 'title': 'Lead',
              'message': 'Private rendered answer'},
         ]}

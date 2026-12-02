@@ -84,7 +84,7 @@ def attribution(identifier):
 
 
 def actor_context(args):
-    specified_by = getattr(args, 'by', None)
+    specified_by = getattr(args, 'payload_by', None) or getattr(args, 'by', None)
     if specified_by and args.deliverable and args.verb in ('answer', 'claim', 'resume'):
         return specified_by, None, None, None
     caller_env = os.environ.get('PASEO_AGENT_ID', '')
@@ -105,7 +105,7 @@ def actor_context(args):
         owner_id = caller_id
     by = caller_id if args.verb == 'ask' and caller else specified_by or caller_id
     if not by and args.verb in ('answer', 'claim', 'resume'):
-        by = 'Casey'
+        by = args.project_owner
     return by, owner_id, role, deliverable
 
 
@@ -325,10 +325,14 @@ def load_plugin_payload(args):
             args.agent_id, args.outcome = payload['agent_id'], payload['outcome']
             return
         field = 'text' if args.verb == 'answer' else 'note'
-        fields = {'delivery_plan', field}
-        if (getattr(args, field) is not None or not payload.keys() <= fields
+        fields = {'delivery_plan', field, 'by'}
+        if (getattr(args, field) is not None or not payload.keys() <= fields or 'by' not in payload
                 or 'delivery_plan' not in payload or (field == 'text' and field not in payload)):
             raise ValueError
+        actor = payload_text(payload['by'])
+        if len(actor) > 256:
+            raise ValueError
+        args.payload_by = actor
         args.delivery_plan = delivery_plan(payload['delivery_plan'])
         if field in payload:
             value = payload_text(payload[field]).strip()
@@ -503,6 +507,7 @@ def mutate(args, directory, root, common, repo):
     plan = getattr(args, 'delivery_plan', None)
     if plan and (not expected or not args.if_updated_at):
         raise ValueError('delivery plans require repository and revision guards')
+    args.project_owner = repo['project_owner']
     by, owner, role, label = actor_context(args)
     deliverable = args.deliverable or label
     if not deliverable:
@@ -520,7 +525,6 @@ def mutate(args, directory, root, common, repo):
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
-            args.project_owner = repo['project_owner']
             note, extras = args.handler(item, args, stamp, by)
             if plan:
                 receipt = {'id': uuid4().hex, 'kind': args.verb, 'recipients': plan,

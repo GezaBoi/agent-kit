@@ -10,6 +10,10 @@ type Paseo = PluginClientContext["paseo"];
 type Labels = Readonly<Record<string, string>>;
 export type AgentBoardScope = { kind: "project" } | { kind: "deliverable"; deliverable: string; worker: boolean };
 
+export function canOpenAgentBoard(scope: AgentBoardScope, deliverables: readonly string[]) {
+  return scope.kind !== "deliverable" || !scope.worker || deliverables.includes(scope.deliverable);
+}
+
 export function isOrchestrator(labels: Labels) {
   return isOrchestratorRole(labels.role);
 }
