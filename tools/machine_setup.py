@@ -69,6 +69,10 @@ class PublishConflict(SetupError):
     """The target changed before this write published anything."""
 
 
+class DurabilityError(OSError):
+    """A file or directory could not be synced in this invocation."""
+
+
 @dataclass(frozen=True)
 class Snapshot:
     data: bytes | None
@@ -298,8 +302,15 @@ def routing(home, preset, providers):
     return profiles, settings, unknown_thinking
 
 
+def sync_fd(fd):
+    try:
+        os.fsync(fd)
+    except OSError:
+        raise DurabilityError('could not sync setup data to disk') from None
+
+
 @contextmanager
-def directory_fd(path, *, create=False):
+def directory_fd(path, *, create=False, fence_ancestry=False):
     if not path.is_absolute() or '..' in path.parts:
         raise SetupError('setup paths must be absolute and cannot contain parent traversal')
     fd = os.open(path.anchor, DIR_FLAGS)
@@ -312,7 +323,10 @@ def directory_fd(path, *, create=False):
                     except FileExistsError:
                         pass
                     else:
-                        os.fsync(fd)
+                        if not fence_ancestry:
+                            sync_fd(fd)
+                if fence_ancestry:
+                    sync_fd(fd)
                 child = os.open(component, DIR_FLAGS, dir_fd=fd)
             except NotADirectoryError:
                 raise UnsafePath('a setup parent path is a symlink or is not a directory. '
@@ -326,6 +340,15 @@ def directory_fd(path, *, create=False):
         yield fd
     finally:
         os.close(fd)
+
+
+def fence_parent(path):
+    try:
+        with directory_fd(path.parent, fence_ancestry=True) as parent:
+            sync_fd(parent)
+    except FileNotFoundError:
+        # The nearest existing ancestor was synced before the failed open.
+        pass
 
 
 def check_parents(path):
@@ -536,7 +559,7 @@ def atomic_write(path, desired, expected=None):
                     file.write(desired.data)
                     file.flush()
                     os.fchmod(file.fileno(), desired.mode)
-                    os.fsync(file.fileno())
+                    sync_fd(file.fileno())
 
             try:
                 with directory_fd(path.parent) as current:
@@ -555,7 +578,7 @@ def atomic_write(path, desired, expected=None):
             else:
                 os.replace(scratch, path.name, src_dir_fd=parent, dst_dir_fd=parent)
                 scratch = None
-            os.fsync(parent)
+            sync_fd(parent)
         finally:
             if scratch is not None:
                 os.unlink(scratch, dir_fd=parent)
@@ -572,8 +595,10 @@ def machine_lock():
 
 
 @contextmanager
-def transaction_lock(root):
-    with directory_fd(root, create=True) as parent:
+def transaction_lock(root, *, fence_ancestry=False):
+    # A previous invocation may have created an ancestor and failed to sync
+    # its parent. Fence the entire chain even when every mkdir returns EEXIST.
+    with directory_fd(root, create=True, fence_ancestry=fence_ancestry) as parent:
         require_private_directory(parent)
         fd = os.open('lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                      0o600, dir_fd=parent)
@@ -630,7 +655,7 @@ def reserve_backup(root, result):
                 now += timedelta(microseconds=1)
             else:
                 result['backup_stamp'] = stamp
-                os.fsync(parent)
+                sync_fd(parent)
                 return root / stamp
 
 
@@ -671,6 +696,12 @@ def apply(root, changes, result):
                 raise
         manifest['state'] = 'applied'
         save_manifest(directory, manifest)
+    except DurabilityError:
+        result['reload_required'] = 'paseo' in attempted
+        result['changed_files'] = [
+            str(change.path) for change in attempted.values() if snapshot(change.path) == change.after
+        ]
+        raise SetupError('apply could not sync its writes; recover with --rollback and the backup stamp') from None
     except (OSError, SetupError):
         remaining = []
         for name, change in reversed(list(attempted.items())):
@@ -683,7 +714,7 @@ def apply(root, changes, result):
             except (OSError, SetupError):
                 remaining.append(name)
         result['changed_files'] = [str(changes[name].path) for name in remaining]
-        result['reload_required'] = 'paseo' in remaining
+        result['reload_required'] = 'paseo' in attempted
         if remaining:
             raise SetupError('apply failed; restoration incomplete; retry with --rollback and the backup stamp') from None
         manifest['state'] = 'rolled_back'
@@ -735,6 +766,8 @@ def rollback(root, paths, stamp, result):
     if manifest is None:
         raise SetupError('backup reservation was abandoned before journal publication')
     if manifest['state'] == 'rolled_back':
+        result['reload_required'] = 'paseo' in manifest['files']
+        fence_parent(directory / 'manifest.json')
         raise SetupError('backup has already been rolled back')
     files = manifest['files']
     if any(str(paths[name]) != row['path'] for name, row in files.items()):
@@ -745,7 +778,10 @@ def rollback(root, paths, stamp, result):
         newer = published_manifest(root / newer_stamp, paths)
         if newer and newer['state'] != 'rolled_back' and overlaps(newer, paths, files):
             raise SetupError(f'newer backup {newer_stamp} covers these paths; roll it back first')
-    pending = {}
+    affected = {}
+    # A prior invocation may have restored the visible Paseo file without
+    # syncing its parent. Disk state alone cannot establish what Paseo loaded.
+    result['reload_required'] = 'paseo' in files
     for name, row in files.items():
         before = row['before']
         restore = ABSENT
@@ -758,21 +794,22 @@ def rollback(root, paths, stamp, result):
             if restore.fingerprint() != before:
                 raise SetupError('backup contents failed verification')
         current = snapshot(paths[name])
-        if current == restore:
-            continue
-        if current.fingerprint() != row['after']:
+        if current != restore and current.fingerprint() != row['after']:
             raise SetupError(f'rollback conflict: {name} has changes since setup')
-        pending[name] = Change(paths[name], current, restore)
+        affected[name] = Change(paths[name], current, restore)
 
     result['preset'] = manifest['preset']
     result['reason'] = 'restore the verified state before setup'
     try:
-        for name, change in reversed(list(pending.items())):
+        fence_parent(directory / 'manifest.json')
+        for name, change in reversed(list(affected.items())):
             if snapshot(change.path) != change.before:
                 raise SetupError(f'configuration changed during rollback: {name}')
+            if change.before == change.after:
+                fence_parent(change.path)
+                continue
             atomic_write(change.path, change.after, change.before)
             result['changed_files'].append(str(change.path))
-            result['reload_required'] |= name == 'paseo'
         manifest['state'] = 'rolled_back'
         save_manifest(directory, manifest)
     except (OSError, SetupError):
@@ -863,7 +900,7 @@ def main(argv=None):
                         if snapshot(paths[name]) != old:
                             raise SetupError(f'configuration changed during planning: {name}')
                     if changes:
-                        with transaction_lock(root):
+                        with transaction_lock(root, fence_ancestry=True):
                             if args.expect_plan is not None and plan_id(
                                 paths, root, args.preset, preset, proposed, originals,
                             ) != identifier:

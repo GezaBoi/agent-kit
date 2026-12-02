@@ -363,7 +363,60 @@ print(json.dumps(data[key]))
         self.assertFalse(any(path.exists() for path in self.paths.values()))
         retry = self.command('--rollback', stamp)
         self.assertEqual(retry['changed_files'], [])
-        self.assertFalse(retry['reload_required'])
+        self.assertTrue(retry['reload_required'])
+
+    def test_rollback_retry_fences_parent_after_visible_unlink(self):
+        stamp = self.command('--apply')['backup_stamp']
+        path = self.paths['paseo']
+        inode = path.parent.stat().st_ino
+        fsync = os.fsync
+        fenced = []
+
+        def fail_after_unlink(fd):
+            if os.fstat(fd).st_ino == inode and not path.exists():
+                raise OSError('injected directory fsync failure')
+            fsync(fd)
+
+        failed = io.StringIO()
+        with patch.object(os, 'fsync', side_effect=fail_after_unlink), contextlib.redirect_stdout(failed):
+            self.assertEqual(machine_setup.main(['--rollback', stamp, '--json']), 2)
+        self.assertFalse(path.exists())
+        self.assertTrue(json.loads(failed.getvalue())['reload_required'])
+        manifest = self.backups / stamp / 'manifest.json'
+        self.assertEqual(json.loads(manifest.read_text())['state'], 'applied')
+
+        def record(fd):
+            fenced.append(os.fstat(fd).st_ino)
+            fsync(fd)
+
+        retried = io.StringIO()
+        with patch.object(os, 'fsync', side_effect=record), contextlib.redirect_stdout(retried):
+            self.assertEqual(machine_setup.main(['--rollback', stamp, '--json']), 0)
+        self.assertIn(inode, fenced)
+        retry = json.loads(retried.getvalue())
+        self.assertEqual(retry['changed_files'], [])
+        self.assertTrue(retry['reload_required'])
+
+    def test_apply_after_visible_replace_with_failed_sync_keeps_recovery_journal(self):
+        path = self.paths['paseo']
+        path.parent.mkdir()
+        inode = path.parent.stat().st_ino
+        fsync = os.fsync
+
+        def fail_after_replace(fd):
+            if os.fstat(fd).st_ino == inode and path.exists():
+                raise OSError('injected directory fsync failure')
+            fsync(fd)
+
+        failed = io.StringIO()
+        with patch.object(os, 'fsync', side_effect=fail_after_replace), contextlib.redirect_stdout(failed):
+            self.assertEqual(machine_setup.main(['--apply', '--json']), 2)
+        report = json.loads(failed.getvalue())
+        self.assertTrue(report['reload_required'])
+        self.assertEqual(report['changed_files'], [str(path)])
+        manifest = self.backups / report['backup_stamp'] / 'manifest.json'
+        self.assertEqual(json.loads(manifest.read_text())['state'], 'pending')
+        self.assertTrue(self.command('--rollback', report['backup_stamp'])['reload_required'])
 
     def test_approval_rejects_provider_drift_and_replay_after_rollback(self):
         plan = self.command()['plan_id']
@@ -489,7 +542,40 @@ print(json.dumps(data[key]))
         def check_before_target(path, desired, expected=None):
             if path in self.paths.values():
                 ancestors = [self.home, self.home / 'state', self.backups.parent, self.backups]
-                self.assertEqual(directories[:4], [item.stat().st_ino for item in ancestors])
+                expected_inodes = [item.stat().st_ino for item in ancestors]
+                start = directories.index(expected_inodes[0])
+                self.assertEqual(directories[start:start + len(expected_inodes)], expected_inodes)
+            atomic(path, desired, expected)
+
+        with patch.object(os, 'fsync', side_effect=record), patch.object(
+            machine_setup, 'atomic_write', side_effect=check_before_target,
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(machine_setup.main(['--apply', '--json']), 0)
+
+    def test_retry_fences_backup_ancestry_after_mkdir_fsync_failure(self):
+        inode = self.home.stat().st_ino
+        fsync = os.fsync
+        synced = []
+        atomic = machine_setup.atomic_write
+        state = self.home / 'state'
+
+        def fail_after_mkdir(fd):
+            if os.fstat(fd).st_ino == inode and state.exists():
+                raise OSError('injected ancestry fsync failure')
+            fsync(fd)
+
+        with patch.object(os, 'fsync', side_effect=fail_after_mkdir), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(machine_setup.main(['--apply', '--json']), 2)
+        self.assertTrue(state.is_dir())
+        self.assertFalse(any(path.exists() for path in self.paths.values()))
+
+        def record(fd):
+            synced.append(os.fstat(fd).st_ino)
+            fsync(fd)
+
+        def check_before_target(path, desired, expected=None):
+            if path in self.paths.values():
+                self.assertIn(inode, synced)
             atomic(path, desired, expected)
 
         with patch.object(os, 'fsync', side_effect=record), patch.object(
