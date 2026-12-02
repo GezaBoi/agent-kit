@@ -2,6 +2,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { BoardItem, boardChatRpc, boardPreviewRpc } from "../shared/board";
 import type { BoardCli } from "./cli";
 import { workspace, type Daemon, type Location } from "./scope";
+import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
 
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type AgentHandle = ReturnType<Daemon["agents"]["ref"]>;
@@ -117,7 +118,7 @@ async function ownerRoute(resolveAgent: ResolveAgent, ownerId: string | null, ch
     if (current.agent.archivedAt) continue;
     primary ??= current.route;
     if (chatOnly) break;
-    if (current.agent.labels.role?.toLowerCase() === "orchestrator") {
+    if (isOrchestratorRole(current.agent.labels.role)) {
       if (primary.agentId !== current.agent.id) notice = current.route;
       break;
     }
@@ -144,7 +145,7 @@ export async function resolveBoardChat(
 
   const designer = destination.kind === "designer";
   if (designer && !item.design) throw new Error("This deliverable has no linked mockups.");
-  const roles = designer ? ["Designer", "designer"] : ["Orchestrator", "orchestrator"];
+  const roles: readonly string[] = designer ? ["Designer", "designer"] : orchestratorRoleLabels;
   const matches = new Set<string>();
   for (const role of roles) {
     const labels: Record<string, string> = designer ? { role, deliverable: item.deliverable } : { role };
@@ -154,7 +155,7 @@ export async function resolveBoardChat(
     });
     if (pageInfo.hasMore) throw new Error("More than one matching agent was found in this project.");
     for (const { agent } of entries) {
-      if (!agent.archivedAt && agent.labels.role === role
+      if (!agent.archivedAt && (designer ? agent.labels.role === role : isOrchestratorRole(agent.labels.role))
         && (!designer || agent.labels.deliverable === item.deliverable)) matches.add(agent.id);
     }
   }

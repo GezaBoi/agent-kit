@@ -113,7 +113,7 @@ export function AgentBoardPanel(props: PluginAgentPanelProps & Pick<SurfaceProps
         : resolution.isError ? <Refresh refresh={() => { void resolution.refetch(); }}
           loading={resolution.isFetching} error={resolution.error} />
         : resolution.isFetching ? <Copy tone="muted">Resolving this agent’s board…</Copy>
-        : <Copy tone="muted">This agent needs a Git workspace and an Orchestrator role or a Lead deliverable.</Copy>}
+        : <Copy tone="muted">This agent needs a Git workspace and either an Orchestrator role, a Lead deliverable, or a parent Lead with a deliverable.</Copy>}
     </View>
   </Surface>;
 }
@@ -126,12 +126,13 @@ function ScopedBoard({ host, scope, roleScope, agentId, compact }: {
   const board = useBoardList(host.id, scope, deliverable);
   const repo = board.data?.repositories[0];
   const item = repo?.items.find((row) => row.deliverable === deliverable);
+  const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
     {repo ? deliverable ? item ? <DeliverableView repo={repo} item={item} scope={scope}
       highlight={roleScope.kind === "deliverable" && roleScope.worker ? agentId : undefined} />
-      : <Copy tone="muted">No board entry for {deliverable}.</Copy>
+      : <Copy tone="muted">{repo?.items.length ? `No board entry for ${deliverable}. ` : ""}{empty}</Copy>
       : <ProjectView repo={repo} scope={scope} host={host} compact={compact} />
-      : board.isPending && <Copy tone="muted">Loading scoped board…</Copy>}
+      : board.isPending ? <Copy tone="muted">Loading scoped board…</Copy> : <Copy tone="muted">{empty}</Copy>}
   </>;
 }

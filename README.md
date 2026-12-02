@@ -340,8 +340,8 @@ An explicit path must identify an absolute executable file. Invalid settings
 cause an error before a board action runs.
 
 SDK 0.18.2 exposes no authenticated RPC caller principal, so every RPC-capable
-client on an opted-in host is effectively Casey for board actions. The parent
-orchestrator retains transport and deployment approval.
+client on an opted-in host is effectively the configured owner for board actions.
+The parent orchestrator retains transport and deployment approval.
 
 The plugin checks project membership, recipient worktrees and parent routing.
 If the confirmed recipient IDs or roles change, review the refreshed preview and

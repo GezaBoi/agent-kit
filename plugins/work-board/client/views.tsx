@@ -5,6 +5,7 @@ import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, Mockups, QuestionCard } from "./actions";
 import { projectItems, recentlyDone, visibleQuestion } from "./view-data";
+import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
 import { boardKey, type Repository, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
 
@@ -175,14 +176,14 @@ function ProjectOrchestrator({ repo, host }: { repo: Repository; host: PluginScr
     queryFn: async () => {
       if (!repo.projectId) return null;
       const candidates = new Map<string, string>();
-      for (const role of ["Orchestrator", "orchestrator"]) {
+      for (const role of orchestratorRoleLabels) {
         const { entries, pageInfo } = await paseo.agents.list({
           filter: { projectKeys: [repo.projectId], labels: { role }, includeArchived: false },
           page: { limit: 3 },
         });
         if (pageInfo.hasMore) return null;
         for (const { agent } of entries) {
-          if (agent.labels.role === role && !agent.archivedAt) candidates.set(agent.id, agent.title?.trim() || agent.id);
+          if (isOrchestratorRole(agent.labels.role) && !agent.archivedAt) candidates.set(agent.id, agent.title?.trim() || agent.id);
         }
       }
       if (candidates.size !== 1) return null;

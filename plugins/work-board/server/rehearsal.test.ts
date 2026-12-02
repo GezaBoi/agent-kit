@@ -10,6 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { input, output, ZodType } from "zod";
 import { collectPages } from "../shared/pages";
 import { projectItems, recentlyDone, visibleQuestion } from "../client/view-data";
+import { isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
@@ -26,6 +27,24 @@ const kit = fileURLToPath(new URL("../../../", import.meta.url));
 const parentLabel = "paseo.parent-agent-id";
 const title = "Milestone 6 — staging rollout";
 const question = "Should the rate limit apply per-IP or per-account?";
+
+test("Main Orchestrator is an orchestrator alias in client scope", () => {
+  assert.equal(isOrchestrator({ role: " Main Orchestrator " }), true);
+  assert.equal(isOrchestrator({ role: "Lead" }), false);
+});
+
+test("Git workspace role scopes work before board entries exist", async () => {
+  const paseo = { agents: { ref: () => ({ refresh: async () => ({
+    agent: { id: "parent", internal: false, labels: { role: "Lead" } },
+    project: { projectKey: "project" },
+  }) }) } } as unknown as Parameters<typeof resolveAgentBoard>[0];
+  assert.deepEqual(await resolveAgentBoard(paseo, { role: "Main Orchestrator" }, "host", "project"), { kind: "project" });
+  assert.deepEqual(await resolveAgentBoard(paseo, { role: "Lead", deliverable: "work" }, "host", "project"),
+    { kind: "deliverable", deliverable: "work", worker: false });
+  assert.equal(await resolveAgentBoard(paseo, {
+    role: "Implementer", "paseo.parent-agent-id": "parent",
+  }, "host", "project"), null);
+});
 
 type Agent = {
   id: string;
@@ -300,6 +319,21 @@ test("board chat resolves the owner, unassigned fallback and same-deliverable de
   f.agents.get("reviewer")!.labels = { role: "Designer", deliverable: "work" };
   assert.equal((await f.rpc(boardChatRpc, { ...f.target, destination: designer })).agentId, "reviewer");
   assert.equal(f.messages.length, 0);
+});
+
+test("Main Orchestrator is recognized for archived-owner notice routing", async (t) => {
+  const f = await fixture(t);
+  f.agents.get("parent")!.labels = { role: "Main Orchestrator" };
+  f.agents.get("lead")!.archivedAt = new Date().toISOString();
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  assert.deepEqual(await f.confirmation(preview), [
+    { agentId: "parent", kind: "primary" },
+  ]);
+  f.agents.get("lead")!.archivedAt = null;
+  const livePreview = { ...await f.actionTarget(), kind: "claim" } as const;
+  assert.deepEqual(await f.confirmation(livePreview), [
+    { agentId: "lead", kind: "primary" }, { agentId: "parent", kind: "notice" },
+  ]);
 });
 
 test("guards scope, exact agent identity, action fields and recipients before mutation", async (t) => {

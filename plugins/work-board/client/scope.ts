@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { slug } from "../shared/board";
+import { isOrchestratorRole } from "../shared/roles";
 
 export const screenId = "board";
 export const agentPanelId = "agent-board";
@@ -10,7 +11,7 @@ type Labels = Readonly<Record<string, string>>;
 export type AgentBoardScope = { kind: "project" } | { kind: "deliverable"; deliverable: string; worker: boolean };
 
 export function isOrchestrator(labels: Labels) {
-  return labels.role?.trim().toLowerCase() === "orchestrator";
+  return isOrchestratorRole(labels.role);
 }
 
 export function parentId(labels: Labels, hostId: string) {

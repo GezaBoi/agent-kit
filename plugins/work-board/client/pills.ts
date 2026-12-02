@@ -72,21 +72,26 @@ export function registerBoardPills(client: PluginClientContext) {
       for (const [workspaceId, group] of byWorkspace) {
         if (lifetime.signal.aborted) break;
         try {
-          const { repositories: [repo] } = await client.rpc(boardListRpc, { scope: { kind: "workspace", workspaceId } });
-          if (!repo?.projectId) {
+          const workspace = await client.paseo.workspaces.ref(workspaceId).refresh();
+          if (!workspace || workspace.id !== workspaceId || workspace.projectKind !== "git" || workspace.archivingAt) {
             for (const agent of group) remove(agent.id);
             continue;
           }
+          const projectId = workspace.projectId;
+          let repo;
+          try {
+            ({ repositories: [repo] } = await client.rpc(boardListRpc, { scope: { kind: "workspace", workspaceId } }));
+          } catch { /* The pill remains useful before the board has been created. */ }
           for (const agent of group) {
             if (lifetime.signal.aborted) break;
-            const scope = await resolveAgentBoard(client.paseo, agent.labels, hostFor(agent), repo.projectId).catch(() => null);
+            const scope = await resolveAgentBoard(client.paseo, agent.labels, hostFor(agent), projectId).catch(() => null);
             if (lifetime.signal.aborted || agents.get(agent.id)?.workspaceId !== workspaceId) continue;
             if (!scope) {
               remove(agent.id);
               continue;
             }
-            const items = scope.kind === "project" ? repo.items
-              : repo.items.filter((item) => item.deliverable === scope.deliverable);
+            const items = scope.kind === "project" ? repo?.items ?? []
+              : (repo?.items ?? []).filter((item) => item.deliverable === scope.deliverable);
             const count = items.reduce((total, item) => total + item.derived.open_question_count + item.blockers.length, 0);
             const label = count ? `Board · ${count}` : "Board";
             const old = pills.get(agent.id);
