@@ -3,9 +3,12 @@ import argparse
 import json
 import os
 from pathlib import Path
+import selectors
 import shlex
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +31,25 @@ def installation(context, nontechnical):
 
 def items(values):
     return ', '.join(f'`{value}`' for value in values) or 'none configured'
+
+
+def local_directory(variable, default):
+    return Path(os.environ.get(variable) or default).expanduser().absolute()
+
+
+def local_paseo_home():
+    return local_directory('PASEO_HOME', Path.home()/'.paseo')
+
+
+def setup_paths():
+    home = Path.home()
+    paths = (
+        local_paseo_home()/'config.json',
+        local_directory('CLAUDE_CONFIG_DIR', home/'.claude')/'settings.json',
+        local_directory('CODEX_HOME', home/'.codex')/'config.toml',
+        local_directory('XDG_STATE_HOME', home/'.local/state')/'agent-kit/machine-setup',
+    )
+    return items(paths)
 
 
 def render(repo, predecessor=None, note=None):
@@ -56,6 +78,8 @@ def render(repo, predecessor=None, note=None):
         defaults = tomllib.loads((ROOT/'core/templates/agent-kit.toml').read_text())
         overlay = {**defaults, **overlay}
     runner = shlex.quote(str(ROOT/'agent-kit'))
+    local_values = dict(paseo_home=shlex.quote(str(local_paseo_home())), home=Path.home().absolute(),
+                        setup_paths=setup_paths(), kit_config=config_dir().absolute()) if nontechnical else {}
     rules_source = 'are installed in this checkout' if enrolled else 'are available in the agent-kit checkout'
     prompt = (common + (operator if nontechnical else technical)).format(
         project=context['name'], repo=root, version=version, rules_source=rules_source,
@@ -63,29 +87,83 @@ def render(repo, predecessor=None, note=None):
         owner=(options.get('owner') or 'the project owner').strip(),
         safety_prelude=overlay['safety_prelude'], workflow=overlay['workflow'], deploy_rules=overlay['deploy_rules'],
         gates=items(overlay.get('gates', [])), targeted_tests=items(overlay.get('targeted_tests', [])),
-        heavy_classes=', '.join(overlay.get('heavy_classes', [])) or 'none', predecessor=previous, note=extra)
+        heavy_classes=', '.join(overlay.get('heavy_classes', [])) or 'none', predecessor=previous, note=extra,
+        **local_values)
     return root, context['name'], prompt, nontechnical
 
 
-def workspace(root):
-    result = subprocess.run(['paseo', 'workspace', 'ls', '--json'], capture_output=True, text=True)
-    if result.returncode:
-        raise ValueError(f'paseo workspace ls failed (exit {result.returncode})')
-    found = [row['workspaceId'] for row in json.loads(result.stdout)
+def local_paseo_rows(section, home, *, timeout=4, limit=256 * 1024):
+    label = f'paseo {section} ls'
+    deadline = time.monotonic() + timeout
+    try:
+        process = subprocess.Popen(
+            ['paseo', section, 'ls', '--json', '--home', str(home)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
+        raise ValueError(f'{label} could not start') from None
+    with process, selectors.DefaultSelector() as selector:
+        try:
+            output = bytearray()
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise ValueError(f'{label} timed out')
+                chunk = os.read(process.stdout.fileno(), min(65536, limit - len(output) + 1))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > limit:
+                    raise ValueError(f'{label} exceeded its output limit')
+            try:
+                code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise ValueError(f'{label} timed out') from None
+        finally:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    if code:
+        raise ValueError(f'{label} failed (exit {code})')
+    try:
+        rows = json.loads(output)
+    except (ValueError, RecursionError):
+        raise ValueError(f'{label} returned invalid JSON') from None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f'{label} returned unexpected JSON')
+    return rows
+
+
+def workspace(root, home=None):
+    if home is None:
+        result = subprocess.run(['paseo', 'workspace', 'ls', '--json'], capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f'paseo workspace ls failed (exit {result.returncode})')
+        rows = json.loads(result.stdout)
+    else:
+        rows = local_paseo_rows('workspace', home)
+        for row in rows:
+            if row.get('isolation') == 'local' and (
+                not isinstance(row.get('cwd'), str) or not isinstance(row.get('workspaceId'), str)
+            ):
+                raise ValueError('paseo workspace ls returned an invalid local workspace')
+    found = [row['workspaceId'] for row in rows
              if row.get('isolation') == 'local' and Path(row.get('cwd', '')).resolve() == Path(root).resolve()]
     if len(found) != 1:
+        if home is not None and not found:
+            raise ValueError(f'no local Paseo workspace at {root}; open one in the selected local daemon first')
         raise ValueError(f'{len(found)} local Paseo workspaces at {root}; pass --workspace')
     return found[0]
 
 
-def bootstrap_provider():
-    result = subprocess.run(['paseo', 'provider', 'ls', '--json'], capture_output=True, text=True)
-    if result.returncode:
-        raise ValueError(f'paseo provider ls failed (exit {result.returncode})')
-    available = {row['provider'] for row in json.loads(result.stdout)
-                 if row.get('status') == 'available' and row.get('enabled') == 'Enabled'}
+def bootstrap_provider(home):
+    rows = local_paseo_rows('provider', home)
     for provider in ('codex', 'claude'):
-        if provider in available:
+        if any(row.get('provider') == provider and row.get('status') == 'available'
+               and row.get('enabled') == 'Enabled' for row in rows):
             return provider
     raise ValueError('no available Codex or Claude provider in Paseo for machine setup')
 
@@ -105,16 +183,23 @@ def main(argv=None):
     if not a.launch:
         print(prompt)
         return 0
+    home = None
+    if nontechnical:
+        if 'PASEO_HOST' in os.environ:
+            raise ValueError('non-technical machine onboarding is local; unset PASEO_HOST before launch')
+        home = local_paseo_home()
     machine = config_dir()/'machine.toml'
     defaults = tomllib.loads(machine.read_text()).get('orchestrator', {}) if machine.exists() else {}
-    command = ['paseo', 'run', '--no-wait', '-q', '--workspace', a.workspace or workspace(root), '--cwd', root,
+    command = ['paseo', 'run', '--no-wait', '-q', '--workspace', a.workspace or workspace(root, home), '--cwd', root,
                '--title', a.title or f'Orchestrator · {project}', '--label', 'role=Orchestrator']
+    if home is not None:
+        command += ['--home', str(home)]
     if a.predecessor:
         command += ['--label', 'predecessor='+a.predecessor]
     for option in ('provider', 'thinking', 'mode'):
         value = getattr(a, option) or defaults.get(option)
-        if option == 'provider' and not value and nontechnical:
-            value = bootstrap_provider()
+        if option == 'provider' and not value and home is not None:
+            value = bootstrap_provider(home)
         if value:
             command += ['--'+option, str(value)]
     # paseo run labels the calling agent as parent; a project orchestrator stands outside every cascade.

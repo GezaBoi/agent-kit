@@ -42,10 +42,21 @@ class OrchestratorTests(unittest.TestCase):
         bin_dir = self.base/'bin'
         bin_dir.mkdir()
         self.calls = self.base/'calls.json'
+        self.queries = self.base/'queries.jsonl'
         workspaces = json.dumps([{'workspaceId': 'wks_demo', 'isolation': 'local', 'cwd': str(self.repo.resolve())}])
         (bin_dir/'paseo').write_text(
-            '#!/usr/bin/env python3\nimport json,sys\n'
-            f'if sys.argv[1:3]==["workspace","ls"]: print({workspaces!r}); sys.exit(0)\n'
+            '#!/usr/bin/env python3\nimport json,os,sys,time\n'
+            'if sys.argv[1] in ("workspace", "provider"):\n'
+            f'    with open({str(self.queries)!r}, "a") as log:\n'
+            '        print(json.dumps(sys.argv[1:]), file=log)\n'
+            '    if os.environ.get("TEST_QUERY_FAILURE") == sys.argv[1] + "-overflow":\n'
+            '        print("private diagnostic", file=sys.stderr)\n'
+            '        print("x" * 2000000)\n'
+            '    if os.environ.get("TEST_QUERY_FAILURE") == sys.argv[1] + "-timeout": time.sleep(20)\n'
+            '    if os.environ.get("TEST_QUERY_FAILURE") == sys.argv[1] + "-invalid":\n'
+            '        print("private diagnostic"); sys.exit(0)\n'
+            'if sys.argv[1:3]==["workspace","ls"]:\n'
+            f'    print(os.environ.get("TEST_WORKSPACES", {workspaces!r})); sys.exit(0)\n'
             'if sys.argv[1:3]==["provider","ls"]:\n'
             '    print(json.dumps([{"provider": "codex", "status": "available", "enabled": "Disabled"},\n'
             '                      {"provider": "claude", "status": "available", "enabled": "Enabled"}]))\n'
@@ -61,6 +72,7 @@ class OrchestratorTests(unittest.TestCase):
             directory = self.base/key
             directory.mkdir()
             self.env[key] = str(directory)
+        self.env.pop('PASEO_HOST', None)
 
     def cli(self, *args):
         return subprocess.run([ROOT/'agent-kit', *args], cwd=self.base, env=self.env,
@@ -84,6 +96,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertNotIn('## Predecessor', self.run_kit().stdout)
 
     def test_launch_uses_root_workspace_labels_and_machine_defaults(self):
+        self.env['PASEO_HOST'] = 'ssh://technical.example'
         out = self.run_kit('--launch', '--predecessor', 'old-1', '--mode', 'auto').stdout
         self.assertEqual(out.strip(), 'agent-new')
         caller, *argv = json.loads(self.calls.read_text())
@@ -95,6 +108,7 @@ class OrchestratorTests(unittest.TestCase):
                      ['--title', 'Orchestrator · Demo']):
             self.assertIn(pair, pairs)
         self.assertNotIn('parent=', ' '.join(argv[:-1]))
+        self.assertNotIn('--home', argv[:-1])
         self.assertIn('Never touch production.', argv[-1])
 
     def test_unenrolled_repository_is_refused(self):
@@ -113,10 +127,11 @@ class OrchestratorTests(unittest.TestCase):
         repo = self.fresh_project()
         out = self.run_kit(repo=repo).stdout
         runner = shlex.quote(str(ROOT/'agent-kit'))
-        dry_run = out.index(f'`{runner} machine-setup --json`')
-        approval = out.index('ask **example** once')
-        apply = out.index(f'`{runner} machine-setup --apply --json`')
-        reload = out.index('`paseo reload --json`')
+        home = shlex.quote(self.env['PASEO_HOME'])
+        dry_run = out.index(f'`env PASEO_HOME={home} {runner} machine-setup --json`')
+        approval = out.index('ask the person authorized to change this machine')
+        apply = out.index(f'`env PASEO_HOME={home} {runner} machine-setup --apply --expect-plan PLAN_ID --json`')
+        reload = out.index(f'`paseo reload --home {home} --json`')
         doctor = out.index(f'`{runner} doctor {shlex.quote(str(repo.resolve()))}`')
         self.assertTrue(dry_run < approval < apply < reload < doctor)
         for text in ('orchestrator for Fresh Project', 'in one plain sentence', '`changed_files`',
@@ -125,7 +140,9 @@ class OrchestratorTests(unittest.TestCase):
                      'Discover repository instructions', 'route the merge to the owner', 'are authoritative',
                      'Lead profile', '`role=Lead`', 'Rediscover live Paseo profiles', 'agents archive <lead-id>',
                      'tools/heavy <class> --background --notify', 'tools/pr-watch --repo',
-                     'wait for completion notifications'):
+                     'wait for completion notifications', '`plan_id`', 'fresh approval', '`proposed_values`',
+                     '`full-access`', '`PASEO_HOST`', str(Path(self.env['CODEX_HOME'])/'config.toml'),
+                     str(Path(self.env['CLAUDE_CONFIG_DIR'])/'settings.json')):
             self.assertIn(text, out)
         self.assertFalse(self.calls.exists())
         self.assertFalse((repo/'AGENTS.md').exists())
@@ -141,12 +158,62 @@ class OrchestratorTests(unittest.TestCase):
     def test_fresh_launch_discovers_an_enabled_provider_without_a_machine_config(self):
         repo = self.fresh_project()
         (self.config/'machine.toml').unlink()
-        result = self.run_kit('--launch', '--workspace', 'fresh-workspace', repo=repo)
+        self.env['TEST_WORKSPACES'] = json.dumps([
+            {'workspaceId': 'fresh-workspace', 'isolation': 'local', 'cwd': str(repo.resolve())}
+        ])
+        result = self.run_kit('--launch', repo=repo)
         self.assertEqual(result.stdout.strip(), 'agent-new')
         caller, *argv = json.loads(self.calls.read_text())
         self.assertIsNone(caller)
         self.assertEqual(argv[argv.index('--provider') + 1], 'claude')
+        self.assertEqual(argv[argv.index('--home') + 1], self.env['PASEO_HOME'])
         self.assertIn('machine-setup --json', argv[-1])
+        self.assertEqual(
+            [json.loads(query) for query in self.queries.read_text().splitlines()],
+            [[kind, 'ls', '--json', '--home', self.env['PASEO_HOME']] for kind in ('workspace', 'provider')],
+        )
+
+    def test_non_technical_remote_launch_refuses_before_any_paseo_command(self):
+        self.env['PASEO_HOST'] = 'ssh://private.example'
+        result = self.run_kit('--launch', repo=self.fresh_project(), ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('PASEO_HOST', result.stderr)
+        self.assertNotIn('private.example', result.stderr)
+        self.assertFalse(self.queries.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_non_technical_launch_uses_home_default_and_requires_matching_workspace(self):
+        repo = self.fresh_project()
+        del self.env['PASEO_HOME']
+        self.env['TEST_WORKSPACES'] = '[]'
+        result = self.run_kit('--launch', repo=repo, ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('no local Paseo workspace', result.stderr)
+        self.assertEqual(json.loads(self.queries.read_text()),
+                         ['workspace', 'ls', '--json', '--home', str(Path(self.env['HOME'])/'.paseo')])
+        self.assertFalse(self.calls.exists())
+
+    def test_non_technical_discovery_rejects_excess_output_and_invalid_json(self):
+        repo = self.fresh_project()
+        (self.config/'machine.toml').unlink()
+        for kind in ('workspace', 'provider'):
+            for failure in ('overflow', 'invalid'):
+                with self.subTest(kind=kind, failure=failure):
+                    self.env['TEST_QUERY_FAILURE'] = f'{kind}-{failure}'
+                    args = ('--workspace', 'fresh-workspace') if kind == 'provider' else ()
+                    result = self.run_kit('--launch', *args, repo=repo, ok=False)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn('output limit' if failure == 'overflow' else 'invalid JSON', result.stderr)
+                    self.assertNotIn('private diagnostic', result.stderr)
+                    self.assertFalse(self.calls.exists())
+
+    def test_non_technical_provider_discovery_times_out(self):
+        (self.config/'machine.toml').unlink()
+        self.env['TEST_QUERY_FAILURE'] = 'provider-timeout'
+        result = self.run_kit('--launch', '--workspace', 'fresh-workspace', repo=self.fresh_project(), ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('timed out', result.stderr)
+        self.assertFalse(self.calls.exists())
 
     def test_minimal_overlay_is_accepted_by_generator(self):
         repo = self.fresh_project()
