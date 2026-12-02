@@ -319,20 +319,30 @@ workspace's Command Center. Composer pills use the SDK's paginated agent
 catalog and refresh every minute. A changing catalog can affect a page scan
 until the next refresh.
 
-Plugin sends default to disabled. The host operator can opt in with
-`AGENT_KIT_WORK_BOARD_SEND=true` in the daemon environment. The plugin reads
-this fixed setting at registration. SDK 0.18.2 exposes no authenticated RPC
-caller principal, so every RPC-capable client on an opted-in host is effectively
-Casey for board actions. The parent orchestrator retains transport and deployment
-approval.
+Plugin sends default to disabled. The host operator can set the opt-in variable
+when launching an approved foreground deployment on the daemon host.
+
+```sh
+AGENT_KIT_WORK_BOARD_SEND=true paseo daemon run --home /absolute/path/to/paseo-home
+```
+
+Use the approved deployment's home and run this as its launch command when that
+home has no running supervisor. Remove the variable from the launch environment
+on a subsequent deployment launch to disable sends. The plugin reads the daemon's environment at
+registration. [Paseo foreground deployment reference](https://paseo.sh/docs/cli#foreground-deployments-and-migration)
+
+SDK 0.18.2 exposes no authenticated RPC caller principal, so every RPC-capable
+client on an opted-in host is effectively Casey for board actions. The parent
+orchestrator retains transport and deployment approval.
 
 The plugin checks project membership, recipient worktrees and parent routing.
 If the confirmed recipient IDs or roles change, review the refreshed preview and
 confirm again. An archived owner routes to the first live parent in the verified
 chain, with an Orchestrator notice when available. An archived question asker
-cannot receive an answer. The CLI saves the action and intended deliveries
-together before the plugin sends. `Accepted by Paseo` means the SDK accepted the
-send. Pending or uncertain outcomes appear as `Delivery unconfirmed` after
+cannot receive an answer. The plugin passes private action and receipt data to
+the CLI as bounded JSON on stdin. The CLI saves the action and intended
+deliveries together before the plugin sends. `Accepted by Paseo` means the SDK
+accepted the send. Pending or uncertain outcomes appear as `Delivery unconfirmed` after
 reload. Check the recipient chat before following up. The plugin never
 automatically replays a delivery.
 

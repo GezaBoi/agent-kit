@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -43,6 +43,13 @@ async function fixture(t: TestContext, sendingEnabled = true) {
   await mkdir(bin);
   // CLI attribution may probe Paseo when creating an item. Keep that probe offline too.
   await writeFile(join(bin, "paseo"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  const argvLog = join(base, "cli-argv");
+  await writeFile(join(bin, "agent-kit"), [
+    "#!/bin/sh",
+    "printf '%s\\0' \"$@\" >> \"$WORK_BOARD_TEST_ARGV\"",
+    "exec \"$WORK_BOARD_TEST_CLI\" \"$@\"",
+    "",
+  ].join("\n"), { mode: 0o700 });
   const environment = {
     HOME: base,
     XDG_STATE_HOME: join(base, "state"),
@@ -52,6 +59,8 @@ async function fixture(t: TestContext, sendingEnabled = true) {
     PASEO_AGENT_ID: "",
     AGENT_KIT_WORK_BOARD_SEND: sendingEnabled ? "true" : "",
     PYTHONDONTWRITEBYTECODE: "1",
+    WORK_BOARD_TEST_ARGV: argvLog,
+    WORK_BOARD_TEST_CLI: join(kit, "agent-kit"),
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
     PATH: [bin, kit, process.env.PATH].join(delimiter),
@@ -195,7 +204,7 @@ async function fixture(t: TestContext, sendingEnabled = true) {
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation };
+    directory, confirmation, argvLog };
 }
 
 test("scoped reads and exact answer, claim and resume sends", async (t) => {
@@ -240,6 +249,16 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   ]);
   await assert.rejects(f.rpc(boardActionRpc, confirmedClaim), /deliverable changed/);
   assert.equal(f.messages.length, 0);
+
+  const argv = (await readFile(f.argvLog, "utf8")).split("\0");
+  for (const verb of ["answer", "claim", "resume", "delivery"]) assert.ok(argv.includes(verb));
+  for (const privateValue of [question, "Per-account", "reviewing soak-test logs myself today", "logs checked",
+    title, "Lead-Sample-Milestone", "PO-project-b", "Board answer", "Casey is handling", "Casey is done handling", "FYI — Casey"]) {
+    assert.ok(argv.every((arg) => !arg.includes(privateValue)), "Private board content reached the spawned CLI arguments");
+  }
+  for (const receiptValue of ["reviewer", "lead", "parent", "accepted", "unconfirmed"]) {
+    assert.ok(!argv.includes(receiptValue), "Private receipt data reached the spawned CLI arguments");
+  }
 });
 
 test("archived owner follows persisted project placement and sends one message to the live orchestrator", async (t) => {

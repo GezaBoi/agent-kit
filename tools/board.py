@@ -14,6 +14,8 @@ from uuid import uuid4
 from . import board_store as store
 
 KINDS = ('acceptance', 'slice', 'finding')
+STDIN_LIMIT = 64 * 1024
+STDIN_TIMEOUT = 2
 
 
 def nonempty(value):
@@ -263,22 +265,78 @@ def resume(item, args, stamp, by):
     return activity, extras
 
 
-def delivery_plan(raw):
-    try:
-        rows = json.loads(raw)
-        if not isinstance(rows, list) or not 1 <= len(rows) <= 2:
-            raise ValueError
-        seen = set()
-        for row, kind in zip(rows, ('primary', 'notice')):
-            if (not isinstance(row, dict) or set(row) != {'kind', 'agentId', 'workspaceId', 'title', 'message'}
-                    or not all(isinstance(value, str) and '\0' not in value for value in row.values())
-                    or row['kind'] != kind or not store.AGENT_ID.fullmatch(row['agentId'])
-                    or row['agentId'] in seen or not row['workspaceId'] or not row['message']):
+def payload_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def read_payload():
+    deadline = time.monotonic() + STDIN_TIMEOUT
+    data = bytearray()
+    with selectors.SelectSelector() as selector:
+        selector.register(sys.stdin, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
                 raise ValueError
-            seen.add(row['agentId'])
-        return [{**row, 'status': 'pending'} for row in rows]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError('invalid delivery plan') from exc
+            chunk = os.read(sys.stdin.fileno(), min(8192, STDIN_LIMIT + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > STDIN_LIMIT:
+                raise ValueError
+    return json.loads(data.decode('utf-8'), object_pairs_hook=payload_object)
+
+
+def payload_text(value):
+    if not isinstance(value, str) or not value.strip() or '\0' in value:
+        raise ValueError
+    value.encode('utf-8')  # Reject unpaired surrogates before persisting text.
+    return value
+
+
+def delivery_plan(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 2:
+        raise ValueError
+    seen = set()
+    for row, kind in zip(rows, ('primary', 'notice')):
+        if not isinstance(row, dict) or set(row) != {'kind', 'agentId', 'workspaceId', 'title', 'message'}:
+            raise ValueError
+        for value in row.values():
+            payload_text(value)
+        if row['kind'] != kind or not store.AGENT_ID.fullmatch(row['agentId']) or row['agentId'] in seen:
+            raise ValueError
+        seen.add(row['agentId'])
+    return [{**row, 'status': 'pending'} for row in rows]
+
+
+def load_plugin_payload(args):
+    try:
+        payload = read_payload()
+        if not isinstance(payload, dict):
+            raise ValueError
+        if args.verb == 'delivery':
+            if (args.agent_id is not None or args.outcome is not None or set(payload) != {'agent_id', 'outcome'}
+                    or not store.AGENT_ID.fullmatch(payload_text(payload['agent_id']))
+                    or payload['outcome'] not in ('accepted', 'unconfirmed')):
+                raise ValueError
+            args.agent_id, args.outcome = payload['agent_id'], payload['outcome']
+            return
+        field = 'text' if args.verb == 'answer' else 'note'
+        fields = {'delivery_plan', field}
+        if (getattr(args, field) is not None or not payload.keys() <= fields
+                or 'delivery_plan' not in payload or (field == 'text' and field not in payload)):
+            raise ValueError
+        args.delivery_plan = delivery_plan(payload['delivery_plan'])
+        if field in payload:
+            value = payload_text(payload[field]).strip()
+            if len(value) > 4000:
+                raise ValueError
+            setattr(args, field, value)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError('invalid, oversized or incomplete stdin payload') from exc
 
 
 def record_delivery(item, args):
@@ -395,7 +453,7 @@ def parser():
     reply = mutation('answer', answer)
     reply.add_argument('question_id', type=slug)
     reply.add_argument('--by', type=nonempty)
-    reply.add_argument('--text', type=nonempty, required=True)
+    reply.add_argument('--text', type=nonempty)
     take = mutation('claim', claim)
     take.add_argument('--by', type=nonempty)
     take.add_argument('--note', type=nonempty)
@@ -404,13 +462,14 @@ def parser():
     release.add_argument('--note', type=nonempty)
     for action in (reply, take, release):
         action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
-        action.add_argument('--delivery-plan', type=delivery_plan, help=argparse.SUPPRESS)
+        action.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     delivery = command('delivery')
     delivery.add_argument('deliverable', type=slug)
     delivery.add_argument('receipt_id', type=slug)
-    delivery.add_argument('agent_id', type=nonempty)
-    delivery.add_argument('outcome', choices=('accepted', 'unconfirmed'))
+    delivery.add_argument('agent_id', type=nonempty, nargs='?')
+    delivery.add_argument('outcome', choices=('accepted', 'unconfirmed'), nargs='?')
     delivery.add_argument('--repository-key', required=True)
+    delivery.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     links = mutation('link', link)
     links.add_argument('--design', type=slug)
     links.add_argument('--pr', help='import a dev-insights PR JSON snapshot')
@@ -499,6 +558,12 @@ def emit(result, as_json):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if getattr(args, 'payload_stdin', False):
+            load_plugin_payload(args)
+        if args.verb == 'answer' and args.text is None:
+            raise ValueError('answer requires --text')
+        if args.verb == 'delivery' and (args.agent_id is None or args.outcome is None):
+            raise ValueError('delivery requires a recipient and outcome')
         if args.verb == 'identity':
             _, common = store.identity(Path.cwd())
             emit({'repository_key': store.repository_key(common)}, args.json)

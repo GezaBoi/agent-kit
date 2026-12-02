@@ -174,6 +174,39 @@ esac
         self.assertIn('invalid PASEO_AGENT_ID',
                       self.rejected('ask', 'work', 'Invalid', '--by', 'lead-full', env=invalid))
 
+    def test_plugin_action_stdin_requires_a_bounded_json_object_and_eof(self):
+        original = self.board('add', 'Implement board')['item']
+        self.board('ask', 'work', 'Choose one')
+        item = self.board('show', 'work')['item']
+        command = ('answer', 'work', item['questions'][0]['id'], '--payload-stdin',
+                   '--repository-key', original['repository_key'], '--if-updated-at', item['updated_at'])
+        payload = {'text': 'Private answer', 'delivery_plan': [
+            {'kind': 'primary', 'agentId': 'lead-full', 'workspaceId': 'workspace', 'title': 'Lead',
+             'message': 'Private rendered answer'},
+        ]}
+        valid = json.dumps(payload)
+        for invalid in ('', valid[:-1], valid+' {}', 'x'*65537,
+                        valid.replace('"text":', '"text": "duplicate", "text":'), json.dumps({**payload, 'note': 'extra'}),
+                        json.dumps({**payload, 'text': 42}), json.dumps({**payload, 'delivery_plan': [{}]}),
+                        json.dumps({**payload, 'text': '\ud800'})):
+            self.assertIn('stdin payload', self.rejected(*command, input=invalid))
+        invalid_bytes = subprocess.run([CLI, 'board', *command], cwd=self.repo, env=self.env,
+                                       input=b'\xff', capture_output=True, timeout=8)
+        self.assertEqual(invalid_bytes.returncode, 2)
+        self.assertIn(b'stdin payload', invalid_bytes.stderr)
+        self.assertIn('stdin payload', self.rejected(*command, '--text=direct', input=valid))
+        with subprocess.Popen([CLI, 'board', *command], cwd=self.repo, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
+            held.stdin.write(valid.encode())
+            held.stdin.flush()
+            self.assertEqual(held.wait(timeout=8), 2)
+            self.assertIn(b'stdin payload', held.stderr.read())
+        self.assertEqual(self.board('show', 'work')['item'], item)
+        result = self.board(*command, input=valid)
+        self.assertEqual(result['question']['answer']['text'], payload['text'])
+        self.assertEqual(result['item']['delivery_receipts'][0]['recipients'][0]['message'],
+                         payload['delivery_plan'][0]['message'])
+
     def test_local_show_and_list_persist_detected_canvas_without_revising_item(self):
         linked = self.linked()
         (linked/'design').mkdir()

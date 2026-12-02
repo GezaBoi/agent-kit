@@ -16,6 +16,7 @@ type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message
 const maxRunning = 4;
 const maxQueued = 32;
 const queueTimeout = 5_000;
+const stdinLimit = 64 * 1024;
 let running = 0;
 const queue: (() => void)[] = [];
 
@@ -73,11 +74,14 @@ export class BoardCli {
     args: string[],
     schema: Schema,
     failure: string,
+    payload?: object,
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
     return runBoardProcess(async () => {
       try {
-        const { stdout } = await exec(this.executable, ["board", ...args, "--json"], {
+        const input = payload ? JSON.stringify(payload) : undefined;
+        if (input !== undefined && Buffer.byteLength(input, "utf8") > stdinLimit) throw new Error(failure);
+        const result = exec(this.executable, ["board", ...args, "--json"], {
           cwd,
           env: { ...process.env, PATH: this.path, PYTHONDONTWRITEBYTECODE: "1" },
           shell: false,
@@ -85,6 +89,10 @@ export class BoardCli {
           killSignal: "SIGKILL",
           maxBuffer: 8 * 1024 * 1024,
         });
+        // A rejecting CLI may close its pipe early. Use its exit status and schema-validated output.
+        result.child.stdin?.on("error", () => {});
+        result.child.stdin?.end(input);
+        const { stdout } = await result;
         return schema.parse(JSON.parse(stdout));
       } catch {
         // CLI errors can contain private paths or input.
@@ -122,26 +130,26 @@ export class BoardCli {
   mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan) {
     const guard = [
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision, "--by", "Casey",
-      "--delivery-plan=" + JSON.stringify(plan),
+      "--payload-stdin",
     ];
     const failure = "The board action could not be confirmed. Refresh the deliverable to check its state. No messages were sent.";
     const { kind } = action;
     if (kind === "answer") {
       return this.run(
-        cwd, [kind, action.deliverable, action.questionId, ...guard, "--text=" + action.text],
-        plannedResult, failure,
+        cwd, [kind, action.deliverable, action.questionId, ...guard],
+        plannedResult, failure, { text: action.text, delivery_plan: plan },
       );
     }
     const args = [kind, action.deliverable, ...guard];
-    if (action.note) args.push("--note=" + action.note);
-    return this.run(cwd, args, plannedResult, failure);
+    return this.run(cwd, args, plannedResult, failure, { note: action.note, delivery_plan: plan });
   }
 
   recordDelivery(cwd: string, action: RpcInput<typeof boardActionRpc>, receipt: string, agentId: string,
     status: "accepted" | "unconfirmed") {
-    return this.run(cwd, ["delivery", action.deliverable, receipt, agentId, status,
+    return this.run(cwd, ["delivery", action.deliverable, receipt, "--payload-stdin",
       "--repository-key", action.repositoryKey], itemResult,
-    "The board action was saved. Check the refreshed board for unconfirmed deliveries.");
+    "The board action was saved. Check the refreshed board for unconfirmed deliveries.",
+    { agent_id: agentId, outcome: status });
   }
 }
 

@@ -319,7 +319,8 @@ print(pathlib.Path(os.environ['FAKE_PRS']).read_text())
     def test_process_cwd_and_lookup_failure_block_abandonment(self):
         wt = self.worktree('process-cwd')
         (wt/'logs').mkdir()
-        self.binary('lsof', f"print({('p1\x00\nfcwd\x00n'+str(wt/'logs')+'\x00')!r})")
+        record = 'p1\x00\nfcwd\x00n'+str(wt/'logs')+'\x00'
+        self.binary('lsof', f'print({record!r})')
         self.assertIn('process cwd inside worktree', self.rows()[wt.name]['blockers'])
         self.assertNotEqual(self.abandon(wt, '--dry-run', ok=False).returncode, 0)
         self.binary('lsof', 'raise SystemExit(1)')
