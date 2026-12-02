@@ -1,0 +1,324 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+from tools import machine_setup
+
+ROOT = Path(__file__).resolve().parents[1]
+PROVIDERS = [
+    {'provider': 'claude', 'status': 'available', 'enabled': 'Enabled',
+     'defaultMode': 'auto', 'modes': 'Plan Mode, Accept File Edits, Auto mode, Bypass'},
+    {'provider': 'codex', 'status': 'available', 'enabled': 'Enabled',
+     'defaultMode': 'auto-review', 'modes': 'Default Permissions, Auto-review, Full Access'},
+]
+CLAUDE_MODELS = [
+    {'id': 'claude-opus-5-5', 'thinkingOptionIds': ['medium', 'high']},
+    {'id': 'claude-sonnet-5', 'thinkingOptionIds': ['medium', 'high']},
+    {'id': 'claude-haiku-4-5', 'thinkingOptionIds': ['none']},
+]
+CODEX_MODELS = [
+    {'id': name, 'thinkingOptionIds': ['medium', 'high'], 'contextWindow': 1_000_000}
+    for name in ('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna')
+]
+
+
+class MachineSetupTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.base = Path(scratch).resolve()
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        bin_dir = self.base / 'bin'
+        bin_dir.mkdir()
+        self.fixture = self.base / 'discovery.json'
+        self.commands = self.base / 'commands'
+        paseo = bin_dir / 'paseo'
+        paseo.write_text(f'#!{sys.executable}\n' + """
+import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+assert 'PASEO_HOST' not in os.environ
+assert args[-3:] == ['--json', '--home', os.environ['PASEO_HOME']]
+with open(os.environ['SETUP_COMMANDS'], 'a') as log:
+    print(' '.join(args[:-3]), file=log)
+data = json.loads(Path(os.environ['SETUP_FIXTURE']).read_text())
+key = 'providers' if args[1] == 'ls' else args[2]
+if key not in data:
+    print('PRIVATE_CLI_DIAGNOSTIC', file=sys.stderr)
+    sys.exit(1)
+print(json.dumps(data[key]))
+""")
+        paseo.chmod(0o700)
+        self.env = {
+            'HOME': str(self.home),
+            'PASEO_HOME': str(self.home / 'paseo'),
+            'CODEX_HOME': str(self.home / 'codex'),
+            'CLAUDE_CONFIG_DIR': str(self.home / 'claude'),
+            'XDG_CONFIG_HOME': str(self.home / 'config'),
+            'XDG_STATE_HOME': str(self.home / 'state'),
+            'XDG_DATA_HOME': str(self.home / 'data'),
+            'PATH': str(bin_dir) + os.pathsep + os.defpath,
+            'SETUP_COMMANDS': str(self.commands),
+            'SETUP_FIXTURE': str(self.fixture),
+            'PYTHONDONTWRITEBYTECODE': '1',
+        }
+        self.enterContext(patch.dict(os.environ, self.env))
+        self.paths, self.backups = machine_setup.locations()
+        self.discovery()
+
+    def discovery(self, providers=PROVIDERS[:1], claude=CLAUDE_MODELS, codex=CODEX_MODELS):
+        self.fixture.write_text(json.dumps({'providers': providers, 'claude': claude, 'codex': codex}))
+
+    def command(self, *args, status=0, as_json=True):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'sync.py'), 'machine-setup', *args, *(['--json'] if as_json else [])],
+            capture_output=True, text=True, cwd=self.home, check=False,
+        )
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        return json.loads(result.stdout) if as_json else result.stdout
+
+    def write(self, name, data):
+        path = self.paths[name]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def profiles(self):
+        config = json.loads(self.paths['paseo'].read_text())
+        return {row['name']: row for row in config['daemon']['agentProfiles']}
+
+    def test_empty_claude_home_dry_run_apply_and_rollback(self):
+        preview = self.command()
+        self.assertEqual(preview['action'], 'dry-run')
+        self.assertEqual(preview['preset'], 'claude')
+        self.assertIn('availability', preview['reason'])
+        self.assertTrue(preview['reload_required'])
+        self.assertEqual(preview['proposed_values']['claude']['autoCompactWindow'], 130_000)
+        self.assertEqual(set(preview['changed_files']), {str(self.paths[name]) for name in ('paseo', 'claude')})
+        self.assertIsNone(preview['backup_stamp'])
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertIn('- [file absent]', self.command('--dry-run', as_json=False))
+
+        applied = self.command('--apply')
+        roles = self.profiles()
+        for role, family in {
+            'Orchestrator': 'opus', 'Risk Reviewer': 'opus', 'Lead': 'sonnet',
+            'Implementer': 'sonnet', 'Code Reviewer': 'sonnet', 'Scout': 'sonnet',
+            'Watcher': 'haiku', 'Focused Worker': 'haiku',
+        }.items():
+            self.assertIn(f'-{family}-', roles[role]['model'])
+            self.assertEqual(roles[role]['modeId'], 'auto')
+        self.assertNotIn('thinkingOptionId', roles['Watcher'])
+        self.assertEqual(len({row['id'] for row in roles.values()}), len(roles))
+        for name in ('paseo', 'claude'):
+            self.assertEqual(stat.S_IMODE(self.paths[name].stat().st_mode), 0o600)
+        stamp = applied['backup_stamp']
+        self.assertTrue(stamp)
+        self.assertFalse(self.paths['codex'].parent.exists())
+        self.assertNotIn('models codex', self.commands.read_text())
+
+        with patch.dict(os.environ, {'PASEO_HOST': 'unrelated.example:5000'}):
+            again = self.command('--apply')
+        self.assertEqual(again['changed_files'], [])
+        self.assertIsNone(again['backup_stamp'])
+        self.assertFalse(again['reload_required'])
+
+        restored = self.command('--rollback', stamp)
+        self.assertTrue(restored['reload_required'])
+        self.assertFalse(any(path.exists() for path in self.paths.values()))
+        self.assertIn('already', self.command('--rollback', stamp, status=2)['error'])
+
+    def test_mixed_preserves_unrelated_json_and_toml_and_backs_up_originals(self):
+        self.discovery(PROVIDERS)
+        custom = {'id': 'custom', 'name': 'Personal', 'provider': 'opencode', 'notes': 'PRIVATE_PROFILE'}
+        paseo = {
+            'version': 1, 'app': {'baseUrl': 'PRIVATE_URL'},
+            'daemon': {'auth': {'passwordHash': 'PRIVATE_HASH'}, 'agentProfiles': [
+                {'id': 'my-lead', 'name': 'Lead', 'provider': 'codex', 'notes': 'PRIVATE_NOTES',
+                 'featureValues': {'fast_mode': True}}, custom,
+            ]},
+        }
+        claude = {'env': {'ANTHROPIC_AUTH_TOKEN': 'PRIVATE_TOKEN'}, 'autoCompactWindow': 33}
+        toml = (
+            b'# PRIVATE_COMMENT\r\n"model_auto_compact_token_limit" \t= 14_000 # custom\r\n'
+            b'prompt = """\r\nmodel_auto_compact_token_limit = 17\r\n"""\r\n'
+            b'[profiles.personal]\r\nmodel_auto_compact_token_limit = 22\r\nsecret = "PRIVATE_TOML"\r\n'
+        )
+        old = {'paseo': json.dumps(paseo).encode(), 'claude': json.dumps(claude).encode(), 'codex': toml}
+        for name, value in old.items():
+            self.write(name, value).chmod(0o640)
+        text = self.command(as_json=False)
+        self.assertIn('existing values redacted', text)
+        self.assertNotIn('PRIVATE_', text)
+        report = self.command('--apply')
+        self.assertEqual(report['preset'], 'mixed')
+        self.assertNotIn('PRIVATE_', json.dumps(report))
+        self.assertEqual(report['proposed_values']['claude']['autoCompactWindow'], 300_000)
+        self.assertEqual(report['proposed_values']['codex']['model_auto_compact_token_limit'], 250_000)
+        self.assertEqual(self.paths['codex'].read_bytes(), toml.replace(b'14_000', b'250000'))
+        self.assertEqual(json.loads(self.paths['claude'].read_text())['env'], claude['env'])
+        self.assertEqual(json.loads(self.paths['paseo'].read_text())['daemon']['auth'], paseo['daemon']['auth'])
+        roles = self.profiles()
+        self.assertEqual(roles['Personal'], custom)
+        self.assertEqual(roles['Orchestrator']['provider'], 'claude')
+        self.assertEqual((roles['Lead']['id'], roles['Lead']['notes']), ('my-lead', 'PRIVATE_NOTES'))
+        self.assertEqual(roles['Lead']['featureValues'], {'fast_mode': True})
+        self.assertEqual(roles['Risk Reviewer']['model'], 'gpt-6.2-astra')
+        self.assertEqual(roles['Focused Worker']['model'], 'gpt-6-luna')
+
+        directory = self.backups / report['backup_stamp']
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        for name, data in old.items():
+            backup = directory / f'{name}.before'
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertEqual(backup.read_bytes(), data)
+        self.command('--rollback', report['backup_stamp'])
+        for name, data in old.items():
+            self.assertEqual(self.paths[name].read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(self.paths[name].stat().st_mode), 0o640)
+
+    def test_explicit_codex_uses_metadata_and_leaves_claude_uninitialized(self):
+        self.discovery(PROVIDERS, codex=[{'id': 'gpt-6.2-sol', 'contextWindow': 200_000}])
+        self.write('codex', b'# keep\n[profiles.work]\nmodel_auto_compact_token_limit = 7\n')
+        report = self.command('--preset', 'codex', '--apply')
+        self.assertEqual(report['preset'], 'codex')
+        self.assertEqual(report['proposed_values']['codex']['model_auto_compact_token_limit'], 120_000)
+        self.assertFalse(self.paths['claude'].parent.exists())
+        self.assertEqual(set(row['provider'] for row in self.profiles().values()), {'codex'})
+        settings = tomllib.loads(self.paths['codex'].read_text())
+        self.assertEqual(settings['profiles']['work']['model_auto_compact_token_limit'], 7)
+        self.assertEqual(settings['model_auto_compact_token_limit'], 120_000)
+
+    def test_claude_missing_haiku_falls_back_and_metadata_overrides_known_window(self):
+        self.discovery(claude=[
+            {**CLAUDE_MODELS[0], 'contextWindowTokens': 200_000},
+            CLAUDE_MODELS[1],
+        ])
+        proposed = self.command()['proposed_values']
+        self.assertEqual(proposed['claude']['autoCompactWindow'], 130_000)
+        rows = {row['name']: row for row in proposed['paseo']['daemon.agentProfiles']}
+        self.assertEqual(rows['Watcher']['model'], 'claude-sonnet-5')
+        result = self.command('--preset', 'mixed', status=2)
+        self.assertIn('requires', result['error'])
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_toml_replaces_only_the_root_value_when_quotes_contain_hashes(self):
+        config = b"model_auto_compact_token_limit = 'old#value'  # keep\n[table]\nkeep = 7\n"
+        result = machine_setup.update_toml(config, 'model_auto_compact_token_limit', 120_000)
+        self.assertEqual(result, config.replace(b"'old#value'", b'120000'))
+
+    def test_fresh_runtime_falls_back_to_installed_cli_without_creating_files(self):
+        self.fixture.write_text('{}')
+        claude = self.base / 'bin/claude'
+        claude.write_text('#!/bin/sh\nexit 0\n')
+        claude.chmod(0o700)
+        result = self.command()
+        self.assertEqual(result['preset'], 'claude')
+        self.assertIn('installed local CLIs', result['reason'])
+        self.assertNotIn('PRIVATE_', json.dumps(result))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_malformed_input_and_symlinks_fail_before_writes(self):
+        malformed = self.write('claude', b'{"a": "PRIVATE_MALFORMED",\n')
+        result = self.command('--apply', status=2)
+        self.assertIn('invalid Claude settings JSON', result['error'])
+        self.assertNotIn('PRIVATE_MALFORMED', json.dumps(result))
+        self.assertFalse(self.backups.exists())
+        malformed.unlink()
+        sentinel = self.base / 'outside'
+        sentinel.write_text('leave me alone')
+        malformed.symlink_to(sentinel)
+        self.assertIn('symlink', self.command('--apply', status=2)['error'])
+        self.assertEqual(sentinel.read_text(), 'leave me alone')
+        self.assertFalse(self.paths['paseo'].exists())
+
+    def test_rollback_preflights_conflicts_and_rejects_moved_paths_and_stale_stamps(self):
+        report = self.command('--apply')
+        stamp = report['backup_stamp']
+        original = self.paths['paseo'].read_bytes()
+        codex = str(self.base / 'elsewhere')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': codex}):
+            self.assertIn('paths', self.command('--rollback', stamp, status=2)['error'])
+        self.paths['paseo'].write_bytes(original + b' ')
+        self.assertIn('conflict', self.command('--rollback', stamp, status=2)['error'])
+        self.assertTrue(self.paths['claude'].exists())
+        self.paths['paseo'].write_bytes(original)
+
+        self.discovery(claude=CLAUDE_MODELS[:2])
+        newer = self.command('--apply')['backup_stamp']
+        self.assertIn('newer', self.command('--rollback', stamp, status=2)['error'])
+        self.command('--rollback', newer)
+        self.command('--rollback', stamp)
+        self.assertFalse(self.paths['claude'].exists())
+        self.assertIn('invalid backup stamp', self.command('--rollback', '../config', status=2)['error'])
+
+    def invoke_with_fault(self, args, injected):
+        out = io.StringIO()
+        with patch.object(machine_setup, 'atomic_write', side_effect=injected), contextlib.redirect_stdout(out):
+            self.assertEqual(machine_setup.main([*args, '--json']), 2)
+        return json.loads(out.getvalue())
+
+    def test_partial_apply_compensates_earlier_writes(self):
+        atomic_write = machine_setup.atomic_write
+
+        def fail_claude(path, desired):
+            if path == self.paths['claude']:
+                raise OSError('PRIVATE_FAULT')
+            atomic_write(path, desired)
+
+        result = self.invoke_with_fault(['--apply'], fail_claude)
+        self.assertIn('restored', result['error'])
+        self.assertNotIn('PRIVATE_FAULT', json.dumps(result))
+        self.assertEqual(result['changed_files'], [])
+        self.assertFalse(self.paths['paseo'].exists())
+        self.assertFalse(self.paths['claude'].exists())
+        self.assertIn('already', self.command('--rollback', result['backup_stamp'], status=2)['error'])
+
+    def test_partial_apply_leaves_recovery_backup_if_compensation_fails(self):
+        atomic_write = machine_setup.atomic_write
+
+        def fail_claude_and_restore(path, desired):
+            if path == self.paths['claude'] or (path == self.paths['paseo'] and desired.data is None):
+                raise OSError('PRIVATE_FAULT')
+            atomic_write(path, desired)
+
+        result = self.invoke_with_fault(['--apply'], fail_claude_and_restore)
+        self.assertIn('restoration incomplete', result['error'])
+        self.assertEqual(result['changed_files'], [str(self.paths['paseo'])])
+        self.assertTrue(result['reload_required'])
+        self.command('--rollback', result['backup_stamp'])
+        self.assertFalse(any(path.exists() for path in self.paths.values()))
+
+    def test_partial_rollback_can_resume(self):
+        stamp = self.command('--apply')['backup_stamp']
+        atomic_write = machine_setup.atomic_write
+
+        def fail_paseo(path, desired):
+            if path == self.paths['paseo']:
+                raise OSError('PRIVATE_FAULT')
+            atomic_write(path, desired)
+
+        result = self.invoke_with_fault(['--rollback', stamp], fail_paseo)
+        self.assertEqual(result['changed_files'], [str(self.paths['claude'])])
+        self.assertFalse(self.paths['claude'].exists())
+        self.assertTrue(self.paths['paseo'].exists())
+        retry = self.command('--rollback', stamp)
+        self.assertEqual(retry['changed_files'], [str(self.paths['paseo'])])
+        self.assertTrue(retry['reload_required'])
+
+
+if __name__ == '__main__':
+    unittest.main()

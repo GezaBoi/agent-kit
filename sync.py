@@ -284,6 +284,9 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='orchestrator':
         from tools.orchestrator import main as orchestrator_main
         return orchestrator_main(sys.argv[2:])
+    if len(sys.argv)>1 and sys.argv[1]=='machine-setup':
+        from tools.machine_setup import main as machine_setup_main
+        return machine_setup_main(sys.argv[2:])
     if len(sys.argv)>1 and sys.argv[1]=='pr-size':
         from tools.pr_size import main as pr_size_main
         return pr_size_main(sys.argv[2:])
@@ -307,6 +310,7 @@ def main():
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
     sub.add_parser('worktrees',help='classify or safely archive linked worktrees; worktrees --help')
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
+    sub.add_parser('machine-setup',help='preview or configure machine-local agent profiles and settings')
     a=p.parse_args()
     if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)
     elif a.action=='doctor': return doctor(a.repo)
