@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { collectPages } from "../shared/pages";
 import { boardListRpc } from "../shared/board";
 import { agentPanelId, boardRefreshMs, isOrchestrator, parentId, resolveAgentBoard } from "./scope";
 
@@ -15,7 +16,6 @@ export function registerBoardPills(client: PluginClientContext) {
   const lifetime = new AbortController();
   const agents = new Map<string, Agent>();
   const pills = new Map<string, { workspaceId: string; label: string; button: PluginButtonRegistration }>();
-  let detach: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let connecting = false;
   let running = false;
@@ -123,50 +123,33 @@ export function registerBoardPills(client: PluginClientContext) {
   const connect = () => {
     if (connecting || lifetime.signal.aborted) return;
     connecting = true;
-    void client.paseo.agents.list({
+    void collectPages((cursor) => client.paseo.agents.list({
       filter: { includeArchived: false, includeInternal: false, includeBackground: false },
-      page: { limit: 200 },
-      subscribe: {}, signal: lifetime.signal,
-    }).then(({ subscription }) => {
-      if (lifetime.signal.aborted) {
-        void subscription.release().catch(() => {});
-        return;
+      sort: [{ key: "created_at", direction: "asc" }],
+      page: { limit: 100, cursor },
+      signal: lifetime.signal,
+    })).then((entries) => {
+      if (lifetime.signal.aborted) return;
+      const seen = new Set(entries.map(({ agent }) => agent.id));
+      for (const id of agents.keys()) {
+        if (!seen.has(id)) {
+          agents.delete(id);
+          remove(id);
+          schedule();
+        }
       }
-      detach = subscription.subscribe({
-        snapshot: ({ entries }) => {
-          const seen = new Set(entries.map(({ agent }) => agent.id));
-          for (const id of agents.keys()) {
-            if (!seen.has(id)) {
-              agents.delete(id);
-              remove(id);
-              schedule();
-            }
-          }
-          for (const { agent } of entries) remember(agent);
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const event = message.payload;
-          if (event.kind === "upsert") remember(event.agent);
-          else {
-            agents.delete(event.agentId);
-            remove(event.agentId);
-            schedule();
-          }
-        },
-      });
+      for (const { agent } of entries) remember(agent);
     }).catch(() => {}).finally(() => { connecting = false; });
   };
   connect();
   const poll = setInterval(() => {
-    if (!detach) connect();
+    connect();
     schedule();
   }, boardRefreshMs);
   return {
     refresh: schedule,
     dispose() {
       lifetime.abort();
-      detach?.();
       clearTimeout(timer);
       clearInterval(poll);
       for (const id of pills.keys()) remove(id);

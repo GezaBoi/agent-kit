@@ -5,11 +5,49 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { RpcInput } from "@getpaseo/plugin";
-import { boardClaim, boardItem, boardQuestion, boardRepository, type boardActionRpc } from "../shared/board";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import { boardItem, boardRepository, repositoryKey, slug, type boardActionRpc, type boardPreviewRpc } from "../shared/board";
 
 const exec = promisify(execFile);
 const itemResult = z.object({ item: boardItem });
+const plannedResult = itemResult.extend({ receipt_id: slug });
+type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
+
+const maxRunning = 4;
+const maxQueued = 32;
+const queueTimeout = 5_000;
+let running = 0;
+const queue: (() => void)[] = [];
+
+function busy() {
+  return new Error("The work board is busy. Try again shortly.");
+}
+
+export async function runBoardProcess<T>(operation: () => Promise<T>): Promise<T> {
+  if (running < maxRunning) {
+    running++;
+  } else {
+    if (queue.length >= maxQueued) throw busy();
+    await new Promise<void>((resolve, reject) => {
+      const ready = () => {
+        clearTimeout(timeout);
+        resolve();
+      };
+      const timeout = setTimeout(() => {
+        queue.splice(queue.indexOf(ready), 1);
+        reject(busy());
+      }, queueTimeout);
+      queue.push(ready);
+    });
+  }
+  try {
+    return await operation();
+  } finally {
+    const next = queue.shift();
+    if (next) next();
+    else running--;
+  }
+}
 
 export class BoardCli {
   constructor(private readonly executable: string, private readonly path: string) {}
@@ -37,20 +75,22 @@ export class BoardCli {
     failure: string,
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
-    try {
-      const { stdout } = await exec(this.executable, ["board", ...args, "--json"], {
-        cwd,
-        env: { ...process.env, PATH: this.path, PYTHONDONTWRITEBYTECODE: "1" },
-        shell: false,
-        timeout: 12_000,
-        killSignal: "SIGKILL",
-        maxBuffer: 8 * 1024 * 1024,
-      });
-      return schema.parse(JSON.parse(stdout));
-    } catch {
-      // CLI errors can contain private paths or input. Return a fixed error to the client.
-      throw new Error(failure);
-    }
+    return runBoardProcess(async () => {
+      try {
+        const { stdout } = await exec(this.executable, ["board", ...args, "--json"], {
+          cwd,
+          env: { ...process.env, PATH: this.path, PYTHONDONTWRITEBYTECODE: "1" },
+          shell: false,
+          timeout: 12_000,
+          killSignal: "SIGKILL",
+          maxBuffer: 8 * 1024 * 1024,
+        });
+        return schema.parse(JSON.parse(stdout));
+      } catch {
+        // CLI errors can contain private paths or input.
+        throw new Error(failure);
+      }
+    });
   }
 
   listAll(deliverable?: string) {
@@ -67,29 +107,41 @@ export class BoardCli {
     return this.run(cwd, ["show", deliverable], itemResult, "Could not read this deliverable.");
   }
 
-  async mutate(cwd: string, action: RpcInput<typeof boardActionRpc>) {
+  async identity(cwd: string) {
+    if (!isAbsolute(cwd)) return null;
+    const inaccessible = "Could not verify the Git repository.";
+    try {
+      const result = await this.run(cwd, ["identity"], z.object({ repository_key: repositoryKey }), inaccessible);
+      return result.repository_key;
+    } catch (error) {
+      if (error instanceof Error && error.message === inaccessible) return null;
+      throw error;
+    }
+  }
+
+  mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan) {
     const guard = [
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision, "--by", "Casey",
+      "--delivery-plan=" + JSON.stringify(plan),
     ];
     const failure = "The board action could not be confirmed. Refresh the deliverable to check its state. No messages were sent.";
     const { kind } = action;
     if (kind === "answer") {
-      const result = await this.run(
+      return this.run(
         cwd, [kind, action.deliverable, action.questionId, ...guard, "--text=" + action.text],
-        itemResult.extend({ question: boardQuestion }), failure,
+        plannedResult, failure,
       );
-      return { kind, ...result };
     }
     const args = [kind, action.deliverable, ...guard];
     if (action.note) args.push("--note=" + action.note);
-    if (kind === "resume") {
-      const result = await this.run(cwd, args, itemResult.extend({
-        previous_claim: boardClaim,
-        resume_note: z.string().optional(),
-      }), failure);
-      return { kind, ...result };
-    }
-    return { kind, ...await this.run(cwd, args, itemResult, failure) };
+    return this.run(cwd, args, plannedResult, failure);
+  }
+
+  recordDelivery(cwd: string, action: RpcInput<typeof boardActionRpc>, receipt: string, agentId: string,
+    status: "accepted" | "unconfirmed") {
+    return this.run(cwd, ["delivery", action.deliverable, receipt, agentId, status,
+      "--repository-key", action.repositoryKey], itemResult,
+    "The board action was saved. Check the refreshed board for unconfirmed deliveries.");
   }
 }
 

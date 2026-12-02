@@ -159,6 +159,43 @@ esac
         self.assertFalse(response['item']['derived']['attention_suppressed'])
         self.assertIn('no claim', self.rejected('resume', 'work'))
 
+    def test_ask_binds_to_the_calling_agent_and_accepts_explicit_offline_identity(self):
+        self.board('add', 'Implement board')
+        reviewer = {**self.env, 'PASEO_AGENT_ID': 'reviewer'}
+        self.assertIn('must match PASEO_AGENT_ID',
+                      self.rejected('ask', 'work', 'Spoofed', '--by', 'lead-full', env=reviewer))
+        self.assertEqual(self.board('show', 'work')['item']['questions'], [])
+        same = self.board('ask', 'work', 'Real asker', '--by', 'paseo:reviewer', env=reviewer)
+        self.assertEqual(same['question']['asked_by'], 'reviewer-full')
+        offline = {**reviewer, 'PASEO_AGENT_ID': ''}
+        explicit = self.board('ask', 'work', 'Offline asker', '--by', 'lead-full', env=offline)
+        self.assertEqual(explicit['question']['asked_by'], 'lead-full')
+        invalid = {**reviewer, 'PASEO_AGENT_ID': 'contains spaces'}
+        self.assertIn('invalid PASEO_AGENT_ID',
+                      self.rejected('ask', 'work', 'Invalid', '--by', 'lead-full', env=invalid))
+
+    def test_local_show_and_list_persist_detected_canvas_without_revising_item(self):
+        linked = self.linked()
+        (linked/'design').mkdir()
+        canvas = linked/'design'/'canvas.json'
+        expected = {}
+        for verb in ('show', 'list'):
+            original = self.board('add', verb, '--deliverable', verb, cwd=linked)['item']
+            canvas.write_text(json.dumps({'slug': verb, 'artboards': [verb]}))
+            if verb == 'show':
+                row = self.board('show', verb)['item']
+            else:
+                row = self.board('list', '--deliverable', verb)['items'][0]
+            canvas.unlink()
+            expected[verb] = {'slug': verb, 'artboards': [verb], 'source': 'detected'}
+            self.assertEqual(row['design'], expected[verb])
+            for key in ('updated_at', 'status', 'activity', 'derived'):
+                self.assertEqual(row[key], original[key])
+        (linked/'design').rmdir()
+        self.run_cmd('git', 'worktree', 'remove', linked)
+        for row in self.board('list')['items']:
+            self.assertEqual(row['design'], expected[row['deliverable']])
+
     def test_checkpoint_projection_and_canvas_survive_worktree_cleanup(self):
         linked = self.linked()
         self.board('add', 'Implement board', cwd=linked)

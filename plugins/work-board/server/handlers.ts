@@ -1,22 +1,33 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import type { RpcInput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardActionRpc,
   boardChatRpc,
   boardListRpc,
   boardPreviewRpc,
   boardShowRpc,
+  type BoardItem,
 } from "../shared/board";
 import { BoardCli } from "./cli";
 import { openQuestion, resolveBoardChat, resolveRecipients } from "./recipients";
-import { projects, resolveScope, type Daemon } from "./scope";
+import { resolveScope, verifiedLocations, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
+async function globalLocation(paseo: Daemon, cli: BoardCli, key: string) {
+  const matches = (await verifiedLocations(paseo, cli, new Set([key]))).get(key);
+  if (matches?.size !== 1) {
+    throw new Error("No unique Paseo project matches this repository. Open the work board from the intended workspace’s Command Center.");
+  }
+  return [...matches.values()][0];
+}
+
 async function readTarget(paseo: Daemon, cli: BoardCli, target: Target) {
-  const location = await resolveScope(paseo, target.scope);
+  const location = target.scope.kind === "global"
+    ? await globalLocation(paseo, cli, target.repositoryKey)
+    : await resolveScope(paseo, target.scope);
   const { item } = await cli.show(location.cwd, target.deliverable);
   if (item.repository_key !== target.repositoryKey || item.deliverable !== target.deliverable) {
     throw new Error("The selected deliverable does not belong to this board repository.");
@@ -39,38 +50,50 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
   const routes = [{ kind: "primary" as const, ...primary }];
   return {
     location,
+    item,
     ownerTitle,
     routes: notice ? [...routes, { kind: "notice" as const, ...notice }] : routes,
   };
 }
 
-function messages(result: Awaited<ReturnType<BoardCli["mutate"]>>, owner?: string) {
-  const { item } = result;
-  if (result.kind === "answer") {
-    if (!result.question.answer) throw new Error("The recorded answer was unavailable.");
-    const { text, answer } = result.question;
-    return { primary: `Board answer — ${item.deliverable}: "${text}" → Casey: "${answer.text}". Resume from here.` };
+const unsafeMessageChar = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Quotation_Mark}]/gu;
+
+function quote(value: string) {
+  return JSON.stringify(value).replace(unsafeMessageChar, (char) => {
+    // JSON already escapes ASCII double quotes, including the surrounding pair.
+    if (char === '"') return char;
+    return Array.from({ length: char.length }, (_, i) =>
+      "\\u" + char.charCodeAt(i).toString(16).padStart(4, "0")).join("");
+  });
+}
+
+function messages(item: BoardItem, action: Action, owner?: string) {
+  if (action.kind === "answer") {
+    const { text } = openQuestion(item, action.questionId);
+    return { primary: `Board answer — ${item.deliverable}: ${quote(text)} → Casey: ${quote(action.text)}. Resume from here.` };
   }
-  if (result.kind === "claim") {
-    const suffix = item.claim?.note ? ` Note: "${item.claim.note}".` : "";
+  const note = action.note ? ` Note: ${quote(action.note)}.` : "";
+  const title = quote(item.title);
+  // Preserve the approved owner format for ordinary names. Quote names containing delimiters.
+  const ownerName = owner && /^[\p{L}\p{M}\p{N} _.-]+$/u.test(owner) ? owner : quote(owner ?? "");
+  if (action.kind === "claim") {
     return {
-      primary: `Casey is handling "${item.title}" himself. Pause or work around it — don't ask again until he resumes it.${suffix}`,
-      notice: `FYI — Casey claimed "${item.title}" directly (owner: ${owner}). No action needed from you unless he asks.`,
+      primary: `Casey is handling ${title} himself. Pause or work around it — don't ask again until he resumes it.${note}`,
+      notice: `FYI — Casey claimed ${title} directly (owner: ${ownerName}). No action needed from you unless he asks.`,
     };
   }
-  const note = result.resume_note;
-  const suffix = note ? ` Note: "${note}".` : "";
   return {
-    primary: `Casey is done handling "${item.title}". Please resume.${suffix}`,
-    // The design calls for a resume notice. Mirror its claim notice using the agreed resume wording.
-    notice: `FYI — Casey finished handling "${item.title}" directly (owner: ${owner}). No action needed from you unless he asks.`,
+    primary: `Casey is done handling ${title}. Please resume.${note}`,
+    notice: `FYI — Casey finished handling ${title} directly (owner: ${ownerName}). No action needed from you unless he asks.`,
   };
 }
 
-// Paseo 0.18 supplies the daemon SDK rather than a caller principal here. A client
-// authorized to invoke the plugin acts as Casey. Scope IDs select daemon records;
-// the CLI's Git identity and the persisted board determine every write and send.
 export function registerBoardHandlers(server: Pick<PluginServerContext, "handle">) {
+  // The pinned SDK supplies no RPC caller principal. Capture the host's decision at registration.
+  const sendingEnabled = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
+  function requireSending() {
+    if (!sendingEnabled) throw new Error("Work board sending is disabled by the host operator.");
+  }
   const pending = new Set<string>();
 
   server.handle(boardListRpc, async ({ scope, deliverable }, { paseo }) => {
@@ -79,11 +102,12 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       const { projectId, cwd } = await resolveScope(paseo, scope);
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
     }
-    const [{ repositories }, directory] = await Promise.all([cli.listAll(deliverable), projects(paseo)]);
+    const { repositories } = await cli.listAll(deliverable);
+    const locations = await verifiedLocations(paseo, cli, new Set(repositories.map((row) => row.repository_key)));
     return {
       repositories: repositories.map((row) => {
-        const matches = directory.filter((project) => project.projectRootPath === row.cwd);
-        return { ...row, projectId: matches.length === 1 ? matches[0].projectId : null };
+        const matches = locations.get(row.repository_key);
+        return { ...row, projectId: matches?.size === 1 ? [...matches.keys()][0] : null };
       }),
     };
   });
@@ -101,32 +125,44 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   });
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {
+    requireSending();
     const { routes } = await prepare(paseo, await BoardCli.fromDaemonPath(), input);
     return { recipients: routes.map(({ handle: _handle, ...recipient }) => recipient) };
   });
 
   server.handle(boardActionRpc, async (input, { paseo }) => {
+    requireSending();
     const key = `${input.repositoryKey}/${input.deliverable}`;
     if (pending.has(key)) throw new Error("A board action is already in progress for this deliverable.");
     pending.add(key);
     try {
       const cli = await BoardCli.fromDaemonPath();
-      const { location, routes, ownerTitle } = await prepare(paseo, cli, input);
-      const result = await cli.mutate(location.cwd, input);
-      const text = messages(result, ownerTitle);
-      const deliveries = await Promise.all(routes.map(async ({ handle, ...recipient }) => {
+      const { location, item, routes, ownerTitle } = await prepare(paseo, cli, input);
+      const confirmed = input.confirmedRecipients;
+      if (routes.length !== confirmed.length || routes.some(({ kind, agentId }, i) =>
+        kind !== confirmed[i].kind || agentId !== confirmed[i].agentId)) {
+        throw new Error("The recipients changed. Review the refreshed recipients before confirming again.");
+      }
+      const text = messages(item, input, ownerTitle);
+      const plan = routes.map(({ handle: _handle, ...recipient }) => {
         const message = text[recipient.kind];
-        if (!message) throw new Error("A message for the recorded board action was unavailable.");
+        if (!message) throw new Error("A message for the board action was unavailable.");
+        return { ...recipient, message };
+      });
+      const result = await cli.mutate(location.cwd, input, plan);
+      let updated = result.item;
+      const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
+      for (const [index, { handle, ...recipient }] of routes.entries()) {
+        let status: "accepted" | "unconfirmed" = "accepted";
         try {
-          await handle.send(message);
-          return { ...recipient, status: "accepted" as const };
+          await handle.send(plan[index].message);
         } catch {
-          // The daemon may have accepted the send before the SDK reported a failure.
-          // The committed revision prevents the same action from sending again.
-          return { ...recipient, status: "unconfirmed" as const };
+          status = "unconfirmed";
         }
-      }));
-      return { item: result.item, deliveries };
+        ({ item: updated } = await cli.recordDelivery(location.cwd, input, result.receipt_id, recipient.agentId, status));
+        deliveries.push({ ...recipient, status });
+      }
+      return { item: updated, deliveries };
     } finally {
       pending.delete(key);
     }

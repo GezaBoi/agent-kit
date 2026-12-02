@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { PluginRpcContract } from "@getpaseo/plugin";
+import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { input, output, ZodType } from "zod";
+import { collectPages } from "../shared/pages";
+import { projectItems, recentlyDone, visibleQuestion } from "../client/view-data";
+import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
   boardActionRpc,
   boardChatRpc,
+  boardItem,
   boardListRpc,
   boardPreviewRpc,
   boardRepository,
@@ -33,7 +37,7 @@ type Agent = {
   labels: Record<string, string>;
 };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, sendingEnabled = true) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "work-board-rehearsal-")));
   const bin = join(base, "bin");
   await mkdir(bin);
@@ -46,6 +50,7 @@ async function fixture(t: TestContext) {
     AGENT_KIT_DATA_HOME: join(base, "data"),
     PASEO_HOME: join(base, "paseo"),
     PASEO_AGENT_ID: "",
+    AGENT_KIT_WORK_BOARD_SEND: sendingEnabled ? "true" : "",
     PYTHONDONTWRITEBYTECODE: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
@@ -114,7 +119,14 @@ async function fixture(t: TestContext) {
 
   const messages: [string, string][] = [];
   const sendFailures = new Set<string>();
-  const hooks = { onRefresh: (_id: string) => {} };
+  const hooks = {
+    onRefresh: (_id: string) => {},
+    onSend: async (_id: string) => {},
+  };
+  const directory = [
+    { projectId: "project", projectRootPath: repo, projectKind: "git" },
+    { projectId: "foreign", projectRootPath: foreign, projectKind: "git" },
+  ];
   const paseo = {
     agents: {
       list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => ({
@@ -139,20 +151,22 @@ async function fixture(t: TestContext) {
           };
         },
         send: async (message: string) => {
+          await hooks.onSend(id);
           messages.push([id, message]);
           if (sendFailures.has(id)) throw new Error("Uncertain send acknowledgement");
         },
       }),
     },
-    workspaces: { ref: (id: string) => ({ refresh: async () => workspaces.get(id) ?? null }) },
-    projects: {
-      list: async () => ({
-        projects: [
-          { projectId: "project", projectRootPath: repo, projectKind: "git" },
-          { projectId: "foreign", projectRootPath: foreign, projectKind: "git" },
-        ],
-      }),
+    workspaces: {
+      ref: (id: string) => ({ refresh: async () => workspaces.get(id) ?? null }),
+      list: async ({ page }: { page: { cursor?: string } }) => {
+        const [first, ...rest] = workspaces.values();
+        return page.cursor || !rest.length
+          ? { entries: page.cursor ? rest : first ? [first] : [], pageInfo: { hasMore: false, nextCursor: null } }
+          : { entries: [first], pageInfo: { hasMore: true, nextCursor: "second" } };
+      },
     },
+    projects: { list: async () => ({ projects: directory }) },
   };
   type Handler = (value: unknown, context: { paseo: typeof paseo }) => unknown;
   const registered = new Map<string, Handler>();
@@ -161,6 +175,7 @@ async function fixture(t: TestContext) {
       registered.set(contract.name, handler);
     },
   };
+  if (!sendingEnabled) delete process.env.AGENT_KIT_WORK_BOARD_SEND;
   const cleanup = contribute(stub as unknown as PluginServerContext);
   t.after(cleanup);
   async function rpc<I extends ZodType, O extends ZodType>(
@@ -175,7 +190,12 @@ async function fixture(t: TestContext) {
     return { ...target, revision: item.updated_at };
   }
 
-  return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget };
+  async function confirmation(preview: RpcInput<typeof boardPreviewRpc>) {
+    const { recipients } = await rpc(boardPreviewRpc, preview);
+    return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
+  }
+  return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
+    directory, confirmation };
 }
 
 test("scoped reads and exact answer, claim and resume sends", async (t) => {
@@ -193,7 +213,7 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   const preview = await f.rpc(boardPreviewRpc, answer);
   assert.deepEqual(preview.recipients.map((row) => row.agentId), ["reviewer"]);
   assert.equal(f.messages.length, 0);
-  const answered = await f.rpc(boardActionRpc, { ...answer, text: "Per-account" });
+  const answered = await f.rpc(boardActionRpc, { ...answer, text: "Per-account", confirmedRecipients: await f.confirmation(answer) });
   assert.equal(answered.item.questions[0].answer?.by, "Casey");
   assert.deepEqual(answered.deliveries, [{ ...preview.recipients[0], status: "accepted" }]);
   assert.deepEqual(f.messages.splice(0), [
@@ -203,20 +223,22 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   const claim = { ...await f.actionTarget(), kind: "claim" } as const;
   const claimPreview = await f.rpc(boardPreviewRpc, claim);
   assert.deepEqual(claimPreview.recipients.map((row) => row.agentId), ["lead", "parent"]);
-  const claimed = await f.rpc(boardActionRpc, { ...claim, note: "reviewing soak-test logs myself today" });
+  const confirmedClaim = { ...claim, confirmedRecipients: await f.confirmation(claim) };
+  const claimed = await f.rpc(boardActionRpc, { ...confirmedClaim, note: "reviewing soak-test logs myself today" });
   assert.deepEqual(claimed.deliveries, claimPreview.recipients.map((row) => ({ ...row, status: "accepted" })));
   assert.deepEqual(f.messages.splice(0), [
     ["lead", 'Casey is handling "Milestone 6 — staging rollout" himself. Pause or work around it — don\'t ask again until he resumes it. Note: "reviewing soak-test logs myself today".'],
     ["parent", 'FYI — Casey claimed "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless he asks.'],
   ]);
-  const resumed = await f.rpc(boardActionRpc, { ...await f.actionTarget(), kind: "resume", note: "logs checked" });
+  const resume = { ...await f.actionTarget(), kind: "resume" } as const;
+  const resumed = await f.rpc(boardActionRpc, { ...resume, note: "logs checked", confirmedRecipients: await f.confirmation(resume) });
   assert.equal(resumed.item.claim, null);
   assert.equal(resumed.item.activity[0].text, "Resumed work: logs checked");
   assert.deepEqual(f.messages.splice(0), [
     ["lead", 'Casey is done handling "Milestone 6 — staging rollout". Please resume. Note: "logs checked".'],
     ["parent", 'FYI — Casey finished handling "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless he asks.'],
   ]);
-  await assert.rejects(f.rpc(boardActionRpc, claim), /deliverable changed/);
+  await assert.rejects(f.rpc(boardActionRpc, confirmedClaim), /deliverable changed/);
   assert.equal(f.messages.length, 0);
 });
 
@@ -231,8 +253,9 @@ test("archived owner follows persisted project placement and sends one message t
   const claim = { ...f.target, scope, revision: item.updated_at, kind: "claim" } as const;
   const preview = await f.rpc(boardPreviewRpc, claim);
   assert.deepEqual(preview.recipients.map((row) => [row.kind, row.agentId]), [["primary", "parent"]]);
-  const claimed = await f.rpc(boardActionRpc, claim);
-  await f.rpc(boardActionRpc, { ...claim, kind: "resume", revision: claimed.item.updated_at });
+  const confirm = { ...claim, confirmedRecipients: await f.confirmation(claim) };
+  const claimed = await f.rpc(boardActionRpc, confirm);
+  await f.rpc(boardActionRpc, { ...confirm, kind: "resume", revision: claimed.item.updated_at });
   assert.deepEqual(f.messages, [
     ["parent", 'Casey is handling "Milestone 6 — staging rollout" himself. Pause or work around it — don\'t ask again until he resumes it.'],
     ["parent", 'Casey is done handling "Milestone 6 — staging rollout". Please resume.'],
@@ -258,8 +281,11 @@ test("board chat resolves the owner, unassigned fallback and same-deliverable de
 
 test("guards scope, exact agent identity, action fields and recipients before mutation", async (t) => {
   const f = await fixture(t);
-  const answer = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate", text: "Per-IP" } as const;
-  const claim = { ...await f.actionTarget(), kind: "claim" } as const;
+  const action = await f.actionTarget();
+  const question = { ...action, kind: "answer", questionId: "q-rate" } as const;
+  const claimPreview = { ...action, kind: "claim" } as const;
+  const answer = { ...question, text: "Per-IP", confirmedRecipients: await f.confirmation(question) };
+  const claim = { ...claimPreview, confirmedRecipients: await f.confirmation(claimPreview) };
   const spoofed = { ...claim, cwd: f.foreign, argv: ["done"], by: "Spoofed", recipient: "foreign" };
   await assert.rejects(f.rpc(boardActionRpc, spoofed), /Unrecognized keys/);
   await assert.rejects(f.rpc(boardActionRpc, { ...claim, scope: { kind: "project", projectId: "foreign" } }), /does not belong/);
@@ -284,7 +310,8 @@ test("guards scope, exact agent identity, action fields and recipients before mu
 
 test("locked CLI rejects an intervening write and a send failure is explicit and never replayed", async (t) => {
   const f = await fixture(t);
-  const claim = { ...await f.actionTarget(), kind: "claim" } as const;
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  const claim = { ...preview, confirmedRecipients: await f.confirmation(preview) };
   f.hooks.onRefresh = (id) => {
     if (id === "parent") f.cli(f.repo, "log", "work", "--text", "Concurrent write");
   };
@@ -306,6 +333,179 @@ test("locked CLI rejects an intervening write and a send failure is explicit and
     ["lead", "accepted"], ["parent", "unconfirmed"],
   ]);
   assert.deepEqual(f.messages.map(([id]) => id), ["lead", "parent"]);
+  assert.deepEqual((await f.rpc(boardShowRpc, f.target)).item.delivery_receipts[0].recipients, completed.value.deliveries);
   await assert.rejects(f.rpc(boardActionRpc, attempt), /deliverable changed/);
   assert.equal(f.messages.length, 2);
+});
+
+test("nullable reviewer attribution survives the real CLI and global and project RPC reads", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "check", "flag", "work", "finding", "--note", "Review routing");
+  for (const scope of [{ kind: "global" }, { kind: "project", projectId: "project" }] as const) {
+    const { repositories } = await f.rpc(boardListRpc, { scope });
+    const row = repositories.find((row) => row.repository_key === f.target.repositoryKey);
+    assert.equal(row?.items[0].checklist[0].flagged_by, null);
+  }
+});
+
+test("global actions use a verified linked workspace when roots disagree and reject ambiguous projects", async (t) => {
+  const f = await fixture(t);
+  f.directory[0].projectRootPath = f.foreign;
+  const scope = { kind: "global" } as const;
+  const target = { ...f.target, scope };
+  const { item } = await f.rpc(boardShowRpc, target);
+  const claim = { ...target, revision: item.updated_at, kind: "claim" } as const;
+  const confirmedRecipients = await f.confirmation(claim);
+  assert.deepEqual(confirmedRecipients.map(({ agentId }) => agentId), ["lead", "parent"]);
+  const claimed = await f.rpc(boardActionRpc, { ...claim, confirmedRecipients });
+  assert.equal(claimed.item.claim?.by, "Casey");
+  assert.deepEqual(f.messages.splice(0).map(([id]) => id), ["lead", "parent"]);
+  const preview = { ...target, revision: claimed.item.updated_at, kind: "resume" } as const;
+  // A second SDK project points to the same Git repository.
+  f.directory.push({ projectId: "duplicate", projectRootPath: f.linked, projectKind: "git" });
+  const global = await f.rpc(boardListRpc, { scope });
+  assert.equal(global.repositories.find((row) => row.repository_key === target.repositoryKey)?.projectId, null);
+  await assert.rejects(f.rpc(boardActionRpc, { ...preview, confirmedRecipients }), /intended workspace/);
+  assert.equal(f.messages.length, 0);
+  assert.equal((await f.actionTarget()).revision, claimed.item.updated_at);
+  const action = { ...preview, scope: f.target.scope, confirmedRecipients };
+  await f.rpc(boardActionRpc, action);
+  assert.deepEqual(f.messages.map(([id]) => id), ["lead", "parent"]);
+});
+
+test("an archive between preview and confirm requires a new confirmation", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  const original = await f.confirmation(preview);
+  f.agents.get("lead")!.archivedAt = "2026-01-01T00:00:00Z";
+  const changed = await f.confirmation(preview);
+  assert.deepEqual(changed, [{ kind: "primary", agentId: "parent" }]);
+  for (const confirmedRecipients of [original, [{ kind: "notice", agentId: "parent" }] as typeof original]) {
+    await assert.rejects(f.rpc(boardActionRpc, { ...preview, confirmedRecipients }), /recipients changed/);
+  }
+  assert.equal(f.messages.length, 0);
+  assert.equal((await f.actionTarget()).revision, preview.revision);
+  await f.rpc(boardActionRpc, { ...preview, confirmedRecipients: changed });
+  assert.deepEqual(f.messages.map(([id]) => id), ["parent"]);
+});
+
+test("agent-authored fields cannot insert quotation boundaries or raw controls", async (t) => {
+  const f = await fixture(t);
+  const bad = 'a"b\\c\nnext\u0001\u007f\u2028\u2029\u202e“x”';
+  const escaped = String.raw`"a\"b\\c\nnext\u0001\u007f\u2028\u2029\u202e\u201cx\u201d"`;
+  const badTitle = bad.replace("\n", "");
+  const escapedTitle = escaped.replace(String.raw`\n`, "");
+  f.cli(f.linked, "add", badTitle, "--deliverable", "quotes", "--owner", "lead");
+  f.cli(f.linked, "ask", "quotes", bad, "--id", "q-quotes", "--by", "reviewer");
+  f.agents.get("lead")!.title = bad;
+  const target = { ...f.target, deliverable: "quotes" };
+  const { item } = await f.rpc(boardShowRpc, target);
+  const answer = { ...target, revision: item.updated_at, kind: "answer", questionId: "q-quotes" } as const;
+  const answered = await f.rpc(boardActionRpc, { ...answer, text: bad, confirmedRecipients: await f.confirmation(answer) });
+  const claim = { ...target, revision: answered.item.updated_at, kind: "claim" } as const;
+  await f.rpc(boardActionRpc, { ...claim, note: bad, confirmedRecipients: await f.confirmation(claim) });
+  assert.deepEqual(f.messages, [
+    ["reviewer", `Board answer — quotes: ${escaped} → Casey: ${escaped}. Resume from here.`],
+    ["lead", `Casey is handling ${escapedTitle} himself. Pause or work around it — don't ask again until he resumes it. Note: ${escaped}.`],
+    ["parent", `FYI — Casey claimed ${escapedTitle} directly (owner: ${escaped}). No action needed from you unless he asks.`],
+  ]);
+});
+
+test("the plan is saved before sending and interruption leaves a pending outcome after reload", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  const action = { ...preview, confirmedRecipients: await f.confirmation(preview) };
+  const moved = f.linked + "-moved";
+  f.hooks.onSend = async (id) => {
+    const { item } = await f.rpc(boardShowRpc, f.target);
+    assert.ok(item.claim);
+    assert.deepEqual(item.delivery_receipts[0].recipients.map(({ status }) => status),
+      id === "lead" ? ["pending", "pending"] : ["accepted", "pending"]);
+    assert.match(JSON.stringify(f.cli(f.repo, "show", "work")), /Casey is handling/);
+    if (id === "parent") await rename(f.linked, moved);
+  };
+  try {
+    await assert.rejects(f.rpc(boardActionRpc, action), /action was saved/);
+  } finally {
+    await rename(moved, f.linked);
+  }
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.deepEqual(item.delivery_receipts[0].recipients.map(({ status }) => status), ["accepted", "pending"]);
+  await assert.rejects(f.rpc(boardActionRpc, action), /deliverable changed/);
+  assert.deepEqual(f.messages.map(([id]) => id), ["lead", "parent"]);
+});
+
+test("sending defaults disabled and the daemon's decision cannot be changed by RPC or subsequent environment edits", async (t) => {
+  const f = await fixture(t, false);
+  process.env.AGENT_KIT_WORK_BOARD_SEND = "true";
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  await assert.rejects(f.rpc(boardPreviewRpc, preview), /disabled by the host operator/);
+  await assert.rejects(f.rpc(boardActionRpc, {
+    ...preview, confirmedRecipients: [{ kind: "primary", agentId: "lead" }],
+  }), /disabled by the host operator/);
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.updated_at, preview.revision);
+  assert.equal(item.claim, null);
+  assert.deepEqual(item.delivery_receipts, []);
+  assert.deepEqual(f.messages, []);
+});
+
+test("agent/page enumeration goes past 200 and refuses an incomplete cursor", async () => {
+  const result = await collectPages(async (cursor) => {
+    const start = Number(cursor ?? "0");
+    const count = Math.min(100, 251 - start);
+    const entries = Array.from({ length: count }, (_, index) => start + index);
+    const next = start + count;
+    return { entries, pageInfo: { hasMore: next < 251, nextCursor: next < 251 ? String(next) : null } };
+  });
+  assert.equal(result.length, 251);
+  assert.equal(result[250], 250);
+  await assert.rejects(collectPages(async () => ({
+    entries: [], pageInfo: { hasMore: true, nextCursor: "repeated" },
+  })), /incomplete directory/);
+});
+
+test("project view data honors done grace and overview bounds recent completions", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "done", "work");
+  const done = boardItem.parse((await f.rpc(boardShowRpc, f.target)).item);
+  const old = { ...done, deliverable: "old", derived: { ...done.derived, active: false, recently_done: false } };
+  const postGrace = { ...done, deliverable: "post-grace", derived: { ...done.derived, active: false } };
+  assert.deepEqual(projectItems([done, postGrace, old]).map(({ deliverable }) => deliverable), ["work"]);
+  const rows = Array.from({ length: 12 }, (_, index) => ({
+    item: { ...postGrace, deliverable: `row-${index}`, done_at: new Date(index * 1000).toISOString() },
+  }));
+  assert.deepEqual(recentlyDone([{ item: old }, ...rows]).map(({ item }) => item.deliverable),
+    rows.slice(2).reverse().map(({ item }) => item.deliverable));
+  const question = { ...old.questions[0], answer: { by: "Casey", text: "Per-IP", at: new Date(0).toISOString() } };
+  assert.equal(visibleQuestion(old, question), false);
+  const unresolved = { ...old, delivery_receipts: [{
+    id: "receipt", kind: "answer", question_id: question.id, recipients: [{
+      agentId: "reviewer", workspaceId: "linked", title: "Reviewer", kind: "primary", status: "pending",
+    }],
+  }] } as const;
+  assert.equal(visibleQuestion(boardItem.parse(unresolved), question), true);
+});
+
+test("the shared CLI gate bounds running work and backlog, including after a failure", async () => {
+  let release: () => void = () => {};
+  const wait = new Promise<void>((ready) => { release = ready; });
+  let active = 0;
+  let peak = 0;
+  const accepted = Array.from({ length: 36 }, (_, index) => runBoardProcess(async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await wait;
+    active--;
+    if (index === 0) throw new Error("failed process");
+  }));
+  const settled = Promise.allSettled(accepted);
+  try {
+    await assert.rejects(runBoardProcess(async () => {}), /busy/);
+    assert.equal(active, 4);
+  } finally {
+    release();
+  }
+  assert.equal((await settled).filter(({ status }) => status === "fulfilled").length, 35);
+  assert.equal(peak, 4);
 });

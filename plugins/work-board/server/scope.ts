@@ -1,5 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { BoardScope } from "../shared/board";
+import { collectPages } from "../shared/pages";
+import type { BoardCli } from "./cli";
 
 export type Daemon = Pick<PluginHandlerContext["paseo"], "agents" | "workspaces" | "projects">;
 
@@ -22,7 +24,37 @@ export async function workspace(paseo: Daemon, id: string) {
   }
 }
 
-export async function resolveScope(paseo: Daemon, scope: BoardScope): Promise<Location> {
+export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<string>) {
+  const locations = new Map<string, Map<string, Location>>();
+  if (!keys.size) return locations;
+  const [directory, workspaces] = await Promise.all([
+    projects(paseo),
+    collectPages((cursor) => paseo.workspaces.list({ page: { limit: 100, cursor } })),
+  ]);
+  const candidates = new Map<string, Set<string>>();
+  for (const project of directory) {
+    candidates.set(project.projectId, new Set([project.projectRootPath]));
+  }
+  for (const row of workspaces) {
+    if (row.projectKind === "git" && !row.archivingAt && row.workspaceDirectory) {
+      candidates.get(row.projectId)?.add(row.workspaceDirectory);
+    }
+  }
+  const checked = new Map<string, string | null>();
+  for (const [projectId, paths] of candidates) {
+    for (const cwd of paths) {
+      if (!checked.has(cwd)) checked.set(cwd, await cli.identity(cwd));
+      const key = checked.get(cwd);
+      if (!key || !keys.has(key)) continue;
+      const matches = locations.get(key) ?? new Map<string, Location>();
+      if (!matches.has(projectId)) matches.set(projectId, { cwd, projectId });
+      locations.set(key, matches);
+    }
+  }
+  return locations;
+}
+
+export async function resolveScope(paseo: Daemon, scope: Exclude<BoardScope, { kind: "global" }>): Promise<Location> {
   if (scope.kind === "workspace") {
     const row = await workspace(paseo, scope.workspaceId);
     if (!row?.workspaceDirectory) throw new Error("A registered Git workspace is required.");

@@ -1,12 +1,11 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import { boardActionRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
+import { boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
 import { boardRefreshMs } from "./scope";
 
 export type Repository = RpcOutput<typeof boardListRpc>["repositories"][number];
 export type Target = RpcInput<typeof boardShowRpc>;
-export type Delivery = RpcOutput<typeof boardActionRpc>["deliveries"][number];
 
 export const boardKey = (hostId: string) => ["work-board", hostId] as const;
 

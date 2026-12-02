@@ -3,9 +3,10 @@
 Get Paseo, a provider login, and agent-kit ready, then create a project kickoff.
 You do not need a named profile or to sync agent-kit into the project first.
 For ongoing work, Leads and Orchestrators maintain deliverables on the work
-board; workers check their own assigned items and report back. Send owner
+board; workers check their own assigned items and report back. Record owner
 questions with `agent-kit board ask` and include the question in the normal
-owner report. See the [work-board contract](../README.md#work-board).
+owner report. Confirmed answers, claims and resumes in the opted-in Paseo
+plugin also attempt chat delivery. See the [work-board contract](../README.md#work-board).
 
 ## Before you start
 

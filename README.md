@@ -289,7 +289,9 @@ come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 `agent-kit board` records project deliverables, status, next action, blockers,
 checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
 `start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `ask`, `answer`,
-`claim`, `resume` and `link`; use `agent-kit board VERB --help` for arguments.
+`claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
+The plugin also uses `identity` for Git verification and `delivery` to record
+recipient outcomes.
 Run it from any worktree of the repository: linked worktrees share a private
 machine-local board under `$XDG_STATE_HOME/agent-kit/board` (fallback
 `~/.local/state/agent-kit/board`), guarded by a repository lock. Repository
@@ -299,21 +301,40 @@ must remain outside every repository/worktree. `board list --all` discovers
 known repository boards; derived status/counts are computed when reading items.
 
 Leads and Orchestrators create and maintain items. Workers check only their own
-assigned checklist items and report outcomes to the Lead. Send owner questions
-with `agent-kit board ask`; report the question through the normal owner channel.
-Link an approved design with `board link DELIVERABLE --design SLUG`. Otherwise,
-the CLI can discover `design/canvas.json` in the item's worktree; without a
-linked or discovered design, Mockups and Designer chat are omitted.
+assigned checklist items and report outcomes to the Lead. Record owner questions
+with `agent-kit board ask` and report them through the normal owner channel.
+`ask` uses the caller's `PASEO_AGENT_ID` in an agent session. Offline, supply
+`--by AGENT_ID`. CLI `ask`, `answer`, `claim` and `resume` persist board state
+only. Confirming an answer, claim or resume in Paseo also attempts delivery.
+Link an approved design with `board link DELIVERABLE --design SLUG`. Local
+`list` and `show` also save a discovered `design/canvas.json` pointer and
+artboard titles before worktree cleanup. Mockups and Designer chat appear when a
+design is available. The project Done lane keeps completed items for one day.
+The global Recently done list shows up to ten completions from the last week.
 
-The Paseo plugin invokes the CLI found on the daemon's absolute `PATH`; make the
-agent-kit executable available there. The SDK provides no authenticated caller
-identity, so a client authorized to invoke the plugin acts as Casey. Repository
-keys, project membership, recipient worktrees and parent routing are checked
-before actions or messages. Archived owners route to the first live parent in
-the verified chain, with an Orchestrator notice when available; an archived
-question asker cannot receive an answer. Delivery `accepted` means the SDK
-accepted the send, while `unconfirmed` means delivery could not be confirmed;
-the plugin does not claim recipient acknowledgement.
+The Paseo plugin invokes the CLI found on the daemon's absolute `PATH`. Global
+actions require a unique Paseo project verified against the Git repository key.
+When the match is ambiguous or missing, open the work board from the intended
+workspace's Command Center. Composer pills use the SDK's paginated agent
+catalog and refresh every minute. A changing catalog can affect a page scan
+until the next refresh.
+
+Plugin sends default to disabled. The host operator can opt in with
+`AGENT_KIT_WORK_BOARD_SEND=true` in the daemon environment. The plugin reads
+this fixed setting at registration. SDK 0.18.2 exposes no authenticated RPC
+caller principal, so every RPC-capable client on an opted-in host is effectively
+Casey for board actions. The parent orchestrator retains transport and deployment
+approval.
+
+The plugin checks project membership, recipient worktrees and parent routing.
+If the confirmed recipient IDs or roles change, review the refreshed preview and
+confirm again. An archived owner routes to the first live parent in the verified
+chain, with an Orchestrator notice when available. An archived question asker
+cannot receive an answer. The CLI saves the action and intended deliveries
+together before the plugin sends. `Accepted by Paseo` means the SDK accepted the
+send. Pending or uncertain outcomes appear as `Delivery unconfirmed` after
+reload. Check the recipient chat before following up. The plugin never
+automatically replays a delivery.
 
 ## Worktree cleanup
 

@@ -1,11 +1,11 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
-import { boardKey, errorText, recipientName, updateBoardItem, type Delivery, type Target } from "./data";
+import { boardKey, errorText, recipientName, updateBoardItem, type Target } from "./data";
 import { age, Button, Card, Copy, Input, styles, useColors } from "./ui";
 
 export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> & {
@@ -41,12 +41,10 @@ export function ChatButton({ target, destination, label = "Open chat" }: {
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
-function useDelivery(item: BoardItem, slot: string) {
+function useDelivery(preview: ReturnType<typeof usePreview>) {
   const { host, refreshBadges } = useBoardActions();
   const call = useRpc(boardActionRpc);
   const cache = useQueryClient();
-  const receiptKey = [...boardKey(host.id), "receipt", item.repository_key, item.deliverable, slot];
-  const receipt = useQuery<Delivery[]>({ queryKey: receiptKey, queryFn: skipToken, gcTime: 60 * 60_000 });
   const mutation = useMutation({
     mutationFn: async (action: Action) => {
       await cache.cancelQueries({ queryKey: [...boardKey(host.id), "list"] });
@@ -54,24 +52,32 @@ function useDelivery(item: BoardItem, slot: string) {
     },
     networkMode: "always",
     retry: false,
-    onSuccess: ({ item: updated, deliveries }) => {
-      cache.setQueryData(receiptKey, deliveries);
+    onSuccess: ({ item: updated }) => {
       updateBoardItem(cache, host.id, updated);
       refreshBadges();
+    },
+    onError: () => {
+      void preview.refetch();
     },
     onSettled: () => {
       void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "list"] });
     },
   });
-  return { mutation, deliveries: receipt.data };
+  return mutation;
 }
 
-function DeliveryStatus({ deliveries }: { deliveries?: Delivery[] }) {
-  if (!deliveries?.length) return null;
+function DeliveryStatus({ item, questionId }: { item: BoardItem; questionId?: string }) {
+  const relevant = item.delivery_receipts.filter((receipt) =>
+    questionId ? receipt.question_id === questionId : receipt.kind !== "answer");
+  const visible = relevant.flatMap((receipt, index) => receipt.recipients
+    .filter(({ status }) => index === relevant.length - 1 || status !== "accepted")
+    .map((recipient) => ({ key: receipt.id + "/" + recipient.agentId, recipient, kind: receipt.kind })));
+  if (!visible.length) return null;
   return <View accessibilityLiveRegion="polite" style={styles.stack}>
     <Copy tone="muted">Saved to the board</Copy>
-    {deliveries.map((recipient) => <Copy key={recipient.agentId}
-      tone={recipient.status === "unconfirmed" ? "warning" : "success"}>
+    {visible.map(({ key, recipient, kind }) => <Copy key={key}
+      tone={recipient.status === "accepted" ? "success" : "warning"}>
+      {kind === "claim" ? "Claim · " : kind === "resume" ? "Resume · " : ""}
       {recipientName(recipient)} · {recipient.status === "accepted" ? "Accepted by Paseo" : "Delivery unconfirmed"}
     </Copy>)}
   </View>;
@@ -86,15 +92,23 @@ function usePreview(input: Preview | null) {
     enabled: input !== null,
     retry: false,
     staleTime: 15_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
+}
+
+function confirmation(preview: ReturnType<typeof usePreview>) {
+  if (!preview.isSuccess || preview.isFetching || !preview.data?.recipients.length) return null;
+  return preview.data.recipients.map(({ kind, agentId }) => ({ kind, agentId }));
 }
 
 function Recipients({ preview }: { preview: ReturnType<typeof usePreview> }) {
   if (preview.isError) return <Copy tone="warning">{errorText(preview.error)}</Copy>;
-  if (preview.isPending) return <Copy tone="muted">Checking recipients…</Copy>;
+  if (preview.isFetching || preview.isPending) return <Copy tone="muted">Checking recipients…</Copy>;
   return <View style={styles.stack}>
     {preview.data?.recipients.map((recipient) => <Copy key={recipient.agentId} tone="muted">
-      {recipient.kind === "primary" ? "To" : "Also notifies"} · {recipientName(recipient)}
+      {recipient.kind === "primary" ? "To" : "Also notifies"} · {recipient.title === recipient.agentId
+        ? recipient.agentId : `${recipient.title} · ${recipient.agentId}`}
     </Copy>)}
   </View>;
 }
@@ -105,14 +119,16 @@ export function QuestionCard({ item, question, target, showItem }: {
   const [choice, setChoice] = useState<number | null>(null);
   const [custom, setCustom] = useState(false);
   const [draft, setDraft] = useState("");
-  const input = target && !question.answer
+  const [responding, setResponding] = useState(false);
+  const input = responding && target && !question.answer
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
   const preview = usePreview(input);
-  const { mutation, deliveries } = useDelivery(item, `question/${question.id}`);
+  const mutation = useDelivery(preview);
   const answer = custom || !question.choices.length ? draft.trim()
     : choice === null ? "" : question.choices[choice] ?? "";
-  const disabled = mutation.isPending || !input || !preview.isSuccess || !preview.data?.recipients.length;
+  const confirmedRecipients = confirmation(preview);
+  const disabled = mutation.isPending || !confirmedRecipients;
   const askMeta = showItem ? `${item.project} · ${item.title} · ` : "";
 
   return <Card muted={Boolean(question.answer)}>
@@ -120,7 +136,7 @@ export function QuestionCard({ item, question, target, showItem }: {
     <Copy heading="item">{question.text}</Copy>
     {question.answer ? <Copy tone="muted">{question.answer.by} · {question.answer.text} · {age(question.answer.at)}</Copy>
       : <>
-        {target ? <>
+        {target && !responding ? <Button label="Answer…" press={() => setResponding(true)} /> : target ? <>
           {question.choices.length > 0 && <View accessibilityRole="radiogroup" style={styles.row}>
             {question.choices.map((label, index) => <Button key={index} label={label} radio
               selected={!custom && choice === index} disabled={mutation.isPending}
@@ -134,12 +150,12 @@ export function QuestionCard({ item, question, target, showItem }: {
           <View style={styles.row}>
             <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary
               disabled={disabled || !answer || answer.length > 4000 || answer.includes("\0")}
-              press={() => { if (input) mutation.mutate({ ...input, text: answer }); }} />
+              press={() => { if (input && confirmedRecipients) mutation.mutate({ ...input, text: answer, confirmedRecipients }); }} />
           </View>
-        </> : <Copy tone="muted">Open this Git project in Paseo to answer.</Copy>}
+        </> : <Copy tone="muted">Open the work board from the intended workspace’s Command Center to answer.</Copy>}
       </>}
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
-    <DeliveryStatus deliveries={deliveries} />
+    <DeliveryStatus item={item} questionId={question.id} />
   </Card>;
 }
 
@@ -153,12 +169,13 @@ export function ClaimControl({ item, target, canClaim }: {
     ? { ...target, revision: item.updated_at, kind }
     : null;
   const preview = usePreview(input);
-  const { mutation, deliveries } = useDelivery(item, "claim");
-  const disabled = mutation.isPending || !preview.isSuccess || !preview.data?.recipients.length || note.includes("\0");
+  const mutation = useDelivery(preview);
+  const confirmedRecipients = confirmation(preview);
+  const disabled = mutation.isPending || !confirmedRecipients || note.includes("\0") || note.trim().length > 4000;
 
   function confirm() {
-    if (!input || disabled) return;
-    mutation.mutate({ ...input, note: note.trim() || undefined }, {
+    if (!input || !confirmedRecipients || disabled) return;
+    mutation.mutate({ ...input, confirmedRecipients, note: note.trim() || undefined }, {
       onSuccess: () => { setMode(null); setNote(""); },
     });
   }
@@ -180,7 +197,7 @@ export function ClaimControl({ item, target, canClaim }: {
       <Button label={item.claim ? "Done, resume" : "I’ll take this"} press={() => setMode(kind)} />
     </View>}
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
-    <DeliveryStatus deliveries={deliveries} />
+    <DeliveryStatus item={item} />
   </View>;
 }
 

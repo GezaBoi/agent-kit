@@ -23,12 +23,11 @@ export function openQuestion(item: BoardItem, questionId: string) {
 }
 
 function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem) {
-  const repositoryChecks = new Map<string, Promise<string>>();
+  const repositoryChecks = new Map<string, Promise<string | null>>();
   async function checkRepository(cwd: string) {
     let check = repositoryChecks.get(cwd);
     if (!check) {
-      // The filter keeps these verification reads independent of unrelated board rows.
-      check = cli.list(cwd, item.deliverable).then((row) => row.repository_key);
+      check = cli.identity(cwd);
       repositoryChecks.set(cwd, check);
     }
     if (await check !== item.repository_key) throw new Error("The recipient is outside this board repository.");

@@ -5,9 +5,13 @@ export const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
 export const repositoryKey = z.string().length(64).regex(/^[a-f0-9]+$/);
 const id = z.string().min(1).max(256);
 const timestamp = z.iso.datetime();
-const actionText = z.string().trim().min(1).max(4000).refine((value) => !value.includes("\0"));
+const actionText = z.string().trim()
+  // Match the CLI's additional edge whitespace before composing the persisted delivery plan.
+  .transform((value) => value.replace(/^[\s\u001c-\u001f\u0085]+|[\s\u001c-\u001f\u0085]+$/gu, ""))
+  .pipe(z.string().min(1).max(4000).refine((value) => !value.includes("\0")));
 
 export const boardScope = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("global") }),
   z.strictObject({ kind: z.literal("project"), projectId: id }),
   z.strictObject({ kind: z.literal("workspace"), workspaceId: id }),
 ]);
@@ -23,6 +27,14 @@ export const boardQuestion = z.object({
 });
 
 export const boardClaim = z.object({ by: z.string(), note: z.string(), since: timestamp });
+
+const confirmedRecipient = z.strictObject({
+  kind: z.enum(["primary", "notice"]),
+  agentId: id,
+});
+const recipient = confirmedRecipient.extend({ workspaceId: id, title: z.string() });
+const deliveryStatus = z.enum(["pending", "accepted", "unconfirmed"]);
+const delivery = z.object({ ...recipient.shape, status: deliveryStatus });
 
 export const boardItem = z.object({
   repository_key: repositoryKey,
@@ -46,7 +58,7 @@ export const boardItem = z.object({
     status: z.enum(["open", "done", "flagged"]),
     assignee: z.string().nullable(),
     completed_by: z.string().optional(),
-    flagged_by: z.string().optional(),
+    flagged_by: z.string().nullish(),
     note: z.string().optional(),
     since: timestamp.optional(),
   })),
@@ -59,6 +71,12 @@ export const boardItem = z.object({
   jobs: z.array(z.object({ label: z.string(), kind: z.string(), status: z.string() })),
   questions: z.array(boardQuestion),
   claim: boardClaim.nullable(),
+  delivery_receipts: z.array(z.object({
+    id: slug,
+    kind: z.enum(["answer", "claim", "resume"]),
+    question_id: slug.nullable(),
+    recipients: z.array(delivery),
+  })),
   design: z.object({
     slug,
     artboards: z.array(z.string()),
@@ -97,12 +115,7 @@ const actionTarget = { ...target, revision: timestamp };
 const answer = { kind: z.literal("answer"), questionId: slug };
 const claim = { kind: z.literal("claim") };
 const resume = { kind: z.literal("resume") };
-const recipient = z.object({
-  kind: z.enum(["primary", "notice"]),
-  agentId: id,
-  workspaceId: id,
-  title: z.string(),
-});
+const confirmation = { confirmedRecipients: z.array(confirmedRecipient).min(1).max(2) };
 
 export const boardChatRpc = defineRpc({
   name: "board.chat",
@@ -120,7 +133,7 @@ export const boardChatRpc = defineRpc({
 export const boardListRpc = defineRpc({
   name: "board.list",
   input: z.strictObject({
-    scope: z.union([z.strictObject({ kind: z.literal("global") }), boardScope]),
+    scope: boardScope,
     deliverable: slug.optional(),
   }),
   output: z.object({
@@ -147,13 +160,13 @@ export const boardPreviewRpc = defineRpc({
 export const boardActionRpc = defineRpc({
   name: "board.action",
   input: z.discriminatedUnion("kind", [
-    z.strictObject({ ...actionTarget, ...answer, text: actionText }),
-    z.strictObject({ ...actionTarget, ...claim, note: actionText.optional() }),
-    z.strictObject({ ...actionTarget, ...resume, note: actionText.optional() }),
+    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText }),
+    z.strictObject({ ...actionTarget, ...claim, ...confirmation, note: actionText.optional() }),
+    z.strictObject({ ...actionTarget, ...resume, ...confirmation, note: actionText.optional() }),
   ]),
   output: z.object({
     item: boardItem,
-    deliveries: z.array(recipient.extend({ status: z.enum(["accepted", "unconfirmed"]) })),
+    deliveries: z.array(delivery),
   }),
 });
 

@@ -104,7 +104,7 @@ def read_board(directory, key):
 
 
 @contextmanager
-def transaction(directory, repository, root, common):
+def transaction(directory, repository, root, common, *, preserve_repository=False):
     if directory.is_relative_to(common):
         raise ValueError('board state must be outside Git repositories')
     worktrees = git(root, 'worktree', 'list', '--porcelain', '-z')
@@ -126,9 +126,13 @@ def transaction(directory, repository, root, common):
     with os.fdopen(fd, 'r+') as guard:
         ensure_private(os.fstat(guard.fileno()), 0o600, stat.S_ISREG)
         fcntl.flock(guard, fcntl.LOCK_EX)
-        data = read_board(directory, key) or {'version': 1, 'items': {}}
-        data['repository'] = repository
+        data = read_board(directory, key) or {'version': 1, 'items': {}, 'repository': repository}
+        before = deepcopy(data['items']) if preserve_repository else None
+        if not preserve_repository:
+            data['repository'] = repository
         yield data['items']
+        if preserve_repository and before == data['items']:
+            return
         fd, tmp = tempfile.mkstemp(prefix='.board-', dir=directory)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -137,6 +141,11 @@ def transaction(directory, repository, root, common):
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, directory/(key+'.json'))
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(tmp)
@@ -211,6 +220,23 @@ def refresh_design(item, repository):
         item['design'] = found
 
 
+def refresh_local_designs(directory, repository, root, common, items, matches):
+    candidates = []
+    for key, item in items.items():
+        if matches(key):
+            probe = item.copy()
+            refresh_design(probe, repository)
+            if probe['design'] != item['design']:
+                candidates.append(key)
+    if not candidates:
+        return items
+    with transaction(directory, repository, root, common, preserve_repository=True) as current:
+        for key in candidates:
+            if key in current:
+                refresh_design(current[key], repository)
+    return current
+
+
 def checkpoint(item, repository):
     owner = item.get('owner')
     if not owner or not AGENT_ID.fullmatch(owner) or (item.get('role') or '').casefold() not in ('lead', ''):
@@ -268,11 +294,13 @@ def checkpoint_projection(item, saved, repository):
                               'since': stamp}
 
 
-def project_item(saved, repository, timestamp, viewer):
+def project_item(saved, repository, timestamp, viewer, *, discover_design=False):
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
+    item.setdefault('delivery_receipts', [])
     item['repository_key'] = repository['repository_key']
     item['project'] = repository['project']
-    refresh_design(item, repository)
+    if discover_design:
+        refresh_design(item, repository)
     checkpoint_projection(item, saved, repository)
     for check in item['checklist']:
         if check['status'] == 'flagged' and item['status'] != 'done':

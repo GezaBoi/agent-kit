@@ -9,6 +9,7 @@ import selectors
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 from . import board_store as store
 
@@ -84,18 +85,23 @@ def actor_context(args):
     specified_by = getattr(args, 'by', None)
     if specified_by and args.deliverable and args.verb in ('answer', 'claim', 'resume'):
         return specified_by, None, None, None
-    caller = agent_id(os.environ.get('PASEO_AGENT_ID', ''))
+    caller_env = os.environ.get('PASEO_AGENT_ID', '')
+    caller = agent_id(caller_env)
+    if args.verb == 'ask' and caller_env and not caller:
+        raise ValueError('invalid PASEO_AGENT_ID')
     explicit = getattr(args, 'owner', None)
     if explicit and not agent_id(explicit):
         raise ValueError('invalid owner agent ID')
     owner = agent_id(explicit) if explicit else caller
     caller_id, role, deliverable = attribution(caller)
+    if args.verb == 'ask' and caller and specified_by and agent_id(specified_by) not in (caller, caller_id):
+        raise ValueError('--by must match PASEO_AGENT_ID when asking from a Paseo agent')
     if explicit and owner != caller:
         owner_id, role, owner_deliverable = attribution(owner)
         deliverable = deliverable or owner_deliverable
     else:
         owner_id = caller_id
-    by = specified_by or caller_id
+    by = caller_id if args.verb == 'ask' and caller else specified_by or caller_id
     if not by and args.verb in ('answer', 'claim', 'resume'):
         by = 'Casey'
     return by, owner_id, role, deliverable
@@ -257,6 +263,34 @@ def resume(item, args, stamp, by):
     return activity, extras
 
 
+def delivery_plan(raw):
+    try:
+        rows = json.loads(raw)
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 2:
+            raise ValueError
+        seen = set()
+        for row, kind in zip(rows, ('primary', 'notice')):
+            if (not isinstance(row, dict) or set(row) != {'kind', 'agentId', 'workspaceId', 'title', 'message'}
+                    or not all(isinstance(value, str) and '\0' not in value for value in row.values())
+                    or row['kind'] != kind or not store.AGENT_ID.fullmatch(row['agentId'])
+                    or row['agentId'] in seen or not row['workspaceId'] or not row['message']):
+                raise ValueError
+            seen.add(row['agentId'])
+        return [{**row, 'status': 'pending'} for row in rows]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('invalid delivery plan') from exc
+
+
+def record_delivery(item, args):
+    receipt = find(item.get('delivery_receipts', []), args.receipt_id, 'delivery receipt')
+    recipient = next((row for row in receipt['recipients'] if row['agentId'] == args.agent_id), None)
+    if recipient is None:
+        raise ValueError('unknown delivery recipient')
+    if recipient['status'] not in ('pending', args.outcome):
+        raise ValueError('delivery already has a different outcome')
+    recipient['status'] = args.outcome
+
+
 def snapshot(value, keys, label):
     try:
         data = json.loads(value)
@@ -307,6 +341,7 @@ def parser():
     listing.add_argument('--all', action='store_true', help='discover all known repositories, from any directory')
     listing.add_argument('--deliverable', type=slug, help='return only this deliverable')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
+    command('identity')
 
     create = command('add')
     create.add_argument('title', type=nonempty, help='deliverable title')
@@ -369,6 +404,13 @@ def parser():
     release.add_argument('--note', type=nonempty)
     for action in (reply, take, release):
         action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
+        action.add_argument('--delivery-plan', type=delivery_plan, help=argparse.SUPPRESS)
+    delivery = command('delivery')
+    delivery.add_argument('deliverable', type=slug)
+    delivery.add_argument('receipt_id', type=slug)
+    delivery.add_argument('agent_id', type=nonempty)
+    delivery.add_argument('outcome', choices=('accepted', 'unconfirmed'))
+    delivery.add_argument('--repository-key', required=True)
     links = mutation('link', link)
     links.add_argument('--design', type=slug)
     links.add_argument('--pr', help='import a dev-insights PR JSON snapshot')
@@ -386,7 +428,7 @@ def locate(items, deliverable):
 
 def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
-    return {**repo, 'items': [store.project_item(item, repo, timestamp, args.viewer)
+    return {**repo, 'items': [store.project_item(item, repo, timestamp, args.viewer, discover_design=args.all)
                                for item in sorted(matches, key=lambda row: row['deliverable'])]}
 
 
@@ -394,6 +436,14 @@ def mutate(args, directory, root, common, repo):
     expected = getattr(args, 'repository_key', None)
     if expected is not None and expected != repo['repository_key']:
         raise ValueError('repository key does not match the current worktree')
+    if args.verb == 'delivery':
+        with store.transaction(directory, repo, root, common, preserve_repository=True) as items:
+            item = locate(items, args.deliverable)
+            record_delivery(item, args)
+        return {'item': store.project_item(item, repo, store.now(), 'Casey')}
+    plan = getattr(args, 'delivery_plan', None)
+    if plan and (not expected or not args.if_updated_at):
+        raise ValueError('delivery plans require repository and revision guards')
     by, owner, role, label = actor_context(args)
     deliverable = args.deliverable or label
     if not deliverable:
@@ -413,6 +463,11 @@ def mutate(args, directory, root, common, repo):
                 raise ValueError('deliverable changed; refresh the board before acting')
             args.project_owner = repo['project_owner']
             note, extras = args.handler(item, args, stamp, by)
+            if plan:
+                receipt = {'id': uuid4().hex, 'kind': args.verb, 'recipients': plan,
+                           'question_id': getattr(args, 'question_id', None)}
+                item.setdefault('delivery_receipts', []).append(receipt)
+                extras['receipt_id'] = receipt['id']
         store.refresh_design(item, repo)
         item['updated_at'] = stamp
         item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
@@ -430,18 +485,24 @@ def emit(result, as_json):
     elif 'items' in result:
         for item in result['items']:
             print(f"{item['deliverable']}\t{item['status']}\t{item['title']}")
-    else:
+    elif 'item' in result:
         item = result['item']
         print(f"{item['deliverable']} · {item['status']} · {item['title']}")
         if item['next']:
             print('Next: '+item['next'])
         if 'question' in result:
             print('Question: '+result['question']['id'])
+    else:
+        print(result['repository_key'])
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.verb == 'identity':
+            _, common = store.identity(Path.cwd())
+            emit({'repository_key': store.repository_key(common)}, args.json)
+            return 0
         directory = store.board_directory()
         timestamp = store.now()
         if args.verb == 'list' and args.all:
@@ -453,13 +514,18 @@ def main(argv=None):
                 data = store.read_board(directory, repo['repository_key'])
                 items = data['items'] if data else {}
                 if args.verb == 'list':
+                    items = store.refresh_local_designs(directory, repo, root, common, items,
+                                                        lambda key: not args.deliverable or key == args.deliverable)
                     result = listing(items, repo, args, timestamp)
                     result['workspace_root'] = str(root)
                 else:
                     label = None
                     if args.deliverable is None:
                         _, _, _, label = actor_context(args)
-                    item = locate(items, args.deliverable or label)
+                    deliverable = args.deliverable or label
+                    items = store.refresh_local_designs(directory, repo, root, common, items,
+                                                        lambda key: key == deliverable)
+                    item = locate(items, deliverable)
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
             else:
                 result = mutate(args, directory, root, common, repo)

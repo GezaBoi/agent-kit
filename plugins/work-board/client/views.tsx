@@ -4,6 +4,7 @@ import { useState } from "react";
 import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, Mockups, QuestionCard } from "./actions";
+import { projectItems, recentlyDone, visibleQuestion } from "./view-data";
 import { boardKey, type Repository, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
 
@@ -13,7 +14,7 @@ const statusNames: Record<BoardItem["status"], string> = {
 };
 
 function scopedTarget(repo: Repository, item: BoardItem, scope?: BoardScope): Target | null {
-  const resolved = scope ?? (repo.projectId ? { kind: "project", projectId: repo.projectId } as const : null);
+  const resolved = scope ?? (repo.projectId ? { kind: "global" } as const : null);
   return resolved ? { scope: resolved, repositoryKey: repo.repository_key, deliverable: item.deliverable } : null;
 }
 
@@ -114,8 +115,7 @@ function ItemCard({ item, target, openProject, showQuestions, muted }: {
     <StatusChips item={item} />
     <Copy heading="item">{item.title}</Copy>
     <Summary item={item} />
-    {showQuestions ? item.questions.filter((q) => expanded || !q.answer
-      || Date.now() - Date.parse(q.answer.at) < 7 * 86_400_000).map((question) => (
+    {showQuestions ? item.questions.filter((q) => expanded || visibleQuestion(item, q)).map((question) => (
       <QuestionCard key={question.id} item={item} target={target} question={question} />
     )) : item.derived.open_question_count > 0 && <Copy tone="muted">
       {item.derived.open_question_count} open {item.derived.open_question_count === 1 ? "question" : "questions"}
@@ -202,7 +202,7 @@ export function ProjectView({ repo, scope, compact, host }: {
   const lanes: BoardItem["status"][] = compact
     ? ["waiting_on_owner", "blocked", "in_review", "in_progress", "planned", "done"]
     : ["planned", "in_progress", "in_review", "waiting_on_owner", "blocked", "done"];
-  const items = [...repo.items].sort(newest);
+  const items = projectItems(repo.items).sort(newest);
   const title = <View style={styles.stack}>
     <View style={styles.split}>
       <Copy heading="page">{repo.project}</Copy>
@@ -210,6 +210,7 @@ export function ProjectView({ repo, scope, compact, host }: {
       <Copy tone="muted">Agent and PR detail · Dev Insights → Projects</Copy>
     </View>
     <ProjectOrchestrator repo={repo} host={host} />
+    {!scope && !repo.projectId && <Copy tone="warning">Open the work board from the intended workspace’s Command Center to act on this repository.</Copy>}
     <Copy tone="muted">{items.length} {items.length === 1 ? "deliverable" : "deliverables"}
       {items.length ? ` · Updated ${age(items[0].updated_at)}` : ""}</Copy>
   </View>;
@@ -241,10 +242,9 @@ export function Overview({ repositories, openProject }: {
 }) {
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
   const active = rows.filter(({ item }) => item.status !== "done");
-  const recent = rows.filter(({ item }) => item.derived.recently_done)
-    .sort((a, b) => Date.parse(b.item.done_at ?? b.item.updated_at) - Date.parse(a.item.done_at ?? a.item.updated_at));
+  const recent = recentlyDone(rows);
   const openQuestions = rows.flatMap(({ repo, item }) => item.questions.map((question) => ({ repo, item, question })))
-    .filter(({ question }) => !question.answer || Date.now() - Date.parse(question.answer.at) < 7 * 86_400_000)
+    .filter(({ item, question }) => visibleQuestion(item, question))
     .sort((a, b) => Number(Boolean(a.question.answer)) - Number(Boolean(b.question.answer))
       || Date.parse(a.question.asked_at) - Date.parse(b.question.asked_at));
   const waiting = active.filter(({ item }) => item.derived.waiting_on_you);
