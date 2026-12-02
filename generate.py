@@ -7,17 +7,45 @@ import tomllib
 
 BEGIN, END = '<!-- agent-kit:begin -->', '<!-- agent-kit:end -->'
 ROLES = ('orchestrator', 'lead', 'implementer', 'reviewer', 'risk-reviewer', 'watcher')
-FIELDS = {'spec', 'pr_watch', 'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate'}
+FIELDS = {'spec', 'pr_watch', 'pr_size', 'schema_version', 'project', 'safety_prelude', 'workflow', 'deploy_rules', 'gates', 'targeted_tests', 'heavy_classes', 'profiles', 'heavy', 'friction', 'disposable', 'preserve', 'disposable_if_identical', 'evidence_dir', 'auto_evacuate', 'never_evacuate', 'orchestrator'}
+
+def orchestrator_options(overlay):
+    options = overlay.get('orchestrator', {})
+    if not isinstance(options, dict) or set(options) - {'audience', 'owner'}:
+        raise ValueError('orchestrator must be a table containing only audience and owner')
+    audience = options.get('audience', 'technical')
+    if audience not in ('technical', 'non-technical'):
+        raise ValueError('orchestrator.audience must be technical or non-technical')
+    owner = options.get('owner')
+    if ('owner' in options or audience == 'non-technical') and (
+        not isinstance(owner, str) or not owner.strip()
+    ):
+        raise ValueError('orchestrator.owner must be nonempty text')
+    return options
+
 
 def overlay(path):
     data = tomllib.loads(Path(path).read_text())
-    if set(data) - FIELDS or (type(data.get('schema_version')) is not int or data['schema_version'] != 1):
+    validate_overlay(data)
+    return data
+
+
+def validate_overlay(data):
+    nontechnical = orchestrator_options(data).get('audience') == 'non-technical'
+    version = data.get('schema_version', 1 if nontechnical else None)
+    if set(data) - FIELDS or type(version) is not int or version != 1:
         raise ValueError('unknown overlay field or unsupported schema_version')
     for key in ('project', 'safety_prelude', 'workflow', 'deploy_rules'):
-        if not isinstance(data.get(key), str) or not data[key].strip():
+        if nontechnical and key not in data:
+            continue
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
             raise ValueError(f'{key} must be a nonempty string')
     for key in ('gates', 'targeted_tests', 'heavy_classes'):
-        if not isinstance(data.get(key), list) or not all(isinstance(x, str) for x in data[key]):
+        if nontechnical and key not in data:
+            continue
+        value = data.get(key)
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
             raise ValueError(f'{key} must be a list of strings')
     if not isinstance(data.get('profiles', {}), dict) or not all(isinstance(x, str) for x in data.get('profiles', {}).values()):
         raise ValueError('profiles must map roles to names')
@@ -39,7 +67,6 @@ def overlay(path):
         evidence_directory(data)
     from tools.friction_store import validate_config
     validate_config(data)
-    return data
 
 def section(old, body):
     if old.count(BEGIN) != old.count(END) or old.count(BEGIN) > 1:

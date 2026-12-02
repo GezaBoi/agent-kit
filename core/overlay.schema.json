@@ -2,17 +2,49 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "project",
-    "safety_prelude",
-    "workflow",
-    "deploy_rules",
-    "gates",
-    "targeted_tests",
-    "heavy_classes",
-    "schema_version"
-  ],
+  "if": {
+    "required": ["orchestrator"],
+    "properties": {
+      "orchestrator": {
+        "required": ["audience"],
+        "properties": {
+          "audience": {"const": "non-technical"}
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "orchestrator": {"required": ["owner"]}
+    }
+  },
+  "else": {
+    "required": [
+      "project",
+      "safety_prelude",
+      "workflow",
+      "deploy_rules",
+      "gates",
+      "targeted_tests",
+      "heavy_classes",
+      "schema_version"
+    ]
+  },
   "properties": {
+    "orchestrator": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "audience": {
+          "enum": ["technical", "non-technical"],
+          "default": "technical"
+        },
+        "owner": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
     "project": {
       "type": "string",
       "minLength": 1
