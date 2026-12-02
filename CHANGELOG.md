@@ -233,3 +233,8 @@ Initial portable rules, overlay validation, deterministic adapters, pinned sync,
 shared/private visibility, common-directory registry and worktree hook chaining,
 doctor, PR notifier, heavy runner and safety-prelude checkpoint tool. No project
 rollout, daemon installation or profile changes.
+
+## Unreleased
+
+- Add a fresh-start project onboarding guide, including current CLI prerequisites,
+  profile-free kickoff rendering, and the unimplemented machine-setup flow.
