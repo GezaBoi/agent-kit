@@ -241,21 +241,15 @@ def profile_mode(provider, row):
     modes = row.get('modes')
     if isinstance(modes, list):
         ids = [mode.get('id') if isinstance(mode, dict) else mode for mode in modes]
-        if wanted in ids:
-            return wanted
-        default = row.get('defaultModeId', row.get('defaultMode'))
-        if is_id(default) and default in ids:
-            return default
-        return None
-    if isinstance(modes, str):
+    elif isinstance(modes, str):
         # The CLI presents modes as one string of human-readable labels.
-        labels = {mode.strip().lower().replace(' ', '-') for mode in modes.split(',')}
-        if wanted in labels or f'{wanted}-mode' in labels:
-            return wanted
-        default = row.get('defaultModeId', row.get('defaultMode'))
-        return default if is_id(default) else None
+        ids = [mode.strip().lower().replace(' ', '-').removesuffix('-mode') for mode in modes.split(',')]
+    else:
+        return None
+    if wanted in ids:
+        return wanted
     default = row.get('defaultModeId', row.get('defaultMode'))
-    return default if is_id(default) else None
+    return default if is_id(default) and default in ids else None
 
 
 def model_window(provider, model, row):
@@ -426,8 +420,6 @@ def paseo_config(data, profiles, unknown_thinking):
             raise SetupError(f'duplicate Paseo role profile: {name}')
         if matches:
             row = matches[0]
-            if 'modeId' not in proposal:
-                row.pop('modeId', None)
             if (name in unknown_thinking and row.get('provider') == proposal['provider']
                     and row.get('model') == proposal['model'] and 'thinkingOptionId' in row):
                 # Retain the old value without printing it in the preview.

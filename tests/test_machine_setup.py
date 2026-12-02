@@ -465,6 +465,34 @@ print(json.dumps(data[key]))
         self.assertIn('new preview', json.loads(output.getvalue())['error'])
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_existing_mode_changes_only_with_supported_mode_metadata(self):
+        original = json.dumps({'daemon': {'agentProfiles': [
+            {'name': 'Orchestrator', 'provider': 'claude', 'model': CLAUDE_MODELS[0]['id'],
+             'modeId': 'plan'},
+        ]}}).encode()
+        path = self.write('paseo', original)
+        provider = {'provider': 'claude', 'status': 'available', 'defaultMode': 'auto'}
+        for mode_metadata in ({}, {'modes': 'Plan Mode'}, {'modes': []}):
+            with self.subTest(mode_metadata=mode_metadata):
+                self.discovery([{**provider, **mode_metadata}])
+                preview = self.command()
+                proposed = preview['proposed_values']['paseo']['daemon.agentProfiles'][0]
+                self.assertNotIn('modeId', proposed)
+                self.assertEqual(path.read_bytes(), original)
+        self.discovery([provider])
+        preview = self.command()
+        self.command('--apply', '--expect-plan', preview['plan_id'])
+        self.assertEqual(self.profiles()['Orchestrator']['modeId'], 'plan')
+        without_modes = self.command()['plan_id']
+        self.discovery()
+        preview = self.command()
+        proposed = preview['proposed_values']['paseo']['daemon.agentProfiles'][0]
+        self.assertEqual(proposed['modeId'], 'auto')
+        self.assertNotEqual(preview['plan_id'], without_modes)
+        self.assertIn('"modeId": "auto"', self.command(as_json=False))
+        self.command('--apply', '--expect-plan', preview['plan_id'])
+        self.assertEqual(self.profiles()['Orchestrator']['modeId'], 'auto')
+
     def test_thinking_retained_only_for_unchanged_model_with_unknown_options(self):
         self.discovery(claude=[{'id': row['id']} for row in CLAUDE_MODELS])
         self.write('paseo', json.dumps({'daemon': {'agentProfiles': [
