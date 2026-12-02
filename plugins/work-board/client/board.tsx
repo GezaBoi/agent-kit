@@ -44,6 +44,8 @@ export function BoardScreen(props: ScreenProps) {
   const workspaceId = key && params.workspaceId?.length <= 256 ? params.workspaceId : undefined;
   const catalog = useBoardList(host.id, { kind: "global" });
   const selected = catalog.data?.repositories.find((repo) => repo.repository_key === key);
+  // The poll timestamp advances question ages even when the data is unchanged.
+  const now = catalog.dataUpdatedAt;
   const [width, setWidth] = useState(0);
   useEffect(() => {
     if (selected && !workspaceId) rememberProject(selected.repository_key);
@@ -63,9 +65,10 @@ export function BoardScreen(props: ScreenProps) {
       </View>
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
         compact={layout.compact || width < 720} rememberProject={rememberProject} />
-        : selected ? <ProjectView key={key} repo={selected} compact={layout.compact || width < 720} host={host} />
+        : selected ? <ProjectView key={key} repo={selected} now={now}
+          compact={layout.compact || width < 720} host={host} />
         : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
-        : catalog.data ? <Overview repositories={catalog.data.repositories} openProject={selectProject} />
+        : catalog.data ? <Overview repositories={catalog.data.repositories} now={now} openProject={selectProject} />
         : catalog.isPending && <Copy tone="muted">Loading work board…</Copy>}
     </View>
   </Surface>;
@@ -85,7 +88,7 @@ function WorkspaceProject({ host, workspaceId, expectedKey, compact, rememberPro
 
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
-    {matches && repo ? <ProjectView repo={repo} scope={scope} host={host} compact={compact} />
+    {matches && repo ? <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} host={host} compact={compact} />
       : repo ? <Copy tone="warning">This workspace belongs to a different repository now.</Copy>
       : board.isPending && <Copy tone="muted">Loading project board…</Copy>}
   </>;
@@ -129,10 +132,10 @@ function ScopedBoard({ host, scope, roleScope, agentId, compact }: {
   const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
-    {repo ? deliverable ? item ? <DeliverableView repo={repo} item={item} scope={scope}
+    {repo ? deliverable ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt}
       highlight={roleScope.kind === "deliverable" && roleScope.worker ? agentId : undefined} />
       : <Copy tone="muted">{repo?.items.length ? `No board entry for ${deliverable}. ` : ""}{empty}</Copy>
-      : <ProjectView repo={repo} scope={scope} host={host} compact={compact} />
+      : <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} host={host} compact={compact} />
       : board.isPending ? <Copy tone="muted">Loading scoped board…</Copy> : <Copy tone="muted">{empty}</Copy>}
   </>;
 }

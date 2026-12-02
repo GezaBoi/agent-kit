@@ -24,6 +24,8 @@ export const boardQuestion = z.object({
   asked_by: z.string(),
   asked_at: timestamp,
   answer: z.object({ text: z.string(), by: z.string(), at: timestamp }).nullable(),
+  follow_up_to: slug.optional(),
+  resolution: z.object({ note: z.string(), at: timestamp }).optional(),
 });
 
 export const boardClaim = z.object({ by: z.string(), note: z.string(), since: timestamp });

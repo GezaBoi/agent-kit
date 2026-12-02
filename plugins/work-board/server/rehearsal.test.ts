@@ -9,7 +9,7 @@ import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { input, output, ZodType } from "zod";
 import { collectPages } from "../shared/pages";
-import { projectItems, recentlyDone, visibleQuestion } from "../client/view-data";
+import { openQuestions, overdueQuestions, projectItems, questionState, questionThreads, recentlyDone } from "../client/view-data";
 import { canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
@@ -269,7 +269,8 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   assert.equal(answered.item.questions[0].answer?.by, "Casey");
   assert.deepEqual(answered.deliveries, [{ ...preview.recipients[0], status: "accepted" }]);
   assert.deepEqual(f.messages.splice(0), [
-    ["reviewer", 'Board answer — work: "Should the rate limit apply per-IP or per-account?" → Casey: "Per-account". Resume from here.'],
+    ["reviewer", 'Board answer — work: "Should the rate limit apply per-IP or per-account?" → Casey: "Per-account". Resume from here.\n'
+      + 'Reply on the board with agent-kit board ask work "..." --follow-up q-rate for a question back, or agent-kit board resolve work q-rate --note "..." when it’s handled. Chat replies are optional.'],
   ]);
 
   const claim = { ...await f.actionTarget(), kind: "claim" } as const;
@@ -296,7 +297,7 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   const argv = (await readFile(f.argvLog, "utf8")).split("\0");
   for (const verb of ["answer", "claim", "resume", "delivery"]) assert.ok(argv.includes(verb));
   for (const privateValue of [question, "Per-account", "reviewing soak-test logs myself today", "logs checked",
-    title, "Lead-Sample-Milestone", "PO-project-b", "Board answer", "Casey is handling", "Casey is done handling", "FYI — Casey"]) {
+    title, "Lead-Sample-Milestone", "PO-project-b", "Board answer", "Reply on the board", "Casey is handling", "Casey is done handling", "FYI — Casey"]) {
     assert.ok(argv.every((arg) => !arg.includes(privateValue)), "Private board content reached the spawned CLI arguments");
   }
   for (const receiptValue of ["reviewer", "lead", "parent", "accepted", "unconfirmed"]) {
@@ -521,7 +522,8 @@ test("agent-authored fields cannot insert quotation boundaries or raw controls",
   const claim = { ...target, revision: answered.item.updated_at, kind: "claim" } as const;
   await f.rpc(boardActionRpc, { ...claim, note: bad, confirmedRecipients: await f.confirmation(claim) });
   assert.deepEqual(f.messages, [
-    ["reviewer", `Board answer — quotes: ${escaped} → Casey: ${escaped}. Resume from here.`],
+    ["reviewer", `Board answer — quotes: ${escaped} → Casey: ${escaped}. Resume from here.\n`
+      + 'Reply on the board with agent-kit board ask quotes "..." --follow-up q-quotes for a question back, or agent-kit board resolve quotes q-quotes --note "..." when it’s handled. Chat replies are optional.'],
     ["lead", `Casey is handling ${escapedTitle} himself. Pause or work around it — don't ask again until he resumes it. Note: ${escaped}.`],
     ["parent", `FYI — Casey claimed ${escapedTitle} directly (owner: ${escaped}). No action needed from you unless he asks.`],
   ]);
@@ -640,14 +642,45 @@ test("project view data honors done grace and overview bounds recent completions
   }));
   assert.deepEqual(recentlyDone([{ item: old }, ...rows]).map(({ item }) => item.deliverable),
     rows.slice(2).reverse().map(({ item }) => item.deliverable));
-  const question = { ...old.questions[0], answer: { by: "Casey", text: "Per-IP", at: new Date(0).toISOString() } };
-  assert.equal(visibleQuestion(old, question), false);
-  const unresolved = { ...old, delivery_receipts: [{
-    id: "receipt", kind: "answer", question_id: question.id, recipients: [{
-      agentId: "reviewer", workspaceId: "linked", title: "Reviewer", kind: "primary", status: "pending",
-    }],
-  }] } as const;
-  assert.equal(visibleQuestion(boardItem.parse(unresolved), question), true);
+});
+
+test("view data keeps thread history and warns at two hours while only open questions need answers", async (t) => {
+  const f = await fixture(t);
+  const show = async () => (await f.rpc(boardShowRpc, f.target)).item;
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  const legacy = await show();
+  const question = legacy.questions[0];
+  const boundary = Date.parse(question.answer!.at) + 2 * 60 * 60_000;
+  assert.equal(question.follow_up_to, undefined);
+  assert.equal(question.resolution, undefined);
+  assert.equal(questionState(question, boundary - 1), "waiting");
+  assert.deepEqual(overdueQuestions(legacy, boundary - 1), []);
+  assert.equal(questionState(question, boundary), "overdue");
+  assert.deepEqual(overdueQuestions(legacy, boundary), [question]);
+  assert.deepEqual(openQuestions(legacy), []);
+  assert.equal(legacy.derived.open_question_count, 0);
+
+  f.cli(f.linked, "ask", "work", "What about IPv6?", "--follow-up", "q-rate", "--by", "reviewer");
+  f.cli(f.linked, "answer", "work", "q-1", "--text", "Aggregate by prefix");
+  f.cli(f.linked, "ask", "work", "Which prefix length?", "--follow-up", "q-1", "--by", "reviewer");
+  const thread = await show();
+  const [first, second, third] = thread.questions;
+  assert.deepEqual(questionThreads(thread.questions), [[first, second, third]]);
+  assert.equal(questionState(first, boundary, true), "followed-up");
+  assert.equal(questionState(second, boundary, true), "followed-up");
+  assert.equal(questionState(third, boundary), "open");
+  assert.deepEqual(overdueQuestions(thread, boundary), []);
+  assert.deepEqual(openQuestions(thread), [third]);
+  assert.equal(thread.derived.open_question_count, 1);
+
+  f.cli(f.repo, "answer", "work", "q-2", "--text", "64");
+  f.cli(f.repo, "resolve", "work", "q-2", "--note", "Applied /64");
+  const closed = await show();
+  assert.equal(closed.questions[2].resolution?.note, "Applied /64");
+  assert.equal(questionState(closed.questions[2], boundary), "resolved");
+  assert.deepEqual(overdueQuestions(closed, boundary), []);
+  assert.deepEqual(openQuestions(closed), []);
+  assert.equal(closed.derived.open_question_count, 0);
 });
 
 test("the shared CLI gate bounds running work and backlog, including after a failure", async () => {

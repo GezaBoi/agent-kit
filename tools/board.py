@@ -224,6 +224,15 @@ def check_flag(item, args, stamp, by):
     return 'Flagged '+check['id']+': '+args.note, {}
 
 
+def answered_question(item, identifier):
+    question = find(item['questions'], identifier, 'question')
+    if question['answer'] is None:
+        raise ValueError(f'question is still open: {identifier}')
+    if question.get('resolution') is not None:
+        raise ValueError(f'question is already closed: {identifier}')
+    return question
+
+
 def ask(item, args, stamp, by):
     if not by or not agent_id(by):
         raise ValueError('asking requires PASEO_AGENT_ID or --by with an agent ID')
@@ -231,6 +240,10 @@ def ask(item, args, stamp, by):
     question = {'id': identifier, 'text': args.text, 'choices': list(dict.fromkeys(args.choice)),
                 'free_text_allowed': args.free_text or not args.choice, 'asked_by': agent_id(by),
                 'asked_at': stamp, 'answer': None}
+    if args.follow_up:
+        parent = answered_question(item, args.follow_up)
+        question['follow_up_to'] = parent['id']
+        parent['resolution'] = {'note': 'follow-up '+identifier, 'at': stamp}
     item['questions'].append(question)
     return 'Asked '+identifier+': '+args.text, {'question': question}
 
@@ -243,6 +256,12 @@ def answer(item, args, stamp, by):
         raise ValueError('answer must be one of the recorded choices')
     question['answer'] = {'text': args.text, 'by': by, 'at': stamp}
     return 'Answered '+question['id'], {'question': question}
+
+
+def resolve(item, args, stamp, by):
+    question = answered_question(item, args.question_id)
+    question['resolution'] = {'note': args.note, 'at': stamp}
+    return 'Resolved '+question['id']+': '+args.note, {'question': question}
 
 
 def claim(item, args, stamp, by):
@@ -454,10 +473,15 @@ def parser():
     question.add_argument('--by', type=nonempty)
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--free-text', action='store_true')
+    question.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
+                          help='ask a new question and close this answered question')
     reply = mutation('answer', answer)
     reply.add_argument('question_id', type=slug)
     reply.add_argument('--by', type=nonempty)
     reply.add_argument('--text', type=nonempty)
+    close = mutation('resolve', resolve)
+    close.add_argument('question_id', type=slug)
+    close.add_argument('--note', type=nonempty, required=True, help='record how the answer was handled')
     take = mutation('claim', claim)
     take.add_argument('--by', type=nonempty)
     take.add_argument('--note', type=nonempty)
@@ -554,7 +578,10 @@ def emit(result, as_json):
         if item['next']:
             print('Next: '+item['next'])
         if 'question' in result:
-            print('Question: '+result['question']['id'])
+            question = result['question']
+            print('Question: '+question['id'])
+            if question.get('resolution') is not None:
+                print('Resolution: '+question['resolution']['note'])
     else:
         print(result['repository_key'])
 

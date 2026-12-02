@@ -5,7 +5,9 @@ You do not need a named profile or to sync agent-kit into the project first.
 For ongoing work, Leads and Orchestrators maintain deliverables on the work
 board; workers check their own assigned items and report back. Record owner
 questions with `agent-kit board ask` and include the question in the normal
-owner report. Confirmed answers, claims and resumes in the opted-in Paseo
+owner report. When an answer arrives, ask a follow-up on the board or resolve
+the answered question with a note. Update the board’s next action if it changes.
+Confirmed answers, claims and resumes in the opted-in Paseo
 plugin also attempt chat delivery. See the [work-board contract](../README.md#work-board).
 
 ## Before you start

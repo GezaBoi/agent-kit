@@ -6,7 +6,8 @@ import { createContext, useContext, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
 import { boardKey, errorText, recipientName, updateBoardItem, type Target } from "./data";
-import { age, Button, Card, Copy, Input, styles, useColors } from "./ui";
+import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
+import { questionState, questionThreads } from "./view-data";
 
 export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> & {
   refreshBadges: () => void;
@@ -66,11 +67,13 @@ function useDelivery(preview: ReturnType<typeof usePreview>) {
   return mutation;
 }
 
-function DeliveryStatus({ item, questionId }: { item: BoardItem; questionId?: string }) {
+function DeliveryStatus({ item, questionId, showAccepted = true }: {
+  item: BoardItem; questionId?: string; showAccepted?: boolean;
+}) {
   const relevant = item.delivery_receipts.filter((receipt) =>
     questionId ? receipt.question_id === questionId : receipt.kind !== "answer");
   const visible = relevant.flatMap((receipt, index) => receipt.recipients
-    .filter(({ status }) => index === relevant.length - 1 || status !== "accepted")
+    .filter(({ status }) => status !== "accepted" || (showAccepted && index === relevant.length - 1))
     .map((recipient) => ({ key: receipt.id + "/" + recipient.agentId, recipient, kind: receipt.kind })));
   if (!visible.length) return null;
   return <View accessibilityLiveRegion="polite" style={styles.stack}>
@@ -113,8 +116,9 @@ function Recipients({ preview }: { preview: ReturnType<typeof usePreview> }) {
   </View>;
 }
 
-export function QuestionCard({ item, question, target, showItem }: {
+export function QuestionCard({ item, question, target, now, showItem, followedUp }: {
   item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; showItem?: boolean;
+  now: number; followedUp?: boolean;
 }) {
   const [choice, setChoice] = useState<number | null>(null);
   const [custom, setCustom] = useState(false);
@@ -130,11 +134,22 @@ export function QuestionCard({ item, question, target, showItem }: {
   const confirmedRecipients = confirmation(preview);
   const disabled = mutation.isPending || !confirmedRecipients;
   const askMeta = showItem ? `${item.project} · ${item.title} · ` : "";
+  const state = questionState(question, now, followedUp);
 
   return <Card muted={Boolean(question.answer)}>
-    <Copy tone="muted">{askMeta}Asked {age(question.asked_at)}</Copy>
+    <View style={styles.row}>
+      <Copy tone="muted">{askMeta}{question.id} · Asked {age(question.asked_at, now)}</Copy>
+      {state === "open" && <Chip>Open</Chip>}
+      {state === "waiting" && <Chip>Answered · Waiting for agent</Chip>}
+      {state === "overdue" && <Chip tone="warning">Waiting for agent</Chip>}
+      {state === "resolved" && <Chip tone="success">Resolved</Chip>}
+      {state === "followed-up" && <Chip>Followed up</Chip>}
+    </View>
     <Copy heading="item">{question.text}</Copy>
-    {question.answer ? <Copy tone="muted">{question.answer.by} · {question.answer.text} · {age(question.answer.at)}</Copy>
+    {question.answer ? <>
+      <Copy tone="muted">{question.answer.by} · {question.answer.text} · Answered {age(question.answer.at, now)}</Copy>
+      {question.resolution && <Copy>{question.resolution.note}</Copy>}
+    </>
       : <>
         {target && !responding ? <Button label="Answer…" press={() => setResponding(true)} /> : target ? <>
           {question.choices.length > 0 && <View accessibilityRole="radiogroup" style={styles.row}>
@@ -157,6 +172,32 @@ export function QuestionCard({ item, question, target, showItem }: {
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
     <DeliveryStatus item={item} questionId={question.id} />
   </Card>;
+}
+
+function FollowedUpQuestion({ item, question, target, now }: {
+  item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; now: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return <View style={styles.stack}>
+    <Button label={`${question.id} · Followed up`} selected={expanded}
+      press={() => setExpanded(!expanded)} />
+    {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
+      : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}
+  </View>;
+}
+
+export function QuestionThreads({ item, target, now }: { item: BoardItem; target: Target | null; now: number }) {
+  return questionThreads(item.questions).map((thread) => (
+    <View key={thread[0].id} style={styles.stack}>
+      {thread.map((question, index) => (
+        <View key={question.id} style={{ marginStart: Math.min(index, 3) * 8 }}>
+          {index < thread.length - 1
+            ? <FollowedUpQuestion item={item} question={question} target={target} now={now} />
+            : <QuestionCard item={item} question={question} target={target} now={now} />}
+        </View>
+      ))}
+    </View>
+  ));
 }
 
 export function ClaimControl({ item, target, canClaim }: {

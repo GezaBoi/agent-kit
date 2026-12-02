@@ -117,8 +117,8 @@ export function Card({ children, stale, muted, highlighted }: {
   ]}>{children}</View>;
 }
 
-export function age(at: string) {
-  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60_000));
+export function age(at: string, now = Date.now()) {
+  const minutes = Math.max(0, Math.floor((now - Date.parse(at)) / 60_000));
   if (minutes < 1) return "just now";
   if (minutes < 60) return `${minutes}m ago`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;

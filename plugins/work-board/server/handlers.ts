@@ -75,8 +75,13 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
   const actor = displayName(actorName);
   const isCasey = actorName === "Casey";
   if (action.kind === "answer") {
-    const { text } = openQuestion(item, action.questionId);
-    return { primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${quote(action.text)}. Resume from here.` };
+    const { id, text } = openQuestion(item, action.questionId);
+    const board = "agent-kit board";
+    return {
+      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${quote(action.text)}. Resume from here.\n`
+        + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back, `
+        + `or ${board} resolve ${item.deliverable} ${id} --note "..." when it’s handled. Chat replies are optional.`,
+    };
   }
   const note = action.note ? ` Note: ${quote(action.note)}.` : "";
   const title = quote(item.title);

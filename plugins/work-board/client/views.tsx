@@ -3,8 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
-import { ChatButton, ClaimControl, Mockups, QuestionCard } from "./actions";
-import { projectItems, recentlyDone, visibleQuestion } from "./view-data";
+import { ChatButton, ClaimControl, Mockups, QuestionCard, QuestionThreads } from "./actions";
+import { openQuestions, overdueQuestions, projectItems, recentlyDone } from "./view-data";
 import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
 import { boardKey, type Repository, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
@@ -107,8 +107,9 @@ function canClaim(item: BoardItem) {
     && (item.derived.waiting_on_you || item.derived.stale || item.blockers.length > 0 || item.status === "blocked");
 }
 
-function ItemCard({ item, target, openProject, showQuestions, muted }: {
+function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
   item: BoardItem; target: Target | null; openProject?: () => void; showQuestions?: boolean; muted?: boolean;
+  now: number;
 }) {
   const [expanded, setExpanded] = useState(false);
   return <Card stale={item.derived.stale} muted={muted || item.derived.attention_suppressed}>
@@ -116,9 +117,8 @@ function ItemCard({ item, target, openProject, showQuestions, muted }: {
     <StatusChips item={item} />
     <Copy heading="item">{item.title}</Copy>
     <Summary item={item} />
-    {showQuestions ? item.questions.filter((q) => expanded || visibleQuestion(item, q)).map((question) => (
-      <QuestionCard key={question.id} item={item} target={target} question={question} />
-    )) : item.derived.open_question_count > 0 && <Copy tone="muted">
+    {showQuestions ? <QuestionThreads item={item} target={target} now={now} />
+      : item.derived.open_question_count > 0 && <Copy tone="muted">
       {item.derived.open_question_count} open {item.derived.open_question_count === 1 ? "question" : "questions"}
     </Copy>}
     <ClaimControl item={item} target={target} canClaim={canClaim(item)} />
@@ -136,8 +136,8 @@ function ItemCard({ item, target, openProject, showQuestions, muted }: {
   </Card>;
 }
 
-export function DeliverableView({ repo, item, scope, highlight }: {
-  repo: Repository; item: BoardItem; scope: BoardScope; highlight?: string;
+export function DeliverableView({ repo, item, scope, now, highlight }: {
+  repo: Repository; item: BoardItem; scope: BoardScope; now: number; highlight?: string;
 }) {
   const target = scopedTarget(repo, item, scope);
   return <>
@@ -153,8 +153,7 @@ export function DeliverableView({ repo, item, scope, highlight }: {
     <View style={styles.section}>
       <Copy heading="section">Questions · {item.derived.open_question_count} open</Copy>
       {!item.questions.length && <Copy tone="muted">No questions recorded.</Copy>}
-      {[...item.questions].sort((a, b) => Number(Boolean(a.answer)) - Number(Boolean(b.answer)))
-        .map((question) => <QuestionCard key={question.id} item={item} target={target} question={question} />)}
+      <QuestionThreads item={item} target={target} now={now} />
     </View>
     <Details item={item} target={target} highlight={highlight} />
   </>;
@@ -196,8 +195,8 @@ function ProjectOrchestrator({ repo, host }: { repo: Repository; host: PluginScr
   </Copy> : null;
 }
 
-export function ProjectView({ repo, scope, compact, host }: {
-  repo: Repository; scope?: BoardScope; compact: boolean; host: PluginScreenProps["host"];
+export function ProjectView({ repo, scope, now, compact, host }: {
+  repo: Repository; scope?: BoardScope; now: number; compact: boolean; host: PluginScreenProps["host"];
 }) {
   const colors = useColors();
   const lanes: BoardItem["status"][] = compact
@@ -224,7 +223,7 @@ export function ProjectView({ repo, scope, compact, host }: {
     }]}>
       <GroupTitle title={statusNames[status]} count={rows.length} />
       {rows.map((item) => <ItemCard key={item.deliverable} item={item}
-        target={scopedTarget(repo, item, scope)} showQuestions />)}
+        target={scopedTarget(repo, item, scope)} now={now} showQuestions />)}
       {!rows.length && <Copy tone="muted">No deliverables</Copy>}
     </View>;
   });
@@ -238,16 +237,18 @@ export function ProjectView({ repo, scope, compact, host }: {
   </>;
 }
 
-export function Overview({ repositories, openProject }: {
-  repositories: Repository[]; openProject: (key: string) => void;
+export function Overview({ repositories, now, openProject }: {
+  repositories: Repository[]; now: number; openProject: (key: string) => void;
 }) {
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
   const active = rows.filter(({ item }) => item.status !== "done");
   const recent = recentlyDone(rows);
-  const openQuestions = rows.flatMap(({ repo, item }) => item.questions.map((question) => ({ repo, item, question })))
-    .filter(({ item, question }) => visibleQuestion(item, question))
-    .sort((a, b) => Number(Boolean(a.question.answer)) - Number(Boolean(b.question.answer))
-      || Date.parse(a.question.asked_at) - Date.parse(b.question.asked_at));
+  const toAnswer = rows.flatMap(({ repo, item }) => openQuestions(item).map((question) => ({ repo, item, question })))
+    .sort((a, b) => Date.parse(a.question.asked_at) - Date.parse(b.question.asked_at));
+  const overdue = rows.flatMap(({ repo, item }) => {
+    const questions = overdueQuestions(item, now);
+    return questions.length ? [{ repo, item, questions }] : [];
+  });
   const waiting = active.filter(({ item }) => item.derived.waiting_on_you);
   const othersWaiting = active.filter(({ item }) => item.owner_wait && !item.derived.waiting_on_you);
   const remaining = active.filter(({ item }) => !item.owner_wait && !item.derived.waiting_on_you);
@@ -262,7 +263,7 @@ export function Overview({ repositories, openProject }: {
       <GroupTitle title={title} count={countsAttention
         ? entries.filter(({ item }) => !item.derived.attention_suppressed).length : entries.length} />
       {entries.map(({ repo, item }) => <ItemCard key={`${repo.repository_key}/${item.deliverable}`}
-        item={item} target={scopedTarget(repo, item)} muted={muted}
+        item={item} target={scopedTarget(repo, item)} now={now} muted={muted}
         openProject={() => openProject(repo.repository_key)} />)}
     </View>;
   }
@@ -281,12 +282,23 @@ export function Overview({ repositories, openProject }: {
         {latest ? ` · Updated ${age(latest.updated_at)}` : ""}</Copy>
     </View>
     <View style={styles.section}>
-      <GroupTitle title="Questions for you" count={openQuestions.filter(({ question }) => !question.answer).length} />
-      {!openQuestions.length && <Copy tone="muted">No open questions.</Copy>}
-      {openQuestions.map(({ repo, item, question }) => <QuestionCard
+      <GroupTitle title="Questions for you" count={toAnswer.length} />
+      {!toAnswer.length && <Copy tone="muted">No open questions.</Copy>}
+      {toAnswer.map(({ repo, item, question }) => <QuestionCard
         key={`${repo.repository_key}/${item.deliverable}/${question.id}`}
-        item={item} target={scopedTarget(repo, item)} question={question} showItem />)}
+        item={item} target={scopedTarget(repo, item)} question={question} now={now} showItem />)}
     </View>
+    {overdue.length > 0 && <View style={styles.section}>
+      <GroupTitle title="Waiting for agent" count={overdue.reduce((count, row) => count + row.questions.length, 0)} />
+      {overdue.map(({ repo, item, questions }) => <Card key={`${repo.repository_key}/${item.deliverable}`}>
+        <Copy tone="muted">{repo.project}</Copy>
+        <Copy heading="item">{item.title}</Copy>
+        {questions.map(({ id, answer }) => answer && <Copy key={id} tone="warning">
+          {id} · Answered {age(answer.at, now)} · Waiting for agent
+        </Copy>)}
+        <Button label="Open project board" press={() => openProject(repo.repository_key)} />
+      </Card>)}
+    </View>}
     {group("Waiting on you", waiting.sort(urgentFirst), true)}
     {group("Blocked", blocked.sort(urgentFirst), true)}
     {group("Stale", stale.sort(urgentFirst))}

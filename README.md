@@ -289,7 +289,7 @@ come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 `agent-kit board` records project deliverables, status, next action, blockers,
 checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
 `start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `ask`, `answer`,
-`claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
+`resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
 The plugin also uses `identity` for Git verification and `delivery` to record
 recipient outcomes.
 Run it from any worktree of the repository: linked worktrees share a private
@@ -304,8 +304,17 @@ Leads and Orchestrators create and maintain items. Workers check only their own
 assigned checklist items and report outcomes to the Lead. Record owner questions
 with `agent-kit board ask` and report them through the normal owner channel.
 `ask` uses the caller's `PASEO_AGENT_ID` in an agent session. Offline, supply
-`--by AGENT_ID`. CLI `ask`, `answer`, `claim` and `resume` persist board state
+`--by AGENT_ID`. CLI `ask`, `answer`, `resolve`, `claim` and `resume` persist board state
 only. Confirming an answer, claim or resume in Paseo also attempts delivery.
+
+When an answer arrives, use `agent-kit board ask <deliverable> "..." --follow-up q-N`
+if you need to ask another question. This opens a linked question and closes
+the answered one in the same write. When the answer is handled, use
+`agent-kit board resolve <deliverable> q-N --note "..."` to close it and record
+the outcome. Update the deliverable with `agent-kit board next <deliverable> --next "..."`
+if the next action changes. Answers awaiting either action show a “Waiting for
+agent” warning after two hours.
+
 Link an approved design with `board link DELIVERABLE --design SLUG`. Local
 `list` and `show` also save a discovered `design/canvas.json` pointer and
 artboard titles before worktree cleanup. Mockups and Designer chat appear when a

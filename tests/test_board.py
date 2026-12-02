@@ -188,6 +188,80 @@ esac
         self.assertFalse(response['item']['derived']['attention_suppressed'])
         self.assertIn('no claim', self.rejected('resume', 'work'))
 
+    def test_question_thread_can_continue_and_resolve_across_worktrees(self):
+        self.board('add', 'Implement board')
+        linked = self.linked()
+        self.board('ask', 'work', 'First?')
+        first_answer = self.board('answer', 'work', 'q-1', '--text', 'First answer')['question']
+        state = self.state_file()
+        before = state.read_bytes()
+        self.assertNotIn('resolution', first_answer)
+        self.assertNotIn('follow_up_to', first_answer)
+        self.assertEqual(self.board('show', 'work', cwd=linked)['item']['questions'], [first_answer])
+        self.assertEqual(self.board('list', '--all')['repositories'][0]['items'][0]['questions'], [first_answer])
+        self.assertEqual(state.read_bytes(), before)
+
+        follow_up = self.board('ask', 'work', 'Second?', '--follow-up', 'q-1', cwd=linked)
+        parent, child = follow_up['item']['questions']
+        self.assertEqual(child, follow_up['question'])
+        self.assertEqual(child['id'], 'q-2')
+        self.assertEqual(child['follow_up_to'], 'q-1')
+        self.assertIsNone(child['answer'])
+        self.assertEqual(parent['answer'], first_answer['answer'])
+        self.assertEqual(parent['resolution'], {'note': 'follow-up q-2', 'at': child['asked_at']})
+        self.assertEqual(follow_up['item']['derived']['open_question_count'], 1)
+
+        self.board('answer', 'work', 'q-2', '--text', 'Second answer')
+        third = self.board('ask', 'work', 'Third?', '--follow-up', 'q-2')['question']
+        self.assertEqual(third['follow_up_to'], 'q-2')
+        self.board('answer', 'work', 'q-3', '--text', 'Third answer', cwd=linked)
+        output = self.run_cmd(CLI, 'board', 'resolve', 'work', 'q-3', '--note', 'Applied the answer')
+        self.assertIn('Resolution: Applied the answer', output.stdout.splitlines())
+        item = self.board('show', 'work')['item']
+        self.assertEqual([row['resolution']['note'] for row in item['questions']],
+                         ['follow-up q-2', 'follow-up q-3', 'Applied the answer'])
+        self.assertEqual(item['derived']['open_question_count'], 0)
+
+    def test_question_closure_rejects_invalid_transitions_without_writing(self):
+        self.board('add', 'Implement board')
+        self.board('ask', 'work', 'First?')
+        state = self.state_file()
+        for target, diagnostic in [('missing', 'unknown question ID'), ('q-1', 'still open')]:
+            before = state.read_bytes()
+            self.assertIn(diagnostic, self.rejected('ask', 'work', 'Next?', '--follow-up', target))
+            self.assertIn(diagnostic, self.rejected('resolve', 'work', target, '--note', 'Handled'))
+            self.assertEqual(state.read_bytes(), before)
+
+        self.board('answer', 'work', 'q-1', '--text', 'Answer')
+        before = state.read_bytes()
+        self.assertIn('already exists', self.rejected('ask', 'work', 'Next?', '--follow-up', 'q-1', '--id', 'q-1'))
+        self.assertIn('--note', self.rejected('resolve', 'work', 'q-1'))
+        self.assertEqual(state.read_bytes(), before)
+
+        self.board('resolve', 'work', 'q-1', '--note', 'Handled')
+        before = state.read_bytes()
+        self.assertIn('already closed', self.rejected('resolve', 'work', 'q-1', '--note', 'Again'))
+        self.assertIn('already closed', self.rejected('ask', 'work', 'Next?', '--follow-up', 'q-1'))
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_concurrent_follow_ups_close_the_parent_only_once(self):
+        self.board('add', 'Implement board')
+        self.board('ask', 'work', 'First?')
+        self.board('answer', 'work', 'q-1', '--text', 'Answer')
+        linked = self.linked()
+
+        def follow_up(cwd):
+            return subprocess.run([CLI, 'board', 'ask', 'work', 'Next?', '--follow-up', 'q-1', '--json'],
+                                  cwd=cwd, env=self.env, capture_output=True, text=True, timeout=12)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(follow_up, [self.repo, linked]), key=lambda proc: proc.returncode)
+        self.assertEqual([proc.returncode for proc in results], [0, 2])
+        self.assertIn('already closed', results[1].stderr)
+        parent, child = self.board('show', 'work')['item']['questions']
+        self.assertEqual(parent['resolution']['note'], 'follow-up q-2')
+        self.assertEqual(child['follow_up_to'], parent['id'])
+
     def test_ask_binds_to_the_calling_agent_and_accepts_explicit_offline_identity(self):
         self.board('add', 'Implement board')
         reviewer = {**self.env, 'PASEO_AGENT_ID': 'reviewer'}
