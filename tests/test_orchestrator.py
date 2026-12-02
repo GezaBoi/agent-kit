@@ -100,6 +100,16 @@ class OrchestratorTests(unittest.TestCase):
     def test_omits_predecessor_section_without_predecessor(self):
         self.assertNotIn('## Predecessor', self.run_kit().stdout)
 
+    def test_kit_problem_routing_matches_the_audience(self):
+        technical = self.run_kit().stdout
+        self.assertIn('Kit, tooling and process problems go to the Main Orchestrator '
+                      'as friction items with `scope=kit`.', technical)
+        operator = self.run_kit(repo=self.fresh_project()).stdout
+        self.assertNotIn('Main Orchestrator', operator)
+        self.assertIn('Report kit, tooling and process problems to **example** in plain words', operator)
+        self.assertIn(f'If `{shlex.quote(str(ROOT))}/tools/friction` is available, '
+                      'log the problem with `--scope kit`.', operator)
+
     def test_launch_uses_root_workspace_labels_and_machine_defaults(self):
         self.env['PASEO_HOST'] = 'ssh://technical.example'
         out = self.run_kit('--launch', '--predecessor', 'old-1', '--mode', 'auto').stdout
