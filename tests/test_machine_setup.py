@@ -307,10 +307,10 @@ print(json.dumps(data[key]))
     def test_partial_apply_compensates_earlier_writes(self):
         atomic_write = machine_setup.atomic_write
 
-        def fail_claude(path, desired):
+        def fail_claude(path, desired, expected=None):
             if path == self.paths['claude']:
                 raise OSError('PRIVATE_FAULT')
-            atomic_write(path, desired)
+            atomic_write(path, desired, expected)
 
         result = self.invoke_with_fault(['--apply'], fail_claude)
         self.assertIn('restored', result['error'])
@@ -323,10 +323,10 @@ print(json.dumps(data[key]))
     def test_partial_apply_leaves_recovery_backup_if_compensation_fails(self):
         atomic_write = machine_setup.atomic_write
 
-        def fail_claude_and_restore(path, desired):
+        def fail_claude_and_restore(path, desired, expected=None):
             if path == self.paths['claude'] or (path == self.paths['paseo'] and desired.data is None):
                 raise OSError('PRIVATE_FAULT')
-            atomic_write(path, desired)
+            atomic_write(path, desired, expected)
 
         result = self.invoke_with_fault(['--apply'], fail_claude_and_restore)
         self.assertIn('restoration incomplete', result['error'])
@@ -339,10 +339,10 @@ print(json.dumps(data[key]))
         stamp = self.command('--apply')['backup_stamp']
         atomic_write = machine_setup.atomic_write
 
-        def fail_paseo(path, desired):
+        def fail_paseo(path, desired, expected=None):
             if path == self.paths['paseo']:
                 raise OSError('PRIVATE_FAULT')
-            atomic_write(path, desired)
+            atomic_write(path, desired, expected)
 
         result = self.invoke_with_fault(['--rollback', stamp], fail_paseo)
         self.assertEqual(result['changed_files'], [str(self.paths['claude'])])
@@ -364,6 +364,210 @@ print(json.dumps(data[key]))
         retry = self.command('--rollback', stamp)
         self.assertEqual(retry['changed_files'], [])
         self.assertFalse(retry['reload_required'])
+
+    def test_approval_rejects_provider_drift_and_replay_after_rollback(self):
+        plan = self.command()['plan_id']
+        self.assertRegex(plan, r'^[0-9a-f]{64}$')
+        self.discovery(PROVIDERS)
+        rejected = self.command('--apply', '--expect-plan', plan, status=2)
+        self.assertIn('new preview', rejected['error'])
+        self.assertFalse(self.backups.exists())
+        self.discovery()
+        applied = self.command('--apply', '--expect-plan', plan)
+        stamp = applied['backup_stamp']
+        self.command('--rollback', stamp)
+        rejected = self.command('--apply', '--expect-plan', plan, status=2)
+        self.assertIn('new preview', rejected['error'])
+        self.assertNotEqual(self.command()['plan_id'], plan)
+        self.assertIn('requires --apply', self.command('--expect-plan', plan, status=2)['error'])
+
+    def test_approval_rejects_drift_in_an_unchanged_selected_file(self):
+        self.command('--apply')
+        config = json.loads(self.paths['paseo'].read_text())
+        config['daemon']['agentProfiles'].pop()
+        self.paths['paseo'].write_text(json.dumps(config))
+        preview = self.command()
+        self.assertEqual(preview['changed_files'], [str(self.paths['paseo'])])
+        with self.paths['claude'].open('a') as file:
+            file.write(' ')
+        stamps = set(self.backups.iterdir())
+        rejected = self.command('--apply', '--expect-plan', preview['plan_id'], status=2)
+        self.assertIn('new preview', rejected['error'])
+        self.assertEqual(set(self.backups.iterdir()), stamps)
+        self.assertEqual(json.loads(self.paths['paseo'].read_text()), config)
+
+    def test_approval_rechecks_discovery_after_lock_before_creating_state(self):
+        approval = self.command()['plan_id']
+        lock = machine_setup.machine_lock
+
+        @contextlib.contextmanager
+        def lock_with_drift():
+            with lock():
+                self.discovery(PROVIDERS)
+                yield
+
+        output = io.StringIO()
+        with patch.object(machine_setup, 'machine_lock', lock_with_drift), contextlib.redirect_stdout(output):
+            self.assertEqual(machine_setup.main(['--apply', '--expect-plan', approval, '--json']), 2)
+        self.assertIn('new preview', json.loads(output.getvalue())['error'])
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_thinking_retained_only_for_unchanged_model_with_unknown_options(self):
+        self.discovery(claude=[{'id': row['id']} for row in CLAUDE_MODELS])
+        self.write('paseo', json.dumps({'daemon': {'agentProfiles': [
+            {'name': 'Orchestrator', 'provider': 'claude', 'model': CLAUDE_MODELS[0]['id'],
+             'thinkingOptionId': 'xhigh'},
+            {'name': 'Watcher', 'provider': 'codex', 'model': 'old', 'thinkingOptionId': 'xhigh'},
+        ]}}).encode())
+        self.command('--apply')
+        roles = self.profiles()
+        self.assertEqual(roles['Orchestrator']['thinkingOptionId'], 'xhigh')
+        self.assertNotIn('thinkingOptionId', roles['Watcher'])
+        self.discovery(claude=[{**CLAUDE_MODELS[0], 'thinkingOptionIds': []}, *CLAUDE_MODELS[1:]])
+        self.command('--apply')
+        self.assertNotIn('thinkingOptionId', self.profiles()['Orchestrator'])
+
+    def test_discovery_times_out_and_discards_oversize_output(self):
+        env = os.environ.copy()
+        with patch.object(machine_setup, 'DISCOVERY_MAX_BYTES', 32):
+            result = machine_setup.bounded_stdout(
+                [sys.executable, '-c', 'print("x" * 1000000)'], env)
+        self.assertIsNone(result)
+        with patch.object(machine_setup, 'DISCOVERY_TIMEOUT', 0.1):
+            result = machine_setup.bounded_stdout(
+                [sys.executable, '-c', 'import time; time.sleep(20)'], env)
+        self.assertIsNone(result)
+
+    def test_publish_refuses_an_edit_after_scratch_fsync(self):
+        path = self.write('claude', b'{}')
+        expected = machine_setup.snapshot(path)
+        fsync = os.fsync
+
+        def edit_after_sync(fd):
+            fsync(fd)
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                path.write_bytes(b'{"new": true}')
+
+        with patch.object(os, 'fsync', side_effect=edit_after_sync):
+            with self.assertRaisesRegex(machine_setup.SetupError, 'changed before publication'):
+                machine_setup.atomic_write(path, machine_setup.Snapshot(b'{"setup": true}', 0o600), expected)
+        self.assertEqual(path.read_bytes(), b'{"new": true}')
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_publish_refuses_parent_substitution(self):
+        path = self.write('claude', b'{}')
+        expected = machine_setup.snapshot(path)
+        moved = self.home / 'moved'
+        outside = self.base / 'other'
+        outside.mkdir()
+        (outside / path.name).write_bytes(b'outside')
+        fsync = os.fsync
+
+        def substitute(fd):
+            fsync(fd)
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                path.parent.rename(moved)
+                path.parent.symlink_to(outside, target_is_directory=True)
+
+        with patch.object(os, 'fsync', side_effect=substitute):
+            with self.assertRaisesRegex(machine_setup.SetupError, 'symlink'):
+                machine_setup.atomic_write(path, machine_setup.Snapshot(b'{"setup": true}', 0o600), expected)
+        self.assertEqual((outside / path.name).read_bytes(), b'outside')
+        self.assertEqual((moved / path.name).read_bytes(), b'{}')
+        self.assertEqual(list(moved.iterdir()), [moved / path.name])
+
+    def test_new_backup_ancestors_fsynced_before_target_mutation(self):
+        directories = []
+        fsync = os.fsync
+        atomic = machine_setup.atomic_write
+
+        def record(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                directories.append(os.fstat(fd).st_ino)
+            fsync(fd)
+
+        def check_before_target(path, desired, expected=None):
+            if path in self.paths.values():
+                ancestors = [self.home, self.home / 'state', self.backups.parent, self.backups]
+                self.assertEqual(directories[:4], [item.stat().st_ino for item in ancestors])
+            atomic(path, desired, expected)
+
+        with patch.object(os, 'fsync', side_effect=record), patch.object(
+            machine_setup, 'atomic_write', side_effect=check_before_target,
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(machine_setup.main(['--apply', '--json']), 0)
+
+    def test_interrupted_journal_publication_blocks_only_published_transactions(self):
+        save = machine_setup.save_manifest
+
+        def fail_after_publish(directory, manifest):
+            save(directory, manifest)
+            raise OSError('PRIVATE_FAULT')
+
+        with patch.object(machine_setup, 'save_manifest', side_effect=OSError):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(machine_setup.main(['--apply', '--json']), 2)
+        abandoned = json.loads(out.getvalue())['backup_stamp']
+        self.assertTrue(abandoned)
+        self.assertIn('abandoned', self.command('--rollback', abandoned, status=2)['error'])
+
+        with patch.object(machine_setup, 'save_manifest', side_effect=fail_after_publish):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(machine_setup.main(['--apply', '--json']), 2)
+        published = json.loads(out.getvalue())['backup_stamp']
+        blocked = self.command('--apply', status=2)
+        self.assertEqual(blocked['backup_stamp'], published)
+        self.assertIn(published, blocked['error'])
+        self.assertFalse(any(path.exists() for path in self.paths.values()))
+        self.command('--rollback', published)
+        self.command('--apply')
+
+    def test_special_modes_rejected_during_preflight(self):
+        path = self.write('claude', b'{}')
+        path.chmod(0o4600)
+        self.assertIn('special permission', self.command('--apply', status=2)['error'])
+        self.assertFalse(self.backups.exists())
+
+    def test_backup_stamp_increases_when_wall_clock_repeats_or_moves_back(self):
+        from datetime import datetime, timezone
+
+        dates = iter([datetime(2026, 12, 2, tzinfo=timezone.utc)] * 2
+                     + [datetime(2025, 1, 1, tzinfo=timezone.utc)])
+
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return next(dates)
+
+        with patch.object(machine_setup, 'datetime', FixedClock), machine_setup.transaction_lock(self.backups):
+            stamps = [machine_setup.reserve_backup(self.backups, {}).name for _ in range(3)]
+        self.assertEqual(stamps, ['20261202T000000.000000Z', '20261202T000000.000001Z',
+                                  '20261202T000000.000002Z'])
+
+    def test_setup_lock_serializes_processes_with_different_state_roots(self):
+        other_root = self.base / 'other-state'
+        script = (
+            'from pathlib import Path\n'
+            'import sys\n'
+            'from tools.machine_setup import machine_lock, transaction_lock\n'
+            'sys.stdin.readline()\n'
+            'print("ready", flush=True)\n'
+            'with machine_lock(), transaction_lock(Path(sys.argv[1])):\n'
+            '    print("locked", flush=True)\n'
+        )
+        with subprocess.Popen([sys.executable, '-c', script, str(other_root)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=ROOT) as process:
+            with machine_setup.machine_lock(), machine_setup.transaction_lock(self.backups):
+                process.stdin.write('\n')
+                process.stdin.flush()
+                self.assertEqual(process.stdout.readline().strip(), 'ready')
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.communicate(timeout=0.2)
+                self.assertFalse(other_root.exists())
+            output, error = process.communicate(timeout=5)
+        self.assertEqual((process.returncode, output.strip(), error), (0, 'locked', ''))
 
 
 if __name__ == '__main__':

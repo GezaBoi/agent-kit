@@ -2,17 +2,20 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import selectors
 import shutil
 import stat
 import subprocess
-import tempfile
+import time
 import tomllib
 
 PROVIDERS = ('claude', 'codex')
@@ -44,6 +47,10 @@ CODEX_DEFAULT_WINDOWS = {
 }
 UNAVAILABLE = {'unavailable', 'disabled', 'not-installed', 'not installed', 'error'}
 THINKING = ('high', 'medium', 'low')
+DISCOVERY_TIMEOUT = 4
+DISCOVERY_MAX_BYTES = 256 * 1024
+STAMP_FORMAT = '%Y%m%dT%H%M%S.%fZ'
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DISCOVERY_LIMITS = (
     'Discovery uses Paseo provider and model availability or local CLI installation. '
     'Login, subscription entitlements, and model access are unverified.'
@@ -52,6 +59,14 @@ DISCOVERY_LIMITS = (
 
 class SetupError(ValueError):
     """An error whose message can safely be emitted to operators."""
+
+
+class UnsafePath(SetupError):
+    """A path could not be opened without following a symlink."""
+
+
+class PublishConflict(SetupError):
+    """The target changed before this write published anything."""
 
 
 @dataclass(frozen=True)
@@ -80,7 +95,8 @@ def locations():
     home = Path.home()
 
     def directory(variable, default):
-        return Path(os.environ.get(variable) or default).expanduser().absolute()
+        raw = Path(os.environ.get(variable) or default).expanduser().absolute()
+        return Path('/' + str(raw).lstrip('/'))
 
     return {
         'paseo': directory('PASEO_HOME', home / '.paseo') / 'config.json',
@@ -100,16 +116,38 @@ def advertised(row):
             and str(row.get('status', '')).lower() not in UNAVAILABLE)
 
 
+def bounded_stdout(command, env):
+    deadline = time.monotonic() + DISCOVERY_TIMEOUT
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            output = bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while len(output) <= DISCOVERY_MAX_BYTES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        return None
+                    chunk = os.read(process.stdout.fileno(), min(16_384, DISCOVERY_MAX_BYTES + 1 - len(output)))
+                    if not chunk:
+                        status = process.wait(timeout=max(0, deadline - time.monotonic()))
+                        return bytes(output) if status == 0 else None
+                    output.extend(chunk)
+            return None
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def paseo_rows(home, *args, key):
     # Pin discovery to the local home we intend to set up.
     env = {name: value for name, value in os.environ.items() if name != 'PASEO_HOST'}
     try:
-        result = subprocess.run(
-            ['paseo', 'provider', *args, '--json', '--home', str(home)],
-            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True,
-        )
-        rows = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        output = bounded_stdout(['paseo', 'provider', *args, '--json', '--home', str(home)], env)
+        if output is None:
+            return None
+        rows = json.loads(output)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         return None
     if isinstance(rows, dict):
         rows = rows.get(key)
@@ -173,14 +211,21 @@ def codex_model(models, preferred):
     return next(iter(models))
 
 
-def thinking_option(row, desired):
-    default = row.get('defaultThinkingOptionId')
-    options = row.get('thinkingOptionIds', row.get('thinkingOptions', [default]))
+def thinking_options(row):
+    options = row.get('thinkingOptionIds', row.get('thinkingOptions'))
     if isinstance(options, str):
         options = [part.strip() for part in options.split(',')]
     if not isinstance(options, list):
         return None
-    options = [item.get('id') if isinstance(item, dict) else item for item in options]
+    ids = [item.get('id') if isinstance(item, dict) else item for item in options]
+    return ids if all(is_id(item) for item in ids) else None
+
+
+def thinking_option(row, desired):
+    default = row.get('defaultThinkingOptionId')
+    options = thinking_options(row)
+    if options is None:
+        options = [default]
     for candidate in (desired, default, *THINKING):
         if is_id(candidate) and candidate in options and candidate not in ('off', 'none'):
             return candidate
@@ -228,6 +273,7 @@ def compact_limit(provider, window):
 def routing(home, preset, providers):
     models = {provider: models_for(home, provider) for provider in providers}
     profiles = []
+    unknown_thinking = set()
     windows = {provider: [] for provider in providers}
     for role, (family, codex_preference, effort) in ROLES.items():
         provider = preset
@@ -237,6 +283,8 @@ def routing(home, preset, providers):
                  else codex_model(models[provider], codex_preference))
         row = models[provider][model]
         profile = {'name': role, 'provider': provider, 'model': model}
+        if thinking_options(row) is None:
+            unknown_thinking.add(role)
         mode = profile_mode(provider, providers[provider])
         if mode:
             profile['modeId'] = mode
@@ -247,29 +295,53 @@ def routing(home, preset, providers):
         windows[provider].append(model_window(provider, model, row))
     # These settings are shared across roles, so respect the smallest chosen window.
     settings = {provider: compact_limit(provider, min(sizes)) for provider, sizes in windows.items()}
-    return profiles, settings
+    return profiles, settings, unknown_thinking
+
+
+@contextmanager
+def directory_fd(path, *, create=False):
+    if not path.is_absolute() or '..' in path.parts:
+        raise SetupError('setup paths must be absolute and cannot contain parent traversal')
+    fd = os.open(path.anchor, DIR_FLAGS)
+    try:
+        for component in path.parts[1:]:
+            try:
+                if create:
+                    try:
+                        os.mkdir(component, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.fsync(fd)
+                child = os.open(component, DIR_FLAGS, dir_fd=fd)
+            except NotADirectoryError:
+                raise UnsafePath('a setup parent path is a symlink or is not a directory. '
+                                 'Use a real path with no symlink components, such as /private/tmp on macOS.') from None
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise UnsafePath('a setup parent path is a symlink. Use a real path, such as /private/tmp on macOS.') from None
+                raise
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def check_parents(path):
-    if '..' in path.parts:
-        raise SetupError('setup paths cannot contain parent traversal')
-    for parent in reversed(path.parents):
-        try:
-            mode = parent.lstat().st_mode
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISDIR(mode):
-            raise SetupError('a setup parent path is a symlink or is not a directory. '
-                             'Use a real path with no symlink components, such as /private/tmp on macOS.')
-
-
-def snapshot(path, private=False):
-    check_parents(path)
     try:
-        entry = path.lstat()
+        with directory_fd(path.parent):
+            pass
+    except FileNotFoundError:
+        pass
+
+
+def read_snapshot(parent, name, private=False):
+    try:
+        entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if not stat.S_ISREG(entry.st_mode):
-            raise SetupError('setup files must be regular files without symlinks. Use the real path.')
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            raise UnsafePath('setup files must be regular files without symlinks. Use the real path.')
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     except FileNotFoundError:
         return ABSENT
     with os.fdopen(fd, 'rb') as file:
@@ -277,9 +349,19 @@ def snapshot(path, private=False):
         mode = stat.S_IMODE(entry.st_mode)
         if not stat.S_ISREG(entry.st_mode):
             raise SetupError('setup files must be regular files')
+        if mode & 0o7000:
+            raise SetupError('setup files cannot have special permission mode bits')
         if private and (mode != 0o600 or entry.st_uid != os.getuid()):
             raise SetupError('backup files must be private and owned by the current user')
         return Snapshot(file.read(), mode)
+
+
+def snapshot(path, private=False):
+    try:
+        with directory_fd(path.parent) as parent:
+            return read_snapshot(parent, path.name, private)
+    except FileNotFoundError:
+        return ABSENT
 
 
 def json_bytes(data):
@@ -305,7 +387,7 @@ def json_object(data, label):
     raise SetupError(f'invalid {label} JSON object')
 
 
-def paseo_config(data, profiles):
+def paseo_config(data, profiles, unknown_thinking):
     config = json_object(data, 'Paseo config')
     config.setdefault('version', 1)
     daemon = config.setdefault('daemon', {})
@@ -321,9 +403,14 @@ def paseo_config(data, profiles):
             raise SetupError(f'duplicate Paseo role profile: {name}')
         if matches:
             row = matches[0]
-            for key in ('modeId', 'thinkingOptionId'):
-                if key not in proposal:
-                    row.pop(key, None)
+            if 'modeId' not in proposal:
+                row.pop('modeId', None)
+            if (name in unknown_thinking and row.get('provider') == proposal['provider']
+                    and row.get('model') == proposal['model'] and 'thinkingOptionId' in row):
+                # Retain the old value without printing it in the preview.
+                proposal.pop('thinkingOptionId', None)
+            elif 'thinkingOptionId' not in proposal:
+                row.pop('thinkingOptionId', None)
         else:
             profile_id = 'agent_profile_agent_kit_' + name.lower().replace(' ', '_')
             if any(row.get('id') == profile_id for row in existing):
@@ -374,15 +461,20 @@ def update_toml(data, key, value):
 
 def plan(paths, preset):
     home = paths['paseo'].parent
-    check_parents(paths['paseo'])
+    with named_root('PASEO_HOME'):
+        check_parents(paths['paseo'])
     preset, reason, providers = discover(home, preset)
-    profiles, settings = routing(home, preset, providers)
+    profiles, settings, unknown_thinking = routing(home, preset, providers)
     proposed = {'paseo': {'daemon.agentProfiles': profiles}}
     selected = ['paseo', *providers]
-    originals = {name: snapshot(paths[name]) for name in selected}
+    roots = {'paseo': 'PASEO_HOME', 'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
+    originals = {}
+    for name in selected:
+        with named_root(roots[name]):
+            originals[name] = snapshot(paths[name])
 
     data = originals['paseo'].data
-    replacements = {'paseo': update_json(data, paseo_config(data, profiles), 'Paseo config')}
+    replacements = {'paseo': update_json(data, paseo_config(data, profiles, unknown_thinking), 'Paseo config')}
     for provider, limit in settings.items():
         key = SETTINGS[provider]
         proposed[provider] = {key: limit}
@@ -407,77 +499,142 @@ def plan(paths, preset):
         name: Change(paths[name], originals[name], Snapshot(replacements[name], 0o600))
         for name in selected if originals[name].data != replacements[name]
     }
-    return preset, reason, proposed, changes
+    return preset, reason, proposed, changes, originals
 
 
-def ensure_directory(path):
-    check_parents(path / 'entry')
-    if not path.exists():
-        ensure_directory(path.parent)
-        path.mkdir(mode=0o700, exist_ok=True)
-        check_parents(path / 'entry')
+@contextmanager
+def named_root(name):
+    try:
+        yield
+    except UnsafePath as error:
+        raise SetupError(f'{name}: {error}') from None
 
 
-def check_private_directory(path):
-    check_parents(path / 'entry')
-    entry = path.stat()
+def require_private_directory(fd):
+    entry = os.fstat(fd)
     if stat.S_IMODE(entry.st_mode) != 0o700 or entry.st_uid != os.getuid():
         raise SetupError('backup directories must be private and owned by the current user')
 
 
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def check_private_directory(path):
+    with directory_fd(path) as fd:
+        require_private_directory(fd)
 
 
-def atomic_write(path, desired):
-    check_parents(path)
-    if desired.data is None:
-        path.unlink()
-    else:
-        ensure_directory(path.parent)
-        fd, scratch = tempfile.mkstemp(prefix='.machine-setup-', dir=path.parent)
+def atomic_write(path, desired, expected=None):
+    with directory_fd(path.parent, create=desired.data is not None) as parent:
+        if expected is None:
+            expected = read_snapshot(parent, path.name)
+        scratch = None
         try:
-            with os.fdopen(fd, 'wb') as file:
-                file.write(desired.data)
-                file.flush()
-                os.fchmod(file.fileno(), desired.mode)
-                os.fsync(file.fileno())
-            check_parents(path)
-            os.replace(scratch, path)
+            if desired.data is not None:
+                name = '.machine-setup-' + secrets.token_hex(16)
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=parent)
+                scratch = name
+                with os.fdopen(fd, 'wb') as file:
+                    file.write(desired.data)
+                    file.flush()
+                    os.fchmod(file.fileno(), desired.mode)
+                    os.fsync(file.fileno())
+
+            try:
+                with directory_fd(path.parent) as current:
+                    if not os.path.samestat(os.fstat(parent), os.fstat(current)):
+                        raise PublishConflict('configuration parent directory changed before publication')
+                if read_snapshot(parent, path.name) != expected:
+                    raise PublishConflict('configuration changed before publication')
+            except (UnsafePath, FileNotFoundError) as error:
+                raise PublishConflict(f'configuration path changed before publication: {error}'
+                                      if isinstance(error, UnsafePath)
+                                      else 'configuration parent directory disappeared before publication') from None
+            # The dirfd anchors the operation. POSIX offers no portable content
+            # compare-and-swap against editors that ignore our transaction lock.
+            if scratch is None:
+                os.unlink(path.name, dir_fd=parent)
+            else:
+                os.replace(scratch, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                scratch = None
+            os.fsync(parent)
         finally:
-            Path(scratch).unlink(missing_ok=True)
-    sync_directory(path.parent)
+            if scratch is not None:
+                os.unlink(scratch, dir_fd=parent)
+
+
+@contextmanager
+def machine_lock():
+    # The system temporary directory has a stable inode across separate HOME,
+    # TMPDIR and XDG_STATE_HOME values. A coarse lock covers every setup target.
+    # Resolve the system anchor itself (e.g. /tmp -> /private/tmp on macOS).
+    with directory_fd(Path('/tmp').resolve(strict=True)) as shared:
+        fcntl.flock(shared, fcntl.LOCK_EX)
+        yield
 
 
 @contextmanager
 def transaction_lock(root):
-    ensure_directory(root)
-    check_private_directory(root)
-    path = root / 'lock'
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with directory_fd(root, create=True) as parent:
+        require_private_directory(parent)
+        fd = os.open('lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=parent)
+        try:
+            entry = os.fstat(fd)
+            if (not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
+                    or entry.st_uid != os.getuid()):
+                raise SetupError('backup lock must be a private regular file')
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def journal_stamps(root):
     try:
-        entry = os.fstat(fd)
-        if (not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o600
-                or entry.st_uid != os.getuid()):
-            raise SetupError('backup lock must be a private regular file')
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+        with directory_fd(root) as fd:
+            require_private_directory(fd)
+            return sorted(name for name in os.listdir(fd) if STAMP.fullmatch(name))
+    except FileNotFoundError:
+        return []
+
+
+def plan_id(paths, root, requested, resolved, proposed, originals):
+    with named_root('XDG_STATE_HOME'):
+        generation = journal_stamps(root)
+    payload = {
+        'version': 1, 'requested_preset': requested, 'resolved_preset': resolved,
+        'state_root': str(root), 'journal_generation': generation,
+        'files': {name: {'path': str(paths[name]), 'before': state.fingerprint()}
+                  for name, state in originals.items()},
+        'proposed_values': proposed,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def save_manifest(directory, manifest):
     atomic_write(directory / 'manifest.json', Snapshot(json_bytes(manifest), 0o600))
 
 
-def save_backup(root, changes, preset):
-    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-    directory = root / stamp
-    directory.mkdir(mode=0o700)
+def reserve_backup(root, result):
+    stamps = journal_stamps(root)
+    now = datetime.now(timezone.utc)
+    if stamps:
+        previous = datetime.strptime(stamps[-1], STAMP_FORMAT).replace(tzinfo=timezone.utc)
+        now = max(now, previous + timedelta(microseconds=1))
+    with directory_fd(root) as parent:
+        while True:
+            stamp = now.strftime(STAMP_FORMAT)
+            try:
+                os.mkdir(stamp, 0o700, dir_fd=parent)
+            except FileExistsError:
+                now += timedelta(microseconds=1)
+            else:
+                result['backup_stamp'] = stamp
+                os.fsync(parent)
+                return root / stamp
+
+
+def save_backup(directory, changes, preset):
     manifest = {'version': 1, 'state': 'pending', 'preset': preset, 'files': {}}
     for name, change in changes.items():
         before = change.before
@@ -487,25 +644,31 @@ def save_backup(root, changes, preset):
             'path': str(change.path), 'before': before.fingerprint(), 'after': change.after.fingerprint(),
         }
     save_manifest(directory, manifest)
-    sync_directory(root)
-    return directory, manifest
+    return manifest
 
 
 def apply(root, changes, result):
-    if not changes:
-        return
-    for name, change in changes.items():
-        if snapshot(change.path) != change.before:
-            raise SetupError(f'configuration changed during planning: {name}')
-    directory, manifest = save_backup(root, changes, result['preset'])
-    result['backup_stamp'] = directory.name
+    try:
+        directory = reserve_backup(root, result)
+        manifest = save_backup(directory, changes, result['preset'])
+    except (OSError, SetupError):
+        stamp = result['backup_stamp']
+        if stamp is None:
+            raise SetupError('could not reserve a backup journal; no settings changed') from None
+        if snapshot(root / stamp / 'manifest.json', private=True).data is not None:
+            raise SetupError('backup journal published; resolve it with --rollback before another apply') from None
+        raise SetupError('backup reservation abandoned before journal publication; no settings changed') from None
     attempted = {}
     try:
         for name, change in changes.items():
             if snapshot(change.path) != change.before:
                 raise SetupError(f'configuration changed during apply: {name}')
             attempted[name] = change
-            atomic_write(change.path, change.after)
+            try:
+                atomic_write(change.path, change.after, change.before)
+            except PublishConflict:
+                attempted.pop(name)
+                raise
         manifest['state'] = 'applied'
         save_manifest(directory, manifest)
     except (OSError, SetupError):
@@ -514,7 +677,7 @@ def apply(root, changes, result):
             try:
                 current = snapshot(change.path)
                 if current == change.after:
-                    atomic_write(change.path, change.before)
+                    atomic_write(change.path, change.before, change.after)
                 elif current != change.before:
                     remaining.append(name)
             except (OSError, SetupError):
@@ -546,26 +709,42 @@ def load_manifest(directory, paths):
     return manifest
 
 
+def published_manifest(directory, paths):
+    if snapshot(directory / 'manifest.json', private=True).data is None:
+        return None
+    return load_manifest(directory, paths)
+
+
+def overlaps(manifest, paths, names):
+    return any(name in names and row['path'] == str(paths[name])
+               for name, row in manifest['files'].items())
+
+
+def check_pending(root, paths, originals, result):
+    for stamp in journal_stamps(root):
+        manifest = published_manifest(root / stamp, paths)
+        if manifest and manifest['state'] == 'pending' and overlaps(manifest, paths, originals):
+            result['backup_stamp'] = stamp
+            raise SetupError(f'backup {stamp} may be incomplete; use --rollback before applying again')
+
+
 def rollback(root, paths, stamp, result):
     directory = root / stamp
-    manifest = load_manifest(directory, paths)
+    check_private_directory(directory)
+    manifest = published_manifest(directory, paths)
+    if manifest is None:
+        raise SetupError('backup reservation was abandoned before journal publication')
     if manifest['state'] == 'rolled_back':
         raise SetupError('backup has already been rolled back')
     files = manifest['files']
     if any(str(paths[name]) != row['path'] for name, row in files.items()):
         raise SetupError('backup does not match the current configuration paths')
-    for candidate in root.iterdir():
-        if STAMP.fullmatch(candidate.name) and candidate.name > stamp:
-            # An interrupted backup may have stopped before publishing a manifest.
-            source = snapshot(candidate / 'manifest.json', private=True)
-            if source.data is None:
-                continue
-            newer = load_manifest(candidate, paths)
-            if newer['state'] != 'rolled_back' and any(
-                name in files and row['path'] == files[name]['path']
-                for name, row in newer['files'].items()
-            ):
-                raise SetupError('a newer backup covers these paths; roll it back first')
+    for newer_stamp in journal_stamps(root):
+        if newer_stamp <= stamp:
+            continue
+        newer = published_manifest(root / newer_stamp, paths)
+        if newer and newer['state'] != 'rolled_back' and overlaps(newer, paths, files):
+            raise SetupError(f'newer backup {newer_stamp} covers these paths; roll it back first')
     pending = {}
     for name, row in files.items():
         before = row['before']
@@ -591,7 +770,7 @@ def rollback(root, paths, stamp, result):
         for name, change in reversed(list(pending.items())):
             if snapshot(change.path) != change.before:
                 raise SetupError(f'configuration changed during rollback: {name}')
-            atomic_write(change.path, change.after)
+            atomic_write(change.path, change.after, change.before)
             result['changed_files'].append(str(change.path))
             result['reload_required'] |= name == 'paseo'
         manifest['state'] = 'rolled_back'
@@ -631,13 +810,17 @@ def report(result, changes, as_json):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='agent-kit machine-setup', description=__doc__,
-                                     epilog=DISCOVERY_LIMITS, allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        prog='agent-kit machine-setup', description=__doc__, allow_abbrev=False,
+        epilog=(DISCOVERY_LIMITS + ' Avoid other config writers during apply or rollback. '
+                'An independent writer can still race the final check and atomic replacement.'),
+    )
     parser.add_argument('--preset', choices=('auto', 'claude', 'codex', 'mixed'), default='auto')
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--dry-run', action='store_true', help='preview managed changes (default)')
     operation.add_argument('--apply', action='store_true', help='write settings and create a private backup')
     operation.add_argument('--rollback', metavar='STAMP', help='restore a previous setup backup')
+    parser.add_argument('--expect-plan', metavar='PLAN_ID', help='apply only the matching preview')
     parser.add_argument('--json', action='store_true', help='emit a machine-readable result')
     args = parser.parse_args(argv)
     action = 'rollback' if args.rollback is not None else 'apply' if args.apply else 'dry-run'
@@ -648,6 +831,8 @@ def main(argv=None):
     paths, root = locations()
     changes = {}
     try:
+        if args.expect_plan is not None and (not args.apply or not re.fullmatch(r'[0-9a-f]{64}', args.expect_plan)):
+            raise SetupError('--expect-plan requires --apply and a valid plan ID')
         if action == 'rollback':
             if not STAMP.fullmatch(args.rollback):
                 raise SetupError('invalid backup stamp')
@@ -655,15 +840,38 @@ def main(argv=None):
                 raise SetupError('rollback uses the original backup preset')
             result['backup_stamp'] = args.rollback
             check_private_directory(root)
-            with transaction_lock(root):
+            with machine_lock(), transaction_lock(root):
                 rollback(root, paths, args.rollback, result)
         else:
             result['discovery_limits'] = DISCOVERY_LIMITS
-            preset, reason, proposed, changes = plan(paths, args.preset)
-            result.update(preset=preset, reason=reason, proposed_values=proposed)
-            if args.apply and changes:
-                with transaction_lock(root):
-                    apply(root, changes, result)
+            preset, reason, proposed, changes, originals = plan(paths, args.preset)
+            identifier = plan_id(paths, root, args.preset, preset, proposed, originals)
+            result.update(preset=preset, reason=reason, proposed_values=proposed, plan_id=identifier)
+            if args.apply:
+                check_pending(root, paths, originals, result)
+            if args.expect_plan is not None and args.expect_plan != identifier:
+                raise SetupError('approved plan no longer matches; run a new preview')
+            if args.apply:
+                with machine_lock():
+                    check_pending(root, paths, originals, result)
+                    if args.expect_plan is not None:
+                        locked = plan(paths, args.preset)
+                        locked_id = plan_id(paths, root, args.preset, locked[0], locked[2], locked[4])
+                        if locked_id != identifier:
+                            raise SetupError('approved plan no longer matches; run a new preview')
+                    for name, old in originals.items():
+                        if snapshot(paths[name]) != old:
+                            raise SetupError(f'configuration changed during planning: {name}')
+                    if changes:
+                        with transaction_lock(root):
+                            if args.expect_plan is not None and plan_id(
+                                paths, root, args.preset, preset, proposed, originals,
+                            ) != identifier:
+                                raise SetupError('approved plan no longer matches; run a new preview')
+                            for name, old in originals.items():
+                                if snapshot(paths[name]) != old:
+                                    raise SetupError(f'configuration changed during planning: {name}')
+                            apply(root, changes, result)
             result['changed_files'] = [str(change.path) for change in changes.values()]
             result['reload_required'] = 'paseo' in changes
     except (ValueError, OSError, RecursionError) as error:
