@@ -1,3 +1,8 @@
+# 0.7.0
+
+- Add `agent-kit machine-setup`: discovers Paseo providers, proposes role profiles (presets `auto`, `claude`, `codex`, `mixed`) plus compaction and tool-output limits sized to the Orchestrator/Lead model window. Dry-run by default; `--apply --expect-plan ID` applies an approved plan with backups; `--rollback STAMP` restores; `--json` for agents.
+- Add `[orchestrator] audience = "non-technical"` and `owner`: a profile-free kickoff that talks to the owner in plain words, runs machine setup with one approval, and routes kit problems to the owner. Add `docs/onboarding.md` for fresh-start onboarding.
+
 # 0.6.13
 
 - Add `friction amend` for audited episode estimate corrections and prompt for missing minutes when a new episode merges into a record.
@@ -233,7 +238,3 @@ Initial portable rules, overlay validation, deterministic adapters, pinned sync,
 shared/private visibility, common-directory registry and worktree hook chaining,
 doctor, PR notifier, heavy runner and safety-prelude checkpoint tool. No project
 rollout, daemon installation or profile changes.
-
-## Unreleased
-
-- Add a fresh-start onboarding guide for profile-free project kickoff and approved machine setup.
