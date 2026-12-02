@@ -312,24 +312,32 @@ artboard titles before worktree cleanup. Mockups and Designer chat appear when a
 design is available. The project Done lane keeps completed items for one day.
 The global Recently done list shows up to ten completions from the last week.
 
-The Paseo plugin invokes the CLI found on the daemon's absolute `PATH`. Global
-actions require a unique Paseo project verified against the Git repository key.
+Global plugin actions require a unique Paseo project verified against the Git
+repository key.
 When the match is ambiguous or missing, open the work board from the intended
 workspace's Command Center. Composer pills use the SDK's paginated agent
 catalog and refresh every minute. A changing catalog can affect a page scan
 until the next refresh.
 
-Plugin sends default to disabled. The host operator can set the opt-in variable
-when launching an approved foreground deployment on the daemon host.
+On the daemon host, edit `machine.toml` in the daemon user's
+`AGENT_KIT_CONFIG_HOME`, or in `$XDG_CONFIG_HOME/agent-kit` if that override
+is unset. When both are unset, use `~/.config/agent-kit/machine.toml`. Merge
+these settings into the existing file.
 
-```sh
-AGENT_KIT_WORK_BOARD_SEND=true paseo daemon run --home /absolute/path/to/paseo-home
+```toml
+[work_board]
+send = true
+agent_kit = "/absolute/path/to/agent-kit"
 ```
 
-Use the approved deployment's home and run this as its launch command when that
-home has no running supervisor. Remove the variable from the launch environment
-on a subsequent deployment launch to disable sends. The plugin reads the daemon's environment at
-registration. [Paseo foreground deployment reference](https://paseo.sh/docs/cli#foreground-deployments-and-migration)
+The plugin reads the file at the start of each request. Changes apply on the
+next request without a plugin reload or daemon restart. Set `send = false` to
+disable sends, including when the daemon's legacy
+`AGENT_KIT_WORK_BOARD_SEND=true` setting was present at plugin registration.
+If `send` is absent, that legacy setting can opt in. Otherwise sends default
+off. Omit `agent_kit` to search the absolute entries on the daemon's `PATH`.
+An explicit path must identify an absolute executable file. Invalid settings
+cause an error before a board action runs.
 
 SDK 0.18.2 exposes no authenticated RPC caller principal, so every RPC-capable
 client on an opted-in host is effectively Casey for board actions. The parent

@@ -13,6 +13,41 @@ const itemResult = z.object({ item: boardItem });
 const plannedResult = itemResult.extend({ receipt_id: slug });
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
 
+const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
+const configResult = z.object({ send: z.boolean().optional(), agent_kit: z.string().optional(), error: z.string().optional() });
+
+// Bootstrap before discovering agent-kit. Use the runner's Python TOML parser and
+// mirror config_dir() in tools/machine.py. Return only the two board settings.
+const readMachineConfig = String.raw`
+import json, os, sys
+from pathlib import Path
+if sys.version_info < (3, 11):
+    sys.exit(78)
+import tomllib
+try:
+    override = os.environ.get('AGENT_KIT_CONFIG_HOME')
+    root = Path(override).expanduser() if override else Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'agent-kit'
+    try:
+        with (root/'machine.toml').open('rb') as stream:
+            data = stream.read(262145)
+    except FileNotFoundError:
+        data = b''
+    if len(data) > 262144:
+        raise ValueError
+    settings = tomllib.loads(data.decode('utf-8')).get('work_board', {})
+    if not isinstance(settings, dict):
+        result = {'error': 'machine.toml work_board must be a table.'}
+    elif 'send' in settings and type(settings['send']) is not bool:
+        result = {'error': 'machine.toml work_board.send must be a boolean.'}
+    elif 'agent_kit' in settings and not isinstance(settings['agent_kit'], str):
+        result = {'error': ${JSON.stringify(invalidExecutable)}}
+    else:
+        result = {key: settings[key] for key in ('send', 'agent_kit') if key in settings}
+except (OSError, RuntimeError, ValueError):
+    result = {'error': 'Could not read machine.toml. Check its permissions and TOML syntax.'}
+print(json.dumps(result))
+`;
+
 const maxRunning = 4;
 const maxQueued = 32;
 const queueTimeout = 5_000;
@@ -50,23 +85,61 @@ export async function runBoardProcess<T>(operation: () => Promise<T>): Promise<T
   }
 }
 
+function machineConfig(directories: string[]) {
+  const candidates = new Set([
+    process.env.AGENT_KIT_PYTHON ?? "",
+    ...directories.map((directory) => join(directory, "python3")),
+    "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+  ].filter(isAbsolute));
+  return runBoardProcess(async () => {
+    for (const python of candidates) {
+      try {
+        const { stdout } = await exec(python, ["-I", "-B", "-c", readMachineConfig], {
+          shell: false, timeout: 3_000, killSignal: "SIGKILL", maxBuffer: 512 * 1024,
+        });
+        return configResult.parse(JSON.parse(stdout));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code as string | number | undefined;
+        if (code === "ENOENT" || code === "EACCES" || code === "ENOTDIR" || code === 78) continue;
+        throw new Error("Could not read work board settings from machine.toml.");
+      }
+    }
+    throw new Error("Work board settings require Python 3.11+ on the daemon host.");
+  });
+}
+
+async function executableFile(path: string) {
+  if (!isAbsolute(path)) return false;
+  try {
+    if (!(await stat(path)).isFile()) return false;
+    await access(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class BoardCli {
   constructor(private readonly executable: string, private readonly path: string) {}
 
-  static async fromDaemonPath() {
+  static async forRequest(legacySend?: boolean) {
     // Resolve before changing directories. Ignore relative PATH entries, even for nested CLI tools.
     const directories = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
+    const config = await machineConfig(directories);
+    if (config.error) throw new Error(config.error);
+    const path = directories.join(delimiter);
+    if (config.agent_kit !== undefined && !await executableFile(config.agent_kit)) {
+      throw new Error(invalidExecutable);
+    }
+    if (legacySend !== undefined && !(config.send ?? legacySend)) {
+      throw new Error("Work board sending is disabled by the host operator.");
+    }
+    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path);
     for (const directory of directories) {
       const executable = join(directory, "agent-kit");
-      try {
-        if (!(await stat(executable)).isFile()) continue;
-        await access(executable, constants.X_OK);
-        return new BoardCli(executable, directories.join(delimiter));
-      } catch {
-        // Continue through the daemon's PATH.
-      }
+      if (await executableFile(executable)) return new BoardCli(executable, path);
     }
-    throw new Error("The agent-kit executable is required on the Paseo daemon's PATH.");
+    throw new Error("Set machine.toml work_board.agent_kit or make agent-kit available on the Paseo daemon's PATH.");
   }
 
   private async run<Schema extends z.ZodType>(

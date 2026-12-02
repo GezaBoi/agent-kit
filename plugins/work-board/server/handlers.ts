@@ -90,14 +90,11 @@ function messages(item: BoardItem, action: Action, owner?: string) {
 
 export function registerBoardHandlers(server: Pick<PluginServerContext, "handle">) {
   // The pinned SDK supplies no RPC caller principal. Capture the host's decision at registration.
-  const sendingEnabled = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
-  function requireSending() {
-    if (!sendingEnabled) throw new Error("Work board sending is disabled by the host operator.");
-  }
+  const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const pending = new Set<string>();
 
   server.handle(boardListRpc, async ({ scope, deliverable }, { paseo }) => {
-    const cli = await BoardCli.fromDaemonPath();
+    const cli = await BoardCli.forRequest();
     if (scope.kind !== "global") {
       const { projectId, cwd } = await resolveScope(paseo, scope);
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
@@ -113,30 +110,28 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   });
 
   server.handle(boardShowRpc, async (input, { paseo }) => {
-    const { item } = await readTarget(paseo, await BoardCli.fromDaemonPath(), input);
+    const { item } = await readTarget(paseo, await BoardCli.forRequest(), input);
     return { item };
   });
 
   server.handle(boardChatRpc, async (input, { paseo }) => {
-    const cli = await BoardCli.fromDaemonPath();
+    const cli = await BoardCli.forRequest();
     const { item, location } = await readTarget(paseo, cli, input);
     const { agentId, title } = await resolveBoardChat(paseo, cli, location, item, input.destination);
     return { agentId, title };
   });
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {
-    requireSending();
-    const { routes } = await prepare(paseo, await BoardCli.fromDaemonPath(), input);
+    const { routes } = await prepare(paseo, await BoardCli.forRequest(legacySend), input);
     return { recipients: routes.map(({ handle: _handle, ...recipient }) => recipient) };
   });
 
   server.handle(boardActionRpc, async (input, { paseo }) => {
-    requireSending();
+    const cli = await BoardCli.forRequest(legacySend);
     const key = `${input.repositoryKey}/${input.deliverable}`;
     if (pending.has(key)) throw new Error("A board action is already in progress for this deliverable.");
     pending.add(key);
     try {
-      const cli = await BoardCli.fromDaemonPath();
       const { location, item, routes, ownerTitle } = await prepare(paseo, cli, input);
       const confirmed = input.confirmedRecipients;
       if (routes.length !== confirmed.length || routes.some(({ kind, agentId }, i) =>

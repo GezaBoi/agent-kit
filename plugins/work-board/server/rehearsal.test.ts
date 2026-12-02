@@ -37,10 +37,14 @@ type Agent = {
   labels: Record<string, string>;
 };
 
-async function fixture(t: TestContext, sendingEnabled = true) {
+async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   const base = await realpath(await mkdtemp(join(tmpdir(), "work-board-rehearsal-")));
   const bin = join(base, "bin");
   await mkdir(bin);
+  const config = join(base, "config");
+  await mkdir(config);
+  const machine = join(config, "machine.toml");
+  if (sendingEnabled) await writeFile(machine, "[work_board]\nsend = true\n", { mode: 0o600 });
   // CLI attribution may probe Paseo when creating an item. Keep that probe offline too.
   await writeFile(join(bin, "paseo"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
   const argvLog = join(base, "cli-argv");
@@ -53,11 +57,12 @@ async function fixture(t: TestContext, sendingEnabled = true) {
   const environment = {
     HOME: base,
     XDG_STATE_HOME: join(base, "state"),
-    AGENT_KIT_CONFIG_HOME: join(base, "config"),
+    AGENT_KIT_CONFIG_HOME: config,
+    XDG_CONFIG_HOME: join(base, "xdg"),
     AGENT_KIT_DATA_HOME: join(base, "data"),
     PASEO_HOME: join(base, "paseo"),
     PASEO_AGENT_ID: "",
-    AGENT_KIT_WORK_BOARD_SEND: sendingEnabled ? "true" : "",
+    AGENT_KIT_WORK_BOARD_SEND: legacySend,
     PYTHONDONTWRITEBYTECODE: "1",
     WORK_BOARD_TEST_ARGV: argvLog,
     WORK_BOARD_TEST_CLI: join(kit, "agent-kit"),
@@ -184,7 +189,6 @@ async function fixture(t: TestContext, sendingEnabled = true) {
       registered.set(contract.name, handler);
     },
   };
-  if (!sendingEnabled) delete process.env.AGENT_KIT_WORK_BOARD_SEND;
   const cleanup = contribute(stub as unknown as PluginServerContext);
   t.after(cleanup);
   async function rpc<I extends ZodType, O extends ZodType>(
@@ -204,7 +208,7 @@ async function fixture(t: TestContext, sendingEnabled = true) {
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog };
+    directory, confirmation, argvLog, base, bin, machine };
 }
 
 test("scoped reads and exact answer, claim and resume sends", async (t) => {
@@ -469,6 +473,53 @@ test("sending defaults disabled and the daemon's decision cannot be changed by R
   assert.deepEqual(f.messages, []);
 });
 
+test("machine config is reread and explicit send=false overrides the legacy environment", async (t) => {
+  const f = await fixture(t, false, "true");
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  await writeFile(f.machine, "[work_board]\nsend = false\n", { mode: 0o600 });
+  await assert.rejects(f.rpc(boardPreviewRpc, preview), /disabled by the host operator/);
+  await assert.rejects(f.rpc(boardActionRpc, { ...preview, confirmedRecipients }), /disabled by the host operator/);
+  assert.equal((await f.actionTarget()).revision, preview.revision);
+  assert.equal(f.messages.length, 0);
+  await writeFile(f.machine, "[work_board]\nsend = true\n", { mode: 0o600 });
+  await f.rpc(boardActionRpc, { ...preview, confirmedRecipients });
+  assert.deepEqual(f.messages.map(([id]) => id), ["lead", "parent"]);
+});
+
+test("machine config executable takes precedence over PATH and rejects invalid explicit values", async (t) => {
+  const f = await fixture(t, false);
+  const executable = join(f.bin, "configured agent-kit");
+  await rename(join(f.bin, "agent-kit"), executable);
+  await writeFile(join(f.bin, "agent-kit"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  await writeFile(f.machine, `[work_board]\nagent_kit = ${JSON.stringify(executable)}\n`, { mode: 0o600 });
+  assert.equal((await f.rpc(boardShowRpc, f.target)).item.deliverable, "work");
+  const blocked = join(f.bin, "non-executable");
+  await writeFile(blocked, "", { mode: 0o600 });
+  for (const invalid of ["relative", f.bin, blocked, executable + "-missing", false]) {
+    await writeFile(f.machine, `[work_board]\nagent_kit = ${JSON.stringify(invalid)}\n`);
+    await assert.rejects(f.rpc(boardShowRpc, f.target), /work_board\.agent_kit.*absolute.*executable/);
+  }
+  await writeFile(f.machine, "[work_board]\nsend = \"true\"\n");
+  await assert.rejects(f.rpc(boardShowRpc, f.target), /work_board\.send.*boolean/);
+});
+
+test("machine config follows override, XDG and home precedence", async (t) => {
+  const f = await fixture(t, false);
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  for (const root of [join(f.base, ".config"), join(f.base, "xdg")]) {
+    const config = join(root, "agent-kit");
+    await mkdir(config, { recursive: true });
+    await writeFile(join(config, "machine.toml"), "[work_board]\nsend = true\n");
+  }
+  await assert.rejects(f.rpc(boardPreviewRpc, preview), /disabled by the host operator/);
+  delete process.env.AGENT_KIT_CONFIG_HOME;
+  await f.confirmation(preview);
+  await writeFile(join(f.base, "xdg", "agent-kit", "machine.toml"), "[work_board]\nsend = false\n");
+  await assert.rejects(f.rpc(boardPreviewRpc, preview), /disabled by the host operator/);
+  delete process.env.XDG_CONFIG_HOME;
+  await f.confirmation(preview);
+});
 test("agent/page enumeration goes past 200 and refuses an incomplete cursor", async () => {
   const result = await collectPages(async (cursor) => {
     const start = Number(cursor ?? "0");
