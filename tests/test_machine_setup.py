@@ -29,6 +29,10 @@ CODEX_MODELS = [
     {'id': name, 'thinkingOptionIds': ['medium', 'high'], 'contextWindow': 1_000_000}
     for name in ('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna')
 ]
+CLAUDE_ENV = {
+    'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000',
+    'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '300000',
+}
 
 
 class MachineSetupTests(unittest.TestCase):
@@ -109,16 +113,15 @@ print(json.dumps(data[key]))
         self.assertIn('subscription', preview['discovery_limits'])
         self.assertTrue(preview['reload_required'])
         self.assertEqual(preview['proposed_values']['claude']['autoCompactWindow'], 300_000)
-        self.assertEqual(preview['proposed_values']['claude']['env'],
-                         {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
+        self.assertEqual(preview['proposed_values']['claude']['env'], CLAUDE_ENV)
         self.assertEqual(set(preview['changed_files']), {str(self.paths[name]) for name in ('paseo', 'claude')})
         self.assertIsNone(preview['backup_stamp'])
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertIn('- [file absent]', self.command('--dry-run', as_json=False))
 
         applied = self.command('--apply')
-        self.assertEqual(json.loads(self.paths['claude'].read_text())['env'],
-                         {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
+        self.assertEqual(json.loads(self.paths['claude'].read_text()),
+                         {'autoCompactWindow': 300_000, 'env': CLAUDE_ENV})
         roles = self.profiles()
         for role, family in {
             'Orchestrator': 'opus', 'Risk Reviewer': 'opus', 'Lead': 'sonnet',
@@ -146,6 +149,29 @@ print(json.dumps(data[key]))
         self.assertTrue(restored['reload_required'])
         self.assertFalse(any(path.exists() for path in self.paths.values()))
         self.assertIn('already', self.command('--rollback', stamp, status=2)['error'])
+
+    def test_existing_setup_without_compaction_env_has_pending_claude_change(self):
+        self.command('--apply')
+        path = self.paths['claude']
+        settings = json.loads(path.read_text())
+        settings['env'].pop('CLAUDE_CODE_AUTO_COMPACT_WINDOW')
+        original = json.dumps(settings).encode()
+        path.write_bytes(original)
+
+        preview = self.command('--dry-run')
+        self.assertEqual(preview['changed_files'], [str(path)])
+        self.assertEqual(preview['proposed_values']['claude']['env'], CLAUDE_ENV)
+        self.assertIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', self.command('--dry-run', as_json=False))
+        self.assertEqual(path.read_bytes(), original)
+
+        applied = self.command('--apply', '--expect-plan', preview['plan_id'])
+        self.assertEqual(applied['changed_files'], [str(path)])
+        self.assertEqual(json.loads(path.read_text())['env'], CLAUDE_ENV)
+        updated = self.command()
+        self.assertEqual(updated['changed_files'], [])
+        self.assertNotEqual(updated['plan_id'], preview['plan_id'])
+        self.command('--rollback', applied['backup_stamp'])
+        self.assertEqual(path.read_bytes(), original)
 
     def test_mixed_preserves_unrelated_json_and_toml_and_backs_up_originals(self):
         self.discovery(PROVIDERS)
@@ -175,13 +201,12 @@ print(json.dumps(data[key]))
         self.assertEqual(report['preset'], 'mixed')
         self.assertNotIn('PRIVATE_', json.dumps(report))
         self.assertEqual(report['proposed_values']['claude']['autoCompactWindow'], 300_000)
-        self.assertEqual(report['proposed_values']['claude']['env'],
-                         {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
+        self.assertEqual(report['proposed_values']['claude']['env'], CLAUDE_ENV)
         self.assertEqual(report['proposed_values']['codex']['model_auto_compact_token_limit'], 250_000)
         self.assertEqual(report['proposed_values']['codex']['tool_output_token_limit'], 12_000)
         self.assertEqual(self.paths['codex'].read_bytes(), toml.replace(b'14_000', b'250000').replace(b'15_000', b'12000'))
         self.assertEqual(json.loads(self.paths['claude'].read_text())['env'],
-                         {**claude['env'], 'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': '15000'})
+                         {**claude['env'], **CLAUDE_ENV})
         self.assertEqual(json.loads(self.paths['paseo'].read_text())['daemon']['auth'], paseo['daemon']['auth'])
         roles = self.profiles()
         self.assertEqual(roles['Personal'], custom)
@@ -236,6 +261,7 @@ print(json.dumps(data[key]))
         ])
         proposed = self.command()['proposed_values']
         self.assertEqual(proposed['claude']['autoCompactWindow'], 130_000)
+        self.assertEqual(proposed['claude']['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '130000')
         rows = {row['name']: row for row in proposed['paseo']['daemon.agentProfiles']}
         self.assertEqual(rows['Watcher']['model'], 'claude-sonnet-5')
         result = self.command('--preset', 'mixed', status=2)
@@ -273,7 +299,7 @@ print(json.dumps(data[key]))
         self.assertFalse(self.paths['paseo'].exists())
 
     def test_invalid_claude_env_values_are_rejected_without_disclosure(self):
-        for env in ('PRIVATE_ENV', {'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS': ['PRIVATE_VALUE']}):
+        for env in ('PRIVATE_ENV', *({key: ['PRIVATE_VALUE']} for key in CLAUDE_ENV)):
             with self.subTest(env=env):
                 original = json.dumps({'env': env}).encode()
                 path = self.write('claude', original)

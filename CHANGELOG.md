@@ -1,3 +1,7 @@
+# 0.8.3
+
+- Machine setup writes `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` for current Claude Code versions and retains `autoCompactWindow` for older versions.
+
 # 0.8.2
 
 - Work board question threads: `board ask --follow-up q-N` links and closes the parent, `board resolve q-N --note` records the outcome, delivered answers end with board reply instructions, open-only question counts, and a two-hour "waiting for agent" warning. Rules: a board answer gets a board reply.

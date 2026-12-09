@@ -88,6 +88,11 @@ Preview is a dry-run and makes no changes. The interface is
 `agent-kit machine-setup [--preset auto|claude|codex|mixed]
 [--apply | --rollback STAMP] [--json]`.
 
+For Claude Code, machine setup writes the compaction window to
+`env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` as a string and to `autoCompactWindow` as a
+number for older versions. A dry-run shows the pending Claude settings change
+if a previous setup wrote only `autoCompactWindow`.
+
 The orchestrator reloads Paseo only when instructed by setup, then runs
 `agent-kit doctor .`. Ensure the provider is both installed and logged in;
 provider discovery by Paseo is not proof of login.

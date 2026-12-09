@@ -32,6 +32,7 @@ ROLES = {
 }
 SETTINGS = {'claude': 'autoCompactWindow', 'codex': 'model_auto_compact_token_limit'}
 CLAUDE_READ_LIMIT = 'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS'
+CLAUDE_COMPACT_WINDOW = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 DEFAULT_MODES = {'claude': 'auto', 'codex': 'full-access'}
 SAFE_SETTING = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._\[\]-]{0,100}')
 STAMP = re.compile(r'\d{8}T\d{6}\.\d{6}Z')
@@ -501,10 +502,12 @@ def plan(paths, preset):
             env = merged.setdefault('env', {})
             if not isinstance(env, dict):
                 raise SetupError('Claude settings env must be an object')
-            if CLAUDE_READ_LIMIT in env and not isinstance(env[CLAUDE_READ_LIMIT], str):
-                raise SetupError(f'Claude settings env.{CLAUDE_READ_LIMIT} must be a string')
-            proposed[provider]['env'] = {CLAUDE_READ_LIMIT: '15000'}
-            env.update(proposed[provider]['env'])
+            managed_env = {CLAUDE_READ_LIMIT: '15000', CLAUDE_COMPACT_WINDOW: str(limit)}
+            for name in managed_env:
+                if name in env and not isinstance(env[name], str):
+                    raise SetupError(f'Claude settings env.{name} must be a string')
+            proposed[provider]['env'] = managed_env
+            env.update(managed_env)
             merged[key] = limit
             replacements[provider] = update_json(data, merged, 'Claude settings')
         else:
