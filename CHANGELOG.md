@@ -1,3 +1,7 @@
+# 0.8.4
+
+- Model routing rule: provider refusal fallback. Dispatch to the configured profile even for security-adjacent work; only on a safety/cyber-risk refusal re-dispatch once to the fallback provider (`fallback=refusal` label) and record friction.
+
 # 0.8.3
 
 - Machine setup writes `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` for current Claude Code versions and retains `autoCompactWindow` for older versions.
