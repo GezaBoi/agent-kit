@@ -9,6 +9,8 @@ argument-hint: "[goal or deliverable to start with]"
 
 The owner typed `/o` to go through everything open on this project's work board with you. Two phases: first make the board true, then walk the owner through what needs them, **one item at a time**.
 
+If `agent-kit` is unavailable on PATH, use the absolute launcher from the kickoff for every agent-kit command.
+
 ## Phase 1 — Check the board
 
 Do this quietly. Don't ask the owner anything yet.

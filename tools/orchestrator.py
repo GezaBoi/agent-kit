@@ -1,15 +1,20 @@
 """Render a project orchestrator kickoff from the overlay and optionally launch it in Paseo."""
 import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
 import json
 import os
 from pathlib import Path
 import selectors
 import shlex
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 if __package__ in ('', None):
@@ -17,6 +22,14 @@ if __package__ in ('', None):
 from generate import orchestrator_options, validate_overlay  # noqa: E402
 from tools.machine import config_dir, project_context  # noqa: E402
 from tools.agents import agent_id  # noqa: E402
+from tools.board_store import board_directory, ensure_private, git, repository_key  # noqa: E402
+
+PROJECT_LABEL = 'agent-kit.project'
+LAUNCH_LABEL = 'agent-kit.launch'
+
+
+class PaseoStartError(ValueError):
+    """The CLI process could not start, so it could not create an agent."""
 
 
 def installation(context, nontechnical):
@@ -52,8 +65,8 @@ def setup_paths():
     return items(paths)
 
 
-def render(repo, predecessor=None, note=None):
-    context = project_context(repo)
+def render(repo, predecessor=None, note=None, *, setup_complete=False, context=None):
+    context = context or project_context(repo)
     overlay = context['overlay']
     options = orchestrator_options(overlay)
     nontechnical = options.get('audience') == 'non-technical'
@@ -74,6 +87,12 @@ def render(repo, predecessor=None, note=None):
     template = (ROOT/'core/templates/orchestrator-kickoff.md').read_text()
     common, modes = template.split('<!-- mode: technical -->\n', 1)
     technical, operator = modes.split('<!-- mode: non-technical -->\n', 1)
+    operator_start, rest = operator.split('<!-- machine setup -->\n', 1)
+    machine_setup, operator_end = rest.split('<!-- after machine setup -->\n', 1)
+    operator_end, _ = operator_end.split('<!-- first launch tour -->\n', 1)
+    operator = operator_start + (
+        '1. Guided setup already handled the machine stage, including any optional changes that were declined.\n'
+        if setup_complete else machine_setup) + operator_end
     if nontechnical:
         defaults = tomllib.loads((ROOT/'core/templates/agent-kit.toml').read_text())
         overlay = {**defaults, **overlay}
@@ -100,7 +119,7 @@ def bounded_paseo(command, label, *, env=None, after_start='', timeout=4, limit=
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except OSError:
-        raise ValueError(f'{label} could not start') from None
+        raise PaseoStartError(f'{label} could not start') from None
     with process, selectors.DefaultSelector() as selector:
         try:
             output = bytearray()
@@ -130,9 +149,9 @@ def bounded_paseo(command, label, *, env=None, after_start='', timeout=4, limit=
     return output
 
 
-def local_paseo_rows(section, home):
-    label = f'paseo {section} ls'
-    output = bounded_paseo(['paseo', section, 'ls', '--json', '--home', str(home)], label)
+def local_paseo_rows(home, *args):
+    label = 'paseo ' + ' '.join(args[:1] if args[0] == 'ls' else args[:2])
+    output = bounded_paseo(['paseo', *args, '--json', '--home', str(home)], label)
     try:
         rows = json.loads(output)
     except (ValueError, RecursionError):
@@ -149,7 +168,7 @@ def workspace(root, home=None):
             raise ValueError(f'paseo workspace ls failed (exit {result.returncode})')
         rows = json.loads(result.stdout)
     else:
-        rows = local_paseo_rows('workspace', home)
+        rows = local_paseo_rows(home, 'workspace', 'ls')
         for row in rows:
             if row.get('isolation') == 'local' and (
                 not isinstance(row.get('cwd'), str) or not isinstance(row.get('workspaceId'), str)
@@ -164,13 +183,91 @@ def workspace(root, home=None):
     return found[0]
 
 
-def bootstrap_provider(home):
-    rows = local_paseo_rows('provider', home)
-    for provider in ('codex', 'claude'):
+def bootstrap_provider(home, *, tour, required):
+    rows = local_paseo_rows(home, 'provider', 'ls')
+    for provider in (('claude', 'codex') if tour else ('codex', 'claude')):
         if any(row.get('provider') == provider and row.get('status') == 'available'
                and row.get('enabled') == 'Enabled' for row in rows):
             return provider
-    raise ValueError('no available Codex or Claude provider in Paseo for machine setup')
+    if required:
+        raise ValueError('no available Codex or Claude provider in Paseo for machine setup')
+    return None
+
+
+def existing_orchestrators(common, key, home):
+    rows = local_paseo_rows(home, 'ls', '--global', '--all', '--label', 'role=Orchestrator')
+    matched = []
+    identities = {}
+    for row in rows:
+        labels, cwd = row.get('labels'), row.get('cwd')
+        if not isinstance(labels, dict) or labels.get('role') != 'Orchestrator':
+            raise ValueError('paseo ls returned an invalid orchestrator label')
+        if not isinstance(cwd, str) or not Path(cwd).expanduser().is_absolute():
+            raise ValueError('paseo ls returned an invalid orchestrator cwd')
+        if labels.get(PROJECT_LABEL) != key:
+            if cwd not in identities:
+                # Git resolves both the root checkout and linked worktrees to one identity.
+                directory = git(Path(cwd).expanduser(), 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                identities[cwd] = Path(directory).resolve() if directory else None
+            if identities[cwd] != common:
+                continue
+        try:
+            agent_id(row.get('id'))
+        except (argparse.ArgumentTypeError, TypeError):
+            raise ValueError('paseo ls returned an invalid orchestrator ID') from None
+        matched.append(row)
+    return matched
+
+
+@contextmanager
+def launch_history(key):
+    directory = board_directory().parent/'orchestrator'
+    ancestor = directory
+    while not ancestor.is_dir():
+        ancestor = ancestor.parent
+    if git(ancestor, 'rev-parse', '--absolute-git-dir') is not None:
+        raise ValueError('orchestrator state must be outside Git repositories')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory/(key+'.lock'), flags, 0o600), 'r+') as lock:
+        ensure_private(os.fstat(lock.fileno()), 0o600, stat.S_ISREG)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield directory/(key+'.state')
+
+
+def write_history(path, value):
+    fd, temporary = tempfile.mkstemp(prefix='.launch-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(value + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def read_history(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd) as stream:
+        ensure_private(os.fstat(stream.fileno()), 0o600, stat.S_ISREG)
+        value = stream.read(34).strip()
+    valid = (value == 'seen' if path.suffix == '.state'
+             else len(value) == 32 and all(char in '0123456789abcdef' for char in value))
+    if not valid:
+        raise ValueError('invalid project orchestrator launch history')
+    return value
+
+
+def first_launch_tour(root):
+    template = (ROOT/'core/templates/orchestrator-kickoff.md').read_text()
+    return template.split('<!-- first launch tour -->\n', 1)[1].format(
+        tour_skill=ROOT/'core/skills/tour/SKILL.md',
+        runner=shlex.quote(str(ROOT/'agent-kit')), repo_arg=shlex.quote(root))
 
 
 def main(argv=None):
@@ -179,50 +276,118 @@ def main(argv=None):
     p.add_argument('--predecessor', type=agent_id, help='agent being replaced; its children are adopted first')
     p.add_argument('--note', help='extra launcher context appended to the kickoff')
     p.add_argument('--launch', action='store_true', help='create the agent with paseo run (default: print the kickoff)')
+    p.add_argument('--setup-complete', action='store_true',
+                   help='guided setup already handled the machine stage; reuse an existing project orchestrator')
     p.add_argument('--workspace', help='Paseo workspace ID (default: the single local workspace at the repository root)')
     p.add_argument('--title')
     for option in ('provider', 'thinking', 'mode'):
         p.add_argument('--'+option, help=f'default: [orchestrator].{option} in machine.toml')
     a = p.parse_args(argv)
-    root, project, prompt, nontechnical = render(a.repo, a.predecessor, a.note)
+    if a.setup_complete and a.predecessor:
+        p.error('--setup-complete cannot be combined with --predecessor')
+    context = project_context(a.repo)
+    root, project, prompt, nontechnical = render(
+        a.repo, a.predecessor, a.note, setup_complete=a.setup_complete, context=context)
     if not a.launch:
         print(prompt)
         return 0
-    home = None
-    if nontechnical:
-        if 'PASEO_HOST' in os.environ:
-            raise ValueError('non-technical machine onboarding is local; unset PASEO_HOST before launch')
-        home = local_paseo_home()
+    remote = 'PASEO_HOST' in os.environ
+    if remote and (nontechnical or a.setup_complete):
+        raise ValueError('machine onboarding is local; unset PASEO_HOST before launch')
+    home = None if remote else local_paseo_home()
+    common = Path(context['id'])
+    key = repository_key(common)
+    with launch_history(key) if home is not None else nullcontext() as history:
+        return launch(a, root, project, prompt, nontechnical, home, common, key, history)
+
+
+def launch(a, root, project, prompt, nontechnical, home, common, key, history):
+    tour = False
+    if history is not None:
+        seen = read_history(history) is not None
+        pending = history.with_suffix('.pending')
+        pending_id = read_history(pending)
+        if a.setup_complete or (not a.predecessor and (not seen or pending_id)):
+            rows = existing_orchestrators(common, key, home)
+            active = [row for row in rows if not row.get('archivedAt')]
+            if a.setup_complete and len(active) > 1:
+                raise ValueError('multiple active project orchestrators; choose which one to keep in Paseo')
+            if pending_id:
+                if any(row['labels'].get(LAUNCH_LABEL) == pending_id for row in rows):
+                    write_history(history, 'seen')
+                    pending.unlink()
+                    seen = True
+                elif not (a.setup_complete and active):
+                    raise ValueError(f'an earlier launch is unconfirmed. Verify it has settled with '
+                                     f'paseo ls --home {shlex.quote(str(home))} --global --all '
+                                     f'--label {LAUNCH_LABEL}={pending_id}. '
+                                     f'If no agent was created, clear {pending} before retrying')
+            elif not seen and rows:
+                write_history(history, 'seen')
+                seen = True
+            if a.setup_complete and active:
+                print(active[0]['id'])
+                return 0
+        tour = not a.predecessor and not seen
+
+    return create_orchestrator(a, root, project, prompt, nontechnical, home, key, history, tour)
+
+
+def create_orchestrator(a, root, project, prompt, nontechnical, home, key, history, tour):
     machine = config_dir()/'machine.toml'
     defaults = tomllib.loads(machine.read_text()).get('orchestrator', {}) if machine.exists() else {}
-    command = ['paseo', 'run', '--no-wait', '-q', '--workspace', a.workspace or workspace(root, home), '--cwd', root,
+    configured_provider = defaults.get('provider')
+    if (a.provider and configured_provider
+            and a.provider.split('/', 1)[0] != str(configured_provider).split('/', 1)[0]):
+        defaults = {}
+    command = ['paseo', 'run', '--no-wait', '-q',
+               '--workspace', a.workspace or workspace(root, home if nontechnical else None), '--cwd', root,
                '--title', a.title or f'Orchestrator · {project}', '--label', 'role=Orchestrator']
-    if home is not None:
+    if nontechnical:
         command += ['--home', str(home)]
+    if history is not None:
+        command += ['--label', f'{PROJECT_LABEL}={key}']
     if a.predecessor:
         command += ['--label', 'predecessor='+a.predecessor]
     for option in ('provider', 'thinking', 'mode'):
         value = getattr(a, option) or defaults.get(option)
-        if option == 'provider' and not value and home is not None:
-            value = bootstrap_provider(home)
+        if option == 'provider' and not value and (nontechnical or tour):
+            value = bootstrap_provider(home, tour=tour, required=nontechnical)
         if value:
             command += ['--'+option, str(value)]
     # paseo run labels the calling agent as parent; a project orchestrator stands outside every cascade.
     env = {key: value for key, value in os.environ.items() if key != 'PASEO_AGENT_ID'}
-    command.append(prompt)
+    attempt = None
+    if tour or a.setup_complete:
+        # A retry can reconcile a lost CLI response against the agent created by this attempt.
+        attempt = uuid.uuid4().hex
+        command += ['--label', f'{LAUNCH_LABEL}={attempt}']
+    command.append(prompt + first_launch_tour(root) if tour else prompt)
     if home is None:
         result = subprocess.run(command, capture_output=True, text=True, env=env)
         if result.returncode:
             raise ValueError(f'paseo run failed (exit {result.returncode}): {result.stderr.strip()[:300]}')
         output = result.stdout
     else:
-        after_start = (f'. The agent may have started. Check paseo ls --home {shlex.quote(str(home))} '
+        pending = history.with_suffix('.pending')
+        after_start = (f'. The agent may have started. Check paseo ls --home {shlex.quote(str(home))} --global --all '
                        'before trying again')
-        captured = bounded_paseo(command, 'paseo run', env=env, after_start=after_start)
+        if attempt:
+            write_history(pending, attempt)
         try:
-            output = captured.decode()
-        except UnicodeDecodeError:
-            raise ValueError(f'paseo run returned invalid text{after_start}') from None
+            captured = bounded_paseo(command, 'paseo run', env=env, after_start=after_start,
+                                     timeout=30 if a.setup_complete or not nontechnical else 4)
+        except PaseoStartError:
+            if attempt:
+                pending.unlink()
+            raise
+        try:
+            output = agent_id(captured.decode().strip())
+        except (UnicodeDecodeError, argparse.ArgumentTypeError):
+            raise ValueError(f'paseo run returned an invalid agent ID{after_start}') from None
+        write_history(history, 'seen')
+        if attempt:
+            pending.unlink()
     print(output.strip())
     return 0
 

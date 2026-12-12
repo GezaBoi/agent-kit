@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from tools import orchestrator
 
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = '''schema_version = 1
@@ -56,14 +59,26 @@ class OrchestratorTests(unittest.TestCase):
             '    if os.environ.get("TEST_QUERY_FAILURE") == sys.argv[1] + "-timeout": time.sleep(20)\n'
             '    if os.environ.get("TEST_QUERY_FAILURE") == sys.argv[1] + "-invalid":\n'
             '        print("private diagnostic"); sys.exit(0)\n'
+            'if sys.argv[1] == "ls":\n'
+            f'    with open({str(self.queries)!r}, "a") as log:\n'
+            '        print(json.dumps(sys.argv[1:]), file=log)\n'
+            '    agents = os.environ.get("TEST_AGENT_FILE")\n'
+            '    print(open(agents).read() if agents and os.path.exists(agents) else os.environ.get("TEST_AGENTS", "[]"))\n'
+            '    sys.exit(0)\n'
             'if sys.argv[1:3]==["workspace","ls"]:\n'
             f'    print(os.environ.get("TEST_WORKSPACES", {workspaces!r})); sys.exit(0)\n'
             'if sys.argv[1:3]==["provider","ls"]:\n'
+            '    if "TEST_PROVIDERS" in os.environ: print(os.environ["TEST_PROVIDERS"]); sys.exit(0)\n'
             '    print(json.dumps([{"provider": "codex", "status": "available", "enabled": "Disabled"},\n'
             '                      {"provider": "claude", "status": "available", "enabled": "Enabled"}]))\n'
             '    sys.exit(0)\n'
             'assert sys.argv[1] == "run", sys.argv[1:]\n'
             f'with open({str(self.launches)!r}, "a") as log: print("run", file=log)\n'
+            'if agents := os.environ.get("TEST_AGENT_FILE"):\n'
+            '    args = sys.argv[1:]\n'
+            '    labels = dict(args[i+1].split("=", 1) for i, arg in enumerate(args) if arg == "--label")\n'
+            '    with open(agents, "w") as f:\n'
+            '        json.dump([{"id": "agent-new", "cwd": args[args.index("--cwd")+1], "labels": labels, "archivedAt": None}], f)\n'
             'if os.environ.get("TEST_LAUNCH_FAILURE"):\n'
             '    print("private diagnostic", file=sys.stderr)\n'
             '    if os.environ["TEST_LAUNCH_FAILURE"] == "timeout": time.sleep(6)\n'
@@ -79,8 +94,8 @@ class OrchestratorTests(unittest.TestCase):
             self.env[key] = str(directory)
         self.env.pop('PASEO_HOST', None)
 
-    def cli(self, *args):
-        return subprocess.run([ROOT/'agent-kit', *args], cwd=self.base, env=self.env,
+    def cli(self, *args, cwd=None):
+        return subprocess.run([ROOT/'agent-kit', *args], cwd=cwd or self.base, env=self.env,
                               capture_output=True, text=True)
 
     def run_kit(self, *args, ok=True, repo=None):
@@ -143,8 +158,8 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('not enrolled', result.stderr)
 
-    def fresh_project(self):
-        repo = self.base/'Fresh Project'
+    def fresh_project(self, name='Fresh Project'):
+        repo = self.base/name
         subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True, env=self.env)
         (repo/'agent-kit.toml').write_text(MINIMAL_OVERLAY)
         return repo
@@ -196,7 +211,8 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn('machine-setup --json', argv[-1])
         self.assertEqual(
             [json.loads(query) for query in self.queries.read_text().splitlines()],
-            [[kind, 'ls', '--json', '--home', self.env['PASEO_HOME']] for kind in ('workspace', 'provider')],
+            [['ls', '--global', '--all', '--label', 'role=Orchestrator', '--json', '--home', self.env['PASEO_HOME']],
+             *[[kind, 'ls', '--json', '--home', self.env['PASEO_HOME']] for kind in ('workspace', 'provider')]],
         )
 
     def test_non_technical_remote_launch_refuses_before_any_paseo_command(self):
@@ -215,7 +231,7 @@ class OrchestratorTests(unittest.TestCase):
         result = self.run_kit('--launch', repo=repo, ok=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn('no local Paseo workspace', result.stderr)
-        self.assertEqual(json.loads(self.queries.read_text()),
+        self.assertEqual(json.loads(self.queries.read_text().splitlines()[-1]),
                          ['workspace', 'ls', '--json', '--home', str(Path(self.env['HOME'])/'.paseo')])
         self.assertFalse(self.calls.exists())
 
@@ -242,9 +258,9 @@ class OrchestratorTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
     def test_non_technical_launch_timeout_and_overflow_warn_without_retry(self):
-        repo = self.fresh_project()
         for failure, message in (('timeout', 'timed out'), ('overflow', 'output limit')):
             with self.subTest(failure=failure):
+                repo = self.fresh_project(failure)
                 self.env['TEST_LAUNCH_FAILURE'] = failure
                 result = self.run_kit('--launch', '--workspace', 'fresh-workspace', repo=repo, ok=False)
                 self.assertEqual(self.launches.read_text().splitlines(), ['run'])
@@ -263,6 +279,167 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('AGENTS.md', result.stdout)
         self.assertEqual(result.stderr, '')
+
+    def linked_worktree(self, repo):
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                        '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Initial'],
+                       env=self.env, check=True)
+        linked = self.base/'linked checkout'
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', '--detach', str(linked)],
+                       env=self.env, check=True)
+        return linked
+
+    def test_render_does_not_query_agents_or_record_launch_history(self):
+        repo = self.fresh_project()
+        self.assertNotIn('/tour', self.run_kit(repo=repo).stdout)
+        self.assertFalse(self.queries.exists())
+        self.assertEqual(list(Path(self.env['XDG_STATE_HOME']).iterdir()), [])
+        self.run_kit('--launch', '--workspace', 'fresh-workspace', repo=repo)
+        self.assertIn(str(ROOT/'core/skills/tour/SKILL.md'), json.loads(self.calls.read_text())[-1])
+
+    def test_first_local_technical_launch_gets_tour_and_remote_launch_does_not(self):
+        self.run_kit('--launch')
+        self.assertIn(str(ROOT/'core/skills/tour/SKILL.md'), json.loads(self.calls.read_text())[-1])
+        self.queries.unlink()
+        self.env['PASEO_HOST'] = 'ssh://technical.example'
+        self.run_kit('--launch', '--workspace', 'wks_demo')
+        self.assertNotIn('/tour', json.loads(self.calls.read_text())[-1])
+        self.assertFalse(self.queries.exists())
+
+    def test_guided_launch_skips_machine_setup_and_tours_only_first_launch_across_worktrees(self):
+        repo = self.fresh_project()
+        linked = self.linked_worktree(repo)
+        self.run_kit('--launch', '--setup-complete', '--workspace', 'fresh-workspace', repo=repo)
+        prompt = json.loads(self.calls.read_text())[-1]
+        self.assertNotIn('machine-setup --', prompt)
+        self.assertIn('optional changes that were declined', prompt)
+        self.assertIn('doctor ', prompt)
+        self.assertIn(str(ROOT/'core/skills/tour/SKILL.md'), prompt)
+        self.assertIn(str(ROOT/'agent-kit'), prompt)
+        self.run_kit('--launch', '--workspace', 'worktree-workspace', repo=linked)
+        self.assertNotIn('/tour', json.loads(self.calls.read_text())[-1])
+
+    def test_guided_rerun_reuses_existing_orchestrator_in_another_worktree(self):
+        repo = self.fresh_project()
+        linked = self.linked_worktree(repo)
+        self.env['TEST_AGENTS'] = json.dumps([
+            {'id': 'existing-orchestrator', 'cwd': str(linked), 'archivedAt': None,
+             'labels': {'role': 'Orchestrator'}, 'workspaceId': 'linked-workspace'},
+            {'id': 'other-project', 'cwd': str(self.repo), 'archivedAt': None,
+             'labels': {'role': 'Orchestrator'}, 'workspaceId': 'wks_demo'},
+        ])
+        for _ in range(2):
+            result = self.run_kit('--launch', '--setup-complete', repo=repo)
+            self.assertEqual(result.stdout.strip(), 'existing-orchestrator')
+        self.assertFalse(self.launches.exists())
+
+    def test_explicit_provider_drops_defaults_from_a_different_provider(self):
+        (self.config/'machine.toml').write_text('[orchestrator]\nprovider = "codex"\nthinking = "xhigh"\nmode = "full-access"\n')
+        for mode, flags in (('guided', ('--setup-complete', '--thinking', 'high')),
+                            ('manual', ('--mode', 'explicit-mode'))):
+            with self.subTest(mode=mode):
+                repo = self.fresh_project(mode)
+                self.run_kit('--launch', '--workspace', 'fresh-workspace', '--provider', 'claude', *flags, repo=repo)
+                _, *args = json.loads(self.calls.read_text())
+                self.assertEqual(args[args.index('--provider') + 1], 'claude')
+                self.assertEqual(args[args.index(flags[-2]) + 1], flags[-1])
+                self.assertNotIn('full-access', args[:-1])
+                self.assertNotIn('xhigh', args[:-1])
+
+    def test_archived_orchestrator_suppresses_tour_without_being_reused(self):
+        repo = self.fresh_project()
+        self.env['TEST_AGENTS'] = json.dumps([
+            {'id': 'historical-orchestrator', 'cwd': str(repo),
+             'archivedAt': '2026-11-01T00:00:00Z', 'labels': {'role': 'Orchestrator'}},
+        ])
+        result = self.run_kit('--launch', '--setup-complete', '--workspace', 'fresh-workspace', repo=repo)
+        self.assertEqual(result.stdout.strip(), 'agent-new')
+        self.assertNotIn('/tour', json.loads(self.calls.read_text())[-1])
+
+    def test_existing_goal_does_not_suppress_a_first_launch_tour(self):
+        repo = self.fresh_project()
+        goal = self.cli('board', 'goal', 'create', 'Existing work', cwd=repo)
+        self.assertEqual(goal.returncode, 0, goal.stderr)
+        self.run_kit('--launch', '--setup-complete', '--workspace', 'fresh-workspace', repo=repo)
+        self.assertIn('/tour', json.loads(self.calls.read_text())[-1])
+
+    def test_first_launch_prefers_claude_and_can_fall_back_to_codex(self):
+        (self.config/'machine.toml').unlink()
+        enabled = {'status': 'available', 'enabled': 'Enabled'}
+        for expected, providers in (('claude', ['codex', 'claude']), ('codex', ['codex'])):
+            with self.subTest(expected=expected):
+                repo = self.fresh_project(expected)
+                self.env['TEST_PROVIDERS'] = json.dumps([dict(enabled, provider=p) for p in providers])
+                self.run_kit('--launch', '--workspace', 'fresh-workspace', repo=repo)
+                _, *args = json.loads(self.calls.read_text())
+                self.assertEqual(args[args.index('--provider') + 1], expected)
+                self.assertIn('/tour', args[-1])
+
+    def test_successor_never_tours_even_without_local_history(self):
+        self.run_kit('--launch', '--predecessor', 'old-1', '--workspace', 'fresh-workspace',
+                     repo=self.fresh_project())
+        prompt = json.loads(self.calls.read_text())[-1]
+        self.assertNotIn('/tour', prompt)
+        self.assertIn('You replace `old-1`', prompt)
+
+    def test_failed_preflight_leaves_the_tour_available_for_retry(self):
+        repo = self.fresh_project()
+        self.env['TEST_WORKSPACES'] = '[]'
+        self.run_kit('--launch', '--setup-complete', repo=repo, ok=False)
+        self.assertFalse(self.launches.exists())
+        self.run_kit('--launch', '--setup-complete', '--workspace', 'fresh-workspace', repo=repo)
+        self.assertIn('/tour', json.loads(self.calls.read_text())[-1])
+
+    def test_cli_start_failure_leaves_the_tour_available_for_retry(self):
+        repo = self.fresh_project()
+        args = ('--launch', '--setup-complete', '--workspace', 'fresh-workspace')
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(orchestrator, 'bounded_paseo', side_effect=[
+                    b'[]', orchestrator.PaseoStartError('paseo run could not start')]):
+            with self.assertRaises(orchestrator.PaseoStartError):
+                orchestrator.main([str(repo), *args])
+        self.run_kit(*args, repo=repo)
+        self.assertIn('/tour', json.loads(self.calls.read_text())[-1])
+
+    def test_ambiguous_guided_launch_reuses_agent_after_reconciliation(self):
+        repo = self.fresh_project()
+        self.env['TEST_AGENT_FILE'] = str(self.base/'agents.json')
+        self.env['TEST_LAUNCH_FAILURE'] = 'overflow'
+        args = ('--launch', '--setup-complete', '--workspace', 'fresh-workspace')
+        failed = self.run_kit(*args, repo=repo, ok=False)
+        self.assertIn('The agent may have started', failed.stderr)
+        self.assertEqual(failed.returncode, 2)
+        del self.env['TEST_LAUNCH_FAILURE']
+        self.assertEqual(self.run_kit(*args, repo=repo).stdout.strip(), 'agent-new')
+        self.assertEqual(self.launches.read_text().splitlines(), ['run'])
+
+    def test_unreconciled_launch_does_not_create_another_agent(self):
+        repo = self.fresh_project()
+        self.env['TEST_LAUNCH_FAILURE'] = 'overflow'
+        args = ('--launch', '--setup-complete', '--workspace', 'fresh-workspace')
+        self.assertEqual(self.run_kit(*args, repo=repo, ok=False).returncode, 2)
+        del self.env['TEST_LAUNCH_FAILURE']
+        retry = self.run_kit(*args, repo=repo, ok=False)
+        self.assertEqual(retry.returncode, 2)
+        self.assertIn('earlier launch is unconfirmed', retry.stderr)
+        self.assertIn('--label agent-kit.launch=', retry.stderr)
+        self.assertEqual(self.launches.read_text().splitlines(), ['run'])
+
+    def test_concurrent_guided_launches_start_only_one_agent(self):
+        repo = self.fresh_project()
+        self.env['TEST_AGENT_FILE'] = str(self.base/'agents.json')
+        command = [ROOT/'agent-kit', 'orchestrator', str(repo), '--launch',
+                   '--setup-complete', '--workspace', 'fresh-workspace']
+        with subprocess.Popen(command, cwd=self.base, env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+            second = subprocess.run(command, cwd=self.base, env=self.env,
+                                    capture_output=True, text=True, timeout=15)
+            stdout, stderr = first.communicate(timeout=15)
+        self.assertEqual(first.returncode, 0, stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(stdout.strip(), 'agent-new')
+        self.assertEqual(second.stdout.strip(), 'agent-new')
+        self.assertEqual(self.launches.read_text().splitlines(), ['run'])
 
     def test_non_technical_owner_is_required(self):
         repo = self.fresh_project()
