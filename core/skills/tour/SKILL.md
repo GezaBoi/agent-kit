@@ -22,6 +22,7 @@ Finish any investigation first. Explain the current topic and why it matters in 
 - Make one call with **exactly one question about the current topic**. Repeat the core point and the decision in 2–4 short lines so the question stands on its own. End with “(or type a question)” and use a header of at most 12 characters.
 - Start with `Ready to continue` and an option to explain the current topic further. Each option description says what happens next and why it matters, such as moving from goals to ways to answer incoming questions, or seeing an example of a goal and its next step. Let the tool supply its own Other/free-text option.
 - For Other, a typed question, a request to explain again, or an unclear answer, stay on the **same topic**. Investigate before writing the new brief if needed. Lead both the brief and the standalone question with the answer or new explanation. Change the options to fit what the owner now knows or still needs, then ask for one decision.
+  Never repeat the previous question with the same options.
 - If the tool is unavailable or fails, put the same short explanation and single decision in your plain-text reply. Include what each choice leads to and wait for a chat response. Keep follow-ups on the same topic and lead with what is newly explained or answered.
 - Move on only when the owner indicates they are ready. Stop if the owner asks to stop.
 
