@@ -35,6 +35,13 @@ Paseo plugins if needed, install and reload the Work Board plugin from
 Review any proposed provider or permission changes with the person responsible for
 the machine.
 
+Work Board uses the Paseo daemon's environment to find `machine.toml`. With
+neither config override set, it reads `~/.config/agent-kit/machine.toml` under the
+daemon user's home. If you set `AGENT_KIT_CONFIG_HOME` or `XDG_CONFIG_HOME` for
+setup, make sure the daemon uses the same override. If setup cannot verify the
+override, confirm it only if both environments point to the same file. You can
+also configure the daemon's file manually. See the [Work Board settings](../README.md#work-board).
+
 You can set up your first project now or come back to it later. If you choose a project,
 supply the path to its existing Git checkout and the human owner’s name or GitHub login.
 The owner decides project priorities and approves reserved actions such as merges and

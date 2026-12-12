@@ -412,10 +412,13 @@ workspace's Command Center. Composer pills use the SDK's paginated agent
 catalog and refresh every minute. A changing catalog can affect a page scan
 until the next refresh.
 
-On the daemon host, edit `machine.toml` in the daemon user's
-`AGENT_KIT_CONFIG_HOME`, or in `$XDG_CONFIG_HOME/agent-kit` if that override
-is unset. When both are unset, use `~/.config/agent-kit/machine.toml`. Merge
-these settings into the existing file.
+Work Board locates `machine.toml` using the Paseo daemon process environment.
+It uses `$AGENT_KIT_CONFIG_HOME/machine.toml` first, then
+`$XDG_CONFIG_HOME/agent-kit/machine.toml`. The default is
+`~/.config/agent-kit/machine.toml` under the daemon user's home. An override
+exported only in your shell affects setup in that shell. Use matching overrides
+in both environments so setup writes the file Work Board reads. You can also
+merge these settings into the daemon's file manually.
 
 ```toml
 [work_board]
