@@ -8,6 +8,7 @@ import {
   boardListRpc,
   boardPreviewRpc,
   boardShowRpc,
+  type BoardGoal,
   type BoardItem,
 } from "../shared/board";
 import { BoardCli } from "./cli";
@@ -129,12 +130,17 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     return { repositories: await routedRepositories(paseo, cli, repositories) };
   });
 
-  server.handle(boardGoalListRpc, async ({ scope, repositoryKey }, { paseo }) => {
+  server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar }, { paseo }) => {
     const cli = await BoardCli.forRequest();
+    const visible = (goals: BoardGoal[]) => sidebar
+      ? goals.filter((goal) => !(goal.implicit && goal.parked && !goal.deliverables.length))
+      : goals;
     if (scope.kind === "global") {
       const { repositories } = await cli.goalsAll();
       const matching = repositories.filter((row) => !repositoryKey || row.repository_key === repositoryKey);
-      return { repositories: await routedRepositories(paseo, cli, matching) };
+      return { repositories: await routedRepositories(paseo, cli, matching.map((repo) => ({
+        ...repo, goals: visible(repo.goals),
+      }))) };
     }
     const { projectId, cwd } = await resolveScope(paseo, scope);
     if (repositoryKey && await cli.identity(cwd) !== repositoryKey) {
@@ -144,7 +150,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     if (repositoryKey && repo.repository_key !== repositoryKey) {
       throw new Error("The selected workspace or project belongs to a different board repository.");
     }
-    return { repositories: [{ ...repo, projectId }] };
+    return { repositories: [{ ...repo, goals: visible(repo.goals), projectId }] };
   });
 
   server.handle(boardGoalLeadRpc, async ({ scope, repositoryKey, goalId }, { paseo }) => {

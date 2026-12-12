@@ -424,7 +424,7 @@ def project_goal(goal, items, repository, timestamp, viewer):
 
 
 def stale_goal(goal, timestamp, threshold):
-    if goal['status'] == 'done':
+    if goal['status'] == 'done' or (goal['implicit'] and goal['parked'] and not goal['deliverables']):
         return None
     days = (timestamp - datetime.fromisoformat(goal['updated_at'])).days
     reasons = []

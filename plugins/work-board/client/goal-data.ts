@@ -78,6 +78,7 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
   const waiting: GoalAsk[] = [];
   const recent: { repo: GoalRepository; goal: BoardGoal }[] = [];
   const groups = repos.flatMap((repo) => {
+    const parked: { goal: BoardGoal; asks: GoalAsk[] }[] = [];
     const rows = repo.goals.flatMap((goal) => {
       if (goal.status === "done") {
         if (goal.done_at && now - Date.parse(goal.done_at) < 7 * dayMs) recent.push({ repo, goal });
@@ -85,15 +86,23 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
       }
       const asks = goalAsks(repo, goal, now);
       waiting.push(...asks);
+      if (goal.parked) {
+        parked.push({ goal, asks });
+        return [];
+      }
       return [{ goal, asks, stage: goalStage(goal, asks, now) }];
     });
-    if (!rows.length) return [];
+    if (!rows.length && !parked.length) return [];
     const updated = repo.goals.reduce((latest, goal) => Math.max(latest, Date.parse(goal.updated_at)), -Infinity);
-    rows.sort((a, b) => stages.indexOf(a.stage) - stages.indexOf(b.stage)
-      || Date.parse(b.goal.updated_at) - Date.parse(a.goal.updated_at) || a.goal.id.localeCompare(b.goal.id));
-    return [{ repo, rows, updated }];
+    rows.sort((a, b) => stages.indexOf(a.stage) - stages.indexOf(b.stage) || newestGoalFirst(a, b));
+    parked.sort(newestGoalFirst);
+    return [{ repo, rows, parked, updated }];
   });
   groups.sort((a, b) => b.updated - a.updated || a.repo.project.localeCompare(b.repo.project));
   recent.sort((a, b) => Date.parse(b.goal.done_at!) - Date.parse(a.goal.done_at!));
   return { waiting: waiting.sort(oldestFirst), groups, recent };
+}
+
+function newestGoalFirst(a: { goal: BoardGoal }, b: { goal: BoardGoal }) {
+  return Date.parse(b.goal.updated_at) - Date.parse(a.goal.updated_at) || a.goal.id.localeCompare(b.goal.id);
 }

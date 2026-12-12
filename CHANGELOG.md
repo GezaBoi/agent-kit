@@ -1,3 +1,7 @@
+# 0.9.1
+
+- The Work board sidebar folds parked goals into an expandable footer per project. Empty parked implicit goals are hidden from the sidebar and skipped by `board check stale`. They remain in `board goal list` and saved board state.
+
 # 0.9.0
 
 - Work board goals: durable goals in plain words with remaining steps (optional phase labels) that pause instead of closing when the last deliverable ends; only an explicit owner decision closes a goal. Legacy boards migrate in place to v2 on first goal read or write (each item becomes an implicit goal); v0.8 kits cannot read v2 boards.

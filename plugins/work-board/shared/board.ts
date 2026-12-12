@@ -145,7 +145,7 @@ export const goalRepository = boardRepository.omit({ items: true }).extend({ goa
 
 export const boardGoalListRpc = defineRpc({
   name: "board.goals",
-  input: z.strictObject({ scope: boardScope, repositoryKey: repositoryKey.optional() }),
+  input: z.strictObject({ scope: boardScope, repositoryKey: repositoryKey.optional(), sidebar: z.boolean().optional() }),
   output: z.object({ repositories: z.array(goalRepository.extend({ projectId: id.nullable() })) }),
 });
 

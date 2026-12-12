@@ -294,6 +294,33 @@ esac
         self.assertEqual(next(g['stale']['escalation'] for g in self.board('check', 'stale')['goals']
                               if g['id'] == 'day-five'), 'owner')
 
+    def test_stale_skips_empty_parked_implicit_goals(self):
+        for deliverable in ('superseded', 'unparked', 'attached'):
+            self.board('add', deliverable, '--deliverable', deliverable)
+        implicit = {goal['deliverables'][0]['deliverable']: goal['id']
+                    for goal in self.board('goal', 'list')['goals']}
+        self.board('goal', 'create', 'Named', '--id', 'named')
+        self.board('goal', 'create', 'Later', '--id', 'later')
+        self.board('goal', 'attach', 'named', 'superseded')
+        self.board('goal', 'attach', 'named', 'unparked')
+        for identifier in (implicit['superseded'], implicit['attached'], 'later'):
+            self.board('goal', 'park', identifier, '--reason', 'Deferred')
+        self.board('goal', 'step', 'add', implicit['superseded'], 'Old step')
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        for goal in saved['goals'].values():
+            goal['updated_at'] = '2024-01-01T00:00:00Z'
+        path.write_text(json.dumps(saved))
+
+        leftovers = implicit['superseded']
+        self.assertEqual({goal['id'] for goal in self.board('check', 'stale')['goals']},
+                         {implicit['attached'], implicit['unparked'], 'named', 'later'})
+        listed = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
+        self.assertTrue(listed[leftovers]['implicit'])
+        self.assertEqual(listed[leftovers]['deliverables'], [])
+        self.assertEqual(listed[leftovers]['parked']['reason'], 'Deferred')
+        self.assertEqual(json.loads(path.read_text()), saved)
+
     def test_owner_display_name_precedence_and_default(self):
         self.assertEqual(self.board('list')['project_owner'], 'Alex')
         config = Path(self.env['AGENT_KIT_CONFIG_HOME'])

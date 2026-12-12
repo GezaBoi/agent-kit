@@ -25,6 +25,7 @@ import {
   boardPreviewRpc,
   boardRepository,
   boardShowRpc,
+  type GoalRepository,
 } from "../shared/board";
 
 const kit = fileURLToPath(new URL("../../../", import.meta.url));
@@ -109,6 +110,48 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ stage }) => stage), ["active", "review", "stale"]);
   assert.equal(sections.groups[0].rows.length, 14);
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
+});
+
+test("goal sidebar groups parked goals and omits only empty parked implicit goals", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const { boardGoalListRpc } = await import("../shared/board");
+  const f = await fixture(t);
+  const global = { scope: { kind: "global" } as const };
+  const localRepo = (repositories: GoalRepository[]) =>
+    repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)!;
+  async function list(sidebar?: boolean) {
+    return (await f.rpc(boardGoalListRpc, { ...global, sidebar })).repositories;
+  }
+  const leftover = localRepo(await list()).goals.find(({ implicit }) => implicit)!;
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "goal", "create", "Later", "--id", "later");
+  f.cli(f.repo, "goal", "park", "later", "--reason", "After release");
+  f.cli(f.repo, "add", "Unattached to a named goal", "--deliverable", "attached");
+  f.cli(f.repo, "waiting", "attached", "--reason", "Review the draft");
+  const attached = localRepo(await list()).goals.find(({ deliverables }) =>
+    deliverables.some(({ deliverable }) => deliverable === "attached"))!;
+  f.cli(f.repo, "goal", "park", attached.id, "--reason", "Waiting");
+
+  const before = goalOverview(await list(true), Date.now());
+  const beforeLocal = before.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
+  assert.ok(beforeLocal.rows.some(({ goal }) => goal.id === leftover.id));
+  f.cli(f.repo, "goal", "park", leftover.id, "--reason", "Superseded");
+  assert.ok(localRepo(await list()).goals.some(({ id }) => id === leftover.id));
+  const sidebar = await list(true);
+  assert.ok(!localRepo(sidebar).goals.some(({ id }) => id === leftover.id));
+  const model = goalOverview(sidebar, Date.now());
+  const local = model.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
+  assert.deepEqual(local.rows.map(({ goal }) => goal.id), ["release"]);
+  assert.equal(local.rows[0].stage, "waiting");
+  assert.deepEqual(local.parked.map(({ goal }) => goal.id).sort(), [attached.id, "later"].sort());
+  assert.ok(model.groups.some(({ repo, parked }) => repo.repository_key !== f.target.repositoryKey && !parked.length));
+  assert.deepEqual(model.waiting.map(({ key }) => key), before.waiting.map(({ key }) => key));
+  assert.ok(model.waiting.some(({ goal }) => goal.id === attached.id));
+
+  const parkedOnly = goalOverview([{ ...local.repo, goals: local.parked.map(({ goal }) => goal) }], Date.now());
+  assert.equal(parkedOnly.groups[0].rows.length, 0);
+  assert.equal(parkedOnly.groups[0].parked.length, 2);
 });
 
 test("goal RPC verifies scopes and opens only a unique attached Lead", async (t) => {

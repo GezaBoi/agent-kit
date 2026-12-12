@@ -104,10 +104,30 @@ function WaitRow({ ask, theme, now, open, compact }: { ask: GoalAsk; theme: Them
   </Pressable>;
 }
 
+function ProjectGoals({ group, theme, now, open }: {
+  group: ReturnType<typeof goalOverview>["groups"][number]; theme: Theme; now: number; open: OpenGoal;
+}) {
+  const { repo, rows, parked } = group;
+  const [showParked, setShowParked] = useState(false);
+  return <View style={{ gap: 4 }}>
+    <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontWeight: "700",
+      fontSize: theme.fontSize?.sm ?? 12 }}>{repo.project} · {rows.length} {rows.length === 1 ? "goal" : "goals"}</Text>
+    {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} now={now} open={open} />)}
+    {parked.length > 0 && <>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: showParked }}
+        style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowParked((shown) => !shown)}>
+        <RowText theme={theme} text={`Parked (${parked.length}) · ${showParked ? "Hide" : "Show"}`} small muted />
+      </Pressable>
+      {showParked && parked.map((row) => <GoalRow key={row.goal.id} {...row} stage="paused"
+        repo={repo} theme={theme} now={now} open={open} />)}
+    </>}
+  </View>;
+}
+
 export function GoalsOverview({ theme, layout, open }: {
   theme: Theme; layout: PluginSidebarViewProps["layout"]; open: OpenGoal;
 }) {
-  const list = useGoalList({ scope: { kind: "global" } });
+  const list = useGoalList({ scope: { kind: "global" }, sidebar: true });
   const now = list.dataUpdatedAt;
   const model = goalOverview(list.data?.repositories ?? [], now);
   const [showDone, setShowDone] = useState(false);
@@ -132,11 +152,8 @@ export function GoalsOverview({ theme, layout, open }: {
         </View>}
       </View>
       {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
-      {model.groups.map(({ repo, rows }) => <View key={repo.repository_key} style={{ gap: 4 }}>
-        <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontWeight: "700",
-          fontSize: theme.fontSize?.sm ?? 12 }}>{repo.project} · {rows.length} {rows.length === 1 ? "goal" : "goals"}</Text>
-        {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} now={now} open={open} />)}
-      </View>)}
+      {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
+        group={group} theme={theme} now={now} open={open} />)}
       {model.recent.length > 0 && <View style={{ gap: 4 }}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: showDone }}
           style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowDone(!showDone)}>
