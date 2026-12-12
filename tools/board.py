@@ -615,6 +615,8 @@ def change_goal(data, args, repo, stamp):
         if goal['closure']:
             goal['prior_closures'].append(goal['closure'])
             goal.update(closure=None, updated_at=stamp)
+        if goal.get('parked'):
+            goal.update(parked=None, updated_at=stamp)
         return goal
     require_open_goal(goal)
 

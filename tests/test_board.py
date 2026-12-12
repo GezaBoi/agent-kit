@@ -294,6 +294,15 @@ esac
         self.assertEqual(next(g['stale']['escalation'] for g in self.board('check', 'stale')['goals']
                               if g['id'] == 'day-five'), 'owner')
 
+    def test_reopen_clears_parked_goal(self):
+        self.board('goal', 'create', 'Waits on owner', '--id', 'owner-wait')
+        self.assertEqual(self.board('goal', 'park', 'owner-wait', '--reason', 'Waiting on Casey')['goal']['parked']['reason'],
+                         'Waiting on Casey')
+        reopened = self.board('goal', 'reopen', 'owner-wait')['goal']
+        self.assertIsNone(reopened['parked'])
+        listed = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
+        self.assertIsNone(listed['owner-wait']['parked'])
+
     def test_stale_skips_empty_parked_implicit_goals(self):
         for deliverable in ('superseded', 'unparked', 'attached'):
             self.board('add', deliverable, '--deliverable', deliverable)
