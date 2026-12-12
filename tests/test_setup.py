@@ -46,6 +46,8 @@ elif args == ['provider', 'ls']:
               for provider in state['providers']]
 elif args[:2] == ['provider', 'models']:
     result = [{'id': 'opus' if args[2] == 'claude' else 'gpt-6.2-sol'}]
+    if state.get('stale_plan') and (Path(os.environ['PASEO_HOME']) / '.agent-kit-reload-pending').exists():
+        result = [{'id': 'sonnet' if args[2] == 'claude' else 'gpt-6.1-sol'}]
 elif args == ['daemon', 'config', 'get', 'pluginsEnabled']:
     result = {'set': state['gate'], 'value': True if state['gate'] else None}
 elif args == ['daemon', 'config', 'set', 'pluginsEnabled', 'true']:
@@ -271,6 +273,20 @@ class SetupTests(unittest.TestCase):
         self.assertIn('repair the existing installation with', repair.stdout)
         self.assertIn(f'--mode private --version {self.version} --source', repair.stdout)
         self.assertFalse((self.project / 'AGENTS.override.md').exists())
+
+    def test_stale_machine_plan_clears_pending_reload_without_writing_settings(self):
+        self.data['stale_plan'] = True
+        self.state_path.write_text(json.dumps(self.data))
+        failed = self.cli('setup', answers=('yes', 'no', 'no', 'no', 'no', 'no', ''),
+                          status=2)
+        self.assertIn('clear the marker if the apply fails before any settings are written', failed.stdout)
+        self.assertIn('approved plan no longer matches; run a new preview', failed.stdout)
+        self.assertFalse((self.paseo / '.agent-kit-reload-pending').exists())
+        self.assertFalse((self.paseo / 'config.json').exists())
+        self.assertFalse((self.home / 'state/agent-kit/machine-setup').exists())
+        self.assertNotIn(['reload'], self.commands())
+        preview = json.loads(self.cli('setup', '--json').stdout)
+        self.assertNotIn('Paseo reload', preview['checks'])
 
     def test_recovers_failed_reload_after_profile_write_without_reapplying(self):
         self.data['reload_fail'] = True

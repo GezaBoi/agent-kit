@@ -190,8 +190,11 @@ class Guide:
         self.check('Paseo reload', 'ready', 'The previous configuration change was reloaded.')
         self.discover_board()
 
-    def reload_detail(self):
-        return f'Record pending reload at {self.reload_marker} before writing, then reload Paseo and clear it on success.'
+    def reload_detail(self, *, machine_plan=False):
+        detail = f'Record pending reload at {self.reload_marker} before writing, then reload Paseo and clear it on success.'
+        if machine_plan:
+            detail += ' Also clear the marker if the apply fails before any settings are written.'
+        return detail
 
     def blocked(self):
         return (not self.ready or not self.providers or self.checks['Git']['status'] != 'ready'
@@ -321,7 +324,7 @@ class Guide:
             actions.append(f'Reload the previously saved Paseo configuration and clear {self.reload_marker} on success.')
         if self.machine_preview and self.machine_preview.get('ok') and self.machine_preview['changed_files']:
             actions.append('Apply the verified machine-setup plan and save a rollback backup.'
-                           + (' ' + self.reload_detail() if self.machine_preview['reload_required'] else ''))
+                           + (' ' + self.reload_detail(machine_plan=True) if self.machine_preview['reload_required'] else ''))
         if self.board_change:
             actions.append(f'Set work_board.agent_kit in {self.board_change.path} to {ROOT / "agent-kit"}.')
         if self.checks['Work Board']['status'] == 'pending':
@@ -355,7 +358,7 @@ class Guide:
         self.show_machine_plan()
         needs_reload = plan['reload_required']
         if not approve('Apply these settings and save a private rollback backup.'
-                       + (' ' + self.reload_detail() if needs_reload else '')):
+                       + (' ' + self.reload_detail(machine_plan=True) if needs_reload else '')):
             return
         with self.reload_lock() if needs_reload else nullcontext():
             if self.pending_reload():
@@ -368,6 +371,12 @@ class Guide:
                                                      '--rollback', result['backup_stamp']]))
                 print('After rollback, reload local Paseo if the command requests it.')
             if not result.get('ok'):
+                # machine-setup reserves a backup stamp before writing settings.
+                if needs_reload and result['backup_stamp'] is None and result['reload_required'] is False:
+                    try:
+                        machine_setup.atomic_write(self.reload_marker, machine_setup.ABSENT, RELOAD_MARKER)
+                    except (OSError, machine_setup.SetupError):
+                        print(f'Could not confirm removal of the pending reload marker at {self.reload_marker}.')
                 raise ValueError(result['error'])
             if needs_reload:
                 self.finish_reload()
