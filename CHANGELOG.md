@@ -10,6 +10,7 @@
   private pin or shared vendored copy. Generated rules, skills and kickoffs use
   the stable command for the kit tools. Guided setup previews link placement and
   asks before creating the link.
+- Rule: reports reference files as `file://` markdown links with full absolute paths, so they are clickable in Paseo.
 - Suggest nearby commands on CLI typos and show the correct `--text` form
   when a board answer is supplied positionally.
 
