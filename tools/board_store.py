@@ -20,6 +20,7 @@ AGENT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
 REPO_KEY = re.compile(r'[a-f0-9]{64}\Z')
 OPTIONAL_FILE_LIMIT = 256 * 1024
 DAY = timedelta(days=1)
+RUNNING = ('in_progress', 'in_review')
 
 
 def text(value):
@@ -114,11 +115,36 @@ def read_board(directory, key):
     with os.fdopen(fd, 'r', encoding='utf-8') as stream:
         ensure_private(os.fstat(stream.fileno()), 0o600, stat.S_ISREG)
         data = json.load(stream)
-    if (not isinstance(data, dict) or data.get('version') != 1
+    if (not isinstance(data, dict) or data.get('version') not in (1, 2)
             or not isinstance(data.get('repository'), dict)
             or data['repository'].get('repository_key') != key
-            or not isinstance(data.get('items'), dict)):
+            or not isinstance(data.get('items'), dict)
+            or (data['version'] == 2 and not isinstance(data.get('goals'), dict))):
         raise ValueError('invalid board state')
+    return data
+
+
+def new_goal(identifier, title, created_at, updated_at, *, implicit=False):
+    return {'id': identifier, 'title': title, 'implicit': implicit, 'created_at': created_at,
+            'updated_at': updated_at, 'steps': [], 'closure': None, 'prior_closures': [], 'parked': None}
+
+
+def implicit_goal(goals, item):
+    # Hash the deliverable slug so even the longest legacy slugs fit, and global
+    # projections use the same ID as the eventual on-disk migration.
+    digest = hashlib.sha256(item['deliverable'].encode('utf-8')).hexdigest()
+    identifier = 'implicit-'+digest
+    goals[identifier] = new_goal(identifier, item['goal'] or item['title'],
+                                 item['created_at'], item['updated_at'], implicit=True)
+    item['_goal_id'] = identifier
+
+
+def migrate(data):
+    if data['version'] == 1:
+        data['goals'] = {}
+        for item in data['items'].values():
+            implicit_goal(data['goals'], item)
+        data['version'] = 2
     return data
 
 
@@ -145,12 +171,13 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
     with os.fdopen(fd, 'r+') as guard:
         ensure_private(os.fstat(guard.fileno()), 0o600, stat.S_ISREG)
         fcntl.flock(guard, fcntl.LOCK_EX)
-        data = read_board(directory, key) or {'version': 1, 'items': {}, 'repository': repository}
-        before = deepcopy(data['items']) if preserve_repository else None
+        before = read_board(directory, key)
+        data = migrate(deepcopy(before)) if before is not None else {
+            'version': 2, 'items': {}, 'goals': {}, 'repository': repository}
         if not preserve_repository:
             data['repository'] = repository
-        yield data['items']
-        if preserve_repository and before == data['items']:
+        yield data
+        if before == data:
             return
         fd, tmp = tempfile.mkstemp(prefix='.board-', dir=directory)
         try:
@@ -168,6 +195,14 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(tmp)
+
+
+def local_goals(directory, repository, root, common):
+    data = read_board(directory, repository['repository_key'])
+    if data is not None and data['version'] == 1:
+        with transaction(directory, repository, root, common, preserve_repository=True) as data:
+            pass
+    return data or {'items': {}, 'goals': {}}
 
 
 def discovery(directory):
@@ -249,7 +284,8 @@ def refresh_local_designs(directory, repository, root, common, items, matches):
                 candidates.append(key)
     if not candidates:
         return items
-    with transaction(directory, repository, root, common, preserve_repository=True) as current:
+    with transaction(directory, repository, root, common, preserve_repository=True) as data:
+        current = data['items']
         for key in candidates:
             if key in current:
                 refresh_design(current[key], repository)
@@ -341,3 +377,39 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False)
         'recently_done': done_age is not None and done_age < 7*DAY,
     }
     return item
+
+
+def goal_items(data, identifier):
+    return (item for item in data['items'].values() if item['_goal_id'] == identifier)
+
+
+def project_goal(goal, items, repository, timestamp, viewer):
+    running = any(item['status'] in RUNNING for item in items)
+    deliverables = [project_item(item, repository, timestamp, viewer)
+                    for item in sorted(items, key=lambda row: row['deliverable'])]
+    waits = [{'deliverable': item['deliverable'], **item['owner_wait']}
+             for item in deliverables if item['status'] == 'waiting_on_owner' and item['owner_wait']]
+    waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable']))
+    status = ('done' if goal['closure'] else 'active' if running else
+              'waiting_on_owner' if waits else 'paused')
+    return {**goal, 'status': status, 'done_at': goal['closure']['at'] if goal['closure'] else None,
+            'remaining_steps': [step for step in goal['steps'] if step['completed_at'] is None],
+            'deliverables': deliverables, 'owner_waits': waits,
+            'wait_since': waits[0]['since'] if waits else None}
+
+
+def stale_goal(goal, timestamp, threshold):
+    if goal['status'] == 'done':
+        return None
+    days = (timestamp - datetime.fromisoformat(goal['updated_at'])).days
+    reasons = []
+    if days >= threshold:
+        reasons.append('no_movement')
+    if goal['status'] == 'paused' and goal['remaining_steps']:
+        reasons.append('paused_with_steps')
+    if not reasons:
+        return None
+    escalation = 'owner' if days >= 5 else 'orchestrator' if days >= 2 else None
+    return {'days_without_movement': max(0, days), 'reasons': reasons,
+            'escalation': escalation,
+            'action': 'escalate_to_owner' if escalation == 'owner' else 'restart_or_park'}

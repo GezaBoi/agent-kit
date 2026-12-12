@@ -76,6 +76,160 @@ esac
         key = self.board('list')['repository_key']
         return self.state/'agent-kit'/'board'/(key+'.json')
 
+    def test_goal_migration_preserves_legacy_history_and_projects_globally(self):
+        self.assertEqual(self.board('goal', 'list')['goals'], [])
+        self.assertEqual(self.board('check', 'stale')['goals'], [])
+        self.assertFalse(self.state.exists())
+        self.board('add', 'Project', 'Completed work', '--goal', 'Shared outcome')
+        self.board('done', 'work')
+        self.board('add', 'Pending work', '--deliverable', 'pending', '--goal', 'Shared outcome')
+        self.board('waiting', 'pending', '--reason', 'Choose scope')
+        path = self.state_file()
+        old = json.loads(path.read_text())
+        old['version'] = 1
+        del old['goals']
+        for item in old['items'].values():
+            del item['_goal_id']
+            item['updated_at'] = '2024-01-02T00:00:00Z'
+            item['created_at'] = '2024-01-01T00:00:00Z'
+            item['legacy_field'] = {'preserved': True}
+        old['items']['work']['done_at'] = '2024-01-02T00:00:00Z'
+        path.write_text(json.dumps(old))
+        before = path.read_bytes()
+        inode = path.stat().st_ino
+        projected = self.board('goal', 'list', '--all', cwd=self.base)['repositories'][0]
+        self.assertEqual(projected['repository_key'], old['repository']['repository_key'])
+        self.assertEqual(len(projected['goals']), 2)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(len(self.board('check', 'stale', '--all', cwd=self.base)['repositories'][0]['goals']), 2)
+        self.assertEqual(path.read_bytes(), before)
+        projected_by_child = {goal['deliverables'][0]['deliverable']: goal for goal in projected['goals']}
+        self.assertEqual(projected_by_child['work']['status'], 'paused')
+        self.assertIsNone(projected_by_child['work']['done_at'])
+        self.assertEqual(projected_by_child['work']['deliverables'][0]['done_at'], '2024-01-02T00:00:00Z')
+        self.assertEqual(projected_by_child['pending']['status'], 'waiting_on_owner')
+        for goal in projected['goals']:
+            self.assertTrue(goal['implicit'])
+            self.assertEqual(goal['title'], 'Shared outcome')
+            self.assertEqual(goal['updated_at'], '2024-01-02T00:00:00Z')
+            self.assertEqual(goal['created_at'], '2024-01-01T00:00:00Z')
+        self.assertEqual(self.board('show', 'work')['item']['goal'], 'Shared outcome')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIn('unknown goal', self.rejected('goal', 'step', 'add', 'missing', 'Never saved'))
+        self.assertEqual(path.read_bytes(), before)
+        local = self.board('goal', 'list', cwd=self.linked())
+        self.assertEqual([goal['id'] for goal in local['goals']], [goal['id'] for goal in projected['goals']])
+        persisted = json.loads(path.read_text())
+        self.assertEqual(persisted['version'], 2)
+        self.assertNotEqual(path.stat().st_ino, inode)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for slug, saved in old['items'].items():
+            self.assertEqual(persisted['items'][slug], {**saved, '_goal_id': projected_by_child[slug]['id']})
+        migrated_inode = path.stat().st_ino
+        self.board('goal', 'list')
+        self.assertEqual(path.stat().st_ino, migrated_inode)
+        self.board('start', 'work', '--next', 'Reopen legacy work')
+        goals = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
+        self.assertEqual(goals[projected_by_child['work']['id']]['status'], 'active')
+
+    def test_goal_steps_waits_and_explicit_closure_across_writes(self):
+        def onboarding():
+            return next(goal for goal in self.board('goal', 'list')['goals'] if goal['id'] == 'onboarding')
+
+        created = self.board('goal', 'create', 'Improve onboarding', '--id', 'onboarding',
+                             '--step', 'Draft a checklist', '--step', 'Get a final read')['goal']
+        first, second = created['remaining_steps']
+        self.assertEqual(created['status'], 'paused')
+        self.board('add', 'Draft', '--goal-id', 'onboarding', '--goal', 'Legacy words')
+        self.board('add', 'Review', '--deliverable', 'review')
+        self.board('goal', 'attach', 'onboarding', 'review')
+        self.board('waiting', 'review', '--reason', 'Choose reviewers')
+        self.board('check', 'flag', 'work', 'review-findings', '--note', 'Review in progress')
+        active = onboarding()
+        self.assertEqual(active['status'], 'active')
+        self.assertEqual(active['owner_waits'], [{'deliverable': 'review', 'for': 'Alex',
+                                                 'reason': 'Choose reviewers', 'since': active['wait_since']}])
+        self.assertIn('running', self.rejected('goal', 'done', 'onboarding', '--as-owner'))
+        self.board('done', 'work')
+        self.assertEqual(onboarding()['status'], 'waiting_on_owner')
+        self.board('start', 'review', '--next', 'Read the draft')
+        self.board('done', 'review')
+        paused = onboarding()
+        self.assertEqual(paused['status'], 'paused')
+        self.assertEqual(paused['remaining_steps'], [first, second])
+        self.assertIsNone(paused['done_at'])
+        self.assertEqual(self.board('show', 'work')['item']['goal'], 'Legacy words')
+        completed = self.board('goal', 'step', 'complete', 'onboarding', first['id'])['goal']
+        self.assertEqual(completed['remaining_steps'], [second])
+        self.assertIsNotNone(completed['steps'][0]['completed_at'])
+        self.assertEqual(self.board('goal', 'step', 'complete', 'onboarding', first['id'])['goal'], completed)
+        self.board('goal', 'step', 'remove', 'onboarding', second['id'])
+        updated = self.board('goal', 'step', 'add', 'onboarding', 'Get a final read')['goal']
+        self.assertNotEqual(updated['remaining_steps'][0]['id'], second['id'])
+        self.assertIn('unknown step', self.rejected('goal', 'step', 'complete', 'onboarding', second['id']))
+        self.assertIn('required', self.rejected('goal', 'done', 'onboarding'))
+        self.assertIn('requires --by', self.rejected('goal', 'done', 'onboarding', '--owner-approval',
+                                                     'Chat message 10', env={**self.env, 'PASEO_AGENT_ID': ''}))
+        closed = self.board('goal', 'done', 'onboarding', '--owner-approval', 'Chat message 10',
+                            '--by', 'orchestrator-id')['goal']
+        self.assertEqual(closed['closure'], {'at': closed['done_at'], 'by': 'orchestrator-id',
+                                             'role': 'orchestrator', 'approved_by': 'Alex',
+                                             'approval': 'Chat message 10'})
+        self.assertEqual(closed['status'], 'done')
+        self.assertEqual(closed['remaining_steps'], updated['remaining_steps'])
+        self.board('goal', 'create', 'Future work', '--id', 'future')
+        self.board('add', 'Spare item', '--deliverable', 'spare')
+        for command in (('start', 'work', '--next', 'Reopen'), ('goal', 'attach', 'future', 'work'),
+                        ('goal', 'attach', 'onboarding', 'spare'),
+                        ('add', 'Extra', '--deliverable', 'extra', '--goal-id', 'onboarding'),
+                        ('goal', 'step', 'add', 'onboarding', 'More')):
+            self.assertIn('goal is done', self.rejected(*command))
+        reopened = self.board('goal', 'reopen', 'onboarding')['goal']
+        self.assertEqual(reopened['status'], 'paused')
+        self.assertEqual(reopened['prior_closures'], [closed['closure']])
+        self.board('start', 'work', '--next', 'Reopen')
+        self.board('done', 'work')
+        self.assertEqual(self.board('goal', 'done', 'onboarding', '--as-owner')['goal']['closure']['by'], 'Alex')
+
+    def test_goal_stale_thresholds_and_movement(self):
+        ages = {'day-one': 47, 'day-two': 48, 'day-five': 120, 'closed': 120}
+        for identifier in ages:
+            self.board('goal', 'create', identifier, '--id', identifier)
+        self.board('goal', 'done', 'closed', '--as-owner')
+        self.board('goal', 'create', 'Unassigned work', '--id', 'steps', '--step', 'Start review')
+        self.board('add', 'First work', '--goal-id', 'day-two', '--next', 'Read')
+        other = self.make_repo('other')
+        self.board('goal', 'create', 'Unassigned work', '--id', 'steps', '--step', 'Start review', cwd=other)
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        for identifier, age in ages.items():
+            saved['goals'][identifier]['updated_at'] = (datetime.now(timezone.utc) - timedelta(hours=age)).isoformat()
+        path.write_text(json.dumps(saved))
+        rows = {g['id']: g['stale'] for g in self.board('check', 'stale')['goals']}
+        self.assertEqual(set(rows), {'day-two', 'day-five', 'steps'})
+        self.assertEqual(rows['day-two'], {'days_without_movement': 2, 'reasons': ['no_movement'],
+                                           'escalation': 'orchestrator', 'action': 'restart_or_park'})
+        self.assertEqual(rows['day-five']['escalation'], 'owner')
+        self.assertEqual(rows['day-five']['action'], 'escalate_to_owner')
+        self.assertEqual(rows['steps']['reasons'], ['paused_with_steps'])
+        self.assertIsNone(rows['steps']['escalation'])
+        self.assertEqual({g['id'] for g in self.board('check', 'stale', '--days', '3')['goals']},
+                         {'day-five', 'steps'})
+        self.assertIn('positive', self.rejected('check', 'stale', '--days', '0'))
+        repositories = self.board('check', 'stale', '--all', cwd=self.base)['repositories']
+        self.assertEqual(len({repo['repository_key'] for repo in repositories}), 2)
+        self.assertEqual({repo['project'] for repo in repositories}, {'Shared title'})
+        self.board('next', '--next', 'Read')
+        self.assertIn('day-two', {g['id'] for g in self.board('check', 'stale')['goals']})
+        self.board('next', '--next', 'Read revised draft')
+        self.assertNotIn('day-two', {g['id'] for g in self.board('check', 'stale')['goals']})
+        parked = self.board('goal', 'park', 'day-five', '--reason', 'Wait for next release')['goal']
+        self.assertEqual(parked['updated_at'], saved['goals']['day-five']['updated_at'])
+        self.assertEqual(parked['parked']['reason'], 'Wait for next release')
+        self.assertEqual(next(g['stale']['escalation'] for g in self.board('check', 'stale')['goals']
+                              if g['id'] == 'day-five'), 'owner')
+
     def test_owner_display_name_precedence_and_default(self):
         self.assertEqual(self.board('list')['project_owner'], 'Alex')
         config = Path(self.env['AGENT_KIT_CONFIG_HOME'])
@@ -335,6 +489,7 @@ esac
     def test_checkpoint_projection_and_canvas_survive_worktree_cleanup(self):
         linked = self.linked()
         self.board('add', 'Implement board', cwd=linked)
+        original_goal = self.board('goal', 'list')['goals'][0]
         (linked/'design').mkdir()
         canvas = linked/'design'/'canvas.json'
         canvas.write_text('{"slug":"mockups","artboards":[{"title":"Project board"}]}')
@@ -353,6 +508,10 @@ esac
         self.assertEqual(row['owner_wait']['for'], 'Alex')
         self.assertEqual(row['design'], {'slug': 'mockups', 'artboards': ['Project board'],
                                          'source': 'detected'})
+        projected = self.board('goal', 'list')['goals'][0]
+        self.assertEqual(projected['updated_at'], original_goal['updated_at'])
+        self.assertEqual(projected['status'], 'waiting_on_owner')
+        self.assertEqual(projected['wait_since'], row['owner_wait']['since'])
         self.board('start', 'work', '--next', 'Overrides old checkpoint', cwd=linked)
         self.assertEqual(self.board('show', 'work')['item']['status'], 'in_progress')
         cp.update(repository=str(self.make_repo('unrelated')), objective='Wrong repo')

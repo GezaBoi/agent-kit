@@ -300,6 +300,71 @@ Board JSON and lock files are user-owned mode 0600 in a mode 0700 directory and
 must remain outside every repository/worktree. `board list --all` discovers
 known repository boards; derived status/counts are computed when reading items.
 
+Goals describe an outcome in plain words. Steps are short text and can be
+recorded before assigning any work. For example, run these from your repository.
+
+```sh
+agent-kit board goal create "Make onboarding easier" --id onboarding --step "Review the setup guide"
+agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding
+agent-kit board goal attach onboarding existing-deliverable
+agent-kit board goal step add onboarding "Get feedback"
+agent-kit board goal step complete onboarding STEP_ID
+agent-kit board goal step remove onboarding STEP_ID
+agent-kit board goal list --json
+agent-kit board goal list --all --json
+agent-kit board check stale --days 2
+agent-kit board goal park onboarding --reason "Waiting for the next release"
+agent-kit board goal done onboarding --as-owner
+agent-kit board goal done onboarding --owner-approval "Owner's approval in project chat, message 123"
+agent-kit board goal reopen onboarding
+```
+
+Goals are active while any child is in progress or in review, waiting on the
+owner when no child is running and a child awaits the owner, and paused otherwise.
+Only explicit closure marks a goal done. Closure requires no running children.
+Reopen a closed goal before starting or moving its children, attaching more
+children, or editing its steps. Reopening retains earlier closure records.
+Attaching moves the deliverable to the selected goal and leaves its previous goal
+open. `board add --goal "legacy text"` still sets the deliverable's goal text and
+can be combined with `--goal-id`.
+
+The owner uses `--as-owner` directly. An orchestrator uses `--owner-approval`
+with a reference to explicit approval and attribution from `PASEO_AGENT_ID` or
+`--by`. Both record the configured owner's name. These flags are caller
+assertions. Authority depends on who has access to the local account and board
+files and on callers following the owner approval rules.
+
+The first local goal read or successful board write upgrades an existing
+board from version 1 to 2 in the same file under the repository lock with an
+atomic replacement. Each legacy deliverable gets its own implicit goal, even
+when legacy goal text is shared or the deliverable is already done. Its fields
+and timestamps are preserved, and a completed deliverable's goal starts paused.
+A standalone `board add` also creates an implicit goal. Global reads project old
+boards in memory with the same IDs. Listing a repository with no board creates
+no state.
+
+Local goal JSON has `repository_key`, `project`, `project_owner`, `cwd`,
+`workspace_root` and `goals`. Global JSON wraps repository entries in
+`repositories` and omits `workspace_root`. Identify a goal by the repository
+key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
+`created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
+`closure`, `prior_closures`, and the last `parked` note. Step records have
+`id`, `text`, `created_at` and nullable `completed_at`. Each goal nests its
+board items in `deliverables`. `owner_waits` contains waiting deliverable slugs,
+recipients (`for`), reasons and `since` timestamps, even when a sibling is
+running. `wait_since` is the earliest of those waits or null. Checkpoint
+questions can contribute a wait. Running status comes from the saved item.
+
+`board check stale [--days N] [--all]` always emits JSON in the same shape with
+only open goals that have reached the threshold or are paused with remaining
+steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
+`reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
+two, `orchestrator` from day two, `owner` from day five), and `action`
+(`restart_or_park` or `escalate_to_owner`). The goal's `updated_at` tracks
+movement from saved goal or deliverable changes. Reads, checkpoint projections,
+delivery receipts and parking notes leave that timestamp as stored, so a day-two
+parking note still allows day-five escalation.
+
 Leads and Orchestrators create and maintain items. Workers check only their own
 assigned checklist items and report outcomes to the Lead. Record owner questions
 with `agent-kit board ask` and report them through the normal owner channel.

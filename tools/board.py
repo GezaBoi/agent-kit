@@ -1,5 +1,6 @@
 """Manage the machine-local work board."""
 import argparse
+from copy import deepcopy
 from datetime import datetime
 import json
 import os
@@ -23,6 +24,20 @@ def nonempty(value):
     if not clean:
         raise argparse.ArgumentTypeError('expected nonempty text')
     return clean
+
+
+def one_line(value):
+    clean = nonempty(value)
+    if len(clean.splitlines()) != 1:
+        raise argparse.ArgumentTypeError('expected one line of text')
+    return clean
+
+
+def positive_days(value):
+    days = int(value)
+    if days < 1:
+        raise argparse.ArgumentTypeError('days must be positive')
+    return days
 
 
 def slug(value):
@@ -431,6 +446,7 @@ def parser():
     create.add_argument('--deliverable', type=slug)
     create.add_argument('--owner', type=nonempty)
     create.add_argument('--goal', type=nonempty)
+    create.add_argument('--goal-id', type=slug, help='attach to an existing goal')
     create.add_argument('--next', type=nonempty)
 
     def mutation(name, handler, parent=verbs):
@@ -466,6 +482,36 @@ def parser():
     flag.add_argument('check_id', type=slug)
     flag.add_argument('--by', type=nonempty)
     flag.add_argument('--note', type=nonempty, required=True)
+    stale = command('stale', checks)
+    stale.add_argument('--days', type=positive_days, default=2)
+    stale.add_argument('--all', action='store_true', help='check all known repositories')
+    stale.set_defaults(json=True)
+
+    goals = verbs.add_parser('goal', allow_abbrev=False).add_subparsers(dest='goal', required=True)
+    goal_list = command('list', goals, viewer=True)
+    goal_list.add_argument('--all', action='store_true', help='discover all known repositories')
+    goal_create = command('create', goals)
+    goal_create.add_argument('title', type=one_line)
+    goal_create.add_argument('--id', type=slug)
+    goal_create.add_argument('--step', type=one_line, action='append', default=[])
+
+    def goal_command(name, parent=goals):
+        cmd = command(name, parent)
+        cmd.add_argument('goal_id', type=slug)
+        return cmd
+
+    steps = goals.add_parser('step', allow_abbrev=False).add_subparsers(dest='step', required=True)
+    goal_command('add', steps).add_argument('text', type=one_line)
+    goal_command('complete', steps).add_argument('step_id', type=slug)
+    goal_command('remove', steps).add_argument('step_id', type=slug)
+    goal_command('attach').add_argument('deliverable', type=slug)
+    goal_command('park').add_argument('--reason', type=one_line, required=True)
+    goal_command('reopen')
+    goal_done = goal_command('done')
+    authority = goal_done.add_mutually_exclusive_group(required=True)
+    authority.add_argument('--as-owner', action='store_true', help='record a direct owner decision')
+    authority.add_argument('--owner-approval', type=nonempty, help='cite the owner approval')
+    goal_done.add_argument('--by', type=nonempty, help='orchestrator attribution for --owner-approval')
 
     question = mutation('ask', ask)
     question.add_argument('text', type=nonempty)
@@ -519,13 +565,132 @@ def listing(items, repo, args, timestamp):
                                for item in sorted(matches, key=lambda row: row['deliverable'])]}
 
 
+def locate_goal(data, identifier):
+    if identifier not in data['goals']:
+        raise ValueError('unknown goal: '+identifier)
+    return data['goals'][identifier]
+
+
+def require_open_goal(goal):
+    if goal['closure']:
+        raise ValueError('goal is done; use board goal reopen first')
+
+
+def goal_step(description, stamp):
+    return {'id': 'step-'+uuid4().hex, 'text': description, 'created_at': stamp, 'completed_at': None}
+
+
+def closure(args, repo, stamp):
+    if args.as_owner:
+        if args.by:
+            raise ValueError('--by applies to --owner-approval')
+        return {'at': stamp, 'by': repo['project_owner'], 'role': 'owner',
+                'approved_by': repo['project_owner'], 'approval': None}
+    by = args.by or agent_id(os.environ.get('PASEO_AGENT_ID', ''))
+    if not by:
+        raise ValueError('orchestrator closure requires --by or PASEO_AGENT_ID')
+    return {'at': stamp, 'by': by, 'role': 'orchestrator',
+            'approved_by': repo['project_owner'], 'approval': args.owner_approval}
+
+
+def change_goal(data, args, repo, stamp):
+    if args.goal == 'create':
+        identifier = args.id or 'goal-'+uuid4().hex
+        if identifier.startswith('implicit-'):
+            raise ValueError('implicit- IDs are reserved for standalone deliverables')
+        if identifier in data['goals']:
+            raise ValueError('goal already exists: '+identifier)
+        goal = store.new_goal(identifier, args.title, stamp, stamp)
+        goal['steps'] = [goal_step(description, stamp) for description in args.step]
+        data['goals'][identifier] = goal
+        return goal
+
+    goal = locate_goal(data, args.goal_id)
+    if args.goal == 'reopen':
+        if goal['closure']:
+            goal['prior_closures'].append(goal['closure'])
+            goal.update(closure=None, updated_at=stamp)
+        return goal
+    require_open_goal(goal)
+
+    if args.goal == 'attach':
+        item = locate(data['items'], args.deliverable)
+        previous = locate_goal(data, item['_goal_id'])
+        if previous is goal:
+            return goal
+        require_open_goal(previous)
+        item['_goal_id'] = goal['id']
+        previous['updated_at'] = stamp
+    elif args.goal == 'done':
+        if any(item['status'] in store.RUNNING for item in store.goal_items(data, goal['id'])):
+            raise ValueError('goal still has running deliverables')
+        goal['closure'] = closure(args, repo, stamp)
+    elif args.goal == 'park':
+        if not goal['parked'] or goal['parked']['reason'] != args.reason:
+            goal['parked'] = {'reason': args.reason, 'at': stamp}
+        return goal
+    elif args.step == 'add':
+        goal['steps'].append(goal_step(args.text, stamp))
+    else:
+        step = find(goal['steps'], args.step_id, 'step')
+        if args.step == 'remove':
+            goal['steps'].remove(step)
+        elif step['completed_at'] is None:
+            step['completed_at'] = stamp
+        else:
+            return goal
+    goal['updated_at'] = stamp
+    return goal
+
+
+def mutate_goal(args, directory, root, common, repo):
+    with store.transaction(directory, repo, root, common) as data:
+        timestamp = store.now()
+        goal = change_goal(data, args, repo, store.iso(timestamp))
+    items = list(store.goal_items(data, goal['id']))
+    return {'goal': store.project_goal(goal, items, repo, timestamp, 'Casey')}
+
+
+def goal_listing(data, repo, args, timestamp):
+    grouped = {identifier: [] for identifier in data['goals']}
+    for item in data['items'].values():
+        grouped[item['_goal_id']].append(item)
+    goals = []
+    for identifier, goal in sorted(data['goals'].items()):
+        projected = store.project_goal(goal, grouped[identifier], repo, timestamp,
+                                       getattr(args, 'viewer', 'Casey'))
+        if args.verb == 'check':
+            stale = store.stale_goal(projected, timestamp, args.days)
+            if stale is None:
+                continue
+            projected['stale'] = stale
+        goals.append(projected)
+    return {**repo, 'goals': goals}
+
+
+def movement_fields(item):
+    fields = {key: value for key, value in item.items() if key not in ('_next_at', '_status_at')}
+    if fields['owner_wait']:
+        fields['owner_wait'] = {key: value for key, value in fields['owner_wait'].items() if key != 'since'}
+    return fields
+
+
+def deliverable_moved(before, item, note, by, verb):
+    if verb == 'log':
+        return not before['activity'] or any(
+            before['activity'][0].get(key) != value for key, value in (('text', note), ('agent', by)))
+    # Keep the legacy revision and activity behavior for repeated commands.
+    # Refreshing those timestamps alone does not move the goal.
+    return movement_fields(before) != movement_fields(item)
+
+
 def mutate(args, directory, root, common, repo):
     expected = getattr(args, 'repository_key', None)
     if expected is not None and expected != repo['repository_key']:
         raise ValueError('repository key does not match the current worktree')
     if args.verb == 'delivery':
-        with store.transaction(directory, repo, root, common, preserve_repository=True) as items:
-            item = locate(items, args.deliverable)
+        with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
+            item = locate(data['items'], args.deliverable)
             record_delivery(item, args)
         return {'item': store.project_item(item, repo, store.now(), 'Casey')}
     plan = getattr(args, 'delivery_plan', None)
@@ -536,7 +701,8 @@ def mutate(args, directory, root, common, repo):
     deliverable = args.deliverable or label
     if not deliverable:
         raise ValueError('provide a deliverable slug or run from an agent with a deliverable label')
-    with store.transaction(directory, repo, root, common) as items:
+    with store.transaction(directory, repo, root, common) as data:
+        items = data['items']
         stamp = store.iso(store.now())
         if args.verb == 'add':
             if deliverable in items:
@@ -544,12 +710,26 @@ def mutate(args, directory, root, common, repo):
             args.title = args.legacy_title or args.title
             item = items[deliverable] = add(args, owner, role, root, stamp, deliverable)
             note, extras = 'Added deliverable', {}
+            item['updated_at'] = stamp
+            if args.goal_id:
+                goal = locate_goal(data, args.goal_id)
+                require_open_goal(goal)
+                item['_goal_id'] = goal['id']
+                goal['updated_at'] = stamp
+            else:
+                store.implicit_goal(data['goals'], item)
         else:
             item = locate(items, deliverable)
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
+            before = deepcopy(item)
             note, extras = args.handler(item, args, stamp, by)
+            goal = locate_goal(data, item['_goal_id'])
+            if item['status'] in store.RUNNING:
+                require_open_goal(goal)
+            if deliverable_moved(before, item, note, by, args.verb):
+                goal['updated_at'] = stamp
             if plan:
                 receipt = {'id': uuid4().hex, 'kind': args.verb, 'recipients': plan,
                            'question_id': getattr(args, 'question_id', None)}
@@ -572,6 +752,14 @@ def emit(result, as_json):
     elif 'items' in result:
         for item in result['items']:
             print(f"{item['deliverable']}\t{item['status']}\t{item['title']}")
+    elif 'goals' in result:
+        for goal in result['goals']:
+            emit({'goal': goal}, False)
+    elif 'goal' in result:
+        goal = result['goal']
+        print(f"{goal['id']}\t{goal['status']}\t{goal['title']}")
+        for step in goal['remaining_steps']:
+            print(f"  {step['id']}\t{step['text']}")
     elif 'item' in result:
         item = result['item']
         print(f"{item['deliverable']} · {item['status']} · {item['title']}")
@@ -601,12 +789,23 @@ def main(argv=None):
             return 0
         directory = store.board_directory()
         timestamp = store.now()
-        if args.verb == 'list' and args.all:
+        reading_goals = ((args.verb == 'goal' and args.goal == 'list')
+                         or (args.verb == 'check' and args.check == 'stale'))
+        if reading_goals and args.all:
+            result = {'repositories': [goal_listing(store.migrate(data), data['repository'], args, timestamp)
+                                       for data in store.discovery(directory)]}
+        elif args.verb == 'list' and args.all:
             result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
                                        for data in store.discovery(directory)]}
         else:
             root, common, repo = store.context(Path.cwd())
-            if args.verb in ('list', 'show'):
+            if reading_goals:
+                data = store.local_goals(directory, repo, root, common)
+                result = goal_listing(data, repo, args, timestamp)
+                result['workspace_root'] = str(root)
+            elif args.verb == 'goal':
+                result = mutate_goal(args, directory, root, common, repo)
+            elif args.verb in ('list', 'show'):
                 data = store.read_board(directory, repo['repository_key'])
                 items = data['items'] if data else {}
                 if args.verb == 'list':

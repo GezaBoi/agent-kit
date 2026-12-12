@@ -100,6 +100,17 @@ class OrchestratorTests(unittest.TestCase):
     def test_omits_predecessor_section_without_predecessor(self):
         self.assertNotIn('## Predecessor', self.run_kit().stdout)
 
+    def test_goal_memory_in_both_kickoff_modes(self):
+        technical = self.run_kit().stdout
+        operator = self.run_kit(repo=self.fresh_project()).stdout
+        rule = (ROOT/'core/rules/orchestrator.md').read_text()
+        for instructions in (technical, operator, rule):
+            self.assertIn('board goal list', instructions)
+            self.assertIn('after every compaction', instructions)
+            self.assertIn('board goal create', instructions)
+            self.assertIn('after each dispatch', instructions.lower())
+            self.assertIn('board check stale', instructions)
+
     def test_kit_problem_routing_matches_the_audience(self):
         technical = self.run_kit().stdout
         self.assertIn('Kit, tooling and process problems go to the Main Orchestrator '
