@@ -17,7 +17,7 @@ Do this quietly. Don't ask the owner anything yet.
    - `agent-kit board goal list --json`;
    - `agent-kit board list --json`;
    - `agent-kit board check stale`.
-2. Check each open goal, deliverable and owner question against live evidence before trusting it:
+2. Check each open goal, deliverable, owner question and "waiting" marker (`owner_wait`) against live evidence before trusting it:
    - the assigned agents (`paseo` status and last activity);
    - the PR and branch state (`gh pr view`, whether the branch is merged);
    - the latest board activity;
@@ -27,6 +27,7 @@ Do this quietly. Don't ask the owner anything yet.
 3. Fix what you can settle yourself, and record each fix on the board:
    - record progress that actually happened;
    - mark a deliverable done when its PR merged;
+   - clear a "waiting" marker whose reason no longer holds, for example a PR it waits on has merged. Use `board start`, `board done` or `board block` with the true state;
    - resolve a question that was already answered or no longer applies, with `board resolve ... --note`;
    - restart or re-dispatch stalled work that is within your authority.
 
@@ -49,13 +50,14 @@ Do this quietly. Don't ask the owner anything yet.
 
 For the current item only:
 
-1. Write a brief, at most 6 lines:
+1. Write a brief as normal text before the question, every time, at most 6 lines:
    - what the item is;
    - where it really stands, with the evidence;
    - what you need from the owner;
-   - your recommendation and why.
+   - your recommendation in one line: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no.
 2. Call the question tool with **exactly one question, about this item only**.
    - Never put several agenda items in one call. Never ask several questions in one call.
+   - Keep the question to at most two sentences. The context belongs in the brief, not in the question.
    - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Then "Skip for now".
    - End the question text with "(or type a question)". The free-text answer is how the owner asks back.
    - The header is the item's short name, at most 12 characters.
@@ -67,6 +69,8 @@ For the current item only:
 4. Once the owner decides, act right away:
    - record the decision on the board: `board resolve` (or `board ask --follow-up` if a new question remains), `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
+   - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
+   - save any draft the owner has to send or use (a message, a query) to a file under `agent-kit evidence path <deliverable> --create`, then reference that path in the reason. Never leave a draft only in the chat;
    - confirm in one line;
    - move to the next item.
 
@@ -75,7 +79,7 @@ For the current item only:
 
 ## Wrap-up
 
-Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. Then list what is still open and when it will come back:
+Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. Then list the owner's to-dos as recorded on the board, with each draft's file path. If a to-do is not on the board, record it first. Then list what is still open and when it will come back:
 - skipped items show up again on the next `/o`;
 - dispatched work reports back through the board.
 
