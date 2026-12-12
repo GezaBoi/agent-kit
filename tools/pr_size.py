@@ -136,30 +136,38 @@ def exclusion_reason(path, config, generated):
 def has_size_justification(body):
     in_size = False
     fence = None
+    paragraph = False
+    has_reason = False
     body = re.sub(r'<!--.*?(?:-->|\Z)', '', body, flags=re.S)
-    lines = body.splitlines()
-    for index, line in enumerate(lines):
+    for line in body.splitlines():
         marker = FENCE.match(line)
         if fence:
             if marker and marker[1].startswith(fence) and not marker[2].strip():
                 fence = None
             continue
-        if marker:
-            fence = marker[1]
-            continue
         heading = HEADING.match(line)
-        if heading:
-            in_size = heading[1] == '##' and heading[2].strip().casefold() == 'size'
-        elif in_size and not line.startswith(('    ', '\t')) and not line.lstrip().startswith('>'):
-            if line.strip() and index + 1 < len(lines) and SETEXT_UNDERLINE.fullmatch(lines[index + 1]):
-                in_size = False
+        if marker or heading or not line.strip() or line.startswith(('    ', '\t')) or line.lstrip().startswith('>'):
+            if has_reason:
+                return True
+            paragraph = False
+            if marker:
+                fence = marker[1]
+            if heading:
+                in_size = heading[1] == '##' and heading[2].strip().casefold() == 'size'
+        elif in_size:
+            if SETEXT_UNDERLINE.fullmatch(line):
+                # All lines in a Setext heading belong to the next section.
+                if paragraph:
+                    in_size = False
+                paragraph = has_reason = False
                 continue
+            paragraph = True
             reason = re.sub(r'^\s*[-+*]\s+\[[ xX]\]\s*', '', line)
             reason = reason.strip(' \t*-_+.!:`[]<>()')
             if (any(char.isalpha() for char in reason) and not PLACEHOLDER.fullmatch(reason)
                     and not re.match(r'^(?:todo|tbd|tba)\s*:', reason, re.I)):
-                return True
-    return False
+                has_reason = True
+    return has_reason
 
 
 def report(base=None, pr=None):
