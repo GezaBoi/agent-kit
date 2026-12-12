@@ -56,13 +56,15 @@ def save_registry(repos):
         for k,v in sorted(item.items()): text += k + ' = ' + json.dumps(v) + '\n'
     atomic(path, text)
 
-def atomic(path, text, *, before_replace=None):
+def atomic(path, text, *, replace_file=None):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.agent-kit-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as f: f.write(text)
-        if before_replace is not None: before_replace(path)
-        os.replace(name, path)
+        if replace_file is None:
+            os.replace(name, path)
+        else:
+            replace_file(Path(name), path)
     finally:
         if os.path.exists(name): os.unlink(name)
 
@@ -209,7 +211,7 @@ def prepare_sync(repo, common, mode, kit, config, *, first_overlay=None):
 
 
 def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, register=True, keep_overlay=False,
-               before_replace=None, replace_vendor=None):
+               replace_file=None, replace_vendor=None):
     overlay_path, config_text, out, state, old_state = prepared
     validate_write(repo,out,mode == 'private',old_state)
     if mode == 'private': check_hooks(repo,common)
@@ -229,9 +231,9 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
         exclusions = list(out)
         missing = ['/'+name for name in exclusions if '/'+name not in existing.splitlines()]
         if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n',
-                           before_replace=before_replace)
-    if not keep_overlay: atomic(overlay_path,config_text,before_replace=before_replace)
-    for name,text in out.items(): atomic(repo/name,text,before_replace=before_replace)
+                           replace_file=replace_file)
+    if not keep_overlay: atomic(overlay_path,config_text,replace_file=replace_file)
+    for name,text in out.items(): atomic(repo/name,text,replace_file=replace_file)
     atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
     if register:
         registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}

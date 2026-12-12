@@ -92,10 +92,13 @@ rollout worktrees. Private sync checks all existing worktrees under the
 registry lock, including excluded files, and runs doctor in each. Release
 reports a repository with dirty managed files as skipped and stops before
 touching later repositories. Other project files can have ongoing edits.
-After staging a replacement, sync checks the managed bytes and mode again.
-The registry lock coordinates agent-kit writers. Editors still need to avoid
-changing managed files during rollout because the filesystem check and
-replacement are separate operations.
+After staging a replacement, sync moves an existing managed file to a
+private sibling directory and verifies the displaced bytes and mode before
+linking the replacement into the vacant path. If another writer recreates
+the path first, sync preserves both files and stops rollout. This requires
+hard-link support in managed directories. The registry lock coordinates
+agent-kit writers. Avoid editing managed files during the
+rollout, including through file descriptors that were already open.
 Shared upgrades leave generated changes for each project's normal review.
 
 After a failure, resolve the reported problem and rerun
@@ -112,8 +115,11 @@ partially written managed files, inspect the target's Git status. Restore the
 managed paths to the clean pre-rollout revision and move aside any newly
 created untracked managed files before retrying. If a race prevented
 restoring the previous vendor directory, look for it under
-`.agent-kit-rollout-*/previous` in the affected checkout. Preserve owner changes
-while reconciling. Commit ordinary shared upgrades through the
+`.agent-kit-rollout-*/previous` in the affected checkout. After a conflict
+or interruption during a regular file install, look for the displaced file
+in a private `.agent-kit-displaced-*/` directory beside its original path.
+Compare the displaced file with the current path, preserve both versions
+when they differ, and reconcile the managed file before retrying. Commit ordinary shared upgrades through the
 project's workflow before a later release. If a process stops during the
 Paseo reload before success is recorded, a retry can request the reload again.
 

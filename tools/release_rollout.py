@@ -1,4 +1,5 @@
 """Release-only sync checks, held under the same lock as ordinary sync and hooks."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,45 @@ def vendor_input(path):
     return entries
 
 
+def exclusive_link(source, destination):
+    try:
+        os.link(source, destination, follow_symlinks=False)
+    except FileExistsError:
+        raise DirtyManagedFiles(destination.name) from None
+
+
+def replace_checked_file(staged, path, expected):
+    if expected is None:
+        exclusive_link(staged, path)
+        return
+    replacement = file_input(staged)
+    folder = Path(tempfile.mkdtemp(prefix='.agent-kit-displaced-', dir=path.parent))
+    displaced = folder/path.name
+    complete = False
+    try:
+        try:
+            os.rename(path, displaced)
+        except FileNotFoundError:
+            raise DirtyManagedFiles(path.name) from None
+        if file_input(displaced) != expected:
+            raise DirtyManagedFiles(path.name)
+        exclusive_link(staged, path)
+        if (not os.path.samestat(staged.stat(), path.lstat()) or file_input(path) != replacement
+                or file_input(displaced) != expected):
+            raise DirtyManagedFiles(path.name)
+        complete = True
+    finally:
+        if complete:
+            displaced.unlink()
+        elif os.path.lexists(displaced):
+            # Restore only to a vacant name. Keep the displaced copy on every
+            # anomalous outcome, including a failed restoration or interruption.
+            with contextlib.suppress(OSError):
+                os.link(displaced, path, follow_symlinks=False)
+        if not os.path.lexists(displaced):
+            folder.rmdir()
+
+
 def replace_checked_vendor(kit, vendor, expected):
     stage = Path(tempfile.mkdtemp(prefix='.agent-kit-rollout-', dir=vendor.parent))
     new, backup = stage/'release', stage/'previous'
@@ -95,16 +135,17 @@ def write_checked(tree, common, mode, kit, manifest, registry, prepared, inputs,
     dependencies = (overlay, tree/'AGENTS.md', tree/'CLAUDE.md') if mode == 'private' else (overlay,)
     outputs = {tree/name for name in prepared[2]}
 
-    def check_inputs(path):
+    def replace_file(staged, path):
         dependencies_to_check = dependencies if path in outputs else ()
         for other in (*dependencies_to_check, path):
             if other.is_relative_to(tree):
                 safe_path(tree, other.relative_to(tree))
             if file_input(other) != inputs[other]:
                 raise DirtyManagedFiles(other.name)
+        replace_checked_file(staged, path, inputs[path])
 
     write_sync(tree, common, mode, kit, manifest, registry, prepared, register=register,
-               keep_overlay=True, before_replace=check_inputs,
+               keep_overlay=True, replace_file=replace_file,
                replace_vendor=lambda kit, path: replace_checked_vendor(kit, path, vendor))
 
 def rollout_check(repo, mode, out, old_state, pending, manifest):

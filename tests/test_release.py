@@ -312,6 +312,53 @@ exec {real_git} "$@"
         self.release('--apply', '--yes')
         self.assertEqual(self.pins(), [TAG])
 
+    def test_s4_displaced_file_and_recreated_path_are_preserved(self):
+        repo = self.register('private', 'first')
+        later = self.register('private', 'second')
+        marked = repo/'CLAUDE.local.md'
+        original = marked.read_bytes()
+        later_original = (later/'CLAUDE.local.md').read_bytes()
+        fault = self.base/'fault'
+        fault.mkdir()
+        (fault/'sitecustomize.py').write_text(
+            'import os\n'
+            'from pathlib import Path\n'
+            'original = os.rename\n'
+            'def rename(source, dest, *args, **kwargs):\n'
+            '    racing = (Path(source) == Path(os.environ["FIXTURE_RACE_PATH"])\n'
+            '              and Path(dest).parent.name.startswith(".agent-kit-displaced-"))\n'
+            '    if racing and not os.getenv("FIXTURE_RECREATE"):\n'
+            '        with Path(source).open("ab") as target:\n'
+            '            target.write(b"\\nedit at displacement\\n")\n'
+            '    original(source, dest, *args, **kwargs)\n'
+            '    if racing and os.getenv("FIXTURE_RECREATE"):\n'
+            '        Path(source).write_bytes(b"recreated by another writer")\n'
+            'os.rename = rename\n')
+        self.env.update(PYTHONPATH=str(fault), FIXTURE_RACE_PATH=str(marked))
+        result = self.release('--apply', '--yes', code=2)
+        self.assertIn('skipped: dirty managed files', result.stdout)
+        self.assertNotIn(f"Sync {str(later)!r}", result.stdout)
+        self.assertEqual(self.pins(), [OLD, OLD])
+        edited = original + b'\nedit at displacement\n'
+        first_backup, = repo.glob('.agent-kit-displaced-*/CLAUDE.local.md')
+        self.assertEqual(stat.S_IMODE(first_backup.parent.stat().st_mode), 0o700)
+        self.assertEqual(first_backup.read_bytes(), edited)
+        self.assertEqual(marked.read_bytes(), edited)
+
+        marked.unlink()
+        marked.write_bytes(original)
+        self.env['FIXTURE_RECREATE'] = '1'
+        result = self.release('--apply', '--yes', code=2)
+        self.assertIn('skipped: dirty managed files', result.stdout)
+        self.assertNotIn(f"Sync {str(later)!r}", result.stdout)
+        self.assertEqual(self.pins(), [OLD, OLD])
+        second_backup, = (path for path in repo.glob('.agent-kit-displaced-*/CLAUDE.local.md')
+                          if path != first_backup)
+        self.assertEqual(marked.read_bytes(), b'recreated by another writer')
+        self.assertEqual(first_backup.read_bytes(), edited)
+        self.assertEqual(second_backup.read_bytes(), original)
+        self.assertEqual((later/'CLAUDE.local.md').read_bytes(), later_original)
+
     def test_s4_interrupted_snapshot_staging_is_safe_to_retry(self):
         repo = self.base/'fresh'
         self.git('init', '--initial-branch=main', repo)
