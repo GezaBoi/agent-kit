@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { slug } from "../shared/board";
+import { slug, type BoardItem } from "../shared/board";
 import { isOrchestratorRole } from "../shared/roles";
 
 export const screenId = "board";
@@ -13,6 +13,12 @@ export type AgentBoardScope = { kind: "project" } | { kind: "deliverable"; deliv
 
 export function canOpenAgentBoard(scope: AgentBoardScope, deliverables: readonly string[]) {
   return scope.kind !== "deliverable" || !scope.worker || deliverables.includes(scope.deliverable);
+}
+
+export function boardPillLabel(scope: AgentBoardScope, items: readonly BoardItem[] = []) {
+  if (!canOpenAgentBoard(scope, items.map((item) => item.deliverable))) return null;
+  const count = items.reduce((total, item) => total + item.derived.open_question_count + item.blockers.length, 0);
+  return count ? `Board · ${count}` : "Board";
 }
 
 export function isOrchestrator(labels: Labels) {

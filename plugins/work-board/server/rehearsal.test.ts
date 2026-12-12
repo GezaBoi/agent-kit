@@ -15,13 +15,14 @@ import {
   answerFeedback, openQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
   questionKey, questionState, questionThreads, recentlyDone,
 } from "../client/view-data";
-import { canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
+import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
   boardActionRpc,
   boardChatRpc,
+  boardGoalListRpc,
   boardItem,
   boardListRpc,
   boardPreviewRpc,
@@ -35,19 +36,28 @@ const parentLabel = "paseo.parent-agent-id";
 const title = "Milestone 6 — staging rollout";
 const question = "Should the rate limit apply per-IP or per-account?";
 
-test("the workspace command and /board both open project goals on the invoking host", async () => {
+test("the workspace command opens project goals and /board reveals the scoped agent panel", async () => {
   const opened: PluginOpenScreenInput[] = [];
-  const panels: string[] = [];
+  type Layout = ReturnType<PluginClientContext["workspaceLayout"]>;
+  const layoutCalls: Parameters<Layout["open"]>[] = [];
   const workspace = { id: "current-workspace", projectKind: "git", projectId: "current-project" };
-  const agent = { id: "lead", labels: { role: "Lead" } };
+  const agent = { id: "orchestrator", labels: { role: "Main Orchestrator" } };
   const paseo = { agents: { ref: () => ({ address: { serverId: "current-host" } }) } };
-  const rpc = async () => ({ repositories: [{ repository_key: "repo" }] });
   const openScreen = (input: PluginOpenScreenInput) => { opened.push(input); };
-  const openPanel = (id: string) => { panels.push(id); };
-  const capabilities = { workspace, paseo, rpc, openScreen, openPanel };
+  let chatPane: string | null = "chat";
+  let canSplit = true;
+  const workspaceLayout = {
+    open(...args: Parameters<Layout["open"]>) {
+      layoutCalls.push(args);
+      if (!canSplit && args[1]?.placement?.type === "split") throw new Error("Cannot split pane");
+      return { tabId: "tab", paneId: chatPane };
+    },
+  };
+  const capabilities = { workspace, paseo, openScreen, workspaceLayout };
   const handlers: Promise<void>[] = [];
   const client = {
     addCommandCenterItem: (command) => {
+      assert.ok("context" in command);
       assert.equal(command.context, "workspace");
       handlers.push(Promise.resolve(command.onSelect({
         ...capabilities, context: "workspace",
@@ -57,19 +67,68 @@ test("the workspace command and /board both open project goals on the invoking h
     addSlashCommand: (command) => {
       assert.equal(command.context, "agent");
       assert.equal(command.name, "board");
-      handlers.push(Promise.resolve(command.onSubmit({
-        ...capabilities, context: "agent", agent, args: "",
-      } as unknown as PluginAgentCommandContext & { args: string })));
+      handlers.push((async () => {
+        const submit = () => command.onSubmit({
+          ...capabilities, context: "agent", agent, args: "",
+        } as unknown as PluginAgentCommandContext & { args: string });
+        await submit();
+        canSplit = false;
+        await submit();
+        chatPane = null;
+        await submit();
+      })());
       return () => {};
     },
   } satisfies Pick<PluginClientContext, "addCommandCenterItem" | "addSlashCommand">;
   registerBoardCommands(client);
   await Promise.all(handlers);
-  assert.deepEqual(opened, [
-    { screenId: "board-goal", params: { workspaceId: workspace.id } },
-    { screenId: "board-goal", params: { workspaceId: workspace.id } },
+  assert.deepEqual(opened, [{ screenId: "board-goal", params: { workspaceId: workspace.id } }]);
+  const chat = { panelId: "paseo/agent", params: { agentId: agent.id } };
+  const board = { panelId: "agent-board", params: { agentId: agent.id } };
+  const split = { type: "split", paneId: "chat", side: "right", size: 0.38 };
+  assert.deepEqual(layoutCalls, [
+    [chat], [board, { placement: split }],
+    [chat], [board, { placement: split }], [board],
+    [chat], [board],
   ]);
-  assert.deepEqual(panels, []);
+});
+
+test("an orchestrator gets a Board pill before and after a v2 board has deliverables", async (t) => {
+  const f = await fixture(t);
+  const scope = await resolveAgentBoard(
+    f.paseo as unknown as PluginClientContext["paseo"], { role: "Main Orchestrator" }, "fixture", "project",
+  );
+  assert.ok(scope);
+  assert.equal(boardPillLabel(scope), "Board");
+
+  const empty = await f.makeRepo("empty");
+  f.workspaces.set("empty", { id: "empty", projectId: "empty", projectKind: "git", workspaceDirectory: empty });
+  f.cli(empty, "goal", "create", "Goals only", "--id", "goals-only");
+  const read = async (workspaceId: string) => {
+    const { repositories: [repo] } = await f.rpc(boardListRpc, { scope: { kind: "workspace", workspaceId } });
+    return repo.items;
+  };
+  assert.deepEqual(await read("empty"), []);
+  assert.equal(boardPillLabel(scope, await read("empty")), "Board");
+  assert.equal(boardPillLabel(scope, await read("main")), "Board · 1");
+});
+
+test("global goals batch checkout validation and use no per-goal Paseo reads", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Another goal", "--id", "another-goal");
+  f.cli(f.repo, "goal", "create", "One more goal", "--id", "one-more-goal");
+  const calls = { projects: 0, workspacePages: 0 };
+  f.hooks.onRefresh = () => assert.fail("Goal projection refreshed an agent");
+  f.hooks.onAgentList = () => assert.fail("Goal projection listed agents");
+  f.hooks.onProjectList = () => { calls.projects++; };
+  f.hooks.onWorkspaceList = () => { calls.workspacePages++; };
+  const { repositories } = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
+  const local = repositories.find((row) => row.repository_key === f.target.repositoryKey);
+  assert.equal(local?.projectId, "project");
+  assert.equal(local?.goals.length, 3);
+  assert.deepEqual(calls, { projects: 1, workspacePages: 2 });
+  const argv = (await readFile(f.argvLog, "utf8")).split("\0").filter(Boolean);
+  assert.equal(argv.filter((arg) => arg === "identity").length, 0);
 });
 
 test("goal progress uses the first open step and counts distinct phases in step order", async () => {
@@ -374,6 +433,9 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   const sendFailures = new Set<string>();
   const hooks = {
     onRefresh: (_id: string) => {},
+    onAgentList: () => {},
+    onProjectList: () => {},
+    onWorkspaceList: () => {},
     onSend: async (_id: string) => {},
   };
   const directory = [
@@ -382,13 +444,16 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   ];
   const paseo = {
     agents: {
-      list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => ({
-        entries: [...agents.values()].filter((agent) => !agent.archivedAt
-          && filter.projectKeys.includes(workspaces.get(agent.workspaceId)?.projectId ?? "")
-          && Object.entries(filter.labels).every(([key, value]) => agent.labels[key] === value)
-        ).map((agent) => ({ agent })),
-        pageInfo: { hasMore: false },
-      }),
+      list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => {
+        hooks.onAgentList();
+        return {
+          entries: [...agents.values()].filter((agent) => !agent.archivedAt
+            && filter.projectKeys.includes(workspaces.get(agent.workspaceId)?.projectId ?? "")
+            && Object.entries(filter.labels).every(([key, value]) => agent.labels[key] === value)
+          ).map((agent) => ({ agent })),
+          pageInfo: { hasMore: false },
+        };
+      },
       ref: (id: string) => ({
         address: { serverId: "fixture", agentId: id },
         refresh: async () => {
@@ -413,13 +478,17 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     workspaces: {
       ref: (id: string) => ({ refresh: async () => workspaces.get(id) ?? null }),
       list: async ({ page }: { page: { cursor?: string } }) => {
+        hooks.onWorkspaceList();
         const [first, ...rest] = workspaces.values();
         return page.cursor || !rest.length
           ? { entries: page.cursor ? rest : first ? [first] : [], pageInfo: { hasMore: false, nextCursor: null } }
           : { entries: [first], pageInfo: { hasMore: true, nextCursor: "second" } };
       },
     },
-    projects: { list: async () => ({ projects: directory }) },
+    projects: { list: async () => {
+      hooks.onProjectList();
+      return { projects: directory };
+    } },
   };
   type Handler = (value: unknown, context: { paseo: typeof paseo }) => unknown;
   const registered = new Map<string, Handler>();
@@ -447,7 +516,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo };
 }
 
 test("scoped reads and exact answer, claim and resume sends", async (t) => {

@@ -423,7 +423,7 @@ off. Omit `agent_kit` to search the absolute entries on the daemon's `PATH`.
 An explicit path must identify an absolute executable file. Invalid settings
 cause an error before a board action runs.
 
-SDK 0.18.2 exposes no authenticated RPC caller principal, so every RPC-capable
+SDK 0.20.0 exposes no authenticated RPC caller principal, so every RPC-capable
 client on an opted-in host is effectively the configured owner for board actions.
 This describes the host's authorization equivalence, not the action's display
 attribution. The parent orchestrator retains transport and deployment approval.

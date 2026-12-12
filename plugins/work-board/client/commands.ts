@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { boardListRpc } from "../shared/board";
+import { openAgentBoard } from "./open-agent-board";
 import { canOpenAgentBoard, goalScreenId, resolveAgentBoard } from "./scope";
 
 export function registerBoardCommands(client: Pick<PluginClientContext, "addCommandCenterItem" | "addSlashCommand">) {
@@ -13,7 +14,7 @@ export function registerBoardCommands(client: Pick<PluginClientContext, "addComm
     }),
     client.addSlashCommand({
       name: "board", description: "Open the work board for this project", argumentHint: "", context: "agent",
-      async onSubmit({ workspace, agent, paseo, rpc, openScreen }) {
+      async onSubmit({ workspace, agent, paseo, rpc, openScreen, workspaceLayout }) {
         if (workspace.projectKind === "git" && workspace.projectId) {
           const hostId = paseo.agents.ref(agent.id).address.serverId;
           const roleScope = await resolveAgentBoard(paseo, agent.labels, hostId, workspace.projectId);
@@ -24,6 +25,10 @@ export function registerBoardCommands(client: Pick<PluginClientContext, "addComm
             if (!canOpenAgentBoard(roleScope, repo?.items.map((item) => item.deliverable) ?? [])) {
               throw new Error("This worker’s parent Lead deliverable is not on the board yet.");
             }
+          }
+          if (roleScope) {
+            openAgentBoard(workspaceLayout, agent.id);
+            return;
           }
         }
         openScreen({ screenId: goalScreenId, params: { workspaceId: workspace.id } });

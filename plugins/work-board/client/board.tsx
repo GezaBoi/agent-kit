@@ -1,25 +1,23 @@
 import {
   type PluginAgentPanelProps,
+  type PluginScreenParams,
   type PluginScreenProps,
-  useAgent,
-  usePaseo,
-  useWorkspace,
 } from "@getpaseo/plugin/client";
-import { useQuery } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { View } from "react-native";
-import { repositoryKey, type BoardScope } from "../shared/board";
+import { repositoryKey } from "../shared/board";
 import { BoardActions } from "./actions";
-import { boardKey, errorText, useBoardList } from "./data";
-import { boardRefreshMs, resolveAgentBoard, type AgentBoardScope } from "./scope";
+import { errorText, useBoardList } from "./data";
+import { GoalScreen } from "./goal-screen";
 import { BoardAppearance, Button, Copy, Page, styles } from "./ui";
+import { useAgentBoardScope } from "./use-agent-board-scope";
 import { DeliverableView, Overview, ProjectView } from "./views";
 
-type SurfaceProps = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation"> & { refreshBadges: () => void };
+type SurfaceProps = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation">;
 
-function Surface({ theme, host, layout, navigation, refreshBadges, children }: SurfaceProps & { children: ReactNode }) {
+function Surface({ theme, host, layout, navigation, children }: SurfaceProps & { children: ReactNode }) {
   return <BoardAppearance.Provider value={{ theme, layout }}>
-    <BoardActions.Provider value={{ host, navigation, refreshBadges }}>
+    <BoardActions.Provider value={{ host, navigation }}>
       <Page>{children}</Page>
     </BoardActions.Provider>
   </BoardAppearance.Provider>;
@@ -33,7 +31,6 @@ function Refresh({ refresh, loading, error }: { refresh: () => void; loading: bo
 }
 
 type ScreenProps = PluginScreenProps & {
-  refreshBadges: () => void;
   selectProject: (key?: string) => void;
   openGoals: (key: string, workspaceId?: string) => void;
 };
@@ -88,25 +85,18 @@ function WorkspaceProject({ host, workspaceId, expectedKey, compact }: {
   </>;
 }
 
-export function AgentBoardPanel(props: PluginAgentPanelProps & Pick<SurfaceProps, "refreshBadges">) {
-  const { host, layout, workspaceId, params } = props;
-  const [width, setWidth] = useState(0);
-  const labels = useAgent(params.agentId, (agent) => agent.workspaceId === workspaceId ? agent.labels : null);
-  const projectId = useWorkspace(workspaceId, (workspace) => workspace.projectKind === "git" ? workspace.projectId : null);
-  const paseo = usePaseo();
-  const resolution = useQuery({
-    queryKey: [...boardKey(host.id), "agent-scope", params.agentId, projectId, labels],
-    enabled: Boolean(labels && projectId),
-    queryFn: () => labels && projectId ? resolveAgentBoard(paseo, labels, host.id, projectId) : null,
-    retry: false,
-    refetchInterval: boardRefreshMs,
-  });
-  const scope: BoardScope = { kind: "workspace", workspaceId };
+export function AgentBoardPanel(props: PluginAgentPanelProps) {
+  const { host, workspaceId, params } = props;
+  const resolution = useAgentBoardScope(host.id, workspaceId, params.agentId);
+  if (resolution.data?.kind === "project") {
+    return <ProjectGoalsPanel key={`${params.agentId}/${workspaceId}`} {...props} />;
+  }
 
   return <Surface {...props}>
-    <View style={styles.section} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
-      {resolution.data ? <ScopedBoard key={params.agentId} host={host} scope={scope} agentId={params.agentId}
-        roleScope={resolution.data} compact={layout.compact || width < 720} />
+    <View style={styles.section}>
+      {resolution.data?.kind === "deliverable" ? <ScopedBoard key={params.agentId} host={host}
+        workspaceId={workspaceId} deliverable={resolution.data.deliverable}
+        highlight={resolution.data.worker ? params.agentId : undefined} />
         : resolution.isError ? <Refresh refresh={() => { void resolution.refetch(); }}
           loading={resolution.isFetching} error={resolution.error} />
         : resolution.isFetching ? <Copy tone="muted">Resolving this agent’s board…</Copy>
@@ -115,21 +105,28 @@ export function AgentBoardPanel(props: PluginAgentPanelProps & Pick<SurfaceProps
   </Surface>;
 }
 
-function ScopedBoard({ host, scope, roleScope, agentId, compact }: {
-  host: SurfaceProps["host"]; scope: BoardScope; agentId: string; compact: boolean;
-  roleScope: AgentBoardScope;
+function ProjectGoalsPanel({ workspaceId, layout, ...props }: PluginAgentPanelProps) {
+  const [route, setRoute] = useState<PluginScreenParams>({});
+  const [width, setWidth] = useState(0);
+
+  return <View style={{ flex: 1 }} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
+    <GoalScreen {...props} layout={{ ...layout, compact: layout.compact || width < 720 }}
+      params={{ ...route, workspaceId }} open={setRoute} projectOnly />
+  </View>;
+}
+
+function ScopedBoard({ host, workspaceId, deliverable, highlight }: {
+  host: SurfaceProps["host"]; workspaceId: string; deliverable: string; highlight?: string;
 }) {
-  const deliverable = roleScope.kind === "deliverable" ? roleScope.deliverable : undefined;
+  const scope = { kind: "workspace", workspaceId } as const;
   const board = useBoardList(host.id, scope, deliverable);
   const repo = board.data?.repositories[0];
   const item = repo?.items.find((row) => row.deliverable === deliverable);
   const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
-    {repo ? deliverable ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt}
-      highlight={roleScope.kind === "deliverable" && roleScope.worker ? agentId : undefined} />
-      : <Copy tone="muted">{repo?.items.length ? `No board entry for ${deliverable}. ` : ""}{empty}</Copy>
-      : <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} host={host} compact={compact} />
+    {repo ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt} highlight={highlight} />
+      : <Copy tone="muted">{repo.items.length ? `No board entry for ${deliverable}. ` : ""}{empty}</Copy>
       : board.isPending ? <Copy tone="muted">Loading scoped board…</Copy> : <Copy tone="muted">{empty}</Copy>}
   </>;
 }

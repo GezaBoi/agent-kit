@@ -1,3 +1,9 @@
+# 0.9.2
+
+- The Board composer pill and `/board` open the work board beside the agent chat when splits are available. Orchestrators see their project’s goals and can open goal details in the pane. Leads and workers see their scoped deliverable. The plugin requires Paseo 0.20.0 or later.
+- The Board pill appears on orchestrator chats while counts load, including when a project has no deliverables.
+- The cross-project board batches repository identity checks across Paseo workspaces.
+
 # 0.9.1
 
 - The Work board sidebar folds parked goals into an expandable footer per project. Empty parked implicit goals are hidden from the sidebar and skipped by `board check stale`. They remain in `board goal list` and saved board state.

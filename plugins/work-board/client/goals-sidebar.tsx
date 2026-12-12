@@ -5,7 +5,7 @@ import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, type GoalAsk, type GoalStage } from "./goal-data";
 
-// Newer clients expose typography tokens. SDK 0.18.2 only types the colors.
+// The SDK's theme type omits the typography tokens exposed by newer clients.
 type Theme = PluginSidebarViewProps["theme"] & { fontSize?: { sm?: number; base?: number } };
 type OpenGoal = (params: PluginScreenParams) => void;
 
@@ -124,9 +124,9 @@ function ProjectGoals({ group, theme, now, open }: {
   </View>;
 }
 
-export function GoalsOverview({ theme, layout, open, openDeliverables, scope = { kind: "global" }, repositoryKey }: {
+export function GoalsOverview({ theme, layout, open, openDeliverables, projectOnly, scope = { kind: "global" }, repositoryKey }: {
   theme: Theme; layout: PluginSidebarViewProps["layout"]; open: OpenGoal;
-  openDeliverables?: OpenGoal; scope?: BoardScope; repositoryKey?: string;
+  openDeliverables?: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
 }) {
   const list = useGoalList({ scope, repositoryKey, sidebar: true });
   const now = list.dataUpdatedAt;
@@ -141,7 +141,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, scope = {
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14,
         fontWeight: "700" }}>Work board</Text>
-      {projectScoped && <Pressable accessibilityRole="link" onPress={() => open({})}
+      {projectScoped && !projectOnly && <Pressable accessibilityRole="link" onPress={() => open({})}
         style={{ minHeight: 36, justifyContent: "center" }}>
         <RowText theme={theme} text="All projects" small muted />
       </Pressable>}

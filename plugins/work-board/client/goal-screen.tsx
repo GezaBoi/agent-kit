@@ -12,10 +12,10 @@ import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useColors
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
 import { DeliverableView, scopedTarget, statusNames } from "./views";
 
-type Props = PluginScreenProps & {
+type Props = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "params"> & {
   open: (params: PluginScreenParams) => void;
-  openDeliverables: (params: PluginScreenParams) => void;
-  refreshBadges: () => void;
+  projectOnly?: boolean;
+  openDeliverables?: (params: PluginScreenParams) => void;
 };
 
 const globalScope = { kind: "global" } as const;
@@ -29,7 +29,7 @@ export function GoalScreen(props: Props) {
   if (!props.params.goalId) return <GoalsOverview {...props} scope={goalScope(props.params)}
     repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data} />;
   return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout }}>
-    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation, refreshBadges: props.refreshBadges }}>
+    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
       <Page><GoalContent key={props.host.id} {...props} /></Page>
     </BoardActions.Provider>
   </BoardAppearance.Provider>;

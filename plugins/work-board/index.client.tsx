@@ -4,16 +4,15 @@ import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardCommands } from "./client/commands";
 import { GoalScreen } from "./client/goal-screen";
 import { GoalsOverview } from "./client/goals-sidebar";
-import { registerBoardPills } from "./client/pills";
+import { BoardPill } from "./client/pills";
 import { agentPanelId, goalScreenId, screenId } from "./client/scope";
 
 export default function contribute(client: PluginClientContext) {
-  const pills = registerBoardPills(client);
-
   const removers = [
+    client.addComposerPillItem({ id: "board", title: "Work board", Component: BoardPill }),
     client.addScreen({
       id: screenId, title: "All deliverables",
-      Component: (props) => <BoardScreen {...props} refreshBadges={pills.refresh}
+      Component: (props) => <BoardScreen {...props}
         selectProject={(repositoryKey) => client.openScreen({ screenId, params: repositoryKey ? { repositoryKey } : {} })}
         openGoals={(repositoryKey, workspaceId) => client.openScreen({
           screenId: goalScreenId, params: workspaceId ? { repositoryKey, workspaceId } : { repositoryKey },
@@ -21,7 +20,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addScreen({
       id: goalScreenId, title: "Work board",
-      Component: (props) => <GoalScreen {...props} refreshBadges={pills.refresh}
+      Component: (props) => <GoalScreen {...props}
         open={(params) => client.openScreen({ screenId: goalScreenId, params })}
         openDeliverables={(params) => client.openScreen({ screenId, params })} />,
     }),
@@ -41,13 +40,12 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addAgentPanel({
       id: agentPanelId, title: "Work board", icon: "LayoutGrid",
-      Component: (props) => <AgentBoardPanel {...props} refreshBadges={pills.refresh} />,
+      Component: AgentBoardPanel,
     }),
     ...registerBoardCommands(client),
   ];
 
   return () => {
-    pills.dispose();
     for (const remove of removers.reverse()) remove();
   };
 }

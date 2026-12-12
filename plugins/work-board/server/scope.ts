@@ -40,10 +40,13 @@ export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<
       candidates.get(row.projectId)?.add(row.workspaceDirectory);
     }
   }
-  const checked = new Map<string, string | null>();
+  const checkouts = new Set<string>();
+  for (const paths of candidates.values()) {
+    for (const cwd of paths) checkouts.add(cwd);
+  }
+  const checked = await cli.identities([...checkouts]);
   for (const [projectId, paths] of candidates) {
     for (const cwd of paths) {
-      if (!checked.has(cwd)) checked.set(cwd, await cli.identity(cwd));
       const key = checked.get(cwd);
       if (!key || !keys.has(key)) continue;
       const matches = locations.get(key) ?? new Map<string, Location>();

@@ -9,9 +9,7 @@ import { boardKey, errorText, goalKey, recipientName, updateBoardItem, type Targ
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
-export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> & {
-  refreshBadges: () => void;
-} | null>(null);
+export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> | null>(null);
 
 function useBoardActions() {
   const actions = useContext(BoardActions);
@@ -43,7 +41,7 @@ type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
 function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey?: string) {
-  const { host, refreshBadges } = useBoardActions();
+  const { host } = useBoardActions();
   const call = useRpc(boardActionRpc);
   const cache = useQueryClient();
   const mutation = useMutation({
@@ -57,7 +55,6 @@ function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey
     retry: false,
     onSuccess: ({ item: updated }) => {
       updateBoardItem(cache, host.id, updated);
-      refreshBadges();
     },
     onError: () => {
       void preview.refetch();

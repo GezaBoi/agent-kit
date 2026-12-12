@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, stat } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -48,42 +49,49 @@ except (OSError, RuntimeError, ValueError):
 print(json.dumps(result))
 `;
 
-const maxRunning = 4;
 const maxQueued = 32;
 const queueTimeout = 5_000;
 const stdinLimit = 64 * 1024;
-let running = 0;
-const queue: (() => void)[] = [];
 
 function busy() {
   return new Error("The work board is busy. Try again shortly.");
 }
 
-export async function runBoardProcess<T>(operation: () => Promise<T>): Promise<T> {
-  if (running < maxRunning) {
-    running++;
-  } else {
-    if (queue.length >= maxQueued) throw busy();
-    await new Promise<void>((resolve, reject) => {
-      const ready = () => {
-        clearTimeout(timeout);
-        resolve();
-      };
-      const timeout = setTimeout(() => {
-        queue.splice(queue.indexOf(ready), 1);
-        reject(busy());
-      }, queueTimeout);
-      queue.push(ready);
-    });
-  }
-  try {
-    return await operation();
-  } finally {
-    const next = queue.shift();
-    if (next) next();
-    else running--;
-  }
+function processGate(maxRunning: number) {
+  let running = 0;
+  const queue: (() => void)[] = [];
+
+  return async function run<T>(operation: () => Promise<T>): Promise<T> {
+    if (running < maxRunning) {
+      running++;
+    } else {
+      if (queue.length >= maxQueued) throw busy();
+      await new Promise<void>((resolve, reject) => {
+        const ready = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+        const timeout = setTimeout(() => {
+          queue.splice(queue.indexOf(ready), 1);
+          reject(busy());
+        }, queueTimeout);
+        queue.push(ready);
+      });
+    }
+    try {
+      return await operation();
+    } finally {
+      const next = queue.shift();
+      if (next) next();
+      else running--;
+    }
+  };
 }
+
+export const runBoardProcess = processGate(4);
+// Catalog routing should not hold the slots needed by scoped board reads.
+const gitConcurrency = 12;
+const runGitProcess = processGate(gitConcurrency);
 
 function machineConfig(directories: string[]) {
   const candidates = new Set([
@@ -117,6 +125,28 @@ async function executableFile(path: string) {
   } catch {
     return false;
   }
+}
+
+async function gitForCheckoutReads(env: NodeJS.ProcessEnv, path: string) {
+  if (process.platform !== "darwin") return "git";
+  for (const directory of path.split(delimiter)) {
+    const candidate = join(directory, "git");
+    if (!await executableFile(candidate)) continue;
+    if (candidate === "/usr/bin/git") {
+      try {
+        // Resolve Apple's launcher once for the batch. Keep any earlier Git on PATH.
+        const { stdout } = await runGitProcess(() => exec("/usr/bin/xcrun", ["--find", "git"], {
+          env, timeout: 3_000, killSignal: "SIGKILL",
+        }));
+        const resolved = stdout.trimEnd();
+        if (await executableFile(resolved)) return resolved;
+      } catch {
+        // Let the launcher handle tool selection if xcrun cannot resolve it here.
+      }
+    }
+    break;
+  }
+  return "git";
 }
 
 export class BoardCli {
@@ -195,6 +225,40 @@ export class BoardCli {
 
   show(cwd: string, deliverable: string) {
     return this.run(cwd, ["show", deliverable], itemResult, "Could not read this deliverable.");
+  }
+
+  async identities(paths: string[]) {
+    const checked = new Map<string, string | null>();
+    const pending = paths.filter(isAbsolute).values();
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: this.path };
+    for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"]) {
+      delete env[name];
+    }
+    const git = await gitForCheckoutReads(env, this.path);
+
+    const read = async () => {
+      for (const cwd of pending) {
+        const key = await runGitProcess(async () => {
+          try {
+            const { stdout } = await exec(git, [
+              "rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--git-common-dir",
+            ], { cwd, env, encoding: "buffer", timeout: 3_000, killSignal: "SIGKILL" });
+            const separator = stdout.indexOf(10);
+            if (separator < 0 || stdout.subarray(0, separator).toString() !== "true") return null;
+            // Keep path bytes intact to match board_store.repository_key, including embedded newlines.
+            let end = stdout.length;
+            while (end > separator && stdout[end - 1] === 10) end--;
+            const common = await realpath(stdout.subarray(separator + 1, end), { encoding: "buffer" });
+            return createHash("sha256").update(common).digest("hex");
+          } catch {
+            return null;
+          }
+        });
+        checked.set(cwd, key);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(gitConcurrency, paths.length) }, read));
+    return checked;
   }
 
   async identity(cwd: string) {
