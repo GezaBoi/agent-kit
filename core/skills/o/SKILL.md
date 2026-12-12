@@ -1,0 +1,86 @@
+---
+name: o
+description: Owner walk-through of this project's work board. Validates every open goal, deliverable and question against live state, then goes through the items that need the owner one at a time with the question tool, iterating until each is decided.
+disable-model-invocation: true
+argument-hint: "[goal or deliverable to start with]"
+---
+
+# /o — owner walk-through
+
+The owner typed `/o` to go through everything open on this project's work board with you. Two phases: first make the board true, then walk the owner through what needs them, **one item at a time**.
+
+## Phase 1 — Check the board
+
+Do this quietly. Don't ask the owner anything yet.
+
+1. Read the board from this project:
+   - `agent-kit board goal list --json`;
+   - `agent-kit board list --json`;
+   - `agent-kit board check stale`.
+2. Check each open goal, deliverable and owner question against live evidence before trusting it:
+   - the assigned agents (`paseo` status and last activity);
+   - the PR and branch state (`gh pr view`, whether the branch is merged);
+   - the latest board activity;
+   - what was already said in this chat.
+
+   With more than about eight items, send the evidence gathering to a Scout subagent. Keep only its per-item verdicts.
+3. Fix what you can settle yourself, and record each fix on the board:
+   - record progress that actually happened;
+   - mark a deliverable done when its PR merged;
+   - resolve a question that was already answered or no longer applies, with `board resolve ... --note`;
+   - restart or re-dispatch stalled work that is within your authority.
+
+   Anything that needs the owner goes on the agenda instead. Examples: closing a goal, a real decision, an approval gate, something you can't judge.
+4. Build the agenda in this order:
+   1. open owner questions, oldest first;
+   2. goals with no movement for 5 days or more;
+   3. goals with no movement for 2 days or more;
+   4. other goals or deliverables that need an owner decision.
+
+   Leave out anything that needs nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
+5. Post one short message:
+   - what you checked;
+   - what you fixed, one line per fix;
+   - the agenda as a numbered list, one line per item.
+
+   If the agenda is empty, say so and stop.
+
+## Phase 2 — Walk through, one item at a time
+
+For the current item only:
+
+1. Write a brief, at most 6 lines:
+   - what the item is;
+   - where it really stands, with the evidence;
+   - what you need from the owner;
+   - your recommendation and why.
+2. Call the question tool with **exactly one question, about this item only**.
+   - Never put several agenda items in one call. Never ask several questions in one call.
+   - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Then "Skip for now".
+   - End the question text with "(or type a question)". The free-text answer is how the owner asks back.
+   - The header is the item's short name, at most 12 characters.
+3. If the answer is a question, an objection or unclear:
+   - answer it briefly, investigating first if you need to;
+   - then ask about **the same item** again, with options updated to what you now know.
+
+   Repeat until the owner decides or skips. There is no limit on rounds. Depth on one item beats speed through the list.
+4. Once the owner decides, act right away:
+   - record the decision on the board: `board resolve` (or `board ask --follow-up` if a new question remains), `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
+   - start any work the decision authorizes, following the routing rules;
+   - confirm in one line;
+   - move to the next item.
+
+   Do not prepare later items while the current one is open.
+5. If the owner says stop, or writes something unrelated, end the walk-through. Leave the remaining items as they are.
+
+## Wrap-up
+
+Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. Then list what is still open and when it will come back:
+- skipped items show up again on the next `/o`;
+- dispatched work reports back through the board.
+
+## Limits
+
+- A decision covers exactly what the owner chose. Merges, releases, deploys and other gated stages still need their own explicit approval and the repository's rules.
+- Keep the project's privacy rules in questions too. For example, a project board can omit private metrics.
+- Only walk through the project you're in. Another project's items belong to that project's orchestrator.

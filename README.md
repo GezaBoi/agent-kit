@@ -447,6 +447,19 @@ accepted the send. Pending or uncertain outcomes appear as `Delivery unconfirmed
 reload. Check the recipient chat before following up. The plugin never
 automatically replays a delivery.
 
+### Owner walk-through (`/o`)
+
+Type `/o` in a project orchestrator's chat to go through the board with it. The
+orchestrator first checks every open goal, deliverable and question against
+live state (agents, PRs, branches) and fixes stale entries itself. It then asks
+about each item that needs the owner, one question per item, using Claude's
+question tool. A free-text answer works as a question back. It stays on the same
+item until the owner decides or skips, records each decision on the board, then
+moves on. The skill source is `core/skills/o/SKILL.md`. It is installed
+machine-wide as a symlink:
+`ln -s <agent-kit>/core/skills/o ~/.claude/skills/o`. `/o <deliverable>` starts
+with that item.
+
 ## Worktree cleanup
 
 ```sh
