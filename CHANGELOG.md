@@ -1,3 +1,10 @@
+# 0.9.0
+
+- Work board goals: durable goals in plain words with remaining steps (optional phase labels) that pause instead of closing when the last deliverable ends; only an explicit owner decision closes a goal. Legacy boards migrate in place to v2 on first goal read or write (each item becomes an implicit goal); v0.8 kits cannot read v2 boards.
+- `board check stale` (JSON): open goals without movement for two days and paused goals with steps; orchestrator restarts or parks at day two, escalates to the owner at day five.
+- Orchestrator rule and kickoff: the board is the orchestrator's memory; read goals at session start and after every compaction; create a goal with remaining steps for every multi-step request.
+- Work board sidebar: cross-project goals-only overview with a per-ask "Waiting on you" queue, project pointers and goal detail (steps, deliverables, existing question and claim actions). No work-in-progress cap.
+
 # 0.8.4
 
 - Model routing rule: provider refusal fallback. Dispatch to the configured profile even for security-adjacent work; only on a safety/cyber-risk refusal re-dispatch once to the fallback provider (`fallback=refusal` label) and record friction.
