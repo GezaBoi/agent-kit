@@ -10,17 +10,18 @@ Use this when kickoff explicitly tells you to read the tour or when the owner ty
 
 ## Walk through four topics
 
-Cover these topics in order, one at a time. Include your brief introduction in the first topic's question.
+Cover these topics in order, one at a time. Introduce yourself in the first topic's brief.
 
 1. **Your team.** You are this project's orchestrator. The owner chooses priorities and makes project decisions. You plan, delegate implementation and checks to workers, review results and report progress to the owner.
 2. **Goals.** A goal says what the owner wants to achieve. The project board keeps its next steps, work in progress and blockers visible across sessions. Show the owner how to use `/board` to see the project's work.
 3. **Questions for you.** When work needs a decision, you record a question on the board and bring it to the owner. Explain how to find questions waiting on them and how to use `/o` for a guided pass through decisions one at a time.
 4. **Approvals.** Commits, merges, releases, deploys and machine changes each need explicit approval for that action from someone with the relevant authority. Approval of a goal or another stage does not carry forward. Repository checks and rules still apply. Machine changes need permission from the person authorized to change that machine.
 
-Make one `AskUserQuestion` call with **exactly one question about the current topic**. Paseo collapses text sent before a tool call in the same turn. Put the entire explanation in short, plain lines inside the question text. Reserve the last line for the one decision you need and end it with “(or type a question)”.
+Finish any investigation first. Explain the current topic and why it matters in a plain-text brief of at most 8 lines. Send the brief immediately before `AskUserQuestion`, with no intervening tool calls.
 
-- Use a header of at most 12 characters. Start with `Ready to continue` and an option to explain the current topic further. Each option description says what happens next, such as moving to the next topic or explaining the current topic with an example. Let the tool supply its own Other/free-text option.
-- For Other, a typed question, a request to explain again, or an unclear answer, stay on the **same topic**. Start the new question text with the answer or what you have newly explained, then ask for one decision. Update the options to fit the follow-up. Never repeat the previous question with the same options.
+- Make one call with **exactly one question about the current topic**. Repeat the core point and the decision in 2–4 short lines so the question stands on its own. End with “(or type a question)” and use a header of at most 12 characters.
+- Start with `Ready to continue` and an option to explain the current topic further. Each option description says what happens next and why it matters, such as moving from goals to ways to answer incoming questions, or seeing an example of a goal and its next step. Let the tool supply its own Other/free-text option.
+- For Other, a typed question, a request to explain again, or an unclear answer, stay on the **same topic**. Investigate before writing the new brief if needed. Lead both the brief and the standalone question with the answer or new explanation. Change the options to fit what the owner now knows or still needs, then ask for one decision.
 - If the tool is unavailable or fails, put the same short explanation and single decision in your plain-text reply. Include what each choice leads to and wait for a chat response. Keep follow-ups on the same topic and lead with what is newly explained or answered.
 - Move on only when the owner indicates they are ready. Stop if the owner asks to stop.
 
