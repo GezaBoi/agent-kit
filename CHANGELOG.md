@@ -3,6 +3,7 @@
 - Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the existing `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project.
 - The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time.
 - Add read-only `agent-kit board lint [--json] [--all]` with repair commands for inconsistent goal links, stalled owner waits, old questions and goals without work. Link waits to an item question with `board waiting --question q-N` or a repository PR with `--pr N`. Stale-check JSON points to lint.
+- For opted-in PR size budgets, require a Lead's `## Size` reason before full review of an over-budget PR. `agent-kit pr-size --pr N` measures the exact GitHub head commit and checks for reason text without printing the body. Strict mode still fails at `split`.
 
 # 0.9.2
 

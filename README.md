@@ -702,24 +702,30 @@ or symlink names. Symlinks move as links and are never followed. Overlay `never_
 ### PR size budgets (0.5.0)
 
 Opt in by adding `[pr_size]` to the overlay (see the commented template).
-`target = 400` is the soft goal; `split_above = 1000` requires splitting or a
-`## Size` justification. Both count additions plus deletions in committed changes.
-Keep mechanical changes in separate PRs and plan large work as reviewable slices.
+`target = 400` is the soft goal. Above `split_above = 1000`, the Lead splits
+the PR or records a concrete reason directly under `## Size` before requesting
+review. The reviewer defers full review until the split or a valid reason.
+Both thresholds count committed additions plus deletions. Keep mechanical
+changes in their own PRs and identify them in `## Size` if they reach `split`.
 
 Run `agent-kit pr-size` before opening or updating a PR. `--base REF` overrides
 `--pr N`'s `origin/<baseRefName>`, then overlay `base`, then `origin/HEAD`.
-With `--pr`, locally available PR head refs are used; no refs are fetched.
+With `--pr`, the CLI reads the PR body and compares the exact GitHub head commit.
+The commit must be available locally. The CLI fetches no refs and prints no body text.
 `--json` reports counts, exclusions by reason, file counts and the five largest
 counted files. Status is `ok` at or below target, `large` through split_above,
-`split` above it, or `exempt` when the head matches `exempt_branches`.
-Exit is warn-only (0), with `--strict` returning 1 for `split`; errors return 2.
-Without the table the command uses defaults and notes the project has not opted in;
-no size rules are added to project instructions.
+`split` above it, or `exempt` for a configured head or base match. For `split`,
+`size_justification` is `present` or `missing` with `--pr`, and `unknown`
+without it. Other statuses report `not_required`. The CLI checks for reason
+text and the reviewer judges it. Exit is warn-only (0). With `--strict`, every
+`split` returns 1, even with a reason. Errors return 2.
+Without the table the command uses defaults for reporting. Size rules are
+added to project instructions only on opt-in.
 
 `exclude` accepts repository-relative globs. Built-in exclusions always cover common
 lockfiles, `**/__snapshots__/**`, `*.snap`, `*.min.js`, `*.min.css`, and paths
-marked `linguist-generated` in `.gitattributes`; binaries count zero.
-`exempt_branches = ["release/*", "sync/*", "integration/*"]` exempts integration work.
+marked `linguist-generated` in `.gitattributes`. Binaries count zero.
+`exempt_branches = ["release/*", "sync/*", "integration/*"]` exempts those branches.
 Thresholds must be nonnegative integers and split_above must be at least target.
 
 `separate = ["docs/**", "openspec/changes/**"]` reports a subtotal of counted
