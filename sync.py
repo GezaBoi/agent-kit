@@ -15,10 +15,15 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+
+if __name__ == '__main__' and sys.argv[1:2] == ['setup']:
+    sys.dont_write_bytecode = True
+
 from generate import BEGIN, END, outputs, overlay
 from tools.machine import config_dir, heavy_mode
 
 ROOT = Path(__file__).resolve().parent
+SETUP_MARKER = 'setup-completed'
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
 def git(repo, *args, check=True):
@@ -168,13 +173,22 @@ def existing_worktrees(repo):
         for field in fields:
             if field.startswith('worktree '): yield Path(field[len('worktree '):]).resolve()
 
-def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False):
+def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False, *, first_overlay=None):
     repo, common = identity(path)
     with registry_lock():
         registry = load_registry(); key = str(common); entry = registry.get(key,{})
         mode = mode or entry.get('mode')
         if mode not in ('private','shared'): raise ValueError('first sync requires --mode shared|private')
         if entry and mode != entry['mode']: raise ValueError('mode transition requires explicit removal of prior generated files/registry entry; never remove tracked files automatically')
+        local_config = locations()[0]/'overlays'/f'{digest(key.encode())[:24]}.toml'
+        overlay_path = local_config if mode == 'private' else repo/'agent-kit.toml'
+        keep_overlay = False
+        if first_overlay is not None:
+            if entry or overlay_path.is_symlink() or (mode == 'private' and os.path.lexists(repo/'agent-kit.toml')):
+                raise ValueError('project registration or overlay conflicts with first setup')
+            keep_overlay = overlay_path.exists()
+            if keep_overlay and overlay_path.read_text() != first_overlay:
+                raise ValueError('project overlay changed since the setup preview')
         if materialize:
             if not entry or mode != 'private': return
             kit = Path(entry['kit']); manifest = json.loads((kit/'MANIFEST.json').read_text())
@@ -182,9 +196,10 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         else:
             version = version or entry.get('version') or 'v'+(source/'VERSION').read_text().strip()
             kit, manifest = snapshot(source,version)
-        local_config = locations()[0]/'overlays'/f'{digest(key.encode())[:24]}.toml'
-        overlay_path = local_config if mode == 'private' else repo/'agent-kit.toml'
-        config_text = Path(config).read_text() if config else (overlay_path.read_text() if overlay_path.exists() else (kit/'core/templates/agent-kit.toml').read_text())
+        config_text = first_overlay if first_overlay is not None else (
+            Path(config).read_text() if config else
+            overlay_path.read_text() if overlay_path.exists() else
+            (kit/'core/templates/agent-kit.toml').read_text())
         # Validate before touching the repository.
         with tempfile.TemporaryDirectory(prefix='agent-kit-overlay-') as tmp:
             validation = Path(tmp)/'overlay.toml'; validation.write_text(config_text); overlay(validation)
@@ -206,7 +221,7 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
             exclusions = list(out)
             missing = ['/'+name for name in exclusions if '/'+name not in existing.splitlines()]
             if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n')
-        atomic(overlay_path,config_text)
+        if not keep_overlay: atomic(overlay_path,config_text)
         for name,text in out.items(): atomic(repo/name,text)
         atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
         registry[key] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}
@@ -228,7 +243,7 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         if failures: raise ValueError('some existing worktrees need human/orchestrator reconciliation; existing files were preserved')
 
 
-def doctor(path):
+def doctor_report(path):
     repo,common = identity(path); entry = load_registry().get(str(common))
     errors=[]
     if not entry: errors.append('not registered; run sync --mode shared|private')
@@ -268,10 +283,42 @@ def doctor(path):
     except (OSError,ValueError) as e:
         heavy = {'mode':'invalid','source':str(config_dir()/'machine.toml'),'path':None}
         errors.append('heavy configuration: '+str(e))
-    print(json.dumps({'repo':str(repo),'ok':not errors,'errors':errors,'heavy':heavy},indent=2))
-    return bool(errors)
+    return {'repo':str(repo),'ok':not errors,'errors':errors,'heavy':heavy}
+
+def doctor(path):
+    report = doctor_report(path)
+    print(json.dumps(report,indent=2))
+    return not report['ok']
+
+def json_output(args):
+    flags = args[:args.index('--')] if '--' in args else args
+    if not flags:
+        return False
+    if ('--json' in flags or '--format=json' in flags
+            or any(pair == ('--format', 'json') for pair in zip(flags, flags[1:]))):
+        return True
+    if flags[0] in ('doctor', 'status'):
+        return True
+    if flags[0] == 'friction':
+        tail = iter(flags[1:])
+        for flag in tail:
+            if flag == '--project':
+                next(tail, None)
+            elif not flag.startswith('-'):
+                return flag in ('add', 'amend', 'show', 'set-state', 'import-md', 'import-json')
+    return False
 
 def main():
+    args = sys.argv[1:]
+    from_runner = os.environ.pop('AGENT_KIT_LAUNCHED_BY_RUNNER', None) == '1'
+    if args[:1] == ['setup']:
+        from tools.setup import main as setup_main
+        return setup_main(args[1:], sys.modules[__name__])
+    if (from_runner and args[:1] != ['_hook'] and not json_output(args)
+            and '--help' not in args and '-h' not in args):
+        config = config_dir()
+        if not any(os.path.lexists(config/name) for name in (SETUP_MARKER, 'repos.toml')):
+            print('First time? Run `agent-kit setup`.', file=sys.stderr)
     if len(sys.argv)>1 and sys.argv[1]=='board':
         from tools.board import main as board_main
         return board_main(sys.argv[2:])
@@ -315,6 +362,7 @@ def main():
     sub.add_parser('worktrees',help='classify or safely archive linked worktrees; worktrees --help')
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
     sub.add_parser('machine-setup',help='preview or configure machine-local agent profiles and settings')
+    sub.add_parser('setup',help='guide the first machine and project setup')
     a=p.parse_args()
     if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)
     elif a.action=='doctor': return doctor(a.repo)

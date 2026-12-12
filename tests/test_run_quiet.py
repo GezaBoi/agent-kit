@@ -13,12 +13,15 @@ class RunQuietTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix='agent-kit-quiet-test-')
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
+        self.config = self.base / 'config'
+        self.config.mkdir()
+        (self.config / 'setup-completed').touch()
 
     def run_quiet(self, code, *options, args=()):
         return subprocess.run(
             [str(ROOT/'agent-kit'), 'run-quiet', *options, '--',
              sys.executable, '-c', code, *args], capture_output=True, text=True,
-            env={**os.environ, 'TMPDIR': str(self.base)})
+            env={**os.environ, 'TMPDIR': str(self.base), 'AGENT_KIT_CONFIG_HOME': str(self.config)})
 
     def test_success_one_line_and_default_private_log(self):
         result = self.run_quiet('import sys; print("stdout"); print("stderr", file=sys.stderr)',
