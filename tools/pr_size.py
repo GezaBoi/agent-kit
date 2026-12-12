@@ -146,7 +146,9 @@ def has_size_justification(body):
                 fence = None
             continue
         heading = HEADING.match(line)
-        if marker or heading or not line.strip() or line.startswith(('    ', '\t')) or line.lstrip().startswith('>'):
+        indented_code = not paragraph and line.startswith(('    ', '\t'))
+        if (marker or heading or not line.strip() or indented_code
+                or line.lstrip().startswith('>')):
             if has_reason:
                 return True
             paragraph = False

@@ -95,6 +95,8 @@ class PrSizeTests(unittest.TestCase):
             '## Size\n\n## Testing\nPrivate testing text': 'missing',
             '## Size\n\nTesting\n-------\nPrivate testing text': 'missing',
             '## Size\n\nIntegration\nTesting\n-------\nTests passed.': 'missing',
+            '## Size\n\nIntegration\n    Testing\n-------\nTests passed.': 'missing',
+            '## Size\n\n    Private indented code example': 'missing',
             '## Size\n<!-- Private template text -->\n- **TBD**': 'missing',
             '~~~markdown\n## Size\nPrivate example text\n~~~': 'missing',
             '## Size\n> Private quoted text\n```\nPrivate sample\n```': 'missing',
