@@ -307,7 +307,7 @@ recorded before assigning any work. For example, run these from your repository.
 agent-kit board goal create "Make onboarding easier" --id onboarding --step "Review the setup guide"
 agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding
 agent-kit board goal attach onboarding existing-deliverable
-agent-kit board goal step add onboarding "Get feedback"
+agent-kit board goal step add onboarding "Get feedback" --phase "Review"
 agent-kit board goal step complete onboarding STEP_ID
 agent-kit board goal step remove onboarding STEP_ID
 agent-kit board goal list --json
@@ -349,7 +349,8 @@ Local goal JSON has `repository_key`, `project`, `project_owner`, `cwd`,
 key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
 `closure`, `prior_closures`, and the last `parked` note. Step records have
-`id`, `text`, `created_at` and nullable `completed_at`. Each goal nests its
+`id`, `text`, `created_at`, nullable `completed_at` and an optional single-line
+`phase` label. Each goal nests its
 board items in `deliverables`. `owner_waits` contains waiting deliverable slugs,
 recipients (`for`), reasons and `since` timestamps, even when a sibling is
 running. `wait_since` is the earliest of those waits or null. Checkpoint

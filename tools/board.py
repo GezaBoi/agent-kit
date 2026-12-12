@@ -501,7 +501,9 @@ def parser():
         return cmd
 
     steps = goals.add_parser('step', allow_abbrev=False).add_subparsers(dest='step', required=True)
-    goal_command('add', steps).add_argument('text', type=one_line)
+    step_add = goal_command('add', steps)
+    step_add.add_argument('text', type=one_line)
+    step_add.add_argument('--phase', type=one_line, help='optional phase label')
     goal_command('complete', steps).add_argument('step_id', type=slug)
     goal_command('remove', steps).add_argument('step_id', type=slug)
     goal_command('attach').add_argument('deliverable', type=slug)
@@ -576,8 +578,11 @@ def require_open_goal(goal):
         raise ValueError('goal is done; use board goal reopen first')
 
 
-def goal_step(description, stamp):
-    return {'id': 'step-'+uuid4().hex, 'text': description, 'created_at': stamp, 'completed_at': None}
+def goal_step(description, stamp, phase=None):
+    step = {'id': 'step-'+uuid4().hex, 'text': description, 'created_at': stamp, 'completed_at': None}
+    if phase is not None:
+        step['phase'] = phase
+    return step
 
 
 def closure(args, repo, stamp):
@@ -630,7 +635,7 @@ def change_goal(data, args, repo, stamp):
             goal['parked'] = {'reason': args.reason, 'at': stamp}
         return goal
     elif args.step == 'add':
-        goal['steps'].append(goal_step(args.text, stamp))
+        goal['steps'].append(goal_step(args.text, stamp, args.phase))
     else:
         step = find(goal['steps'], args.step_id, 'step')
         if args.step == 'remove':

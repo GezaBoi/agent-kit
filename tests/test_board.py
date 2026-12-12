@@ -192,6 +192,24 @@ esac
         self.board('done', 'work')
         self.assertEqual(self.board('goal', 'done', 'onboarding', '--as-owner')['goal']['closure']['by'], 'Alex')
 
+    def test_step_phase_is_optional_and_persisted_without_a_schema_upgrade(self):
+        created = self.board('goal', 'create', 'Add phases', '--id', 'phases', '--step', 'Existing step')['goal']
+        path = self.state_file()
+        version = json.loads(path.read_text())['version']
+        self.assertNotIn('phase', created['steps'][0])
+        added = self.board('goal', 'step', 'add', 'phases', 'Try in staging', '--phase', '  Verify changes  ')['goal']
+        staged = added['steps'][1]
+        self.assertEqual(staged['phase'], 'Verify changes')
+        self.assertEqual(json.loads(path.read_text())['version'], version)
+        stored = self.board('goal', 'list', '--all', cwd=self.base)['repositories'][0]['goals'][0]
+        self.assertEqual(stored['steps'], added['steps'])
+        completed = self.board('goal', 'step', 'complete', 'phases', staged['id'])['goal']
+        self.assertEqual(completed['steps'][1]['phase'], 'Verify changes')
+        self.assertNotIn('phase', completed['steps'][0])
+        for bad in ('   ', 'Build\nVerify'):
+            self.rejected('goal', 'step', 'add', 'phases', 'Invalid phase', '--phase', bad)
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['steps'], completed['steps'])
+
     def test_goal_stale_thresholds_and_movement(self):
         ages = {'day-one': 47, 'day-two': 48, 'day-five': 120, 'closed': 120}
         for identifier in ages:
