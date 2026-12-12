@@ -1,5 +1,6 @@
 # Unreleased
 
+- Reconcile exact-head Codex reviews and conversation markers with explicit findings flags, identify missing evidence when the review window expires, and follow replacement CI runs when GitHub cancels superseded runs.
 - Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the existing `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project.
 - The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time.
 

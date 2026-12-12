@@ -1,5 +1,6 @@
-"""Opt-in PR review policy. No remote writes outside the locked request path."""
+"""PR review evidence and opt-in request and carry-over policy."""
 import contextlib
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -27,6 +28,124 @@ def command(args, *, timeout=None, text=True, **kwargs):
 SHA = re.compile(r'[0-9a-f]{40}')
 MARKER = re.compile(r'<!--\s*pr-watch-codex-request:v1\s*(\{.*?\})\s*-->', re.S)
 STATE = re.compile(r'<!--\s*codex-review-state:v1\s*(\{.*?\})\s*-->', re.S)
+SUBMITTED = ('APPROVED', 'CHANGES_REQUESTED', 'COMMENTED')
+REVIEW_ENDED = ('failed', 'error', 'cancelled', 'canceled', 'skipped', 'revoked')
+
+
+def codex_author(item):
+    return (item.get('user') or {}).get('login', '').lower() == 'chatgpt-codex-connector[bot]'
+
+
+def valid_sha(value):
+    return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def marked_reviews(item):
+    for match in STATE.finditer(item.get('body') or ''):
+        try:
+            data = json.loads(match[1])
+        except ValueError:
+            continue
+        review = data.get('code_review') if isinstance(data, dict) else None
+        if isinstance(review, dict) and valid_sha(review.get('commit_sha')):
+            yield review
+
+
+def review_time(item):
+    return item.get('updated_at') or item.get('submitted_at') or item.get('created_at') or ''
+
+
+def current_markers(reviews, comments, head):
+    # A formal review cannot use a body marker to override its GitHub commit.
+    exact_reviews = [item for item in reviews
+                     if item.get('commit_id') == head and item.get('state') in SUBMITTED]
+    return [state for item in sorted(exact_reviews + comments, key=review_time)
+            if codex_author(item) and not MARKER.search(item.get('body') or '')
+            for state in marked_reviews(item) if state['commit_sha'] == head]
+
+
+def findings_verdict(state):
+    """Interpret the v1 JSON flags without truthiness or prose inference."""
+    any_findings = state.get('has_any_findings')
+    unresolved = state.get('has_unresolved_findings')
+    if any_findings is False and unresolved is False:
+        return 'clean'
+    if any_findings is True or (any_findings is not False and unresolved is True):
+        return 'findings'
+    return None
+
+
+@dataclass
+class ReviewEvidence:
+    marker: dict | None = None
+    revoked: bool = False
+    formal_verdict: str | None = None
+    formal_activity: bool = False
+    findings: tuple = ()
+
+    @property
+    def outcome(self):
+        if self.revoked:
+            return 'revoked'
+        if self.marker:
+            status = self.marker.get('status')
+            if status in REVIEW_ENDED:
+                return status
+            if status != 'completed':
+                return None
+        if self.findings or self.formal_verdict == 'findings':
+            return 'findings'
+        if self.marker:
+            return findings_verdict(self.marker)
+        return self.formal_verdict
+
+    @property
+    def missing(self):
+        if self.marker:
+            status = self.marker.get('status')
+            if status == 'completed':
+                return 'missing a valid findings verdict for this head'
+            if status in ('queued', 'pending', 'running', 'in_progress'):
+                return f'still {status} (missing completion for this head)'
+            return 'missing a recognized completion status for this head'
+        if self.formal_activity:
+            return 'missing an explicit findings verdict for this head'
+        return 'missing an exact-head Codex review'
+
+    @property
+    def blocks_carryover(self):
+        return (self.revoked or self.formal_verdict == 'findings'
+                or bool(self.marker and (self.marker.get('status') != 'completed'
+                                        or findings_verdict(self.marker) != 'clean'))
+                or any(priority in ('P0', 'P1') for _, priority in self.findings))
+
+
+def review_evidence(repo, pr, head):
+    reviews = api(repo, f'pulls/{pr}/reviews')
+    inline = api(repo, f'pulls/{pr}/comments')
+    comments = api(repo, f'issues/{pr}/comments')
+    markers = current_markers(reviews, comments, head)
+    exact = [item for item in reviews if valid_sha(head) and item.get('commit_id') == head
+             and codex_author(item) and item.get('state') in SUBMITTED]
+    formal = {'APPROVED': 'clean', 'CHANGES_REQUESTED': 'findings'}
+    decision = next((formal[item['state']] for item in sorted(exact, key=review_time, reverse=True)
+                     if item['state'] in formal), None)
+    unsubmitted = {item['id'] for item in reviews
+                   if 'id' in item and item.get('state') in ('DISMISSED', 'PENDING')}
+    findings = []
+    for item in inline:
+        if (not valid_sha(head) or (item.get('original_commit_id') or item.get('commit_id')) != head
+                or not codex_author(item) or item.get('pull_request_review_id') in unsubmitted):
+            continue
+        body = ' '.join((item.get('body') or '').split())
+        if body:
+            tag = re.match(r'(?:\*\*<sub><sub>)?!?\[(P[0-3])(?: Badge)?\]', body, re.I)
+            findings.append((item.get('path') or body[:180], tag[1].upper() if tag else 'unspecified'))
+    return ReviewEvidence(
+        marker=markers[-1] if markers else None,
+        revoked=any(state.get('revoked') is True or state.get('status') == 'revoked' for state in markers),
+        formal_verdict=decision, formal_activity=bool(exact), findings=tuple(dict.fromkeys(findings)),
+    )
 
 
 def api(repo, suffix):
@@ -40,27 +159,22 @@ def history(repo, pr):
     completed = []
     any_review = False
     for item in reviews:
-        if 'codex' not in (item.get('user') or {}).get('login', '').lower():
+        if not codex_author(item):
             continue
         any_review = True
         sha = item.get('commit_id', '')
-        if SHA.fullmatch(sha) and item.get('state') not in ('PENDING', 'DISMISSED'):
+        if valid_sha(sha) and item.get('state') in SUBMITTED:
             completed.append((item.get('submitted_at') or '', sha))
     for item in comments:
-        if 'codex' not in (item.get('user') or {}).get('login', '').lower():
+        if not codex_author(item):
             continue
         # Legacy clean summaries have no SHA. They prevent an initial request,
         # but cannot authorize carry-over from a guessed commit.
         if MARKER.search(item.get('body') or ''): continue
         any_review = True
-        for match in STATE.finditer(item.get('body') or ''):
-            try:
-                state = json.loads(match[1]).get('code_review') or {}
-                sha = state.get('commit_sha', '')
-                if state.get('status') == 'completed' and SHA.fullmatch(sha):
-                    completed.append((item.get('updated_at') or item.get('created_at') or '', sha))
-            except (ValueError, TypeError, AttributeError):
-                continue
+        for state in marked_reviews(item):
+            if state.get('status') == 'completed':
+                completed.append((review_time(item), state['commit_sha']))
     return sorted(completed, reverse=True), any_review, comments
 
 
@@ -221,20 +335,3 @@ def request_review(root, repo, pr, head, no_post, carried=False):
         import sys
         print(log, file=sys.stderr)
         return log
-
-
-def negative_current_state(comments, head):
-    """Edited summaries are ordered by update time, not their creation order."""
-    states = []
-    for item in sorted(comments, key=lambda x: x.get('updated_at') or x.get('created_at') or ''):
-        if 'codex' not in (item.get('user') or {}).get('login', '').lower(): continue
-        for match in STATE.finditer(item.get('body') or ''):
-            try:
-                state = json.loads(match[1]).get('code_review') or {}
-                if state.get('commit_sha') == head: states.append(state)
-            except (ValueError, AttributeError, TypeError):
-                continue
-    return (any(state.get('revoked') is True or state.get('status') == 'revoked' for state in states)
-            or bool(states) and (states[-1].get('status') != 'completed'
-                                or states[-1].get('has_unresolved_findings') is True
-                                or states[-1].get('has_any_findings') is True))

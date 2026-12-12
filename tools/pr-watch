@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import notifications
 import machine
@@ -67,6 +68,8 @@ def json_cmd(args):
 
 def poll_error(exc):
     # Never include argv operands (POST bodies, credentials) or arbitrary exception text.
+    if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+        exc = exc.__cause__
     args = getattr(exc, 'cmd', [])
     if isinstance(args, str): args = shlex.split(args)
     operation = ' '.join(str(x) for x in args[:2]) if args else 'GitHub poll'
@@ -88,72 +91,114 @@ def get_head(repo, pr):
     return json_cmd(["gh", "pr", "view", str(pr), "-R", repo, "--json", "headRefOid"])["headRefOid"]
 
 
-def relevant_checks(rows):
-    return [r for r in rows if r.get("bucket") not in ("pass", "skipping")]
+def actions_run_id(repo, check):
+    link = urlsplit(check.get('link') or '')
+    if link.scheme != 'https' or link.netloc.lower() != (os.environ.get('GH_HOST') or 'github.com').lower():
+        return None
+    pattern = re.escape('/' + repo) + r'/actions/runs/(\d+)(?:/job/\d+)?/?'
+    match = re.fullmatch(pattern, link.path, re.I)
+    return int(match[1]) if match else None
 
 
-STATE_MARKER = re.compile(r"<!--\s*codex-review-state:v1\s*(\{.*?\})\s*-->", re.S)
-TERMINAL_STATES = ("completed", "failed", "error", "cancelled", "canceled", "skipped")
+def run_origin(run):
+    return (run.get('workflow_id'), run.get('head_sha'), run.get('head_branch'),
+            (run.get('head_repository') or {}).get('full_name'), run.get('event'))
 
 
-def review_state(issue_comments, head):
-    """Codex's edited-in-place summary marker. Returns (markers_seen, code_review for head or None)."""
-    seen = False; current = None
-    for item in issue_comments:
-        if "codex" not in ((item.get("user") or {}).get("login", "")).lower():
+def run_matches_pr(run, pr):
+    # GitHub sometimes returns an empty association list even on PR runs.
+    associated = run['pull_requests']
+    return not associated or any(item['number'] == pr for item in associated)
+
+
+def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
+    """Keep waiting for proven replacements even if the stale check rows disappear."""
+    linked = [(check, actions_run_id(repo, check)) for check in checks]
+    candidates = set(superseded.values())
+    candidates.update(run_id for check, run_id in linked
+                      if run_id and check.get('bucket') in ('fail', 'cancel'))
+    latest = {}
+    workflow_runs = {}
+    base = f'repos/{repo}/actions'
+    for run_id in sorted(candidates - superseded.keys()):
+        details = json_cmd(['gh', 'api', f'{base}/runs/{run_id}'])
+        if details['id'] != run_id or details['head_sha'] != head:
+            if run_id in superseded.values():
+                raise ValueError('Replacement run does not match the watched head')
             continue
-        for match in STATE_MARKER.finditer(item.get("body") or ""):
-            try: review = (json.loads(match[1]).get("code_review") or {})
-            except ValueError: continue
-            seen = True
-            if review.get("commit_sha") == head: current = review
-    return seen, current
-
-
-def review_findings(repo, pr, head):
-    """Codex activity for this head: inline/review findings, clean summaries and the state marker.
-
-    Codex posts findings as a PR review with inline comments (carrying commit_id),
-    but its clean summary as an issue comment (no commit_id); those count only if
-    posted after the head commit. When Codex publishes `codex-review-state:v1`
-    markers, only a marker for the full head SHA with a terminal status completes.
-    """
-    base = f"repos/{repo}/pulls/{pr}"
-    reviews = json_cmd(["gh", "api", base + "/reviews", "--paginate", "--slurp"])
-    comments = json_cmd(["gh", "api", base + "/comments", "--paginate", "--slurp"])
-    issue_comments = json_cmd(["gh", "api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "--slurp"])
-    head_date = json_cmd(["gh", "api", f"repos/{repo}/commits/{head}"])["commit"]["committer"]["date"]
-    reviews = [item for page in reviews for item in page]
-    comments = [item for page in comments for item in page]
-    issue_comments = [item for page in issue_comments for item in page]
-    found = []
-    for item in reviews + comments + issue_comments:
-        login = (item.get("user") or {}).get("login", "")
-        if "codex" not in login.lower():
+        latest[run_id] = details
+        if details['conclusion'] != 'cancelled':
             continue
-        is_summary = item in issue_comments
-        if is_summary:
-            if (item.get("created_at") or "") < head_date:
+        origin = run_origin(details)
+        if not all(origin) or not run_matches_pr(details, pr):
+            continue
+        workflow = details['workflow_id']
+        if workflow not in workflow_runs:
+            path = f'{base}/workflows/{workflow}/runs?head_sha={head}&per_page=100'
+            pages = json_cmd(['gh', 'api', path, '--paginate', '--slurp'])
+            workflow_runs[workflow] = [row for page in pages for row in page['workflow_runs']]
+        replacement = max(
+            (row for row in workflow_runs[workflow]
+             if row['id'] != run_id and row['run_number'] > details['run_number'] and run_origin(row) == origin
+             and run_matches_pr(row, pr)),
+            key=lambda row: row['run_number'], default=None,
+        )
+        if replacement:
+            replacement_id = replacement['id']
+            superseded[run_id] = replacement_id
+            latest.setdefault(replacement_id, replacement)
+            progress('checks', head, f'cancelled run {run_id} superseded by {replacement_id}')
+
+    active = [check for check, run_id in linked if run_id not in superseded]
+    represented = {run_id for _, run_id in linked}
+    confirm = []
+    completed_now = {}
+    for run_id in sorted(set(superseded.values()) - superseded.keys()):
+        replacement = latest[run_id]
+        pending = {'name': f"{replacement['name']} replacement run {run_id}", 'bucket': 'pending'}
+        if replacement['status'] == 'completed':
+            completed_now[run_id] = replacement['run_attempt']
+        if run_id not in represented or replacement['status'] != 'completed':
+            active.append(pending)
+        elif completed_now[run_id] != completed.get(run_id):
+            # This check snapshot predates our observation of run completion.
+            confirm.append(pending)
+    completed.clear()
+    completed.update(completed_now)
+    return active, confirm
+
+
+def check_rows(cmd):
+    try:
+        return json_cmd(cmd)
+    except subprocess.CalledProcessError as exc:
+        error = (exc.stderr or '').lower()
+        if 'no checks reported' in error or 'no required checks reported' in error:
+            return []
+        raise
+
+
+def check_snapshot(opts, head, cmd, superseded, completed):
+    checks = check_rows(cmd)
+    try:
+        return follow_replacement_checks(opts.repo, opts.pr, head, checks, superseded, completed)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        if opts.no_fail_fast:
+            raise
+        # A check with no Actions run can still fail independently while
+        # cancellation and replacement metadata is unavailable.
+        known = []
+        for check in checks:
+            run_id = actions_run_id(opts.repo, check)
+            if run_id in superseded:
                 continue
-        elif item.get("commit_id") != head:
-            continue
-        body = re.sub(r"\s+", " ", item.get("body") or "").strip()
-        if not body:
-            continue
-        title = item.get("path") or (body[:100] + ("…" if len(body) > 100 else ""))
-        if is_summary:
-            found.append((title, "summary"))
-            continue
-        priority = re.search(r"(?i)\b(P[0-3]|critical|high|medium|low)\b", body)
-        found.append((title, priority.group(1).upper() if priority else "unspecified"))
-    # Deduplicate repeated review/comment records while preserving order.
-    return list(dict.fromkeys(found)), review_state(issue_comments, head)
-
-
-def review_done(findings, state):
-    seen, current = state
-    if seen: return bool(current) and current.get("status") in TERMINAL_STATES
-    return bool(findings)
+            if run_id and check.get('bucket') in ('fail', 'cancel'):
+                check = {**check, 'bucket': 'pending'}
+            known.append(check)
+        if not any(check.get('bucket') in ('fail', 'cancel') for check in known):
+            raise
+        progress('checks', head, 'Actions run verification unavailable: ' + poll_error(exc))
+        return known, []
 
 
 # gh prefixes each payload with job, step and an ISO timestamp. Strip these
@@ -225,8 +270,13 @@ def failure_excerpt(log):
     return [redact_failure(line)[:300] for line in lines[:20]]
 
 
-def make_report(repo, pr, head, status, failures, findings, review_wait, state=(False, None), skip_review=False, pending=()):
-    lines = [f"PR watch: {repo}#{pr}", f"Head: {head}", f"Overall: {status}"]
+def make_report(repo, pr, head, status, failures, review=None, *, expired=None,
+                review_error=None, skip_review=False, pending=()):
+    lines = [f"PR watch: {repo}#{pr}", f"Head: {head}"]
+    if expired is not None:
+        lines.extend(["Overall: review timeout", f"CI: {status}"])
+    else:
+        lines.append(f"Overall: {status}")
     for check in failures:
         lines.append(f"Failing check: {check.get('name', 'unknown')} — {check.get('link', '')}")
     if pending:
@@ -246,27 +296,23 @@ def make_report(repo, pr, head, status, failures, findings, review_wait, state=(
             relevant = failure_excerpt(proc.stdout)
             lines.extend("  " + line[:300] for line in relevant)
     if skip_review: return '\n'.join(lines)[:3900]
-    issues = [f for f in findings if f[1] != "summary"]
-    summaries = [f for f in findings if f[1] == "summary"]
-    seen, current = state
-    if seen:
-        if not current:
-            lines.append(f"Codex review: no state for this head within {max(0, review_wait // 60)} min")
-        elif current.get("status") not in TERMINAL_STATES:
-            lines.append(f"Codex review: still {current.get('status') or 'pending'} after {max(0, review_wait // 60)} min (not a PASS)")
-        else:
-            lines.append(f"Codex review: {current['status']} — any findings: {current.get('has_any_findings')}, "
-                         f"unresolved: {current.get('has_unresolved_findings')}")
-        lines.extend(f"- {title[:180]} [priority: {priority}]" for title, priority in issues[:12])
-    elif issues:
-        lines.append(f"Codex reviews: {len(issues)} finding(s)")
-        lines.extend(f"- {title[:180]} [priority: {priority}]" for title, priority in issues[:12])
-    elif summaries:
-        lines.append(f"Codex review: summary posted, no inline findings — {summaries[-1][0][:180]}")
-    else:
-        lines.append(f"No Codex review within {max(0, review_wait // 60)} min")
-    report = "\n".join(lines)
-    return report[:3900]
+    if review is not None:
+        outcome = review.outcome
+        if expired is not None:
+            duration = f'{expired // 60}m' if expired % 60 == 0 else f'{expired}s'
+            missing = ('missing a successful final review poll' if review_error else review.missing)
+            lines.append(f'Codex review: window expired after {duration} — {missing}')
+            if review_error:
+                lines.append('Last review poll: '+review_error)
+        elif outcome == 'clean':
+            lines.append('Codex review: completed — no findings')
+        elif outcome == 'findings':
+            lines.append('Codex review: completed — findings reported')
+        elif outcome:
+            lines.append('Codex review: '+outcome)
+        lines.extend(f'- {title[:180]} [priority: {priority}]'
+                     for title, priority in review.findings[:12])
+    return '\n'.join(lines)[:3900]
 
 
 def detached(opts):
@@ -321,6 +367,8 @@ def watch(opts,identifier):
     deadline = started + opts.timeout
     status, failures, pending = "timeout", [], []
     failed_polls = 0
+    superseded_runs = {}
+    completed_runs = {}
     while True:
         try:
             if head is None: head = get_head(opts.repo, opts.pr)
@@ -331,13 +379,14 @@ def watch(opts,identifier):
                 break
             cmd = ["gh", "pr", "checks", str(opts.pr), "-R", opts.repo, "--json", "name,state,bucket,link,workflow"]
             if opts.required_only: cmd.insert(6, "--required")
-            try:
-                checks = json_cmd(cmd)
-            except subprocess.CalledProcessError as exc:
-                error = (exc.stderr or "").lower()
-                if "no checks reported" in error or "no required checks reported" in error:
-                    checks = []
-                else: raise
+            checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
+            if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
+                checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
+                if get_head(opts.repo, opts.pr) != head:
+                    progress('checks', head, 'superseded')
+                    status = 'superseded head'
+                    break
+            checks.extend(confirm)
             pending = [c for c in checks if c.get("bucket") == "pending"]
             failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
             passed = sum(c.get('bucket') in ('pass', 'skipping') for c in checks)
@@ -363,7 +412,9 @@ def watch(opts,identifier):
         remaining = deadline - time.monotonic()
         if remaining <= 0: break
         time.sleep(min(interval, remaining))
-    findings = []; state = (False, None)
+    review = None
+    expired = None
+    review_error = None
     if status == "pass" and (opts.review_wait > 0 or enabled):
         review_deadline = time.monotonic() + opts.review_wait
         review_until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=opts.review_wait)
@@ -383,9 +434,9 @@ def watch(opts,identifier):
                     progress('review', head, 'superseded', review_until)
                     status = "superseded head"
                     break
-                findings, state = review_findings(opts.repo, opts.pr, head)
+                review = policy.review_evidence(opts.repo, opts.pr, head)
                 if enabled:
-                    if not review_done(findings, state) and 'review_carryover_verifier' in config:
+                    if review.outcome is None and 'review_carryover_verifier' in config:
                         try:
                             completed, _, _ = policy.history(opts.repo, opts.pr)
                             earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
@@ -400,15 +451,9 @@ def watch(opts,identifier):
                         # Verification is not a current-head review or a PASS. Refresh
                         # all mutable blockers after the verifier has returned.
                         try:
-                            findings, state = review_findings(opts.repo, opts.pr, head)
-                            current = state[1] or {}
-                            blocked = (any(priority in ('P0', 'P1', 'CRITICAL', 'HIGH') for _, priority in findings)
-                                       or policy.unresolved(opts.repo, opts.pr)
-                                       or policy.negative_current_state(policy.api(opts.repo, f'issues/{opts.pr}/comments'), head)
-                                       or current.get('has_unresolved_findings') is True
-                                       or current.get('has_any_findings') is True
-                                       or current.get('status') not in (None, 'completed')
-                                       or current.get('revoked') is True)
+                            review = policy.review_evidence(opts.repo, opts.pr, head)
+                            blocked = (review.blocks_carryover
+                                       or policy.unresolved(opts.repo, opts.pr))
                             if blocked: status = 'blocked'
                         except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
                             carried = None
@@ -424,23 +469,28 @@ def watch(opts,identifier):
                         status = 'superseded head'; carried = None
                         break
                 failed_polls = 0
-                review_status = (state[1] or {}).get('status', 'no-current-state') if state[0] else ('received' if findings else 'waiting')
-                progress('review', head, str(review_status), review_until)
+                review_error = None
+                progress('review', head, review.outcome or review.missing, review_until)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
                 failed_polls += 1
-                error = poll_error(exc)
-                progress('review', head, f'error={failed_polls}/5 {error}', review_until)
+                review_error = poll_error(exc)
+                progress('review', head, f'error={failed_polls}/5 {review_error}', review_until)
                 if failed_polls >= 5:
                     status = 'polling failed'; carried = None
-                    notes.append('Review polling failed: '+error)
+                    notes.append('Review polling failed: '+review_error)
                     break
-                if time.monotonic() >= review_deadline: break
-                time.sleep(min(interval, max(0, review_deadline - time.monotonic())))
-                continue
-            if carried or review_done(findings, state) or time.monotonic() >= review_deadline:
+            else:
+                if carried or review.outcome is not None:
+                    break
+            remaining = review_deadline - time.monotonic()
+            if remaining <= 0:
+                expired = opts.review_wait
+                if review is None:
+                    review = policy.ReviewEvidence()
                 break
-            time.sleep(min(interval, review_deadline - time.monotonic()))
-    report = make_report(opts.repo, opts.pr, head or "unknown", status, failures, findings, opts.review_wait, state, skip_review=status == 'fail',
+            time.sleep(min(interval, remaining))
+    report = make_report(opts.repo, opts.pr, head or "unknown", status, failures, review,
+                         expired=expired, review_error=review_error, skip_review=status == 'fail',
                          pending=pending if status == 'fail' else ())
     if carried:
         report += '\nCodex review: review carried from '+carried['carried_from']

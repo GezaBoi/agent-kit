@@ -1,0 +1,61 @@
+{
+  "repository": "example-org/project-a",
+  "pr": 208,
+  "friction": "000000000003",
+  "head": "0000000000000000000000000000000000000001",
+  "cancelled_run": {
+    "id": 8001,
+    "run_number": 55,
+    "run_attempt": 1,
+    "workflow_id": 7001,
+    "name": "QA Gates",
+    "head_sha": "0000000000000000000000000000000000000001",
+    "head_branch": "feature/sample-staging-update",
+    "head_repository": {"full_name": "example-org/project-a"},
+    "event": "pull_request",
+    "created_at": "2026-12-12T18:38:43Z",
+    "pull_requests": [],
+    "status": "completed",
+    "conclusion": "cancelled"
+  },
+  "replacement_run": {
+    "id": 8002,
+    "run_number": 60,
+    "run_attempt": 2,
+    "workflow_id": 7001,
+    "name": "QA Gates",
+    "head_sha": "0000000000000000000000000000000000000001",
+    "head_branch": "feature/sample-staging-update",
+    "head_repository": {"full_name": "example-org/project-a"},
+    "event": "pull_request",
+    "created_at": "2026-12-12T19:16:01Z",
+    "pull_requests": [],
+    "status": "completed",
+    "conclusion": "success"
+  },
+  "cancelled_checks": [
+    {
+      "name": "Lint + TypeCheck + Architecture",
+      "workflow": "QA Gates",
+      "link": "https://github.com/example-org/project-a/actions/runs/8001/job/9001",
+      "state": "CANCELLED",
+      "bucket": "cancel"
+    },
+    {
+      "name": "QA Summary",
+      "workflow": "QA Gates",
+      "link": "https://github.com/example-org/project-a/actions/runs/8001/job/9002",
+      "state": "FAILURE",
+      "bucket": "fail"
+    }
+  ],
+  "replacement_checks": [
+    {
+      "name": "QA Summary",
+      "workflow": "QA Gates",
+      "link": "https://github.com/example-org/project-a/actions/runs/8002/job/9003",
+      "state": "SUCCESS",
+      "bucket": "pass"
+    }
+  ]
+}
