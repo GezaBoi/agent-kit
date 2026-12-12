@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -25,9 +26,10 @@ class WatchTests(unittest.TestCase):
             if isinstance(latest[0],Exception): raise latest[0]
             return latest[0]
         def sleep(seconds): sleeps.append(seconds); clock[0]+=seconds
+        watch_clock=SimpleNamespace(monotonic=lambda:clock[0],sleep=sleep)
         args=['pr-watch','--repo','owner/repo','--pr','7','--notify','agent','--timeout','2m','--review-wait','0s','--dry-run',*extra]
         out=io.StringIO()
-        with patch.object(sys,'argv',args), patch.object(watch,'get_head',return_value='exact-head'), patch.object(watch,'json_cmd',side_effect=fake_json), patch.object(watch.time,'monotonic',side_effect=lambda:clock[0]), patch.object(watch.time,'sleep',side_effect=sleep), contextlib.redirect_stdout(out):
+        with patch.object(sys,'argv',args), patch.object(watch,'get_head',return_value='exact-head'), patch.object(watch,'json_cmd',side_effect=fake_json), patch.object(watch,'time',watch_clock), contextlib.redirect_stdout(out):
             self.assertEqual(watch.main(),0)
         return out.getvalue()[out.getvalue().index('PR watch:'):],calls,sleeps
     def test_empty_set_is_not_pass(self):
@@ -60,7 +62,6 @@ if __name__=='__main__': unittest.main()
 # the network; git comparison tests below use complete real commit graphs.
 import json
 import tempfile
-from types import SimpleNamespace
 import pr_watch_policy as policy
 import machine
 
@@ -368,6 +369,7 @@ class FailFastAndPhaseTests(unittest.TestCase):
                                       '--timeout','10m','--review-wait','10m',*extra])
         clock=[0]; out=io.StringIO(); events=[]
         def sleep(seconds): clock[0]+=seconds
+        watch_clock=SimpleNamespace(monotonic=lambda:clock[0],sleep=sleep)
         def update(*args):
             events.append('interim')
             if interim_error: raise interim_error
@@ -381,8 +383,7 @@ class FailFastAndPhaseTests(unittest.TestCase):
              patch.object(policy,'verify') as verify, patch.object(policy,'request_review',return_value=None) as request, \
              patch.object(watch.notifications,'interim',side_effect=update) as interim, \
              patch.object(watch.notifications,'deliver',side_effect=final) as deliver, \
-             patch.object(watch.time,'sleep',side_effect=sleep), \
-             patch.object(watch.time,'monotonic',side_effect=lambda:clock[0]),contextlib.redirect_stdout(out):
+             patch.object(watch,'time',watch_clock),contextlib.redirect_stdout(out):
             self.assertEqual(watch.watch(opts,'record'),0)
         return SimpleNamespace(report=deliver.call_args.args[1], gh=gh, review=review, verify=verify,
                                request=request, interim=interim, deliver=deliver, events=events, log=out.getvalue())
