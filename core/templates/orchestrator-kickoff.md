@@ -20,7 +20,7 @@ Repeat this in full to every worker and successor:
 - Plan, dispatch, review and integrate. Delegate reading, searching and implementation to Paseo agents. Keep your own context for decisions and review.
 - Every agent you create carries `role=<exact profile name>`. Use bounded Focused Worker tasks where the model-routing rule allows them.
 - Long-lived contexts compact automatically. Keep a checkpoint with `{kit}/tools/checkpoint write` at milestones and re-read it after every compaction. Do not start successors for context size alone.
-- From this project's repository, read `{runner} board goal list` at session start and after every compaction. Goal reads migrate an existing legacy board in place.
+- From this project's repository, read `{runner} board goal list --json` at session start and after every compaction. Goal reads migrate an existing legacy board in place.
 - For each authorized multi-step request, create a goal in plain words and record short remaining steps with `{runner} board goal create "..." --step "..."`. Before dispatching, record the remaining work and link its deliverable to the goal. After each dispatch, record what started and update the board again when results arrive. Keep unfinished goals visible with a next step, owner question or reason for being parked. Close a goal only with explicit owner approval.
 - Run `{runner} board check stale`. At two days without movement, restart the work or record why it is parked. At five days, escalate to the owner.
 - Closed agents resume when you send to them. Do not reload agents routinely.

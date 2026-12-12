@@ -132,7 +132,10 @@ const boardGoal = z.object({
   steps: z.array(goalStep),
   remaining_steps: z.array(goalStep),
   deliverables: z.array(boardItem),
-  owner_waits: z.array(z.object({ deliverable: slug, for: z.string(), reason: z.string(), since: timestamp })),
+  owner_waits: z.array(z.object({
+    deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
+  })),
+  running_status: z.enum(["in_progress", "in_review"]).nullish(),
   wait_since: timestamp.nullable(),
   closure: goalClosure.nullable(),
   prior_closures: z.array(goalClosure),

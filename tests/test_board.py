@@ -210,6 +210,44 @@ esac
             self.rejected('goal', 'step', 'add', 'phases', 'Invalid phase', '--phase', bad)
         self.assertEqual(self.board('goal', 'list')['goals'][0]['steps'], completed['steps'])
 
+    def test_goal_questions_wait_until_answered_even_on_planned_and_blocked_items(self):
+        self.board('goal', 'create', 'Coordinate release', '--id', 'release')
+        self.board('add', 'Planned', '--goal-id', 'release')
+        first = self.board('ask', 'work', 'Choose scope')['question']
+        self.board('add', 'Blocked', '--deliverable', 'blocked', '--goal-id', 'release')
+        self.board('block', 'blocked', '--text', 'Need access')
+        second = self.board('ask', 'blocked', 'Approve access')['question']
+        self.board('add', 'Done', '--deliverable', 'finished', '--goal-id', 'release')
+        self.board('ask', 'finished', 'Obsolete question')
+        self.board('done', 'finished')
+
+        def release():
+            return self.board('goal', 'list')['goals'][0]
+
+        waiting = release()
+        self.assertEqual(waiting['status'], 'waiting_on_owner')
+        self.assertEqual(waiting['wait_since'], first['asked_at'])
+        self.assertEqual(waiting['owner_waits'], [
+            {'deliverable': slug, 'question_id': q['id'], 'reason': q['text'],
+             'for': 'Alex', 'since': q['asked_at']}
+            for slug, q in [('work', first), ('blocked', second)]
+        ])
+        self.board('add', 'Review', '--deliverable', 'review', '--goal-id', 'release')
+        self.board('check', 'flag', 'review', 'fix', '--note', 'Needs review')
+        self.assertEqual(release()['status'], 'active')
+        self.assertEqual(release()['running_status'], 'in_review')
+        self.board('done', 'review')
+        self.board('answer', 'work', first['id'], '--text', 'Proceed')
+        self.assertEqual(release()['wait_since'], second['asked_at'])
+        self.board('answer', 'blocked', second['id'], '--text', 'Approved')
+        self.assertEqual(release()['status'], 'paused')
+        self.assertEqual(release()['owner_waits'], [])
+        self.board('waiting', 'work', '--reason', 'Choose scope')
+        self.assertEqual(release()['owner_waits'], [])
+        self.assertEqual(self.board('show', 'work')['item']['status'], 'waiting_on_owner')
+        self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')
+        self.assertEqual(release()['owner_waits'][0]['for'], 'Vendor')
+
     def test_goal_stale_thresholds_and_movement(self):
         ages = {'day-one': 47, 'day-two': 48, 'day-five': 120, 'closed': 120}
         for identifier in ages:
@@ -530,6 +568,11 @@ esac
         self.assertEqual(projected['updated_at'], original_goal['updated_at'])
         self.assertEqual(projected['status'], 'waiting_on_owner')
         self.assertEqual(projected['wait_since'], row['owner_wait']['since'])
+        asked = self.board('ask', 'work', 'Which host?')['question']
+        waits = self.board('goal', 'list')['goals'][0]['owner_waits']
+        self.assertEqual([(wait['question_id'], wait['since']) for wait in waits], [(asked['id'], asked['asked_at'])])
+        self.board('answer', 'work', asked['id'], '--text', 'Host A')
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
         self.board('start', 'work', '--next', 'Overrides old checkpoint', cwd=linked)
         self.assertEqual(self.board('show', 'work')['item']['status'], 'in_progress')
         cp.update(repository=str(self.make_repo('unrelated')), objective='Wrong repo')

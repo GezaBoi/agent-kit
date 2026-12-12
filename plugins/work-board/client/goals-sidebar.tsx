@@ -27,8 +27,7 @@ function RowText({ theme, text, small, muted, warning, lines = 1 }: {
   }}>{text}</Text>;
 }
 
-function statusLine(goal: BoardGoal, stage: GoalStage, asks: readonly GoalAsk[], now: number) {
-  if (asks[0]) return `↑ Waiting on you ${sinceLabel(asks[0].since, now)}`;
+function statusLine(goal: BoardGoal, stage: GoalStage, now: number) {
   if (stage === "waiting") return goal.owner_waits[0]
     ? `Waiting on ${goal.owner_waits[0].for} ${sinceLabel(goal.owner_waits[0].since, now)}` : "Waiting on owner";
   if (stage === "done" && goal.done_at) return `Done ${sinceLabel(goal.done_at, now).replace(/^since /, "")}`;
@@ -54,9 +53,13 @@ function GoalRow({ theme, repo, goal, stage, asks, now, open }: {
   const chip = phase || (stage === "review" ? "In review" : stage === "stale" ? `Stale · ${staleDays}d`
     : stage === "paused" ? "Paused" : stage === "done" ? "Done" : null);
   const muted = stage === "paused" || stage === "done";
-  const summary = statusLine(goal, stage, asks, now);
+  const pointer = asks[0] ? `↑ Waiting on you ${sinceLabel(asks[0].since, now)}` : null;
+  const running = stage === "active" || stage === "review";
+  const summary = pointer && running ? (stage === "review" ? "In review" : "In progress")
+    : pointer ?? statusLine(goal, stage, now);
   return <Pressable
-    accessibilityRole="button" accessibilityLabel={`${goal.title}, ${summary}${phase ? `, ${phase}` : ""}`}
+    accessibilityRole="button"
+    accessibilityLabel={`${goal.title}, ${summary}${pointer && running ? `, ${pointer}` : ""}${phase ? `, ${phase}` : ""}`}
     onPress={() => open({ repositoryKey: repo.repository_key, goalId: goal.id })}
     style={({ pressed }) => ({
       minHeight: 44, paddingHorizontal: 10, paddingVertical: 6, gap: 8, flexDirection: "row",
@@ -70,8 +73,9 @@ function GoalRow({ theme, repo, goal, stage, asks, now, open }: {
         {chip && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
           <RowText theme={theme} text={chip} small muted={!phase} />
         </View>}
-        <RowText theme={theme} text={summary} small muted warning={Boolean(asks[0])} />
+        <RowText theme={theme} text={summary} small muted warning={Boolean(pointer && !running)} />
       </View>
+      {pointer && running && <RowText theme={theme} text={pointer} small warning />}
     </View>
     <Text accessible={false} style={{ color: colors.foregroundMuted }}>›</Text>
   </Pressable>;

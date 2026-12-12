@@ -105,7 +105,7 @@ class OrchestratorTests(unittest.TestCase):
         operator = self.run_kit(repo=self.fresh_project()).stdout
         rule = (ROOT/'core/rules/orchestrator.md').read_text()
         for instructions in (technical, operator, rule):
-            self.assertIn('board goal list', instructions)
+            self.assertIn('board goal list --json', instructions)
             self.assertIn('after every compaction', instructions)
             self.assertIn('board goal create', instructions)
             self.assertIn('after each dispatch', instructions.lower())

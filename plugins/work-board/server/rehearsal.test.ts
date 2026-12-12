@@ -61,7 +61,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.foreign, "goal", "create", "Foreign release", "--id", "release");
   f.cli(f.repo, "goal", "attach", "release", "work");
   f.cli(f.foreign, "goal", "attach", "release", "work");
-  f.cli(f.repo, "waiting", "work", "--reason", "Same ask, owner wait metadata");
+  f.cli(f.repo, "waiting", "work", "--reason", "Approve the release notes");
   f.cli(f.repo, "ask", "work", "Approve timing?", "--id", "q-timing", "--by", "reviewer");
   f.cli(f.repo, "add", "Running", "--deliverable", "running", "--goal-id", "release");
   f.cli(f.repo, "start", "running", "--next", "Finish");
@@ -75,32 +75,38 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   assert.equal(local.projectId, "project");
   const now = Math.max(...repositories.flatMap((repo) => repo.goals.map((goal) => Date.parse(goal.updated_at))));
   const model = goalOverview(repositories, now);
-  assert.deepEqual(model.waiting.map(({ text }) => text), [question, "Approve timing?", "Review the sketch", "Foreign ask"]);
+  assert.deepEqual(model.waiting.map(({ text }) => text),
+    [question, "Approve the release notes", "Approve timing?", "Review the sketch", "Foreign ask"]);
   const active = model.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(active.goal.status, "active");
-  assert.equal(active.stage, "waiting");
-  assert.equal(active.asks.length, 3);
-  assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 4);
+  assert.equal(active.stage, "active");
+  assert.equal(active.asks.length, 4);
+  assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 5);
   const first = model.waiting[0];
   assert.equal(goalOverview(repositories, Date.parse(first.since) + 2 * 86_400_000 - 1).waiting[0].aged, false);
   assert.equal(goalOverview(repositories, Date.parse(first.since) + 2 * 86_400_000).waiting[0].aged, true);
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
   f.cli(f.repo, "answer", "work", "q-timing", "--text", "Yes");
   f.cli(f.repo, "claim", "waiting");
+  f.cli(f.repo, "check", "flag", "running", "findings", "--note", "Review running");
   const refreshed = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
-  assert.deepEqual(goalOverview(refreshed.repositories, Date.now()).waiting.map(({ text }) => text), ["Foreign ask"]);
+  const updated = goalOverview(refreshed.repositories, Date.now());
+  assert.deepEqual(updated.waiting.map(({ text }) => text), ["Approve the release notes", "Foreign ask"]);
+  const reviewed = updated.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
+  assert.equal(reviewed.stage, "review");
+  assert.equal(reviewed.asks.length, 1);
 
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
     updated_at: new Date(now).toISOString(), deliverables: [], owner_waits: [], wait_since: null };
   const old = { ...recent, id: "old", done_at: new Date(now - 7 * 86_400_000).toISOString() };
-  const review = { ...active.goal, id: "review", deliverables: [{
+  const review = { ...active.goal, id: "review", running_status: "in_review" as const, deliverables: [{
     ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
   }], owner_waits: [], wait_since: null };
   const paused = { ...review, id: "paused", status: "paused" as const, deliverables: [] };
   const stale = { ...paused, id: "stale", updated_at: new Date(now - 2 * 86_400_000).toISOString() };
   const many = Array.from({ length: 10 }, (_, index) => ({ ...paused, id: `paused-${index}` }));
   const sections = goalOverview([{ ...local, goals: [...many, paused, stale, recent, old, review, active.goal] }], now);
-  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ stage }) => stage), ["waiting", "review", "stale"]);
+  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ stage }) => stage), ["active", "review", "stale"]);
   assert.equal(sections.groups[0].rows.length, 14);
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });

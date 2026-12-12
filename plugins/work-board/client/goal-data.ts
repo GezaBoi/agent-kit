@@ -34,7 +34,7 @@ export type GoalAsk = {
 export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): GoalAsk[] {
   if (goal.status === "done") return [];
   const asks: GoalAsk[] = [];
-  const waits = new Map(goal.owner_waits.map((wait) => [wait.deliverable, wait]));
+  const waits = new Map(goal.owner_waits.filter((wait) => !wait.question_id).map((wait) => [wait.deliverable, wait]));
   for (const item of goal.deliverables) {
     if (item.claim || item.status === "done" || item.repository_key !== repo.repository_key) continue;
     function add(question: GoalAsk["question"], text: string, since: string) {
@@ -42,12 +42,10 @@ export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): Go
         key: `${repo.repository_key}/${goal.id}/${item.deliverable}/${question ? `question/${question.id}` : "wait"}` });
     }
 
-    const unanswered = openQuestions(item);
+    const unanswered = openQuestions(item).filter((question) => !question.resolution);
     for (const question of unanswered) add(question, question.text, question.asked_at);
     const wait = waits.get(item.deliverable);
-    if (!unanswered.length && wait && wait.for.toLowerCase() === repo.project_owner.toLowerCase()
-      && item.questions.every((question) => Date.parse(question.resolution?.at ?? question.answer?.at ?? question.asked_at)
-        < Date.parse(wait.since))) {
+    if (wait && wait.for.toLowerCase() === repo.project_owner.toLowerCase()) {
       add(null, wait.reason, wait.since);
     }
   }
@@ -63,9 +61,15 @@ export type GoalStage = typeof stages[number];
 
 export function goalStage(goal: BoardGoal, asks: readonly GoalAsk[], now: number): GoalStage {
   if (goal.status === "done") return "done";
+  if (goal.status === "active" && asks.length) return runningStage(goal);
   if (asks.length || goal.status === "waiting_on_owner") return "waiting";
   if (now - Date.parse(goal.updated_at) >= 2 * dayMs) return "stale";
   if (goal.status === "paused") return "paused";
+  return runningStage(goal);
+}
+
+function runningStage(goal: BoardGoal): "review" | "active" {
+  if (goal.running_status) return goal.running_status === "in_review" ? "review" : "active";
   return goal.deliverables.some(({ status }) => status === "in_review")
     && !goal.deliverables.some(({ status }) => status === "in_progress") ? "review" : "active";
 }

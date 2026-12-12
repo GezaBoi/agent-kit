@@ -351,10 +351,12 @@ key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `closure`, `prior_closures`, and the last `parked` note. Step records have
 `id`, `text`, `created_at`, nullable `completed_at` and an optional single-line
 `phase` label. Each goal nests its board items in `deliverables`. `owner_waits`
-contains waiting deliverable slugs,
-recipients (`for`), reasons and `since` timestamps, even when a sibling is
-running. `wait_since` is the earliest of those waits or null. Checkpoint
-questions can contribute a wait. Running status comes from the saved item.
+contains waiting deliverable slugs, recipients (`for`), reasons and `since`
+timestamps, even when a sibling is running. An unanswered board question
+includes its `question_id` and uses its ask time. A standalone owner wait or
+checkpoint question can contribute a separate wait. `wait_since` is the
+earliest wait or null. `running_status` reflects saved deliverable statuses,
+with `in_progress` taking precedence over `in_review`.
 
 `board check stale [--days N] [--all]` always emits JSON in the same shape with
 only open goals that have reached the threshold or are paused with remaining

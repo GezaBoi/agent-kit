@@ -383,18 +383,38 @@ def goal_items(data, identifier):
     return (item for item in data['items'].values() if item['_goal_id'] == identifier)
 
 
+def goal_waits(item, owner):
+    if item['status'] == 'done':
+        return []
+    deliverable = item['deliverable']
+    questions = item['questions']
+    waits = [{'deliverable': deliverable, 'question_id': question['id'], 'for': owner,
+              'reason': question['text'], 'since': question['asked_at']}
+             for question in questions if question['answer'] is None and question.get('resolution') is None]
+    wait = item['owner_wait']
+    if item['status'] == 'waiting_on_owner' and wait:
+        # A recorded wait or checkpoint can repeat the board question. Exact
+        # text and recipient identify it only when there is one matching ask.
+        same_question = (wait['for'].casefold() == owner.casefold()
+                         and sum(question['text'] == wait['reason'] for question in questions) == 1)
+        if not same_question:
+            waits.append({'deliverable': deliverable, **wait})
+    return waits
+
+
 def project_goal(goal, items, repository, timestamp, viewer):
-    running = any(item['status'] in RUNNING for item in items)
+    items = sorted(items, key=lambda row: row['deliverable'])
+    statuses = {item['status'] for item in items}
+    running = next((status for status in RUNNING if status in statuses), None)
     deliverables = [project_item(item, repository, timestamp, viewer)
-                    for item in sorted(items, key=lambda row: row['deliverable'])]
-    waits = [{'deliverable': item['deliverable'], **item['owner_wait']}
-             for item in deliverables if item['status'] == 'waiting_on_owner' and item['owner_wait']]
-    waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable']))
+                    for item in items]
+    waits = [wait for item in deliverables for wait in goal_waits(item, repository['project_owner'])]
+    waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
     status = ('done' if goal['closure'] else 'active' if running else
               'waiting_on_owner' if waits else 'paused')
     return {**goal, 'status': status, 'done_at': goal['closure']['at'] if goal['closure'] else None,
             'remaining_steps': [step for step in goal['steps'] if step['completed_at'] is None],
-            'deliverables': deliverables, 'owner_waits': waits,
+            'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
             'wait_since': waits[0]['since'] if waits else None}
 
 

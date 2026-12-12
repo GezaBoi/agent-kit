@@ -134,7 +134,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
     ? item.questions.filter((q) => q.answer && (recent.has(questionKey(item, q.id))
       || (item === focusItem && q.id === params.questionId))).map((question) => ({ item, question })) : []);
   const progress = goalProgress(goal.steps);
-  const status = goal.status === "done" ? "Done" : goal.status === "active" ? "Active"
+  const status = goal.status === "done" ? "Done" : goal.status === "active"
+    ? (goal.running_status === "in_review" ? "In review" : "Active")
     : goal.status === "waiting_on_owner" ? asks.length ? "Waiting on you" : "Waiting on owner" : "Paused";
   return <>
     <View style={styles.stack}>
