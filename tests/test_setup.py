@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -23,6 +24,14 @@ import sys
 assert 'PASEO_HOST' not in os.environ
 state_path = Path(os.environ['FAKE_PASEO_STATE'])
 state = json.loads(state_path.read_text())
+config_path = Path(os.environ['PASEO_HOME']) / 'config.json'
+
+def write_config(key, value):
+    config = json.loads(config_path.read_text()) if config_path.exists() else {'version': 1}
+    config[key] = value
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(config))
+
 args = sys.argv[1:]
 if args != ['--version']:
     home = args.index('--home')
@@ -52,6 +61,7 @@ elif args == ['daemon', 'config', 'get', 'pluginsEnabled']:
     result = {'set': state['gate'], 'value': True if state['gate'] else None}
 elif args == ['daemon', 'config', 'set', 'pluginsEnabled', 'true']:
     state['gate'] = True
+    write_config('pluginsEnabled', True)
     mutated = True
 elif args == ['reload']:
     if state.get('reload_fail'):
@@ -66,6 +76,7 @@ elif args[:2] == ['plugin', 'install']:
     assert not state['plugins'], 'duplicate work-board installation'
     assert Path(args[2]).is_absolute() and Path(args[2]).name == 'work-board'
     state['plugins'] = [{'id': 'work-board', 'enabled': True, 'status': 'starting'}]
+    write_config('plugins', [{'id': 'work-board', 'path': args[2], 'enabled': True}])
     mutated = True
 elif args == ['plugin', 'reload', 'work-board']:
     assert state['active_gate']
@@ -207,6 +218,8 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(parsed['ok'])
         self.assertEqual(parsed['machine_setup']['action'], 'dry-run')
         self.assertIn('trusted unsandboxed plugins', '\n'.join(parsed['actions']))
+        self.assertLess('\n'.join(parsed['actions']).index('Trust and install'),
+                        '\n'.join(parsed['actions']).index('Refresh the machine-setup preview'))
         self.assertIn('Daemon visibility is unverified', parsed['checks']['Board runner path']['detail'])
         self.assertIn('without a filesystem sandbox or per-command approval', plain.stdout)
         self.assertEqual(config.read_bytes(), before)
@@ -223,7 +236,7 @@ class SetupTests(unittest.TestCase):
         existing_skill.parent.mkdir(parents=True)
         existing_skill.write_text('Existing Claude skill')
         result = self.cli('setup', answers=(
-            'yes', 'yes', 'yes', 'yes', 'yes', 'yes',  # Profiles, runner, gate, install, tour, marker.
+            'yes', 'yes', 'yes', 'yes', 'yes', 'yes',  # Runner, gate, install, profiles, tour, marker.
             str(self.project), 'Project Owner', '', 'yes', 'yes', 'yes',
         ))
         self.assertEqual(result.stderr, '')
@@ -274,10 +287,28 @@ class SetupTests(unittest.TestCase):
         self.assertIn(f'--mode private --version {self.version} --source', repair.stdout)
         self.assertFalse((self.project / 'AGENTS.override.md').exists())
 
+    def test_fresh_setup_backup_restores_profiles_and_preserves_plugin_config(self):
+        setup = self.cli('setup', answers=('yes', 'yes', 'yes', 'yes', 'no', 'no', 'no', ''))
+        config_path = self.paseo / 'config.json'
+        applied = json.loads(config_path.read_text())
+        self.assertTrue(applied['daemon']['agentProfiles'])
+        expected = {
+            'version': 1,
+            'pluginsEnabled': True,
+            'plugins': [{'id': 'work-board', 'path': str(self.source / 'plugins/work-board'), 'enabled': True}],
+        }
+        rollback, = [line.split('Rollback with ', 1)[1] for line in setup.stdout.splitlines()
+                     if 'Rollback with ' in line]
+        launcher, *arguments = shlex.split(rollback)
+        self.assertEqual(launcher, str(self.source / 'agent-kit'))
+        self.cli(*arguments, '--json')
+        self.assertEqual(json.loads(config_path.read_text()), expected)
+        self.assertFalse((self.claude / 'settings.json').exists())
+
     def test_stale_machine_plan_clears_pending_reload_without_writing_settings(self):
         self.data['stale_plan'] = True
         self.state_path.write_text(json.dumps(self.data))
-        failed = self.cli('setup', answers=('yes', 'no', 'no', 'no', 'no', 'no', ''),
+        failed = self.cli('setup', answers=('no', 'no', 'yes', 'no', 'no', 'no', ''),
                           status=2)
         self.assertIn('clear the marker if the apply fails before any settings are written', failed.stdout)
         self.assertIn('approved plan no longer matches; run a new preview', failed.stdout)
@@ -291,7 +322,7 @@ class SetupTests(unittest.TestCase):
     def test_recovers_failed_reload_after_profile_write_without_reapplying(self):
         self.data['reload_fail'] = True
         self.state_path.write_text(json.dumps(self.data))
-        failed = self.cli('setup', answers=('yes', 'no', 'no', 'no', 'no'), status=2)
+        failed = self.cli('setup', answers=('no', 'no', 'yes', 'no', 'no'), status=2)
         marker = self.paseo / '.agent-kit-reload-pending'
         self.assertIn(str(marker), failed.stdout)
         self.assertTrue(marker.exists())
@@ -324,7 +355,7 @@ class SetupTests(unittest.TestCase):
     def test_recovers_failed_reload_after_enabling_plugins_without_enabling_again(self):
         self.data['reload_fail'] = True
         self.state_path.write_text(json.dumps(self.data))
-        self.cli('setup', answers=('no', 'no', 'yes', 'no', 'no', 'no'), status=2)
+        self.cli('setup', answers=('no', 'yes', 'no', 'no'), status=2)
         data = json.loads(self.state_path.read_text())
         self.assertTrue(data['gate'])
         self.assertFalse(data['active_gate'])
@@ -333,7 +364,7 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(marker.exists())
         data['reload_fail'] = False
         self.state_path.write_text(json.dumps(data))
-        recovered = self.cli('setup', answers=('yes', 'no', 'no', 'yes', 'no', 'no', 'no', ''))
+        recovered = self.cli('setup', answers=('yes', 'no', 'yes', 'no', 'no', 'no', 'no', ''))
         self.assertIn('Work Board is installed and running', recovered.stdout)
         self.assertFalse(marker.exists())
         commands = self.commands()

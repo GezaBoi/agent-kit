@@ -256,22 +256,26 @@ class Guide:
         if self.ready:
             self.discover_board()
             if self.providers:
-                try:
-                    self.machine_preview = self.machine_setup('--dry-run')
-                    if not self.machine_preview.get('ok'):
-                        self.check('Machine profiles', 'blocked', self.machine_preview['error'])
-                    else:
-                        changed = self.machine_preview['changed_files']
-                        self.check('Machine profiles', 'pending' if changed else 'ready',
-                                   'Review the proposed settings.' if changed else 'Local profiles and settings match.')
-                except ValueError as error:
-                    self.check('Machine profiles', 'blocked', str(error))
+                self.discover_machine_profiles()
             else:
                 self.check('Machine profiles', 'blocked', 'Make Claude or Codex available in the local Paseo daemon.')
         else:
             self.check('Work Board', 'blocked', 'Requires a compatible local Paseo CLI and daemon.')
             self.check('Machine profiles', 'blocked', 'Requires a compatible local Paseo CLI and daemon.')
         self.discover_skills()
+
+    def discover_machine_profiles(self):
+        self.machine_preview = None
+        try:
+            self.machine_preview = self.machine_setup('--dry-run')
+            if not self.machine_preview.get('ok'):
+                self.check('Machine profiles', 'blocked', self.machine_preview['error'])
+            else:
+                changed = self.machine_preview['changed_files']
+                self.check('Machine profiles', 'pending' if changed else 'ready',
+                           'Review the proposed settings.' if changed else 'Local profiles and settings match.')
+        except ValueError as error:
+            self.check('Machine profiles', 'blocked', str(error))
 
     def discover_board(self):
         path = self.managed_path('machine.toml')
@@ -322,9 +326,6 @@ class Guide:
             return {'ok': False, 'checks': checks, 'machine_setup': None, 'actions': actions}
         if self.pending_reload():
             actions.append(f'Reload the previously saved Paseo configuration and clear {self.reload_marker} on success.')
-        if self.machine_preview and self.machine_preview.get('ok') and self.machine_preview['changed_files']:
-            actions.append('Apply the verified machine-setup plan and save a rollback backup.'
-                           + (' ' + self.reload_detail(machine_plan=True) if self.machine_preview['reload_required'] else ''))
         if self.board_change:
             actions.append(f'Set work_board.agent_kit in {self.board_change.path} to {ROOT / "agent-kit"}.')
         if self.checks['Work Board']['status'] == 'pending':
@@ -334,6 +335,9 @@ class Guide:
                 actions.append(f'Trust and install {PLUGIN}, then reload Work Board.')
             else:
                 actions.append('Reload the installed Work Board plugin.')
+        if self.machine_preview and self.machine_preview.get('ok') and self.machine_preview['changed_files']:
+            actions.append('Refresh the machine-setup preview, apply the approved plan, and save a rollback backup.'
+                           + (' ' + self.reload_detail(machine_plan=True) if self.machine_preview['reload_required'] else ''))
         actions.extend(f'Link {target} to {source}.' for _, source, target in self.skill_links)
         if not os.path.lexists(self.managed_path(self.sync_runner.SETUP_MARKER)):
             actions.append('Record that guided machine setup was reviewed and dismiss the first-install hint.')
@@ -348,8 +352,13 @@ class Guide:
             print('Codex full-access runs commands without a filesystem sandbox or per-command approval.')
 
     def machine_profiles(self):
+        if self.pending_reload():
+            return
+        # Plugin enablement and installation can change the config that the
+        # machine plan fingerprints and backs up.
+        self.discover_machine_profiles()
         plan = self.machine_preview
-        if self.pending_reload() or not plan or not plan.get('ok') or not plan['changed_files']:
+        if not plan or not plan.get('ok') or not plan['changed_files']:
             return
         print('Proposed machine settings')
         print(plan['reason'])
@@ -601,9 +610,9 @@ class Guide:
         for name, item in self.report_checks().items():
             print(f'  {name} [{item["status"]}] {item["detail"]}')
         stages = (
-            ('Paseo reload', self.recover_reload), ('Machine profiles', self.machine_profiles),
-            ('Board runner path', self.board_runner),
-            ('Work Board', self.work_board), ('Claude skills', self.install_skills),
+            ('Paseo reload', self.recover_reload), ('Board runner path', self.board_runner),
+            ('Work Board', self.work_board), ('Machine profiles', self.machine_profiles),
+            ('Claude skills', self.install_skills),
             ('Setup marker', self.record_completion), ('Project', self.project),
         )
         try:
