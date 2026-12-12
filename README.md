@@ -43,6 +43,70 @@ complete kit directories, for isolated machines/tests. Releases live at
 `~/.local/share/agent-kit/<tag>-<content-hash>/`, with commit and per-file SHA-256
 hashes in `MANIFEST.json`. Modified installed/vendored releases fail validation.
 
+## Releasing agent-kit
+
+Run the executable from your agent-kit Git checkout or one of its linked
+worktrees. From a clean checkout of local `main` matching live `origin/main`,
+preview the release. Dry run is the default and also accepts `--dry-run`. Name local
+branches in fast-forward order. Omit `--branch` when main already contains the
+release changes. The candidate must start its changelog with `# Unreleased`,
+and the target tag must be new.
+
+```sh
+agent-kit release v0.9.3 --branch feat/first --branch feat/second
+agent-kit release v0.9.3 --branch feat/first --branch feat/second --apply
+```
+
+Type `yes` after reviewing the printed plan, or use `--apply --yes` for explicit
+noninteractive approval. Release rechecks the approved plan, fast-forwards
+main, updates `VERSION` and the top changelog heading, and runs
+`python3 -m unittest discover -s tests -q`. It records the tested tree in a
+release commit, creates the local tag, then pushes the exact commit to main
+and the tag in one atomic, non-forced push. Origin must support atomic pushes.
+
+For changes under `plugins/` since the latest reachable published version, use
+the plan's visual checklist in the Paseo browser on the exact candidate.
+Capture a screenshot and record what you checked. From the candidate branch
+worktree the helper uses its committed HEAD. Supply the same ordered
+`--branch` arguments as the release to record evidence from a staged preview.
+
+```sh
+agent-kit release v0.9.3 --record-smoke --screenshot /path/to/screenshot.png \
+  --note "Paseo browser verified sidebar, agent and project routing"
+```
+
+Evidence is stored privately under `<evidence_dir>/release-command/` if
+configured. Unenrolled checkouts use `<agent-kit data directory>/evidence/release-command/`
+with the same directory protections. The helper prints the resulting path.
+Evidence is bound to the target, prior tag and exact candidate commit.
+`--skip-smoke "reason"` explicitly overrides the gate and records the reason
+in the release summary and recovery record. After publication, a plugin
+release runs `paseo plugin reload work-board`.
+
+After publication, release uses the machine registry and runs pinned
+`sync --version TAG REPO --source RELEASE_CHECKOUT` and `doctor` for each
+repository. Keep the release checkout separate from registered shared
+rollout worktrees. Private sync checks all existing worktrees under the
+registry lock, including excluded files, and runs doctor in each. Release
+reports and skips a repository with dirty managed files and exits nonzero
+until all repositories pass. Other project files can have ongoing edits.
+Shared upgrades leave generated changes for each project's normal review.
+
+After a failure, resolve the reported problem and rerun
+`agent-kit release TAG --apply` from the same main checkout. Once the Git-local
+recovery record exists, the branch list, immutable candidate and smoke override
+are retained. Release verifies the saved progress and re-runs doctor even
+for repositories already pinned to the target. For a test failure, run the
+gate directly in the release checkout to inspect diagnostics. Release hides
+subprocess output, including Git, test, sync and Paseo diagnostics, because
+it can contain credentials. For an interrupted shared sync that leaves
+partially written managed files, inspect the target's Git status. Restore the
+managed paths to the clean pre-rollout revision and move aside any newly
+created untracked managed files before retrying. Preserve any owner changes
+while reconciling; ordinary shared upgrades should be committed through the
+project's workflow before a later release. If a process stops during the
+Paseo reload before success is recorded, a retry can request the reload again.
+
 ## Shared mode
 
 Commit `agent-kit.toml`, `.agent-kit/`, the marked sections in `AGENTS.md` and

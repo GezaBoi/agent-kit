@@ -100,11 +100,14 @@ def tracked(repo, name):
     return bool(git(repo,'ls-files','--',name))
 
 def validate_write(repo, out, private, old_state):
+    if private and out:
+        names = git(repo, '--literal-pathspecs', 'ls-files', '-z', '--', *out)
+        if names:
+            raise ValueError(f'private output is tracked: {names.split(chr(0), 1)[0]}')
     for name, value in out.items():
         path = repo/name
         for parent in (path, *list(path.parents)[:len(Path(name).parts)-1]):
             if parent.is_symlink(): raise ValueError(f'refusing symlink: {parent}')
-        if private and tracked(repo,name): raise ValueError(f'private output is tracked: {name}')
         if path.exists() and path.read_text() != value:
             old_hash = old_state.get('outputs',{}).get(name)
             # Marked native instruction sections preserve owner text; role adapters are wholly owned.
@@ -173,6 +176,53 @@ def existing_worktrees(repo):
         for field in fields:
             if field.startswith('worktree '): yield Path(field[len('worktree '):]).resolve()
 
+def sync_overlay_path(repo, common, mode):
+    if mode == 'private':
+        return locations()[0]/'overlays'/f'{digest(str(common).encode())[:24]}.toml'
+    return repo/'agent-kit.toml'
+
+
+def prepare_sync(repo, common, mode, kit, config, *, first_overlay=None):
+    overlay_path = sync_overlay_path(repo, common, mode)
+    config_text = first_overlay if first_overlay is not None else (
+        Path(config).read_text() if config else
+        overlay_path.read_text() if overlay_path.exists() else
+        (kit/'core/templates/agent-kit.toml').read_text())
+    # Validate before touching the repository.
+    with tempfile.TemporaryDirectory(prefix='agent-kit-overlay-') as tmp:
+        validation = Path(tmp)/'overlay.toml'; validation.write_text(config_text); overlay(validation)
+        out = outputs(repo,kit,validation,mode == 'private')
+    state = state_path(common,repo)
+    old_state = json.loads(state.read_text()) if state.exists() else {}
+    return overlay_path, config_text, out, state, old_state
+
+
+def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, register=True, keep_overlay=False):
+    overlay_path, config_text, out, state, old_state = prepared
+    validate_write(repo,out,mode == 'private',old_state)
+    if mode == 'private': check_hooks(repo,common)
+    if mode == 'shared':
+        vendor = repo/'.agent-kit'
+        if vendor.exists():
+            if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
+            old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
+            if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
+            shutil.rmtree(vendor)
+        shutil.copytree(kit,vendor,ignore=shutil.ignore_patterns('__pycache__'))
+    else:
+        exclude = common/'info/exclude'; existing = exclude.read_text() if exclude.exists() else ''
+        exclusions = list(out)
+        missing = ['/'+name for name in exclusions if '/'+name not in existing.splitlines()]
+        if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n')
+    if not keep_overlay: atomic(overlay_path,config_text)
+    for name,text in out.items(): atomic(repo/name,text)
+    atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
+    if register:
+        registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}
+        save_registry(registry)
+        if mode == 'private': install_hooks(repo,common,kit)
+
+
 def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False, *, first_overlay=None):
     repo, common = identity(path)
     with registry_lock():
@@ -180,8 +230,7 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         mode = mode or entry.get('mode')
         if mode not in ('private','shared'): raise ValueError('first sync requires --mode shared|private')
         if entry and mode != entry['mode']: raise ValueError('mode transition requires explicit removal of prior generated files/registry entry; never remove tracked files automatically')
-        local_config = locations()[0]/'overlays'/f'{digest(key.encode())[:24]}.toml'
-        overlay_path = local_config if mode == 'private' else repo/'agent-kit.toml'
+        overlay_path = sync_overlay_path(repo, common, mode)
         keep_overlay = False
         if first_overlay is not None:
             if entry or overlay_path.is_symlink() or (mode == 'private' and os.path.lexists(repo/'agent-kit.toml')):
@@ -196,37 +245,8 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         else:
             version = version or entry.get('version') or 'v'+(source/'VERSION').read_text().strip()
             kit, manifest = snapshot(source,version)
-        config_text = first_overlay if first_overlay is not None else (
-            Path(config).read_text() if config else
-            overlay_path.read_text() if overlay_path.exists() else
-            (kit/'core/templates/agent-kit.toml').read_text())
-        # Validate before touching the repository.
-        with tempfile.TemporaryDirectory(prefix='agent-kit-overlay-') as tmp:
-            validation = Path(tmp)/'overlay.toml'; validation.write_text(config_text); overlay(validation)
-            out = outputs(repo,kit,validation,mode == 'private')
-        state = state_path(common,repo)
-        old_state = json.loads(state.read_text()) if state.exists() else {}
-        validate_write(repo,out,mode == 'private',old_state)
-        if mode == 'private': check_hooks(repo,common)
-        if mode == 'shared':
-            vendor = repo/'.agent-kit'
-            if vendor.exists():
-                if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
-                old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
-                if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
-                shutil.rmtree(vendor)
-            shutil.copytree(kit,vendor,ignore=shutil.ignore_patterns('__pycache__'))
-        else:
-            exclude = common/'info/exclude'; existing = exclude.read_text() if exclude.exists() else ''
-            exclusions = list(out)
-            missing = ['/'+name for name in exclusions if '/'+name not in existing.splitlines()]
-            if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n')
-        if not keep_overlay: atomic(overlay_path,config_text)
-        for name,text in out.items(): atomic(repo/name,text)
-        atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
-        registry[key] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}
-        save_registry(registry)
-        if mode == 'private': install_hooks(repo,common,kit)
+        prepared = prepare_sync(repo, common, mode, kit, config, first_overlay=first_overlay)
+        write_sync(repo, common, mode, kit, manifest, registry, prepared, keep_overlay=keep_overlay)
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
     if mode == 'private' and not materialize:
         print('Private installation is a one-time human/orchestrator step: it installs local Git hooks. New worktrees are materialized automatically; agents need no follow-up sync.')
@@ -319,6 +339,9 @@ def main():
         config = config_dir()
         if not any(os.path.lexists(config/name) for name in (SETUP_MARKER, 'repos.toml')):
             print('First time? Run `agent-kit setup`.', file=sys.stderr)
+    if args[:1] == ['release']:
+        from tools.release import main as release_main
+        return release_main(args[1:])
     if len(sys.argv)>1 and sys.argv[1]=='board':
         from tools.board import main as board_main
         return board_main(sys.argv[2:])
@@ -350,8 +373,10 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='_hook': return hook_run(sys.argv[2],sys.argv[3],sys.argv[4:])
     p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='action',required=True)
     s=sub.add_parser('sync'); s.add_argument('repo',type=Path); s.add_argument('--mode',choices=('shared','private')); s.add_argument('--version'); s.add_argument('--source',type=Path,default=ROOT); s.add_argument('--overlay',type=Path)
+    s.add_argument('--release-guard', nargs=4, help=argparse.SUPPRESS)
     s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
     sub.add_parser('status')
+    sub.add_parser('release',help='plan or publish an approved release; release --help for options')
     sub.add_parser('pr-size',help='report PR size; pr-size --help for options')
     sub.add_parser('spec-hygiene',help='report specification change hygiene; spec-hygiene --help for options')
     sub.add_parser('run-quiet',help='log command output; run-quiet --help for options')
@@ -364,7 +389,13 @@ def main():
     sub.add_parser('machine-setup',help='preview or configure machine-local agent profiles and settings')
     sub.add_parser('setup',help='guide the first machine and project setup')
     a=p.parse_args()
-    if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)
+    if a.action=='sync':
+        if a.release_guard:
+            from tools.release_rollout import guarded_sync
+            if a.mode or a.overlay or not a.version:
+                raise ValueError('release guard requires an explicit version and registered configuration')
+            return guarded_sync(a.repo, a.source, a.version, *a.release_guard)
+        sync(a.repo,a.mode,a.version,a.source,a.overlay)
     elif a.action=='doctor': return doctor(a.repo)
     else: print(json.dumps(load_registry(),indent=2))
     return 0

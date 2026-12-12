@@ -2,6 +2,7 @@
 
 - Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the existing `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project.
 - The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time.
+- Add `agent-kit release` to preview and approve ordered fast-forwards, test and atomically publish a version, and update registered repositories with managed-file checks and doctor. Plugin releases require candidate-bound visual smoke evidence or an explicit override. Interrupted releases can resume from verified local progress.
 
 # 0.9.2
 
