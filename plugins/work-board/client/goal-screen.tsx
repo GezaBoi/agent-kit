@@ -14,13 +14,20 @@ import { DeliverableView, scopedTarget, statusNames } from "./views";
 
 type Props = PluginScreenProps & {
   open: (params: PluginScreenParams) => void;
+  openDeliverables: (params: PluginScreenParams) => void;
   refreshBadges: () => void;
 };
 
 const globalScope = { kind: "global" } as const;
 
+function goalScope(params: PluginScreenParams) {
+  const workspaceId = params.workspaceId && params.workspaceId.length <= 256 ? params.workspaceId : undefined;
+  return workspaceId ? { kind: "workspace", workspaceId } as const : globalScope;
+}
+
 export function GoalScreen(props: Props) {
-  if (!props.params.repositoryKey) return <GoalsOverview {...props} />;
+  if (!props.params.goalId) return <GoalsOverview {...props} scope={goalScope(props.params)}
+    repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data} />;
   return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout }}>
     <BoardActions.Provider value={{ host: props.host, navigation: props.navigation, refreshBadges: props.refreshBadges }}>
       <Page><GoalContent key={props.host.id} {...props} /></Page>
@@ -32,8 +39,7 @@ function GoalContent({ params, host, navigation, open }: Props) {
   const key = repositoryKey.safeParse(params.repositoryKey).data;
   const goalId = slug.safeParse(params.goalId).data;
   const deliverable = slug.safeParse(params.deliverable).data;
-  const workspaceId = params.workspaceId && params.workspaceId.length <= 256 ? params.workspaceId : undefined;
-  const scope = workspaceId ? { kind: "workspace", workspaceId } as const : globalScope;
+  const scope = goalScope(params);
   const list = useGoalList({ scope, repositoryKey: key });
   const repo = list.data?.repositories.find((row) => row.repository_key === key);
   const goal = repo?.goals.find(({ id }) => id === goalId);
@@ -42,18 +48,13 @@ function GoalContent({ params, host, navigation, open }: Props) {
   const now = list.dataUpdatedAt;
   return <View style={styles.section}>
     <View style={styles.split}>
-      <Button label={deliverable ? "‹ Goal" : "‹ Work board"} press={() => open(deliverable ? parent : {})} />
+      <Button label={deliverable ? "‹ Goal" : "‹ Work board"}
+        press={() => open(deliverable ? parent : scope.kind === "workspace" ? { workspaceId: scope.workspaceId } : {})} />
       {repo && goal && !deliverable && <LeadChat repo={repo} goal={goal} scope={scope} host={host} navigation={navigation} />}
     </View>
     {list.isError && <Copy tone="warning">{errorText(list.error)}</Copy>}
     {list.isPending && <Copy tone="muted">Loading goals…</Copy>}
     {list.data && !repo && <Copy tone="muted">This repository is no longer on the work board.</Copy>}
-    {repo && !params.goalId && <View style={styles.section}>
-      <Copy heading="page">{repo.project}</Copy>
-      {repo.goals.length === 0 && <Copy tone="muted">No goals recorded.</Copy>}
-      {repo.goals.map((entry) => <Button key={entry.id} label={entry.title}
-        press={() => open({ ...params, goalId: entry.id })} />)}
-    </View>}
     {repo && params.goalId && !goal && <Copy tone="muted">This goal is no longer on the board.</Copy>}
     {repo && goal && (deliverable
       ? item ? <DeliverableView key={item.deliverable} repo={repo} item={item}

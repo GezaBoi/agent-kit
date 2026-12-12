@@ -6,7 +6,7 @@ import {
   useWorkspace,
 } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { View } from "react-native";
 import { repositoryKey, type BoardScope } from "../shared/board";
 import { BoardActions } from "./actions";
@@ -35,12 +35,11 @@ function Refresh({ refresh, loading, error }: { refresh: () => void; loading: bo
 type ScreenProps = PluginScreenProps & {
   refreshBadges: () => void;
   selectProject: (key?: string) => void;
-  rememberProject: (key: string, workspaceId?: string) => void;
   openGoals: (key: string, workspaceId?: string) => void;
 };
 
 export function BoardScreen(props: ScreenProps) {
-  const { host, layout, params, rememberProject, selectProject, openGoals } = props;
+  const { host, layout, params, selectProject, openGoals } = props;
   const key = repositoryKey.safeParse(params.repositoryKey).data;
   const workspaceId = key && params.workspaceId?.length <= 256 ? params.workspaceId : undefined;
   const catalog = useBoardList(host.id, { kind: "global" });
@@ -48,9 +47,6 @@ export function BoardScreen(props: ScreenProps) {
   // The poll timestamp advances question ages even when the data is unchanged.
   const now = catalog.dataUpdatedAt;
   const [width, setWidth] = useState(0);
-  useEffect(() => {
-    if (selected && !workspaceId) rememberProject(selected.repository_key);
-  }, [rememberProject, selected, workspaceId]);
 
   return <Surface {...props}>
     <View style={styles.section} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
@@ -66,7 +62,7 @@ export function BoardScreen(props: ScreenProps) {
         {!workspaceId && <Refresh refresh={() => { void catalog.refetch(); }} loading={catalog.isFetching} error={catalog.error} />}
       </View>
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
-        compact={layout.compact || width < 720} rememberProject={rememberProject} />
+        compact={layout.compact || width < 720} />
         : selected ? <ProjectView key={key} repo={selected} now={now}
           compact={layout.compact || width < 720} host={host} />
         : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
@@ -76,17 +72,13 @@ export function BoardScreen(props: ScreenProps) {
   </Surface>;
 }
 
-function WorkspaceProject({ host, workspaceId, expectedKey, compact, rememberProject }: {
+function WorkspaceProject({ host, workspaceId, expectedKey, compact }: {
   host: SurfaceProps["host"]; workspaceId: string; expectedKey: string; compact: boolean;
-  rememberProject: ScreenProps["rememberProject"];
 }) {
   const scope = { kind: "workspace", workspaceId } as const;
   const board = useBoardList(host.id, scope);
   const repo = board.data?.repositories[0];
   const matches = repo?.repository_key === expectedKey;
-  useEffect(() => {
-    if (matches) rememberProject(expectedKey, workspaceId);
-  }, [expectedKey, matches, rememberProject, workspaceId]);
 
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />

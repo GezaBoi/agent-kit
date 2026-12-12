@@ -1,6 +1,7 @@
 # 0.9.1
 
 - The Work board sidebar folds parked goals into an expandable footer per project. Empty parked implicit goals are hidden from the sidebar and skipped by `board check stale`. They remain in `board goal list` and saved board state.
+- The Work board opens the cross-project goals overview from the sidebar and the current project's goals from the Command Center and `/board`. The goals overview links to All deliverables.
 
 # 0.9.0
 

@@ -1,7 +1,7 @@
 import type { PluginScreenParams, PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import type { BoardGoal, GoalRepository } from "../shared/board";
+import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, type GoalAsk, type GoalStage } from "./goal-data";
 
@@ -124,18 +124,33 @@ function ProjectGoals({ group, theme, now, open }: {
   </View>;
 }
 
-export function GoalsOverview({ theme, layout, open }: {
+export function GoalsOverview({ theme, layout, open, openDeliverables, scope = { kind: "global" }, repositoryKey }: {
   theme: Theme; layout: PluginSidebarViewProps["layout"]; open: OpenGoal;
+  openDeliverables?: OpenGoal; scope?: BoardScope; repositoryKey?: string;
 }) {
-  const list = useGoalList({ scope: { kind: "global" }, sidebar: true });
+  const list = useGoalList({ scope, repositoryKey, sidebar: true });
   const now = list.dataUpdatedAt;
   const model = goalOverview(list.data?.repositories ?? [], now);
   const [showDone, setShowDone] = useState(false);
+  const workspaceId = scope.kind === "workspace" ? scope.workspaceId : undefined;
+  const projectScoped = Boolean(workspaceId || repositoryKey);
+  const project = projectScoped ? list.data?.repositories[0] : undefined;
+  const openGoal: OpenGoal = (params) => open(workspaceId ? { ...params, workspaceId } : params);
   return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
     contentContainerStyle={{ padding: layout.compact ? 8 : 12, paddingBottom: 22, gap: 14 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14,
         fontWeight: "700" }}>Work board</Text>
+      {projectScoped && <Pressable accessibilityRole="link" onPress={() => open({})}
+        style={{ minHeight: 36, justifyContent: "center" }}>
+        <RowText theme={theme} text="All projects" small muted />
+      </Pressable>}
+      {openDeliverables && (!projectScoped || project) && <Pressable accessibilityRole="link"
+        onPress={() => openDeliverables(project
+          ? { repositoryKey: project.repository_key, ...(workspaceId ? { workspaceId } : {}) } : {})}
+        style={{ minHeight: 36, justifyContent: "center" }}>
+        <RowText theme={theme} text="All deliverables" small muted />
+      </Pressable>}
       <Pressable accessibilityRole="button" accessibilityLabel="Refresh work board"
         accessibilityState={{ disabled: list.isFetching }} disabled={list.isFetching} hitSlop={6}
         onPress={() => { void list.refetch(); }} style={{ minHeight: 36, justifyContent: "center" }}>
@@ -143,24 +158,25 @@ export function GoalsOverview({ theme, layout, open }: {
       </Pressable>
     </View>
     {list.isError && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
+    {list.isPending && <RowText theme={theme} text="Loading goals…" small muted />}
     {list.data && <>
       <View style={{ gap: 5 }}>
         <Text accessibilityRole="header" style={{ color: theme.colors.statusWarning, fontWeight: "700",
           fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you ({model.waiting.length})</Text>
         {model.waiting.length > 0 && <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 7, overflow: "hidden" }}>
-          {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={open} compact={layout.compact} />)}
+          {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal} compact={layout.compact} />)}
         </View>}
       </View>
       {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
       {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
-        group={group} theme={theme} now={now} open={open} />)}
+        group={group} theme={theme} now={now} open={openGoal} />)}
       {model.recent.length > 0 && <View style={{ gap: 4 }}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: showDone }}
           style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowDone(!showDone)}>
           <RowText theme={theme} text={`${model.recent.length} done this week · ${showDone ? "Hide" : "Show ›"}`} small muted />
         </Pressable>
         {showDone && model.recent.map(({ repo, goal }) => <GoalRow key={`${repo.repository_key}/${goal.id}`}
-          repo={repo} goal={goal} stage="done" asks={[]} theme={theme} now={now} open={open} />)}
+          repo={repo} goal={goal} stage="done" asks={[]} theme={theme} now={now} open={openGoal} />)}
       </View>}
     </>}
   </ScrollView>;

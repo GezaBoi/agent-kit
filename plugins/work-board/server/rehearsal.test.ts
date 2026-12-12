@@ -6,6 +6,7 @@ import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
+import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
@@ -15,6 +16,7 @@ import {
   questionKey, questionState, questionThreads, recentlyDone,
 } from "../client/view-data";
 import { canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
+import { registerBoardCommands } from "../client/commands";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
@@ -32,6 +34,43 @@ const kit = fileURLToPath(new URL("../../../", import.meta.url));
 const parentLabel = "paseo.parent-agent-id";
 const title = "Milestone 6 — staging rollout";
 const question = "Should the rate limit apply per-IP or per-account?";
+
+test("the workspace command and /board both open project goals on the invoking host", async () => {
+  const opened: PluginOpenScreenInput[] = [];
+  const panels: string[] = [];
+  const workspace = { id: "current-workspace", projectKind: "git", projectId: "current-project" };
+  const agent = { id: "lead", labels: { role: "Lead" } };
+  const paseo = { agents: { ref: () => ({ address: { serverId: "current-host" } }) } };
+  const rpc = async () => ({ repositories: [{ repository_key: "repo" }] });
+  const openScreen = (input: PluginOpenScreenInput) => { opened.push(input); };
+  const openPanel = (id: string) => { panels.push(id); };
+  const capabilities = { workspace, paseo, rpc, openScreen, openPanel };
+  const handlers: Promise<void>[] = [];
+  const client = {
+    addCommandCenterItem: (command) => {
+      assert.equal(command.context, "workspace");
+      handlers.push(Promise.resolve(command.onSelect({
+        ...capabilities, context: "workspace",
+      } as unknown as PluginWorkspaceCommandContext)));
+      return () => {};
+    },
+    addSlashCommand: (command) => {
+      assert.equal(command.context, "agent");
+      assert.equal(command.name, "board");
+      handlers.push(Promise.resolve(command.onSubmit({
+        ...capabilities, context: "agent", agent, args: "",
+      } as unknown as PluginAgentCommandContext & { args: string })));
+      return () => {};
+    },
+  } satisfies Pick<PluginClientContext, "addCommandCenterItem" | "addSlashCommand">;
+  registerBoardCommands(client);
+  await Promise.all(handlers);
+  assert.deepEqual(opened, [
+    { screenId: "board-goal", params: { workspaceId: workspace.id } },
+    { screenId: "board-goal", params: { workspaceId: workspace.id } },
+  ]);
+  assert.deepEqual(panels, []);
+});
 
 test("goal progress uses the first open step and counts distinct phases in step order", async () => {
   const { goalProgress } = await import("../client/goal-data");
@@ -166,6 +205,8 @@ test("goal RPC verifies scopes and opens only a unique attached Lead", async (t)
   const { repositories: [local] } = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
   assert.equal(local.projectId, "project");
   assert.equal(local.goals.find(({ id }) => id === "release")!.steps[0].phase, "Review");
+  const projectOverview = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
+  assert.deepEqual(projectOverview.repositories.map(({ repository_key }) => repository_key), [repositoryKey]);
   const target = { scope, repositoryKey, goalId: "release" };
   const global = { ...target, scope: { kind: "global" } as const };
   assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead?.agentId, "lead");
