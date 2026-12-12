@@ -350,8 +350,8 @@ key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
 `closure`, `prior_closures`, and the last `parked` note. Step records have
 `id`, `text`, `created_at`, nullable `completed_at` and an optional single-line
-`phase` label. Each goal nests its
-board items in `deliverables`. `owner_waits` contains waiting deliverable slugs,
+`phase` label. Each goal nests its board items in `deliverables`. `owner_waits`
+contains waiting deliverable slugs,
 recipients (`for`), reasons and `since` timestamps, even when a sibling is
 running. `wait_since` is the earliest of those waits or null. Checkpoint
 questions can contribute a wait. Running status comes from the saved item.
@@ -365,6 +365,12 @@ two, `orchestrator` from day two, `owner` from day five), and `action`
 movement from saved goal or deliverable changes. Reads, checkpoint projections,
 delivery receipts and parking notes leave that timestamp as stored, so a day-two
 parking note still allows day-five escalation.
+
+Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
+goals across the daemon's repositories. **Project goals** in an existing board
+opens the scoped goal list. The first open step supplies the phase chip. The
+chip counts distinct labels in step order, including completed steps. An
+unlabeled first open step shows its ordinal out of all retained steps.
 
 Leads and Orchestrators create and maintain items. Workers check only their own
 assigned checklist items and report outcomes to the Lead. Record owner questions

@@ -9,12 +9,12 @@ import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
 import { boardKey, type Repository, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
 
-const statusNames: Record<BoardItem["status"], string> = {
+export const statusNames: Record<BoardItem["status"], string> = {
   planned: "Planned", in_progress: "In progress", in_review: "In review",
   waiting_on_owner: "Waiting on owner", blocked: "Blocked", done: "Done",
 };
 
-function scopedTarget(repo: Repository, item: BoardItem, scope?: BoardScope): Target | null {
+export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_key">, item: BoardItem, scope?: BoardScope): Target | null {
   const resolved = scope ?? (repo.projectId ? { kind: "global" } as const : null);
   return resolved ? { scope: resolved, repositoryKey: repo.repository_key, deliverable: item.deliverable } : null;
 }
@@ -137,7 +137,7 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
 }
 
 export function DeliverableView({ repo, item, scope, now, highlight }: {
-  repo: Repository; item: BoardItem; scope: BoardScope; now: number; highlight?: string;
+  repo: Pick<Repository, "projectId" | "repository_key" | "project">; item: BoardItem; scope?: BoardScope; now: number; highlight?: string;
 }) {
   const target = scopedTarget(repo, item, scope);
   return <>

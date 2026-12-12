@@ -3,6 +3,7 @@ import { slug } from "../shared/board";
 import { isOrchestratorRole } from "../shared/roles";
 
 export const screenId = "board";
+export const goalScreenId = "board-goal";
 export const agentPanelId = "agent-board";
 export const boardRefreshMs = 60_000;
 

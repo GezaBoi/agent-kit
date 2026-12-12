@@ -36,10 +36,11 @@ type ScreenProps = PluginScreenProps & {
   refreshBadges: () => void;
   selectProject: (key?: string) => void;
   rememberProject: (key: string, workspaceId?: string) => void;
+  openGoals: (key: string, workspaceId?: string) => void;
 };
 
 export function BoardScreen(props: ScreenProps) {
-  const { host, layout, params, rememberProject, selectProject } = props;
+  const { host, layout, params, rememberProject, selectProject, openGoals } = props;
   const key = repositoryKey.safeParse(params.repositoryKey).data;
   const workspaceId = key && params.workspaceId?.length <= 256 ? params.workspaceId : undefined;
   const catalog = useBoardList(host.id, { kind: "global" });
@@ -60,6 +61,7 @@ export function BoardScreen(props: ScreenProps) {
             <Button key={repo.repository_key} label={repo.project} selected={key === repo.repository_key}
               press={() => selectProject(repo.repository_key)} />
           ))}
+          {key && (selected || workspaceId) && <Button label="Project goals" press={() => openGoals(key, workspaceId)} />}
         </View>
         {!workspaceId && <Refresh refresh={() => { void catalog.refetch(); }} loading={catalog.isFetching} error={catalog.error} />}
       </View>

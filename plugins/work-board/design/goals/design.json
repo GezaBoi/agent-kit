@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "title": "Work board · Goals (Step A)",
+  "kind": "wireframe",
+  "description": "Step A of goal-level work board: a calm cross-project overview (Waiting on you, then project groups of goal rows with one status line) and a goal detail (remaining steps incl. unassigned, deliverables, and the existing question/claim/agent/log drill-in). Light, dark and 360 px mobile. The earlier approved artboards stay in plugins/work-board/design/.",
+  "artboards": [
+    {
+      "id": "goals-overview-dark",
+      "title": "Overview — dark",
+      "file": "goals-overview-dark.html",
+      "width": 420,
+      "group": "1. Goals overview"
+    },
+    {
+      "id": "goals-overview-light",
+      "title": "Overview — light",
+      "file": "goals-overview-light.html",
+      "width": 420,
+      "group": "1. Goals overview"
+    },
+    {
+      "id": "goals-overview-mobile",
+      "title": "Overview — mobile 360 (light)",
+      "file": "goals-overview-mobile.html",
+      "width": 360,
+      "group": "1. Goals overview"
+    },
+    {
+      "id": "goal-detail-dark",
+      "title": "Goal detail — dark",
+      "file": "goal-detail-dark.html",
+      "width": 420,
+      "group": "2. Goal detail"
+    },
+    {
+      "id": "goal-detail-light",
+      "title": "Goal detail — light",
+      "file": "goal-detail-light.html",
+      "width": 420,
+      "group": "2. Goal detail"
+    },
+    {
+      "id": "goal-detail-mobile",
+      "title": "Goal detail — mobile 360 (dark)",
+      "file": "goal-detail-mobile.html",
+      "width": 360,
+      "group": "2. Goal detail"
+    },
+    {
+      "id": "deliverable-drillin-dark",
+      "title": "Deliverable drill-in from a goal — dark",
+      "file": "deliverable-drillin-dark.html",
+      "width": 420,
+      "group": "3. Drill-in (existing workflows)"
+    }
+  ],
+  "tweaks": [
+    {
+      "id": "accent",
+      "label": "Accent",
+      "var": "--accent",
+      "type": "color",
+      "default": "#d97757"
+    },
+    {
+      "id": "density",
+      "label": "Density",
+      "var": "--space-unit",
+      "type": "range",
+      "min": 4,
+      "max": 12,
+      "step": 1,
+      "unit": "px",
+      "default": 8
+    },
+    {
+      "id": "notes",
+      "label": "Design notes",
+      "var": "--annot-display",
+      "type": "toggle",
+      "on": "block",
+      "off": "none",
+      "default": true
+    }
+  ]
+}

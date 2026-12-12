@@ -1,13 +1,25 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import { boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
+import { boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
 import { boardRefreshMs } from "./scope";
 
 export type Repository = RpcOutput<typeof boardListRpc>["repositories"][number];
 export type Target = RpcInput<typeof boardShowRpc>;
 
 export const boardKey = (hostId: string) => ["work-board", hostId] as const;
+// The SDK isolates the query cache per host installation, including sidebar views.
+export const goalKey = ["work-board-goals"] as const;
+
+export function useGoalList(input: RpcInput<typeof boardGoalListRpc>) {
+  const list = useRpc(boardGoalListRpc);
+  return useQuery({
+    queryKey: [...goalKey, "list", input],
+    queryFn: () => list(input),
+    retry: false,
+    refetchInterval: boardRefreshMs,
+  });
+}
 
 export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc>["scope"], deliverable?: string) {
   const list = useRpc(boardListRpc);

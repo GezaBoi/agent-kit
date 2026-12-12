@@ -32,6 +32,112 @@ const parentLabel = "paseo.parent-agent-id";
 const title = "Milestone 6 — staging rollout";
 const question = "Should the rate limit apply per-IP or per-account?";
 
+test("goal progress uses the first open step and counts distinct phases in step order", async () => {
+  const { goalProgress } = await import("../client/goal-data");
+  const done = "2024-01-01T00:00:00Z";
+  const steps = [
+    { id: "s1", text: "Define", created_at: done, completed_at: done, phase: "Plan" },
+    { id: "s2", text: "Build", created_at: done, completed_at: null, phase: "Build" },
+    { id: "s3", text: "More build", created_at: done, completed_at: null, phase: "Build" },
+    { id: "s4", text: "Verify", created_at: done, completed_at: null, phase: "Verify" },
+  ];
+  assert.equal(goalProgress(steps).chip, "Build · 2/3");
+  assert.deepEqual(goalProgress(steps).phases, [
+    { label: "Plan", state: "done" }, { label: "Build", state: "current" }, { label: "Verify", state: "pending" },
+  ]);
+  const unlabeled = { id: "s0", text: "Find a tester", created_at: done, completed_at: null };
+  assert.equal(goalProgress([steps[0], unlabeled, ...steps.slice(1)]).chip, "2 of 5 steps");
+  assert.equal(goalProgress([steps[0], steps[2], steps[3]]).chip, "Build · 2/3");
+  assert.equal(goalProgress([steps[0], steps[3]]).chip, "Verify · 2/2");
+  assert.equal(goalProgress([steps[0], steps[3]].map(({ phase: _phase, ...step }) => step)).chip, "2 of 2 steps");
+  assert.equal(goalProgress([steps[0]]).chip, null);
+});
+
+test("goal sidebar keeps one row per goal and one oldest-first row per actionable ask", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const { boardGoalListRpc } = await import("../shared/board");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.foreign, "goal", "create", "Foreign release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.foreign, "goal", "attach", "release", "work");
+  f.cli(f.repo, "waiting", "work", "--reason", "Same ask, owner wait metadata");
+  f.cli(f.repo, "ask", "work", "Approve timing?", "--id", "q-timing", "--by", "reviewer");
+  f.cli(f.repo, "add", "Running", "--deliverable", "running", "--goal-id", "release");
+  f.cli(f.repo, "start", "running", "--next", "Finish");
+  f.cli(f.repo, "add", "Waiting", "--deliverable", "waiting", "--goal-id", "release");
+  f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
+  f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
+  f.cli(f.repo, "waiting", "external", "--for", "Vendor", "--reason", "Sign");
+  f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
+  const { repositories } = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
+  const local = repositories.find((row) => row.repository_key === f.target.repositoryKey)!;
+  assert.equal(local.projectId, "project");
+  const now = Math.max(...repositories.flatMap((repo) => repo.goals.map((goal) => Date.parse(goal.updated_at))));
+  const model = goalOverview(repositories, now);
+  assert.deepEqual(model.waiting.map(({ text }) => text), [question, "Approve timing?", "Review the sketch", "Foreign ask"]);
+  const active = model.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
+  assert.equal(active.goal.status, "active");
+  assert.equal(active.stage, "waiting");
+  assert.equal(active.asks.length, 3);
+  assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 4);
+  const first = model.waiting[0];
+  assert.equal(goalOverview(repositories, Date.parse(first.since) + 2 * 86_400_000 - 1).waiting[0].aged, false);
+  assert.equal(goalOverview(repositories, Date.parse(first.since) + 2 * 86_400_000).waiting[0].aged, true);
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  f.cli(f.repo, "answer", "work", "q-timing", "--text", "Yes");
+  f.cli(f.repo, "claim", "waiting");
+  const refreshed = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
+  assert.deepEqual(goalOverview(refreshed.repositories, Date.now()).waiting.map(({ text }) => text), ["Foreign ask"]);
+
+  const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
+    updated_at: new Date(now).toISOString(), deliverables: [], owner_waits: [], wait_since: null };
+  const old = { ...recent, id: "old", done_at: new Date(now - 7 * 86_400_000).toISOString() };
+  const review = { ...active.goal, id: "review", deliverables: [{
+    ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
+  }], owner_waits: [], wait_since: null };
+  const paused = { ...review, id: "paused", status: "paused" as const, deliverables: [] };
+  const stale = { ...paused, id: "stale", updated_at: new Date(now - 2 * 86_400_000).toISOString() };
+  const many = Array.from({ length: 10 }, (_, index) => ({ ...paused, id: `paused-${index}` }));
+  const sections = goalOverview([{ ...local, goals: [...many, paused, stale, recent, old, review, active.goal] }], now);
+  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ stage }) => stage), ["waiting", "review", "stale"]);
+  assert.equal(sections.groups[0].rows.length, 14);
+  assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
+});
+
+test("goal RPC verifies scopes and opens only a unique attached Lead", async (t) => {
+  const { boardGoalListRpc, boardGoalLeadRpc } = await import("../shared/board");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "goal", "step", "add", "release", "Read", "--phase", "Review");
+  f.cli(f.foreign, "goal", "create", "Foreign release", "--id", "release");
+  f.cli(f.foreign, "goal", "attach", "release", "work");
+  const { scope, repositoryKey } = f.target;
+  const { repositories: [local] } = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
+  assert.equal(local.projectId, "project");
+  assert.equal(local.goals.find(({ id }) => id === "release")!.steps[0].phase, "Review");
+  const target = { scope, repositoryKey, goalId: "release" };
+  const global = { ...target, scope: { kind: "global" } as const };
+  assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead?.agentId, "lead");
+  assert.equal((await f.rpc(boardGoalLeadRpc, global)).lead?.agentId, "lead");
+  f.agents.get("lead")!.labels.deliverable = "unrelated";
+  assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead, null);
+  f.agents.get("lead")!.labels.deliverable = "work";
+  const wrongWorkspace = { kind: "workspace", workspaceId: "foreign" } as const;
+  await assert.rejects(f.rpc(boardGoalListRpc, { scope: wrongWorkspace, repositoryKey }), /repository/);
+  await assert.rejects(f.rpc(boardGoalLeadRpc, { ...target, scope: wrongWorkspace }), /repository/);
+  f.agents.get("reviewer")!.labels.role = "Lead";
+  f.cli(f.repo, "add", "Another delivery", "--deliverable", "other", "--owner", "reviewer", "--goal-id", "release");
+  assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead, null);
+  f.agents.get("reviewer")!.cwd = f.foreign;
+  assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead?.agentId, "lead");
+  f.agents.get("lead")!.archivedAt = "2024-01-01T00:00:00Z";
+  assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead, null);
+  f.directory.push({ ...f.directory[0], projectId: "duplicate" });
+  await assert.rejects(f.rpc(boardGoalLeadRpc, global), /unique Paseo project/);
+});
+
 test("Main Orchestrator is an orchestrator alias in client scope", () => {
   assert.equal(isOrchestrator({ role: "main-orchestrator" }), true);
   assert.equal(isOrchestrator({ role: " Main Orchestrator " }), true);

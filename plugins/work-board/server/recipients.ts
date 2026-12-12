@@ -1,5 +1,5 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import type { BoardItem, boardChatRpc, boardPreviewRpc } from "../shared/board";
+import type { BoardGoal, BoardItem, boardChatRpc, boardPreviewRpc } from "../shared/board";
 import type { BoardCli } from "./cli";
 import { workspace, type Daemon, type Location } from "./scope";
 import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
@@ -23,7 +23,7 @@ export function openQuestion(item: BoardItem, questionId: string) {
   return question;
 }
 
-function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem) {
+function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, repositoryKey: string) {
   const repositoryChecks = new Map<string, Promise<string | null>>();
   async function checkRepository(cwd: string) {
     let check = repositoryChecks.get(cwd);
@@ -31,7 +31,7 @@ function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, item: B
       check = cli.identity(cwd);
       repositoryChecks.set(cwd, check);
     }
-    if (await check !== item.repository_key) throw new Error("The recipient is outside this board repository.");
+    if (await check !== repositoryKey) throw new Error("The recipient is outside this board repository.");
   }
 
   return async function resolveAgent(id: string | null) {
@@ -76,10 +76,35 @@ function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, item: B
 
 type ResolveAgent = ReturnType<typeof agentResolver>;
 
+export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, location: Location, repositoryKey: string, goal: BoardGoal) {
+  const owners = new Map<string, Set<string>>();
+  for (const item of goal.deliverables) {
+    if (!item.owner) continue;
+    const attached = owners.get(item.owner) ?? new Set<string>();
+    attached.add(item.deliverable);
+    owners.set(item.owner, attached);
+  }
+  const resolveAgent = agentResolver(paseo, cli, location, repositoryKey);
+  let lead: { agentId: string; title: string } | null = null;
+  for (const [owner, attached] of owners) {
+    try {
+      const { agent, route } = await resolveAgent(owner);
+      const { role, deliverable } = agent.labels;
+      if (!agent.archivedAt && role?.trim().toLowerCase() === "lead" && (!deliverable || attached.has(deliverable))) {
+        if (lead) return null;
+        lead = { agentId: route.agentId, title: route.title };
+      }
+    } catch {
+      // An unavailable or foreign attached owner is not a verified chat target.
+    }
+  }
+  return lead;
+}
+
 export async function resolveRecipients(
   paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem, action: Preview,
 ) {
-  const resolveAgent = agentResolver(paseo, cli, location, item);
+  const resolveAgent = agentResolver(paseo, cli, location, item.repository_key);
   if (action.kind === "answer") {
     const asker = await resolveAgent(openQuestion(item, action.questionId).asked_by);
     if (asker.agent.archivedAt) throw new Error("The asking agent is archived.");
@@ -132,7 +157,7 @@ export async function resolveBoardChat(
   paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem,
   destination: RpcInput<typeof boardChatRpc>["destination"],
 ) {
-  const resolveAgent = agentResolver(paseo, cli, location, item);
+  const resolveAgent = agentResolver(paseo, cli, location, item.repository_key);
   if (destination.kind === "owner" && item.owner) {
     return (await ownerRoute(resolveAgent, item.owner, true)).primary;
   }

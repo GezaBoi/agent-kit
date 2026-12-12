@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
-import { boardKey, errorText, recipientName, updateBoardItem, type Target } from "./data";
+import { boardKey, errorText, goalKey, recipientName, updateBoardItem, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
@@ -50,6 +50,7 @@ function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey
     mutationKey: overviewQuestionKey ? [...overviewAnswerMutationKey(host.id), overviewQuestionKey] : undefined,
     mutationFn: async (action: Action) => {
       await cache.cancelQueries({ queryKey: [...boardKey(host.id), "list"] });
+      await cache.cancelQueries({ queryKey: goalKey });
       return call(action);
     },
     networkMode: "always",
@@ -63,6 +64,7 @@ function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey
     },
     onSettled: () => {
       void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "list"] });
+      void cache.invalidateQueries({ queryKey: goalKey });
     },
   });
   return mutation;

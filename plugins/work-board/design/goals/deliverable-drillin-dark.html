@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work board · Deliverable drill-in from a goal (dark)</title>
+<style>
+  :root{
+    --bg0:#0b0d10; --bg1:#15181d; --bg2:#1c2026; --bg3:#262b32;
+    --border:#2a2f37; --border-soft:#1e2229;
+    --fg:#e9ebee; --fg-muted:#9aa2ac; --fg-faint:#6d7580;
+    --danger:#f0756f; --danger-bg:rgba(240,117,111,.14);
+    --warning:#e3b341; --warning-bg:rgba(227,179,65,.13); --warning-ink:#241a03;
+    --success:#6fcf8e; --success-bg:rgba(111,207,142,.14); --success-ink:#06210d;
+    --info:#6ea8fe; --info-bg:rgba(110,168,254,.14);
+    --accent-bg:rgba(217,119,87,.10);
+    --accent:#d97757;
+    --space-unit:8px;
+    --annot-display:block;
+    --radius:12px; --radius-sm:7px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg0);color:var(--fg);font-family:var(--font);font-size:14px;line-height:1.4;}
+  button{font-family:inherit;}
+  .screen{width:420px;padding:calc(var(--space-unit)*2) calc(var(--space-unit)*2) calc(var(--space-unit)*4);display:flex;flex-direction:column;gap:calc(var(--space-unit)*2.5);}
+  h1{font-size:19px;margin:0;font-weight:700;line-height:1.25;}
+  h2{font-size:11px;margin:0;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-muted);}
+  .faint{color:var(--fg-faint);font-size:12px;}
+  .muted{color:var(--fg-muted);}
+  .row{display:flex;align-items:center;gap:calc(var(--space-unit));}
+  .between{justify-content:space-between;}
+  .wrap{flex-wrap:wrap;}
+  .section{display:flex;flex-direction:column;gap:calc(var(--space-unit)*1);}
+  .sec-head{display:flex;align-items:center;gap:8px;}
+  .count{background:var(--bg2);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:11px;font-weight:700;color:var(--fg-muted);}
+  .count-warning{background:var(--warning);color:var(--warning-ink);border-color:transparent;}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;line-height:16px;}
+  .pill-project{background:var(--bg2);color:var(--fg-muted);border:1px solid var(--border);}
+  .pill-phase{background:var(--info-bg);color:var(--info);}
+  .pill-review{background:transparent;color:var(--accent);border:1px solid var(--accent);}
+  .pill-paused{background:transparent;color:var(--fg-muted);border:1px dashed var(--border);}
+  .pill-stale{background:transparent;color:var(--warning);border:1px dashed var(--warning);}
+  .pill-waiting{background:var(--warning-bg);color:var(--warning);}
+  .pill-blocked{background:var(--danger-bg);color:var(--danger);}
+  .pill-done{background:var(--success-bg);color:var(--success);}
+  .pill-progress{background:var(--info-bg);color:var(--info);}
+  .pill-unassigned{background:transparent;color:var(--fg-faint);border:1px dashed var(--fg-faint);}
+  .btn{border-radius:var(--radius-sm);padding:8px 12px;font-size:12px;font-weight:700;min-height:36px;border:1px solid var(--border);background:var(--bg2);color:var(--fg);cursor:pointer;}
+  .btn-accent{background:var(--accent);border-color:var(--accent);color:#1b1410;}
+  .btn-ghost{background:transparent;color:var(--fg-muted);}
+  .btn-sm{min-height:28px;padding:4px 10px;font-size:11px;}
+  .annot{display:var(--annot-display);font-size:11.5px;color:var(--fg-faint);font-style:italic;border-left:2px solid var(--accent);padding:2px 0 2px 8px;}
+  a{color:inherit;text-decoration:none;}
+
+  /* Overview */
+  .wait-box{background:var(--warning-bg);border:1px solid var(--warning);border-radius:var(--radius);display:flex;flex-direction:column;}
+  .wait-row{display:flex;flex-direction:column;gap:2px;padding:calc(var(--space-unit)*1.25) calc(var(--space-unit)*1.5);border-top:1px solid var(--border-soft);}
+  .wait-row:first-child{border-top:none;}
+  .wait-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;}
+  .wait-where{font-size:13px;font-weight:600;min-width:0;}
+  .wait-where .proj{color:var(--fg-muted);font-weight:500;}
+  .wait-ask{font-size:12.5px;color:var(--fg);display:flex;gap:6px;align-items:baseline;}
+  .kind{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--warning);flex:0 0 auto;}
+  .since{font-size:11.5px;color:var(--fg-muted);white-space:nowrap;flex:0 0 auto;}
+  .since.old{color:var(--warning);font-weight:700;}
+  .project{display:flex;flex-direction:column;}
+  .proj-head{display:flex;align-items:baseline;justify-content:space-between;padding:0 2px 6px;}
+  .proj-name{font-size:12px;font-weight:700;color:var(--fg-muted);}
+  .goal-list{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;}
+  .goal{display:flex;align-items:center;gap:10px;padding:calc(var(--space-unit)*1.1) calc(var(--space-unit)*1.5);border-top:1px solid var(--border-soft);}
+  .goal:first-child{border-top:none;}
+  .goal-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
+  .goal-line{display:flex;align-items:center;gap:8px;min-width:0;}
+  .goal-title{font-size:13.5px;font-weight:600;min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .goal-status{font-size:12px;color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .goal-status.wait{color:var(--warning);}
+  .goal.paused .goal-title,.goal.paused .goal-status{color:var(--fg-faint);}
+  .goal.stale{background:linear-gradient(90deg,var(--warning-bg),transparent 60%);}
+  .chev{color:var(--fg-faint);font-size:16px;flex:0 0 auto;}
+  .done-line{font-size:12px;color:var(--fg-faint);display:flex;justify-content:space-between;padding:0 2px;}
+  /* Mobile wrapping */
+  .m .goal{align-items:flex-start;}
+  .m .goal-line{flex-wrap:wrap;row-gap:3px;}
+  .m .goal-title{white-space:normal;flex-basis:100%;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}
+  .m .goal-status{white-space:normal;}
+  .m .chev{margin-top:1px;}
+  .m .wait-row{gap:3px;}
+  .m .wait-top{display:contents;}
+  .m .since{order:3;}
+  .m .goal-status .pill{margin-right:4px;}
+  .m .goal-main{gap:4px;}
+
+  /* Detail */
+  .nav{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+  .back{color:var(--accent);font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:4px;min-height:32px;}
+  .crumb{font-size:11.5px;color:var(--fg-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .m .nav{position:sticky;top:0;background:var(--bg0);margin:calc(var(--space-unit)*-2) calc(var(--space-unit)*-2) 0;padding:6px calc(var(--space-unit)*2);border-bottom:1px solid var(--border);z-index:2;}
+  .m .back{min-height:44px;font-size:15px;}
+  .phases{display:flex;gap:4px;}
+  .phase{flex:1;display:flex;flex-direction:column;gap:4px;}
+  .phase .bar{height:4px;border-radius:2px;background:var(--bg3);}
+  .phase.done .bar{background:var(--success);}
+  .phase.active .bar{background:var(--info);}
+  .phase .pl{font-size:11px;color:var(--fg-faint);}
+  .phase.active .pl{color:var(--info);font-weight:700;}
+  .phase.done .pl{color:var(--fg-muted);}
+  .card{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);padding:calc(var(--space-unit)*1.5);display:flex;flex-direction:column;gap:8px;}
+  .card.waiting{border-color:var(--warning);background:var(--warning-bg);}
+  .card.blocker{border-color:var(--danger);background:var(--danger-bg);}
+  .card.next{border-color:var(--accent);background:var(--accent-bg);}
+  .qtext{font-size:13.5px;font-weight:600;}
+  .qchoices{display:flex;gap:8px;flex-wrap:wrap;}
+  .choice{min-height:36px;padding:8px 14px;border-radius:999px;border:1px solid var(--border);background:var(--bg1);color:var(--fg);font-size:12.5px;font-weight:600;}
+  .qinput{min-height:36px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg0);color:var(--fg);padding:0 10px;font-size:12.5px;width:100%;font-family:inherit;}
+  .route{color:var(--fg-muted);font-weight:600;font-size:11px;}
+  .notice{color:var(--accent);}
+  .list{background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;}
+  .step{display:flex;gap:10px;align-items:flex-start;padding:calc(var(--space-unit)*1.1) calc(var(--space-unit)*1.5);border-top:1px solid var(--border-soft);}
+  .step:first-child{border-top:none;}
+  .dot{width:14px;height:14px;border-radius:50%;border:1.5px solid var(--fg-faint);flex:0 0 14px;margin-top:2px;}
+  .dot.active{border-color:var(--info);background:conic-gradient(var(--info) 0 50%,transparent 50% 100%);}
+  .dot.waiting{border-color:var(--warning);background:var(--warning-bg);}
+  .dot.done{border-color:var(--success);background:var(--success);}
+  .dot.unassigned{border-style:dashed;}
+  .stext{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+  .slabel{font-size:13px;}
+  .smeta{font-size:11.5px;color:var(--fg-faint);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}
+  .smeta .link{color:var(--accent);font-weight:600;}
+  .phase-sep{font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--fg-faint);padding:8px 12px 2px;border-top:1px solid var(--border-soft);}
+  .phase-sep:first-child{border-top:none;}
+  .collapsed{font-size:12px;color:var(--fg-muted);padding:10px 12px;border-top:1px solid var(--border-soft);display:flex;justify-content:space-between;}
+  .deliv{display:flex;gap:10px;align-items:center;padding:calc(var(--space-unit)*1.1) calc(var(--space-unit)*1.5);border-top:1px solid var(--border-soft);}
+  .deliv:first-child{border-top:none;}
+  .dmain{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+  .dtitle{font-size:13.5px;font-weight:600;}
+  .dmeta{font-size:11.5px;color:var(--fg-muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center;}
+  .dacts{display:flex;gap:6px;flex-wrap:wrap;}
+  .trail{display:flex;flex-direction:column;gap:8px;}
+  .tline{display:flex;gap:8px;font-size:12px;}
+  .tdot{width:6px;height:6px;border-radius:50%;background:var(--fg-faint);margin-top:6px;flex:0 0 6px;}
+  .ttext b{color:var(--fg-muted);font-weight:600;}
+  .tat{color:var(--fg-faint);font-size:11px;}
+  .check{display:flex;gap:8px;align-items:flex-start;border-top:1px solid var(--border-soft);padding:calc(var(--space-unit)*1) calc(var(--space-unit)*1.5);}
+  .check:first-child{border-top:none;}
+  .box{width:16px;height:16px;border-radius:4px;border:1.5px solid var(--border);flex:0 0 16px;margin-top:1px;display:flex;align-items:center;justify-content:center;font-size:11px;}
+  .box.done{background:var(--success);border-color:var(--success);color:var(--success-ink);}
+  .clabel{font-size:13px;}
+  .clabel.done{color:var(--fg-muted);text-decoration:line-through;text-decoration-color:var(--border);}
+  .cmeta{font-size:11px;color:var(--fg-faint);}
+  .claim-sheet{background:var(--bg0);border:1px dashed var(--border);border-radius:var(--radius-sm);padding:10px;display:flex;flex-direction:column;gap:8px;}
+</style>
+<link rel="stylesheet" href="tweaks.css">
+</head>
+<body>
+<div class="screen" data-dc-id="screen">
+  <div class="nav" data-dc-id="nav">
+    <a class="back" href="goal-detail-dark.html" data-dc-id="back">‹ Newsletter compliance</a>
+    <span class="crumb">Work board › project-a</span>
+  </div>
+
+  <div class="section" data-dc-id="deliv-header" style="gap:6px;">
+    <div class="row wrap" style="gap:6px;">
+      <span class="pill pill-project">project-a</span>
+      <span class="pill pill-waiting">Waiting on owner</span>
+      <span class="pill pill-waiting">Waiting 3d</span>
+    </div>
+    <h1 data-dc-id="deliv-title">Compliance footer</h1>
+    <div class="muted" style="font-size:13px;">Goal step: Compliance footer with the sending domain</div>
+    <div class="row between wrap" style="row-gap:6px;">
+      <span class="faint">Lead-Compliance · f0000003 · 0/2 criteria · updated 1h ago</span>
+      <button class="btn btn-ghost btn-sm" data-dc-id="deliv-open-chat">Open chat</button>
+    </div>
+  </div>
+
+  <div class="card next" data-dc-id="deliv-next">
+    <h2 style="color:var(--accent);">Next action</h2>
+    <div style="font-size:13px;">Once the domain is chosen, add it to the shared footer partial and re-render all 6 templates.</div>
+  </div>
+
+  <div class="section" data-dc-id="deliv-questions">
+    <h2>Questions · 1 open</h2>
+  <div class="card waiting" data-dc-id="deliv-ask-domain">
+    <div class="row between">
+      <span class="kind" style="font-size:11px;">Waiting on you · Question</span>
+      <span class="since old">since Dec 9 · 3d</span>
+    </div>
+    <div class="qtext" data-dc-id="ask-domain-text">Which sending domain should the compliance footer use?</div>
+    <div class="qchoices">
+      <button class="choice" data-dc-id="choice-domain-a">mail.example.com</button>
+      <button class="choice" data-dc-id="choice-domain-b">notifications.example.com</button>
+    </div>
+    <input class="qinput" data-dc-id="qfree-domain" placeholder="Or type your own answer…">
+    <div class="row between" style="align-items:flex-end;">
+      <span class="route" style="flex:1;min-width:0;" data-dc-id="route-domain">On: Compliance footer · → Lead-Compliance · f0000003</span>
+      <button class="btn btn-accent" data-dc-id="qsend-domain">Send</button>
+    </div>
+  </div>
+  </div>
+
+  <div class="card" data-dc-id="deliv-claim">
+    <div class="row between wrap" style="row-gap:6px;">
+      <span class="faint">Rather handle this yourself?</span>
+      <button class="btn btn-ghost" data-dc-id="claim-btn">I'll take this</button>
+    </div>
+    <div class="claim-sheet" data-dc-id="claim-sheet">
+      <input class="qinput" placeholder="Note for the Lead (optional)">
+      <div class="row between" style="align-items:flex-end;">
+        <span class="route" style="flex:1;min-width:0;">→ Lead-Compliance · f0000003 <span class="notice">· also notifies PO-project-a</span></span>
+        <button class="btn btn-accent btn-sm" data-dc-id="claim-confirm">Claim</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="deliv-checklist">
+    <h2>Checklist · 0/2</h2>
+    <div class="list">
+      <div class="check" data-dc-id="check-1"><span class="box"></span><div><div class="clabel">Footer shows sending domain, address and unsubscribe link</div><div class="cmeta">acceptance criterion · Implementer-A · f0000006 · <span class="notice" style="font-weight:600;">chat</span></div></div></div>
+      <div class="check" data-dc-id="check-2"><span class="box"></span><div><div class="clabel">All 6 templates re-rendered and snapshot-checked</div><div class="cmeta">acceptance criterion · unassigned</div></div></div>
+    </div>
+  </div>
+
+  <div class="section" data-dc-id="deliv-activity">
+    <h2>Activity</h2>
+    <div class="trail">
+      <div class="tline"><div class="tdot" style="background:var(--warning);"></div><div class="ttext"><b>Lead-Compliance</b> asked: which sending domain? <div class="tat">Dec 9</div></div></div>
+      <div class="tline"><div class="tdot" style="background:var(--accent);"></div><div class="ttext"><b>Lead-Compliance</b> created deliverable from goal step <div class="tat">Dec 3</div></div></div>
+    </div>
+  </div>
+
+  <div class="annot" data-dc-id="note-drillin">Unchanged deliverable view: question → Send with delivery receipt, I'll take this → claim preview → Claim, Open chat, assignee chat links, activity. Only new: the back link names the goal, and the goal step it serves is shown under the title.</div>
+</div>
+</body>
+</html>

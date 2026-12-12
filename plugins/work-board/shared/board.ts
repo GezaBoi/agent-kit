@@ -107,6 +107,51 @@ export const boardRepository = z.object({
   items: z.array(boardItem),
 });
 
+const goalStep = z.object({
+  id: slug,
+  text: z.string(),
+  phase: z.string().optional(),
+  created_at: timestamp,
+  completed_at: timestamp.nullable(),
+});
+const goalClosure = z.object({
+  at: timestamp,
+  by: z.string(),
+  role: z.enum(["owner", "orchestrator"]),
+  approved_by: z.string(),
+  approval: z.string().nullable(),
+});
+const boardGoal = z.object({
+  id: slug,
+  title: z.string(),
+  implicit: z.boolean(),
+  status: z.enum(["active", "waiting_on_owner", "paused", "done"]),
+  created_at: timestamp,
+  updated_at: timestamp,
+  done_at: timestamp.nullable(),
+  steps: z.array(goalStep),
+  remaining_steps: z.array(goalStep),
+  deliverables: z.array(boardItem),
+  owner_waits: z.array(z.object({ deliverable: slug, for: z.string(), reason: z.string(), since: timestamp })),
+  wait_since: timestamp.nullable(),
+  closure: goalClosure.nullable(),
+  prior_closures: z.array(goalClosure),
+  parked: z.object({ reason: z.string(), at: timestamp }).nullable(),
+});
+export const goalRepository = boardRepository.omit({ items: true }).extend({ goals: z.array(boardGoal) });
+
+export const boardGoalListRpc = defineRpc({
+  name: "board.goals",
+  input: z.strictObject({ scope: boardScope, repositoryKey: repositoryKey.optional() }),
+  output: z.object({ repositories: z.array(goalRepository.extend({ projectId: id.nullable() })) }),
+});
+
+export const boardGoalLeadRpc = defineRpc({
+  name: "board.goal-lead",
+  input: z.strictObject({ scope: boardScope, repositoryKey, goalId: slug }),
+  output: z.object({ lead: z.object({ agentId: id, title: z.string() }).nullable() }),
+});
+
 const target = {
   scope: boardScope,
   repositoryKey,
@@ -174,3 +219,6 @@ export const boardActionRpc = defineRpc({
 
 export type BoardScope = z.infer<typeof boardScope>;
 export type BoardItem = z.infer<typeof boardItem>;
+export type BoardGoal = z.infer<typeof boardGoal>;
+export type GoalStep = z.infer<typeof goalStep>;
+export type GoalRepository = z.output<typeof boardGoalListRpc.output>["repositories"][number];

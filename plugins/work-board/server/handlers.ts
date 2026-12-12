@@ -3,18 +3,28 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardActionRpc,
   boardChatRpc,
+  boardGoalLeadRpc,
+  boardGoalListRpc,
   boardListRpc,
   boardPreviewRpc,
   boardShowRpc,
   type BoardItem,
 } from "../shared/board";
 import { BoardCli } from "./cli";
-import { openQuestion, resolveBoardChat, resolveRecipients } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
 import { resolveScope, verifiedLocations, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
+
+async function routedRepositories<T extends { repository_key: string }>(paseo: Daemon, cli: BoardCli, repositories: T[]) {
+  const locations = await verifiedLocations(paseo, cli, new Set(repositories.map((row) => row.repository_key)));
+  return repositories.map((row) => {
+    const matches = locations.get(row.repository_key);
+    return { ...row, projectId: matches?.size === 1 ? [...matches.keys()][0] : null };
+  });
+}
 
 async function globalLocation(paseo: Daemon, cli: BoardCli, key: string) {
   const matches = (await verifiedLocations(paseo, cli, new Set([key]))).get(key);
@@ -116,13 +126,43 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
     }
     const { repositories } = await cli.listAll(deliverable);
-    const locations = await verifiedLocations(paseo, cli, new Set(repositories.map((row) => row.repository_key)));
-    return {
-      repositories: repositories.map((row) => {
-        const matches = locations.get(row.repository_key);
-        return { ...row, projectId: matches?.size === 1 ? [...matches.keys()][0] : null };
-      }),
-    };
+    return { repositories: await routedRepositories(paseo, cli, repositories) };
+  });
+
+  server.handle(boardGoalListRpc, async ({ scope, repositoryKey }, { paseo }) => {
+    const cli = await BoardCli.forRequest();
+    if (scope.kind === "global") {
+      const { repositories } = await cli.goalsAll();
+      const matching = repositories.filter((row) => !repositoryKey || row.repository_key === repositoryKey);
+      return { repositories: await routedRepositories(paseo, cli, matching) };
+    }
+    const { projectId, cwd } = await resolveScope(paseo, scope);
+    if (repositoryKey && await cli.identity(cwd) !== repositoryKey) {
+      throw new Error("The selected workspace or project belongs to a different board repository.");
+    }
+    const repo = await cli.goals(cwd);
+    if (repositoryKey && repo.repository_key !== repositoryKey) {
+      throw new Error("The selected workspace or project belongs to a different board repository.");
+    }
+    return { repositories: [{ ...repo, projectId }] };
+  });
+
+  server.handle(boardGoalLeadRpc, async ({ scope, repositoryKey, goalId }, { paseo }) => {
+    const cli = await BoardCli.forRequest();
+    const location = scope.kind === "global"
+      ? await globalLocation(paseo, cli, repositoryKey)
+      : await resolveScope(paseo, scope);
+    if (await cli.identity(location.cwd) !== repositoryKey) {
+      throw new Error("The selected goal does not belong to this board repository.");
+    }
+    const repo = scope.kind === "global"
+      ? (await cli.goalsAll()).repositories.find((row) => row.repository_key === repositoryKey)
+      : await cli.goals(location.cwd);
+    const goal = repo?.repository_key === repositoryKey && repo.goals.find(({ id }) => id === goalId);
+    if (!goal || goal.deliverables.some((item) => item.repository_key !== repositoryKey)) {
+      throw new Error("The selected goal does not belong to this board repository.");
+    }
+    return { lead: await resolveGoalLead(paseo, cli, location, repositoryKey, goal) };
   });
 
   server.handle(boardShowRpc, async (input, { paseo }) => {

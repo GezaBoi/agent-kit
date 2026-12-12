@@ -2,8 +2,10 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback } from "react";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
+import { GoalScreen } from "./client/goal-screen";
+import { GoalsOverview } from "./client/goals-sidebar";
 import { registerBoardPills } from "./client/pills";
-import { agentPanelId, canOpenAgentBoard, resolveAgentBoard, screenId } from "./client/scope";
+import { agentPanelId, canOpenAgentBoard, goalScreenId, resolveAgentBoard, screenId } from "./client/scope";
 import { boardListRpc } from "./shared/board";
 
 export default function contribute(client: PluginClientContext) {
@@ -19,8 +21,23 @@ export default function contribute(client: PluginClientContext) {
           remembered.set(id, workspaceId ? { repositoryKey, workspaceId } : { repositoryKey });
         }, [id]);
         return <BoardScreen {...props} refreshBadges={pills.refresh} rememberProject={rememberProject}
-          selectProject={(repositoryKey) => client.openScreen({ screenId, params: repositoryKey ? { repositoryKey } : {} })} />;
+          selectProject={(repositoryKey) => client.openScreen({ screenId, params: repositoryKey ? { repositoryKey } : {} })}
+          openGoals={(repositoryKey, workspaceId) => client.openScreen({
+            screenId: goalScreenId, params: workspaceId ? { repositoryKey, workspaceId } : { repositoryKey },
+          })} />;
       },
+    }),
+    client.addScreen({
+      id: goalScreenId, title: "Work board goals",
+      Component: (props) => <GoalScreen {...props} refreshBadges={pills.refresh}
+        open={(params) => client.openScreen({ screenId: goalScreenId, params })} />,
+    }),
+    client.addSidebarView({
+      id: "work-board-goals", title: "Work board goals",
+      Component: ({ dismiss, ...props }) => <GoalsOverview {...props} open={(params) => {
+        client.openScreen({ screenId: goalScreenId, params });
+        dismiss();
+      }} />,
     }),
     client.addSidebarHeaderItem({
       id: "work-board", title: "Work board",

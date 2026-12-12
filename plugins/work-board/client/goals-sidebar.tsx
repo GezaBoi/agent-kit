@@ -1,0 +1,146 @@
+import type { PluginScreenParams, PluginSidebarViewProps } from "@getpaseo/plugin/client";
+import { useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
+import type { BoardGoal, GoalRepository } from "../shared/board";
+import { errorText, useGoalList } from "./data";
+import { goalOverview, goalProgress, type GoalAsk, type GoalStage } from "./goal-data";
+
+// Newer clients expose typography tokens. SDK 0.18.2 only types the colors.
+type Theme = PluginSidebarViewProps["theme"] & { fontSize?: { sm?: number; base?: number } };
+type OpenGoal = (params: PluginScreenParams) => void;
+
+export function sinceLabel(since: string, now: number) {
+  const date = new Date(since);
+  const today = new Date(now);
+  const label = date.toDateString() === today.toDateString() ? "today"
+    : date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return `since ${label}`;
+}
+
+function RowText({ theme, text, small, muted, warning, lines = 1 }: {
+  theme: Theme; text: string; small?: boolean; muted?: boolean; warning?: boolean; lines?: number;
+}) {
+  return <Text numberOfLines={lines} style={{
+    color: warning ? theme.colors.statusWarning : muted ? theme.colors.foregroundMuted : theme.colors.foreground,
+    fontSize: theme.fontSize?.sm ?? 12, lineHeight: small ? 15 : 17,
+    fontWeight: small ? "400" : "600", flexShrink: 1, minWidth: 0,
+  }}>{text}</Text>;
+}
+
+function statusLine(goal: BoardGoal, stage: GoalStage, asks: readonly GoalAsk[], now: number) {
+  if (asks[0]) return `↑ Waiting on you ${sinceLabel(asks[0].since, now)}`;
+  if (stage === "waiting") return goal.owner_waits[0]
+    ? `Waiting on ${goal.owner_waits[0].for} ${sinceLabel(goal.owner_waits[0].since, now)}` : "Waiting on owner";
+  if (stage === "done" && goal.done_at) return `Done ${sinceLabel(goal.done_at, now).replace(/^since /, "")}`;
+  if (stage === "stale") return `Stale · no update ${sinceLabel(goal.updated_at, now)}`;
+  if (stage === "paused") return goal.parked?.reason ? `Paused · ${goal.parked.reason}` : "Paused";
+  if (stage === "review") {
+    const review = goal.deliverables.find((item) => item.status === "in_review");
+    const pr = review?.pr;
+    return pr ? `In review · PR #${pr.number}${pr.review ? ` · ${pr.review}` : ""}` : "In review";
+  }
+  const count = goal.remaining_steps.length;
+  const next = goal.deliverables.find(({ status }) => status === "in_progress")?.next;
+  return [count ? `${count} ${count === 1 ? "step" : "steps"} left` : "", next].filter(Boolean).join(" · ") || "In progress";
+}
+
+function GoalRow({ theme, repo, goal, stage, asks, now, open }: {
+  theme: Theme; repo: GoalRepository; goal: BoardGoal; stage: GoalStage; asks: GoalAsk[];
+  now: number; open: OpenGoal;
+}) {
+  const { colors } = theme;
+  const phase = goal.status !== "done" && goalProgress(goal.steps).chip;
+  const staleDays = Math.floor((now - Date.parse(goal.updated_at)) / 86_400_000);
+  const chip = phase || (stage === "review" ? "In review" : stage === "stale" ? `Stale · ${staleDays}d`
+    : stage === "paused" ? "Paused" : stage === "done" ? "Done" : null);
+  const muted = stage === "paused" || stage === "done";
+  const summary = statusLine(goal, stage, asks, now);
+  return <Pressable
+    accessibilityRole="button" accessibilityLabel={`${goal.title}, ${summary}${phase ? `, ${phase}` : ""}`}
+    onPress={() => open({ repositoryKey: repo.repository_key, goalId: goal.id })}
+    style={({ pressed }) => ({
+      minHeight: 44, paddingHorizontal: 10, paddingVertical: 6, gap: 8, flexDirection: "row",
+      alignItems: "center", borderWidth: 1, borderRadius: 6, borderColor: colors.border,
+      borderStyle: stage === "stale" ? "dashed" : "solid", backgroundColor: pressed ? colors.surface2 : colors.surface1,
+    })}
+  >
+    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+      <RowText theme={theme} text={goal.title} muted={muted} lines={2} />
+      <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 6 }}>
+        {chip && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
+          <RowText theme={theme} text={chip} small muted={!phase} />
+        </View>}
+        <RowText theme={theme} text={summary} small muted warning={Boolean(asks[0])} />
+      </View>
+    </View>
+    <Text accessible={false} style={{ color: colors.foregroundMuted }}>›</Text>
+  </Pressable>;
+}
+
+function WaitRow({ ask, theme, now, open, compact }: { ask: GoalAsk; theme: Theme; now: number; open: OpenGoal; compact: boolean }) {
+  const { colors } = theme;
+  const where = `${ask.repo.project} · ${ask.goal.title}`;
+  const wait = `${sinceLabel(ask.since, now)}${ask.aged ? ` · ${Math.floor((now - Date.parse(ask.since)) / 86_400_000)}d` : ""}`;
+  return <Pressable accessibilityRole="button" accessibilityLabel={`${where}, ${ask.text}, ${wait}`}
+    onPress={() => open({
+      repositoryKey: ask.repo.repository_key, goalId: ask.goal.id, askDeliverable: ask.item.deliverable,
+      ...(ask.question ? { questionId: ask.question.id } : {}),
+    })}
+    style={({ pressed }) => ({
+      minHeight: 44, paddingHorizontal: 10, paddingVertical: 7, gap: 3, borderBottomWidth: 1,
+      borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1,
+    })}
+  >
+    <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+      <View style={{ flex: 1, minWidth: 0 }}><RowText theme={theme} text={where} lines={2} /></View>
+      {!compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
+    </View>
+    <RowText theme={theme} text={ask.question ? `Question · ${ask.text}` : ask.text} lines={2} small muted />
+    {compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
+  </Pressable>;
+}
+
+export function GoalsOverview({ theme, layout, open }: {
+  theme: Theme; layout: PluginSidebarViewProps["layout"]; open: OpenGoal;
+}) {
+  const list = useGoalList({ scope: { kind: "global" } });
+  const now = list.dataUpdatedAt;
+  const model = goalOverview(list.data?.repositories ?? [], now);
+  const [showDone, setShowDone] = useState(false);
+  return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+    contentContainerStyle={{ padding: layout.compact ? 8 : 12, paddingBottom: 22, gap: 14 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14,
+        fontWeight: "700" }}>Work board</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel="Refresh work board"
+        accessibilityState={{ disabled: list.isFetching }} disabled={list.isFetching} hitSlop={6}
+        onPress={() => { void list.refetch(); }} style={{ minHeight: 36, justifyContent: "center" }}>
+        <RowText theme={theme} text={list.isFetching ? "Refreshing…" : "Refresh"} small muted />
+      </Pressable>
+    </View>
+    {list.isError && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
+    {list.data && <>
+      <View style={{ gap: 5 }}>
+        <Text accessibilityRole="header" style={{ color: theme.colors.statusWarning, fontWeight: "700",
+          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you ({model.waiting.length})</Text>
+        {model.waiting.length > 0 && <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 7, overflow: "hidden" }}>
+          {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={open} compact={layout.compact} />)}
+        </View>}
+      </View>
+      {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
+      {model.groups.map(({ repo, rows }) => <View key={repo.repository_key} style={{ gap: 4 }}>
+        <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontWeight: "700",
+          fontSize: theme.fontSize?.sm ?? 12 }}>{repo.project} · {rows.length} {rows.length === 1 ? "goal" : "goals"}</Text>
+        {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} now={now} open={open} />)}
+      </View>)}
+      {model.recent.length > 0 && <View style={{ gap: 4 }}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: showDone }}
+          style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowDone(!showDone)}>
+          <RowText theme={theme} text={`${model.recent.length} done this week · ${showDone ? "Hide" : "Show ›"}`} small muted />
+        </Pressable>
+        {showDone && model.recent.map(({ repo, goal }) => <GoalRow key={`${repo.repository_key}/${goal.id}`}
+          repo={repo} goal={goal} stage="done" asks={[]} theme={theme} now={now} open={open} />)}
+      </View>}
+    </>}
+  </ScrollView>;
+}
