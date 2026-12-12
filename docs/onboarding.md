@@ -80,7 +80,8 @@ project locally.” Agree on the outcome and short next steps. It records those 
 Work Board when you confirm and waits for your authorization to start work. Open
 **Board** or type `/board` in Paseo to see the goal. If the board already has a goal, the
 tour shows it to you. Later, use `/o` in Claude to review pending owner decisions one
-item at a time. See the [Work Board guide](../README.md#work-board).
+item at a time. Questions appear on that agenda after the orchestrator routes them
+to the owner. See the [Work Board guide](../README.md#work-board).
 
 ## Set up manually
 

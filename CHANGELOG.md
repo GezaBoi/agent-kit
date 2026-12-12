@@ -2,6 +2,8 @@
 
 - Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the existing `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project.
 - The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time.
+- Work board questions now support acknowledgment and explicit owner routing. List and show JSON expose question state and triage timestamps. Owner queues and `/o` include questions routed to the owner alongside independent owner to-dos.
+- Delivery rules avoid duplicate notification forwards while retaining meaningful reports and Paseo callbacks. Blocked heartbeat runs emit one stable final blocker line for fleet-watch.
 
 # 0.9.2
 

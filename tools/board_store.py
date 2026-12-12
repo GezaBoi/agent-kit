@@ -349,9 +349,35 @@ def checkpoint_projection(item, saved, repository):
                               'since': stamp}
 
 
+def question_state(question):
+    if question.get('resolution') is not None:
+        return 'resolved'
+    if question['answer'] is not None:
+        return 'answered'
+    if question.get('with_owner_at'):
+        return 'with_owner'
+    return 'seen' if question.get('seen_at') else 'open'
+
+
+def visible_owner_wait(item, owner, *, synthesized):
+    wait = item['owner_wait']
+    if not wait or not synthesized or wait['for'].casefold() != owner.casefold():
+        return wait
+    # A checkpoint can mirror a unique board question. A wait renewed after
+    # its answer may be asking again.
+    matches = [question for question in item['questions'] if question['text'] == wait['reason']]
+    if len(matches) == 1:
+        answer = matches[0]['answer']
+        if answer is None or datetime.fromisoformat(wait['since']) <= datetime.fromisoformat(answer['at']):
+            return None
+    return wait
+
+
 def project_item(saved, repository, timestamp, viewer, *, discover_design=False):
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
     item.setdefault('delivery_receipts', [])
+    for question in item['questions']:
+        question['state'] = question_state(question)
     item['repository_key'] = repository['repository_key']
     item['project'] = repository['project']
     if discover_design:
@@ -363,7 +389,7 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False)
 
     age = timestamp - datetime.fromisoformat(item['updated_at'])
     status = item['status']
-    wait = item['owner_wait']
+    wait = visible_owner_wait(item, repository['project_owner'], synthesized=saved['owner_wait'] is None)
     done_at = item.get('done_at')
     done_age = timestamp - datetime.fromisoformat(done_at) if done_at else None
     item['derived'] = {
@@ -371,7 +397,9 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False)
                  or (status in ('in_progress', 'in_review', 'blocked') and age >= DAY),
         'overdue': bool(wait and timestamp - datetime.fromisoformat(wait['since']) >= DAY),
         'waiting_on_you': bool(wait and wait['for'].casefold() == viewer.casefold()),
-        'open_question_count': sum(question['answer'] is None for question in item['questions']),
+        'owner_wait_suppressed': item['owner_wait'] is not None and wait is None,
+        'open_question_count': sum(question['state'] in ('open', 'seen', 'with_owner')
+                                   for question in item['questions']),
         'attention_suppressed': item['claim'] is not None,
         'active': done_age is None or done_age < DAY,
         'recently_done': done_age is not None and done_age < 7*DAY,
@@ -383,25 +411,16 @@ def goal_items(data, identifier):
     return (item for item in data['items'].values() if item['_goal_id'] == identifier)
 
 
-def goal_waits(item, owner, *, synthesized):
+def goal_waits(item, owner):
     if item['status'] == 'done':
         return []
     deliverable = item['deliverable']
     questions = item['questions']
     waits = [{'deliverable': deliverable, 'question_id': question['id'], 'for': owner,
-              'reason': question['text'], 'since': question['asked_at']}
-             for question in questions if question['answer'] is None and question.get('resolution') is None]
+              'reason': question['text'], 'since': question['with_owner_at']}
+             for question in questions if question['state'] == 'with_owner']
     wait = item['owner_wait']
-    if item['status'] == 'waiting_on_owner' and wait:
-        # A saved wait is independent. A checkpoint wait can mirror a
-        # unique board question, but a checkpoint renewed after the answer
-        # may be asking again.
-        if synthesized and wait['for'].casefold() == owner.casefold():
-            matches = [question for question in questions if question['text'] == wait['reason']]
-            if len(matches) == 1:
-                answer = matches[0]['answer']
-                if answer is None or datetime.fromisoformat(wait['since']) <= datetime.fromisoformat(answer['at']):
-                    return waits
+    if item['status'] == 'waiting_on_owner' and wait and not item['derived']['owner_wait_suppressed']:
         waits.append({'deliverable': deliverable, **wait})
     return waits
 
@@ -412,8 +431,7 @@ def project_goal(goal, items, repository, timestamp, viewer):
     running = next((status for status in RUNNING if status in statuses), None)
     deliverables = [project_item(item, repository, timestamp, viewer)
                     for item in items]
-    waits = [wait for saved, item in zip(items, deliverables, strict=True)
-             for wait in goal_waits(item, repository['project_owner'], synthesized=saved['owner_wait'] is None)]
+    waits = [wait for item in deliverables for wait in goal_waits(item, repository['project_owner'])]
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
     status = ('done' if goal['closure'] else 'active' if running else
               'waiting_on_owner' if waits else 'paused')

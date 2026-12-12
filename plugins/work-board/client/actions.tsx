@@ -140,10 +140,12 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     <View style={styles.row}>
       <Copy tone="muted">{askMeta}{question.id} · Asked {age(question.asked_at, now)}</Copy>
       {state === "open" && <Chip>Open</Chip>}
+      {state === "seen" && <Chip>Seen</Chip>}
+      {state === "with_owner" && <Chip tone="warning">With owner</Chip>}
       {state === "waiting" && <Chip>Answered · Waiting for agent</Chip>}
-      {state === "overdue" && <Chip tone="warning">Waiting for agent</Chip>}
+      {state === "overdue" && <Chip tone="warning">Answered · Waiting for agent</Chip>}
       {state === "resolved" && <Chip tone="success">Resolved</Chip>}
-      {state === "followed-up" && <Chip>Followed up</Chip>}
+      {state === "followed-up" && <Chip>Resolved · Followed up</Chip>}
     </View>
     <Copy heading="item">{question.text}</Copy>
     {question.answer ? <>
@@ -179,7 +181,7 @@ function FollowedUpQuestion({ item, question, target, now }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   return <View style={styles.stack}>
-    <Button label={`${question.id} · Followed up`} selected={expanded}
+    <Button label={`${question.id} · Resolved · Followed up`} selected={expanded}
       press={() => setExpanded(!expanded)} />
     {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
       : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}

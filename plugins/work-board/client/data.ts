@@ -1,10 +1,11 @@
-import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type { RpcInput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
+import type { output } from "zod";
 import { boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
 import { boardRefreshMs } from "./scope";
 
-export type Repository = RpcOutput<typeof boardListRpc>["repositories"][number];
+export type Repository = output<typeof boardListRpc.output>["repositories"][number];
 export type Target = RpcInput<typeof boardShowRpc>;
 
 export const boardKey = (hostId: string) => ["work-board", hostId] as const;
@@ -32,7 +33,7 @@ export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc
 }
 
 export function updateBoardItem(cache: QueryClient, hostId: string, item: BoardItem) {
-  cache.setQueriesData<RpcOutput<typeof boardListRpc>>({ queryKey: [...boardKey(hostId), "list"] }, (data) => (
+  cache.setQueriesData<output<typeof boardListRpc.output>>({ queryKey: [...boardKey(hostId), "list"] }, (data) => (
     data && {
       repositories: data.repositories.map((repo) => repo.repository_key === item.repository_key ? {
         ...repo,

@@ -362,8 +362,8 @@ key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `id`, `text`, `created_at`, nullable `completed_at` and an optional single-line
 `phase` label. Each goal nests its board items in `deliverables`. `owner_waits`
 contains waiting deliverable slugs, recipients (`for`), reasons and `since`
-timestamps, even when a sibling is running. An unanswered board question
-includes its `question_id` and uses its ask time. A standalone owner wait or
+timestamps, even when a sibling is running. A question with the owner
+includes its `question_id` and uses its routing time. A standalone owner wait or
 checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`.
@@ -384,12 +384,30 @@ opens the scoped goal list. The first open step supplies the phase chip. The
 chip counts distinct labels in step order, including completed steps. An
 unlabeled first open step shows its ordinal out of all retained steps.
 
-Leads and Orchestrators create and maintain items. Workers check only their own
-assigned checklist items and report outcomes to the Lead. Record owner questions
-with `agent-kit board ask` and report them through the normal owner channel.
+Leads and Orchestrators create and maintain items. Workers check their own
+assigned checklist items, record questions on the source deliverable with
+`agent-kit board ask DELIVERABLE "QUESTION"` and give the Lead the question ID.
 `ask` uses the caller's `PASEO_AGENT_ID` in an agent session. Offline, supply
-`--by AGENT_ID`. CLI `ask`, `answer`, `resolve`, `claim` and `resume` persist board state
-only. Confirming an answer, claim or resume in Paseo also attempts delivery.
+`--by AGENT_ID`. Leads forward their own and out-of-scope worker question IDs
+to the Orchestrator, leaving the questions open. The Orchestrator uses
+`board seen DELIVERABLE QUESTION_ID` to acknowledge receipt and
+`board with-owner DELIVERABLE QUESTION_ID` when the decision requires the owner.
+Routing also acknowledges receipt. Repeating either command preserves the first
+timestamps. Use `board answer DELIVERABLE QUESTION_ID --text "ANSWER"` directly
+when the decision is within your authority. Answered and resolved questions
+are closed to triage. Board CLI question and claim commands record state.
+After a successful CLI answer, send the asker or their Lead the question ID
+and decision once.
+Confirming an answer, claim or resume in Paseo also attempts delivery.
+
+In `board list --json` and `board show --json`, each question projects a
+`state` of `open`, `seen`, `with_owner`, `answered` or `resolved` alongside
+`asked_by`, `asked_at`, `answer`, and the optional ISO timestamps `seen_at`
+and `with_owner_at`. Legacy unanswered questions start `open` and need explicit
+triage. Only `with_owner` questions enter the owner question queue. A standalone
+`owner_wait` still tracks an independent owner to-do. A checkpoint wait that
+mirrors a board question retains its raw fields and sets
+`derived.owner_wait_suppressed`. It stays out of the standalone owner queue.
 
 When an answer arrives, use `agent-kit board ask <deliverable> "..." --follow-up q-N`
 if you need to ask another question. This opens a linked question and closes
@@ -465,7 +483,8 @@ automatically replays a delivery.
 
 Type `/o` in a project orchestrator's chat to go through the board with it. The
 orchestrator first checks every open goal, deliverable and question against
-live state (agents, PRs, branches) and fixes stale entries itself. It then asks
+live state (agents, PRs, branches), fixes stale entries and triages questions.
+The question agenda includes questions routed to the owner. It then asks
 about each item that needs the owner, one question per item, using Claude's
 question tool. A free-text answer works as a question back. It stays on the same
 item until the owner decides or skips, records each decision on the board, then

@@ -12,8 +12,8 @@ import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
 import { collectPages } from "../shared/pages";
 import {
-  answerFeedback, openQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
-  questionKey, questionState, questionThreads, recentlyDone,
+  answerFeedback, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
+  questionKey, questionState, questionThreads, recentlyDone, visibleOwnerWait,
 } from "../client/view-data";
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
@@ -26,6 +26,7 @@ import {
   boardItem,
   boardListRpc,
   boardPreviewRpc,
+  boardQuestion,
   boardRepository,
   boardShowRpc,
   type GoalRepository,
@@ -35,6 +36,16 @@ const kit = fileURLToPath(new URL("../../../", import.meta.url));
 const parentLabel = "paseo.parent-agent-id";
 const title = "Milestone 6 — staging rollout";
 const question = "Should the rate limit apply per-IP or per-account?";
+
+test("the plugin can read an older board CLI's question history without routing it", () => {
+  const at = "2026-01-01T00:00:00Z";
+  const legacy = { id: "q-old", text: question, choices: [], free_text_allowed: true,
+    asked_by: "reviewer", asked_at: at, answer: null };
+  assert.equal(boardQuestion.parse(legacy).state, "open");
+  const answered = { ...legacy, answer: { text: "Per-IP", by: "Casey", at } };
+  assert.equal(boardQuestion.parse(answered).state, "answered");
+  assert.equal(boardQuestion.parse({ ...answered, resolution: { note: "Applied", at } }).state, "resolved");
+});
 
 test("the workspace command opens project goals and /board reveals the scoped agent panel", async () => {
   const opened: PluginOpenScreenInput[] = [];
@@ -160,8 +171,13 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.foreign, "goal", "create", "Foreign release", "--id", "release");
   f.cli(f.repo, "goal", "attach", "release", "work");
   f.cli(f.foreign, "goal", "attach", "release", "work");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
   f.cli(f.repo, "waiting", "work", "--reason", "Approve the release notes");
   f.cli(f.repo, "ask", "work", "Approve timing?", "--id", "q-timing", "--by", "reviewer");
+  f.cli(f.repo, "with-owner", "work", "q-timing");
+  f.cli(f.repo, "ask", "work", "Internal scope?", "--id", "q-seen", "--by", "reviewer");
+  f.cli(f.repo, "seen", "work", "q-seen");
+  f.cli(f.repo, "ask", "work", "Untriaged?", "--id", "q-open", "--by", "reviewer");
   f.cli(f.repo, "add", "Running", "--deliverable", "running", "--goal-id", "release");
   f.cli(f.repo, "start", "running", "--next", "Finish");
   f.cli(f.repo, "add", "Waiting", "--deliverable", "waiting", "--goal-id", "release");
@@ -169,6 +185,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
   f.cli(f.repo, "waiting", "external", "--for", "Vendor", "--reason", "Sign");
   f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
+  f.cli(f.foreign, "with-owner", "work", "q-rate");
   const { repositories } = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
   const local = repositories.find((row) => row.repository_key === f.target.repositoryKey)!;
   assert.equal(local.projectId, "project");
@@ -182,6 +199,16 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   assert.equal(active.asks.length, 4);
   assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 5);
   const first = model.waiting[0];
+  assert.equal(first.since, first.question?.with_owner_at);
+  const [routed, timing, seen, open] = first.item.questions;
+  assert.deepEqual(ownerQuestions(first.item), [routed, timing]);
+  assert.equal(visibleOwnerWait(first.item)?.reason, "Approve the release notes");
+  assert.equal(visibleOwnerWait({
+    ...first.item, derived: { ...first.item.derived, owner_wait_suppressed: true },
+  }), null);
+  assert.equal(questionState(seen, now), "seen");
+  assert.equal(questionState(open, now), "open");
+  assert.deepEqual(questionThreads(first.item.questions), [[routed], [timing], [seen], [open]]);
   assert.equal(goalOverview(repositories, Date.parse(first.since) + 2 * 86_400_000 - 1).waiting[0].aged, false);
   assert.equal(goalOverview(repositories, Date.parse(first.since) + 2 * 86_400_000).waiting[0].aged, true);
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
@@ -223,6 +250,7 @@ test("goal sidebar groups parked goals and omits only empty parked implicit goal
   const leftover = localRepo(await list()).goals.find(({ implicit }) => implicit)!;
   f.cli(f.repo, "goal", "create", "Release", "--id", "release");
   f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
   f.cli(f.repo, "goal", "create", "Later", "--id", "later");
   f.cli(f.repo, "goal", "park", "later", "--reason", "After release");
   f.cli(f.repo, "add", "Unattached to a named goal", "--deliverable", "attached");
@@ -539,7 +567,7 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   assert.deepEqual(answered.deliveries, [{ ...preview.recipients[0], status: "accepted" }]);
   assert.deepEqual(f.messages.splice(0), [
     ["reviewer", 'Board answer — work: "Should the rate limit apply per-IP or per-account?" → Casey: "Per-account". Resume from here.\n'
-      + 'Reply on the board with agent-kit board ask work "..." --follow-up q-rate for a question back, or agent-kit board resolve work q-rate --note "..." when it’s handled. Chat replies are optional.'],
+      + 'Reply on the board with agent-kit board ask work "..." --follow-up q-rate for a question back. Pass the new question ID up for triage if it needs the owner. Use agent-kit board resolve work q-rate --note "..." when it’s handled. Chat replies are optional.'],
   ]);
 
   const claim = { ...await f.actionTarget(), kind: "claim" } as const;
@@ -792,7 +820,7 @@ test("agent-authored fields cannot insert quotation boundaries or raw controls",
   await f.rpc(boardActionRpc, { ...claim, note: bad, confirmedRecipients: await f.confirmation(claim) });
   assert.deepEqual(f.messages, [
     ["reviewer", `Board answer — quotes: ${escaped} → Casey: ${escaped}. Resume from here.\n`
-      + 'Reply on the board with agent-kit board ask quotes "..." --follow-up q-quotes for a question back, or agent-kit board resolve quotes q-quotes --note "..." when it’s handled. Chat replies are optional.'],
+      + 'Reply on the board with agent-kit board ask quotes "..." --follow-up q-quotes for a question back. Pass the new question ID up for triage if it needs the owner. Use agent-kit board resolve quotes q-quotes --note "..." when it’s handled. Chat replies are optional.'],
     ["lead", `Casey is handling ${escapedTitle} himself. Pause or work around it — don't ask again until he resumes it. Note: ${escaped}.`],
     ["parent", `FYI — Casey claimed ${escapedTitle} directly (owner: ${escaped}). No action needed from you unless he asks.`],
   ]);
@@ -915,6 +943,7 @@ test("project view data honors done grace and overview bounds recent completions
 
 test("overview keeps an unconfirmed answer visible when its mutation removes the open question", async (t) => {
   const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
   const initial = (await f.rpc(boardShowRpc, f.target)).item;
   const preview = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
   const action = { ...preview, text: "Per-IP", confirmedRecipients: await f.confirmation(preview) };
@@ -929,13 +958,13 @@ test("overview keeps an unconfirmed answer visible when its mutation removes the
     onSuccess: ({ item }) => { cache.setQueryData(board, item); },
   });
   f.sendFailures.add("reviewer");
-  assert.deepEqual(openQuestions(initial).map(({ id }) => id), ["q-rate"]);
+  assert.deepEqual(ownerQuestions(initial).map(({ id }) => id), ["q-rate"]);
   const saved = await mutation.mutate();
   mutation.reset();
   const updated = cache.getQueryData<typeof initial>(board)!;
   const successful = new Set(cache.getMutationCache().findAll({ mutationKey: prefix, status: "success" })
     .map(({ options }) => options.mutationKey?.at(-1)));
-  assert.deepEqual(openQuestions(updated), []);
+  assert.deepEqual(ownerQuestions(updated), []);
   assert.deepEqual(saved.deliveries.map(({ status }) => status), ["unconfirmed"]);
   assert.deepEqual(answerFeedback(updated, successful), [{ questionId: "q-rate", showAccepted: true }]);
 
@@ -960,7 +989,7 @@ test("overview keeps an aged-out Done deliverable’s legacy answer reachable", 
   const now = Date.parse(legacy.answer!.at) + 8 * 86_400_000;
   assert.deepEqual(projectItems([agedOut]), []);
   assert.deepEqual(recentlyDone([{ item: agedOut }]), []);
-  assert.deepEqual(openQuestions(agedOut), []);
+  assert.deepEqual(ownerQuestions(agedOut), []);
   assert.deepEqual(overdueThreads(agedOut, now), [[legacy]]);
 });
 
@@ -977,7 +1006,7 @@ test("view data keeps thread history and warns at two hours while only open ques
   assert.deepEqual(overdueThreads(legacy, boundary - 1), []);
   assert.equal(questionState(question, boundary), "overdue");
   assert.deepEqual(overdueThreads(legacy, boundary), [[question]]);
-  assert.deepEqual(openQuestions(legacy), []);
+  assert.deepEqual(ownerQuestions(legacy), []);
   assert.equal(legacy.derived.open_question_count, 0);
 
   f.cli(f.linked, "ask", "work", "What about IPv6?", "--follow-up", "q-rate", "--by", "reviewer");
@@ -990,7 +1019,7 @@ test("view data keeps thread history and warns at two hours while only open ques
   assert.equal(questionState(second, boundary, true), "followed-up");
   assert.equal(questionState(third, boundary), "open");
   assert.deepEqual(overdueThreads(thread, boundary), []);
-  assert.deepEqual(openQuestions(thread), [third]);
+  assert.deepEqual(ownerQuestions(thread), []);
   assert.equal(thread.derived.open_question_count, 1);
 
   f.cli(f.repo, "answer", "work", "q-2", "--text", "64");
@@ -999,7 +1028,7 @@ test("view data keeps thread history and warns at two hours while only open ques
   assert.equal(closed.questions[2].resolution?.note, "Applied /64");
   assert.equal(questionState(closed.questions[2], boundary), "resolved");
   assert.deepEqual(overdueThreads(closed, boundary), []);
-  assert.deepEqual(openQuestions(closed), []);
+  assert.deepEqual(ownerQuestions(closed), []);
   assert.equal(closed.derived.open_question_count, 0);
 });
 

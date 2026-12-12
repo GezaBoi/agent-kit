@@ -1,5 +1,28 @@
 # Durable completion notifications
 
+## Paseo agent callbacks
+
+Paseo's daemon owns callbacks for agent creation and `send_agent_prompt`.
+In Paseo 0.21.1 it can coalesce a followed child's clean notification-only
+interim turn and a turn that already reported to the caller near the end via
+`send_agent_prompt`. Errors and permission requests take precedence. The first
+interim callback can still wake the caller, and settled work can still wake it
+when no explicit report was recorded. A work-board plugin sees events after
+dispatch. Paseo exposes no plugin hook to filter these callbacks before the wake.
+
+app friction `000000000001` concerns reviewer completion wakes and forwards
+through the Lead to the Orchestrator. The shared delivery rule avoids producing
+duplicate acknowledgments and unchanged interim forwards, while explicitly
+reporting questions, errors, permission needs, completions and material status
+changes from notification-only turns, including already-followed turns. Pure
+reports to the parent use `send_agent_prompt` with `notifyOnFinish:false` or
+`paseo send --no-wait` when MCP is unavailable. Keep native callbacks enabled
+for delegated work. Fleet-watch-managed heartbeats still end blocked runs with one
+stable `BLOCKED: <description>` line, report first or changed status, and route
+human gates through the board.
+
+## Heavy and PR watch outbox
+
 `heavy --background --notify AGENT_ID` and `pr-watch --notify AGENT_ID`
 register a report before work starts. Both accept `--notify-fallback AGENT_ID`.
 Without it, the target’s parent agent is inspected and recorded at submission;

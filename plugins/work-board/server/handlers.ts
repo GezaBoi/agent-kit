@@ -90,8 +90,9 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
     const board = "agent-kit board";
     return {
       primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${quote(action.text)}. Resume from here.\n`
-        + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back, `
-        + `or ${board} resolve ${item.deliverable} ${id} --note "..." when it’s handled. Chat replies are optional.`,
+        + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back. `
+        + "Pass the new question ID up for triage if it needs the owner. "
+        + `Use ${board} resolve ${item.deliverable} ${id} --note "..." when it’s handled. Chat replies are optional.`,
     };
   }
   const note = action.note ? ` Note: ${quote(action.note)}.` : "";

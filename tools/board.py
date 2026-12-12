@@ -263,6 +263,22 @@ def ask(item, args, stamp, by):
     return 'Asked '+identifier+': '+args.text, {'question': question}
 
 
+def triage_question(item, args, stamp, by):
+    question = find(item['questions'], args.question_id, 'question')
+    state = store.question_state(question)
+    if state in ('answered', 'resolved'):
+        raise ValueError(f'question is already {state}: {question["id"]}')
+    route = args.verb == 'with-owner'
+    if state == 'with_owner' or (state == 'seen' and not route):
+        return None, {'question': question}
+    if not question.get('seen_at'):
+        question['seen_at'] = stamp
+    if route:
+        question['with_owner_at'] = stamp
+    note = 'Routed to owner ' if route else 'Acknowledged '
+    return note+question['id'], {'question': question}
+
+
 def answer(item, args, stamp, by):
     question = find(item['questions'], args.question_id, 'question')
     if question['answer'] is not None:
@@ -523,6 +539,8 @@ def parser():
     question.add_argument('--free-text', action='store_true')
     question.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
                           help='ask a new question and close this answered question')
+    for verb in ('seen', 'with-owner'):
+        mutation(verb, triage_question).add_argument('question_id', type=slug, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
     reply.add_argument('question_id', type=slug)
     reply.add_argument('--by', type=nonempty)
@@ -742,13 +760,22 @@ def mutate(args, directory, root, common, repo):
                            'question_id': getattr(args, 'question_id', None)}
                 item.setdefault('delivery_receipts', []).append(receipt)
                 extras['receipt_id'] = receipt['id']
-        store.refresh_design(item, repo)
-        item['updated_at'] = stamp
-        item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
-    return {'item': store.project_item(item, repo, datetime.fromisoformat(stamp), 'Casey'), **extras}
+        if note is not None:
+            store.refresh_design(item, repo)
+            item['updated_at'] = stamp
+            item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
+    projected = store.project_item(item, repo, datetime.fromisoformat(stamp), 'Casey')
+    if 'question' in extras:
+        extras['question'] = find(projected['questions'], extras['question']['id'], 'question')
+    return {'item': projected, **extras}
 
 
-def emit(result, as_json):
+def emit_questions(questions):
+    for question in questions:
+        print(f"  {question['id']} · {question['state']} · {question['text']}")
+
+
+def emit(result, as_json, *, show_history=False):
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return
@@ -759,6 +786,7 @@ def emit(result, as_json):
     elif 'items' in result:
         for item in result['items']:
             print(f"{item['deliverable']}\t{item['status']}\t{item['title']}")
+            emit_questions(item['questions'])
     elif 'goals' in result:
         for goal in result['goals']:
             emit({'goal': goal}, False)
@@ -774,9 +802,11 @@ def emit(result, as_json):
             print('Next: '+item['next'])
         if 'question' in result:
             question = result['question']
-            print('Question: '+question['id'])
+            print(f"Question: {question['id']} · {question['state']}")
             if question.get('resolution') is not None:
                 print('Resolution: '+question['resolution']['note'])
+        elif show_history:
+            emit_questions(item['questions'])
     else:
         print(result['repository_key'])
 
@@ -831,7 +861,7 @@ def main(argv=None):
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
             else:
                 result = mutate(args, directory, root, common, repo)
-        emit(result, args.json)
+        emit(result, args.json, show_history=args.verb == 'show')
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'agent-kit board: {exc}', file=sys.stderr)

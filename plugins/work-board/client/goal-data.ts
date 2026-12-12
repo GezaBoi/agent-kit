@@ -1,5 +1,5 @@
 import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/board";
-import { openQuestions } from "./view-data";
+import { ownerQuestions } from "./view-data";
 
 const dayMs = 86_400_000;
 
@@ -42,8 +42,9 @@ export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): Go
         key: `${repo.repository_key}/${goal.id}/${item.deliverable}/${question ? `question/${question.id}` : "wait"}` });
     }
 
-    const unanswered = openQuestions(item).filter((question) => !question.resolution);
-    for (const question of unanswered) add(question, question.text, question.asked_at);
+    for (const question of ownerQuestions(item)) {
+      add(question, question.text, question.with_owner_at ?? question.asked_at);
+    }
     const wait = waits.get(item.deliverable);
     if (wait && wait.for.toLowerCase() === repo.project_owner.toLowerCase()) {
       add(null, wait.reason, wait.since);
