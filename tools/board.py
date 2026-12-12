@@ -13,6 +13,7 @@ import time
 from uuid import uuid4
 
 from . import board_store as store
+from .cli import ArgumentParser
 
 KINDS = ('acceptance', 'slice', 'finding')
 STDIN_LIMIT = 64 * 1024
@@ -423,7 +424,7 @@ def link(item, args, stamp, by):
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog='agent-kit board', description=__doc__, allow_abbrev=False)
+    cli = ArgumentParser(prog='agent-kit board', description=__doc__, allow_abbrev=False)
     verbs = cli.add_subparsers(dest='verb', required=True)
 
     def command(name, parent=verbs, *, viewer=False):
@@ -524,6 +525,8 @@ def parser():
     question.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
                           help='ask a new question and close this answered question')
     reply = mutation('answer', answer)
+    reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
+    reply.set_defaults(_answer_parser=reply)
     reply.add_argument('question_id', type=slug)
     reply.add_argument('--by', type=nonempty)
     reply.add_argument('--text', type=nonempty)
@@ -781,13 +784,25 @@ def emit(result, as_json):
         print(result['repository_key'])
 
 
+def parse_cli(argv):
+    cli = parser()
+    args, extra = cli.parse_known_args(argv)
+    if extra:
+        if args.verb == 'answer':
+            args._answer_parser.error('unexpected arguments. Supply answer text with --text.')
+        cli.error('unrecognized arguments: '+' '.join(extra))
+    if args.verb == 'answer' and args.text is None and not getattr(args, 'payload_stdin', False):
+        args._answer_parser.error('answer requires --text')
+    return args
+
+
 def main(argv=None):
-    args = parser().parse_args(argv)
+    args = parse_cli(argv)
     try:
         if getattr(args, 'payload_stdin', False):
             load_plugin_payload(args)
         if args.verb == 'answer' and args.text is None:
-            raise ValueError('answer requires --text')
+            args._answer_parser.error('answer requires --text')
         if args.verb == 'delivery' and (args.agent_id is None or args.outcome is None):
             raise ValueError('delivery requires a recipient and outcome')
         if args.verb == 'identity':

@@ -39,7 +39,7 @@ def installation(context, nontechnical):
     if not enrolled and not nontechnical:
         raise ValueError('repository is not enrolled; run agent-kit sync first')
     entry = entry if enrolled else {}
-    return Path(entry.get('kit') or ROOT), entry.get('version') or 'v'+(ROOT/'VERSION').read_text().strip(), enrolled
+    return entry.get('version') or 'v'+(ROOT/'VERSION').read_text().strip(), enrolled
 
 
 def items(values):
@@ -72,16 +72,15 @@ def render(repo, predecessor=None, note=None, *, setup_complete=False, context=N
     nontechnical = options.get('audience') == 'non-technical'
     if nontechnical:
         validate_overlay(overlay)
-    kit, version, enrolled = installation(context, nontechnical)
+    version, enrolled = installation(context, nontechnical)
     root = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'],
                           capture_output=True, text=True, check=True).stdout.strip()
-    kit_command = shlex.quote(str(kit/'agent-kit'))
     previous = ''
     if predecessor:
         previous = (f'\n## Predecessor\nYou replace `{predecessor}`. Do not read its full transcript, which may be oversized; '
                     'reconstruct state from the repository, PRs, worktrees and its children. Before anything else, list them with '
-                    f'`{kit_command} agents children {predecessor}` and adopt them with '
-                    f'`{kit_command} agents reparent --from {predecessor} --to $PASEO_AGENT_ID`. Running children keep working. '
+                    f'`agent-kit agents children {predecessor}` and adopt them with '
+                    f'`agent-kit agents reparent --from {predecessor} --to $PASEO_AGENT_ID`. Running children keep working. '
                     'Never archive the predecessor before the reparent is verified.\n')
     extra = f'\n## Launcher notes\n{note.strip()}\n' if note and note.strip() else ''
     template = (ROOT/'core/templates/orchestrator-kickoff.md').read_text()
@@ -96,13 +95,16 @@ def render(repo, predecessor=None, note=None, *, setup_complete=False, context=N
     if nontechnical:
         defaults = tomllib.loads((ROOT/'core/templates/agent-kit.toml').read_text())
         overlay = {**defaults, **overlay}
-    runner = shlex.quote(str(ROOT/'agent-kit'))
+    bootstrap_fallback = ''
+    if not (ROOT/'MANIFEST.json').exists():
+        bootstrap_fallback = (f' For first-time machine setup before the link exists, use '
+                              f'`{shlex.quote(str(ROOT/"agent-kit"))}`.')
     local_values = dict(paseo_home=shlex.quote(str(local_paseo_home())), home=Path.home().absolute(),
                         setup_paths=setup_paths(), kit_config=config_dir().absolute()) if nontechnical else {}
     rules_source = 'are installed in this checkout' if enrolled else 'are available in the agent-kit checkout'
     prompt = (common + (operator if nontechnical else technical)).format(
         project=context['name'], repo=root, version=version, rules_source=rules_source,
-        kit=shlex.quote(str(kit)), kit_command=kit_command, runner=runner, repo_arg=shlex.quote(root),
+        bootstrap_fallback=bootstrap_fallback, repo_arg=shlex.quote(root),
         owner=(options.get('owner') or 'the project owner').strip(),
         safety_prelude=overlay['safety_prelude'], workflow=overlay['workflow'], deploy_rules=overlay['deploy_rules'],
         gates=items(overlay.get('gates', [])), targeted_tests=items(overlay.get('targeted_tests', [])),
@@ -265,9 +267,13 @@ def read_history(path):
 
 def first_launch_tour(root):
     template = (ROOT/'core/templates/orchestrator-kickoff.md').read_text()
+    fallback = ''
+    if not (ROOT/'MANIFEST.json').exists():
+        fallback = (f' If the link is unavailable during first-time setup, use '
+                    f'`{shlex.quote(str(ROOT/"agent-kit"))}` for the tour commands.')
     return template.split('<!-- first launch tour -->\n', 1)[1].format(
         tour_skill=ROOT/'core/skills/tour/SKILL.md',
-        runner=shlex.quote(str(ROOT/'agent-kit')), repo_arg=shlex.quote(root))
+        tour_fallback=fallback, repo_arg=shlex.quote(root))
 
 
 def main(argv=None):

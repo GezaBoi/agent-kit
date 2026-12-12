@@ -14,7 +14,7 @@ import sys
 import tomllib
 
 from generate import orchestrator_options, validate_overlay
-from tools import machine_setup
+from tools import command_link, machine_setup
 from tools.machine import config_dir
 from tools.orchestrator import bounded_paseo, local_paseo_home
 
@@ -102,6 +102,7 @@ class Guide:
         self.ready = False
         self.machine_preview = None
         self.board_change = None
+        self.path_link = None
         self.skill_links = []
         self.plugin = None
         self.plugins_enabled = None
@@ -263,6 +264,7 @@ class Guide:
             self.check('Work Board', 'blocked', 'Requires a compatible local Paseo CLI and daemon.')
             self.check('Machine profiles', 'blocked', 'Requires a compatible local Paseo CLI and daemon.')
         self.discover_skills()
+        self.discover_link()
 
     def discover_machine_profiles(self):
         self.machine_preview = None
@@ -319,11 +321,38 @@ class Guide:
             else:
                 self.check(f'/{name} skill', 'unavailable', f'Skill source is missing at {source}.')
 
+    def discover_link(self):
+        try:
+            self.path_link = command_link.plan_link(ROOT / 'agent-kit')
+        except (OSError, ValueError) as error:
+            self.check('Command link', 'unavailable', str(error))
+            return
+        link = self.path_link
+        if link.installed:
+            self.report_link_installed()
+        else:
+            self.check('Command link', 'pending', f'Link {link.destination} to {link.source}.')
+
+    def report_link_installed(self):
+        link = self.path_link
+        verify = shlex.join([str(link.destination), 'link', '--check'])
+        self.check('Command link', 'installed',
+                   f'Linked at {link.destination}. Verify PATH visibility from each Paseo agent with {verify}.')
+
+    def install_link(self):
+        link = self.path_link
+        if link and not link.installed:
+            if approve(f'Link {link.destination} to {link.source}.'):
+                command_link.apply_link(link)
+                self.report_link_installed()
+
     def preview(self):
         actions = []
         checks = self.report_checks()
         if self.blocked():
             return {'ok': False, 'checks': checks, 'machine_setup': None, 'actions': actions}
+        if self.path_link and not self.path_link.installed:
+            actions.append(f'Link {self.path_link.destination} to {self.path_link.source}.')
         if self.pending_reload():
             actions.append(f'Reload the previously saved Paseo configuration and clear {self.reload_marker} on success.')
         if self.board_change:
@@ -610,7 +639,8 @@ class Guide:
         for name, item in self.report_checks().items():
             print(f'  {name} [{item["status"]}] {item["detail"]}')
         stages = (
-            ('Paseo reload', self.recover_reload), ('Board runner path', self.board_runner),
+            ('Command link', self.install_link), ('Paseo reload', self.recover_reload),
+            ('Board runner path', self.board_runner),
             ('Work Board', self.work_board), ('Machine profiles', self.machine_profiles),
             ('Claude skills', self.install_skills),
             ('Setup marker', self.record_completion), ('Project', self.project),

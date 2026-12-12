@@ -106,7 +106,7 @@ def compact_body(kit, prelude):
         body = template.format(guide=GUIDE, safety=safety)
     return body
 
-def compact_guide(repo, kit, rules, tools, data, rendered_overlay, private):
+def compact_guide(repo, kit, rules, data, rendered_overlay, private, fallback):
     release = Path(os.path.relpath(kit, repo)) if private else Path('.agent-kit')
     lines = [GUIDE_HEADER, '# Agent-kit guide', '', '## Role skills', '',
              '| Role | Claude | Codex | Codex compatibility |', '| --- | --- | --- | --- |']
@@ -118,7 +118,9 @@ def compact_guide(repo, kit, rules, tools, data, rendered_overlay, private):
     for rule in rules:
         target = quote((release/f'core/rules/{rule}.md').as_posix())
         lines.append(f'- [{rule}]({target})')
-    lines.extend(('', f'Quiet runner: `{tools}/run-quiet`.', ''))
+    lines.extend(('', 'Tools include `agent-kit run-quiet`, `agent-kit heavy`, `agent-kit pr-watch`, '
+                  '`agent-kit checkpoint` and `agent-kit friction`.', '',
+                  f'If `agent-kit` is missing from PATH, {fallback}', ''))
     if prelude := data.get('safety_prelude'):
         lines.extend(('## Project safety', '', prelude.strip(), ''))
     lines.extend(('## Project overlay', '', rendered_overlay, ''))
@@ -137,13 +139,17 @@ def outputs(repo, kit, config, private=False):
             rules[role] += '\n\n' + (kit/f'core/spec/{role}.md').read_text().strip().format(**machine_spec(data))
     rendered_overlay = '\n'.join(f'{key}: {json.dumps(value, ensure_ascii=False)}'
                                  for key, value in data.items() if key != 'agents_md')
-    tools = str(kit/'tools') if private else '.agent-kit/tools'
+    fallback = ('use the absolute path to the stable link supplied by the machine operator.'
+                if private else 'run `.agent-kit/agent-kit` from the repository root.')
     out = {}
     if agents_md_mode(data) == 'compact':
         body = compact_body(kit, data.get('safety_prelude'))
-        out[GUIDE] = compact_guide(repo, kit, rules, tools, data, rendered_overlay, private)
+        out[GUIDE] = compact_guide(repo, kit, rules, data, rendered_overlay, private, fallback)
     else:
-        body = (kit/'core/templates/AGENTS-section.md').read_text().format(rules='\n\n'.join(rules.values()), overlay=rendered_overlay, tools=tools)
+        body = (kit/'core/templates/AGENTS-section.md').read_text().format(
+            rules='\n\n'.join(rules.values()), overlay=rendered_overlay, fallback=fallback,
+            # A current sync can still materialize the template from an older tag.
+            tools=str(kit/'tools') if private else '.agent-kit/tools')
     if private:
         base = (repo/'AGENTS.md').read_text() if (repo/'AGENTS.md').exists() else ''
         out['AGENTS.override.md'] = section(base, body)

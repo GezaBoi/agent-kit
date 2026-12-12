@@ -6,6 +6,6 @@
 
 {overlay}
 
-Quiet runner: `agent-kit run-quiet` or `{tools}/run-quiet`.
+Tools include `agent-kit run-quiet`, `agent-kit heavy`, `agent-kit pr-watch`, `agent-kit checkpoint` and `agent-kit friction`.
 
-Tools: `{tools}/heavy`, `{tools}/pr-watch`, `{tools}/checkpoint`, `{tools}/friction`.
+If `agent-kit` is missing from PATH, {fallback}

@@ -47,6 +47,24 @@ class KitTests(unittest.TestCase):
         return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)
     def sync(self,mode,repo=None):
         return self.cli('sync',repo or self.repo,'--mode',mode,'--version',TAG,'--source',self.source)
+
+    def test_generated_rules_and_adapters_use_the_stable_command(self):
+        config = ROOT/'core/templates/agent-kit.toml'
+        for private in (True, False):
+            with self.subTest(private=private):
+                generated = generate.outputs(self.repo, ROOT, config, private)
+                instructions = generated['AGENTS.override.md' if private else 'AGENTS.md']
+                for command in ('heavy', 'checkpoint', 'pr-watch', 'run-quiet', 'friction'):
+                    self.assertIn(f'agent-kit {command}', instructions)
+                lead = generated['.codex/skills/agent-kit-lead/SKILL.md']
+                self.assertIn('agent-kit heavy', lead)
+                self.assertIn('agent-kit checkpoint', lead)
+                self.assertIn('agent-kit friction add', lead)
+                for content in generated.values():
+                    self.assertNotIn('/tools/', content)
+                    self.assertNotIn(str(ROOT), content)
+                self.assertEqual('.agent-kit/agent-kit' in instructions, not private)
+
     def test_shared_offline_generation_and_drift(self):
         self.sync('shared'); self.assertEqual(self.cli('doctor',self.repo).returncode,0)
         self.assertIn('Project rules stay here.',(self.repo/'AGENTS.md').read_text())
@@ -86,13 +104,17 @@ class KitTests(unittest.TestCase):
                     block = generate.BEGIN + text.split(generate.BEGIN)[1].split(generate.END)[0] + generate.END
                     self.assertLessEqual(len(block.encode('utf-8')), 1500)
                     for essential in ('role=<exact Paseo profile name>', 'Before acting',
-                                      'after every compaction', 'agent-kit run-quiet',
+                                      'after every compaction', 'agent-kit run-quiet', 'missing from PATH',
                                       'Follow the repository instructions.', generate.GUIDE):
                         self.assertIn(essential, block)
                     self.assertNotIn('# Model Routing', block)
                 self.assertEqual(role_skill.read_bytes(), inline_skill)
                 guide = repo/generate.GUIDE
                 guide_text = guide.read_text()
+                for command in ('run-quiet', 'heavy', 'pr-watch', 'checkpoint', 'friction'):
+                    self.assertIn(f'`agent-kit {command}`', guide_text)
+                self.assertNotIn('/tools/', guide_text)
+                self.assertEqual('`.agent-kit/agent-kit`' in guide_text, mode == 'shared')
                 links = [(repo/unquote(url)).resolve() for url in re.findall(r'\]\(([^)]+)\)', guide_text)]
                 release = repo/'.agent-kit' if mode == 'shared' else next((self.base/'data').iterdir())
                 rules = sorted((release/'core/rules').glob('*.md'))

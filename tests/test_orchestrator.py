@@ -107,9 +107,11 @@ class OrchestratorTests(unittest.TestCase):
     def test_prints_kickoff_from_overlay(self):
         out = self.run_kit('--predecessor', 'old-1', '--note', 'Worker w-2 is running.').stdout
         for text in ('orchestrator for Demo', 'Never touch production.', 'One worktree per task.', 'Owner deploys.',
-                     '`make test`', 'Agent-kit v9.9.9', '/kit/tools/heavy', '/kit/agent-kit agents reparent --from old-1',
+                     '`make test`', 'Agent-kit v9.9.9', '`agent-kit heavy', '`agent-kit agents reparent --from old-1',
                      'Worker w-2 is running.', 'do not start new work'):
             self.assertIn(text, out)
+        self.assertNotIn('/kit/', out)
+        self.assertIn('If `agent-kit` is missing from PATH', out)
         self.assertNotIn('machine-setup', out)
 
     def test_omits_predecessor_section_without_predecessor(self):
@@ -133,8 +135,7 @@ class OrchestratorTests(unittest.TestCase):
         operator = self.run_kit(repo=self.fresh_project()).stdout
         self.assertNotIn('Main Orchestrator', operator)
         self.assertIn('Report kit, tooling and process problems to **example** in plain words', operator)
-        self.assertIn(f'If `{shlex.quote(str(ROOT))}/tools/friction` is available, '
-                      'log the problem with `--scope kit`.', operator)
+        self.assertIn('Use `agent-kit friction add` with `--scope kit`.', operator)
 
     def test_launch_uses_root_workspace_labels_and_machine_defaults(self):
         self.env['PASEO_HOST'] = 'ssh://technical.example'
@@ -167,20 +168,21 @@ class OrchestratorTests(unittest.TestCase):
     def test_minimal_overlay_renders_bootstrap_and_owner_workflow_without_enrollment(self):
         repo = self.fresh_project()
         out = self.run_kit(repo=repo).stdout
-        runner = shlex.quote(str(ROOT/'agent-kit'))
         home = shlex.quote(self.env['PASEO_HOME'])
-        dry_run = out.index(f'`env PASEO_HOME={home} {runner} machine-setup --json`')
+        self.assertIn(f'For first-time machine setup before the link exists, use '
+                      f'`{shlex.quote(str(ROOT/"agent-kit"))}`.', out)
+        dry_run = out.index(f'`env PASEO_HOME={home} agent-kit machine-setup --json`')
         approval = out.index('ask the person authorized to change this machine')
-        apply = out.index(f'`env PASEO_HOME={home} {runner} machine-setup --apply --expect-plan PLAN_ID --json`')
+        apply = out.index(f'`env PASEO_HOME={home} agent-kit machine-setup --apply --expect-plan PLAN_ID --json`')
         reload = out.index(f'`paseo reload --home {home} --json`')
-        doctor = out.index(f'`{runner} doctor {shlex.quote(str(repo.resolve()))}`')
+        doctor = out.index(f'`agent-kit doctor {shlex.quote(str(repo.resolve()))}`')
         self.assertTrue(dry_run < approval < apply < reload < doctor)
         for text in ('orchestrator for Fresh Project', 'in one plain sentence', '`changed_files`',
                      'without asking or applying', 'apply result says `reload_required` is true',
                      'unenrolled', 'separate project change requiring explicit owner authorization',
                      'Discover repository instructions', 'route the merge to the owner', 'are authoritative',
                      'Lead profile', '`role=Lead`', 'Rediscover live Paseo profiles', 'agents archive <lead-id>',
-                     'tools/heavy <class> --background --notify', 'tools/pr-watch --repo',
+                     'agent-kit heavy <class> --background --notify', 'agent-kit pr-watch --repo',
                      'wait for completion notifications', '`plan_id`', 'fresh approval', '`proposed_values`',
                      '`full-access`', '`PASEO_HOST`', str(Path(self.env['CODEX_HOME'])/'config.toml'),
                      str(Path(self.env['CLAUDE_CONFIG_DIR'])/'settings.json')):

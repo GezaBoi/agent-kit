@@ -9,7 +9,7 @@ Use the work board as the shared record for project work. Leads write and mainta
 
 When an owner answers a board question, use `agent-kit board ask <deliverable> "..." --follow-up q-N` if you need to ask another question, or `agent-kit board resolve <deliverable> q-N --note "..."` once the answer is handled. If the answer changes the next action, record it with `agent-kit board next <deliverable> --next "..."`.
 
-At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through the installed friction tool, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
+At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through `agent-kit friction add`, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
 
 ## Attribution labels
 
@@ -28,7 +28,7 @@ Always archive via `agent-kit agents archive <agent-id>`.
 
 ## Closed agents
 
-Paseo closes idle agents after 60 minutes to save resources; closed is not archived. A normal send (MCP `send_agent_prompt`, `paseo send`, notifier callbacks) resumes the same provider thread automatically. Do not reload agents routinely: a reload can cancel active work. Reload only to recover a demonstrated provider failure, after checking for active work. If an expected callback does not arrive, check `heavy status` for orphaned notifications.
+Paseo closes idle agents after 60 minutes to save resources; closed is not archived. A normal send (MCP `send_agent_prompt`, `paseo send`, notifier callbacks) resumes the same provider thread automatically. Do not reload agents routinely: a reload can cancel active work. Reload only to recover a demonstrated provider failure, after checking for active work. If an expected callback does not arrive, check `agent-kit heavy status` for orphaned notifications.
 
 ## Heartbeats
 

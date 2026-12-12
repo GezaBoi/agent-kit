@@ -35,6 +35,12 @@ Paseo plugins if needed, install and reload the Work Board plugin from
 Review any proposed provider or permission changes with the person responsible for
 the machine.
 
+The wizard also offers to link `~/.local/bin/agent-kit` to the launcher in your
+clone. Keep that checkout in a durable location. After approving the link, verify
+PATH from an agent in each Paseo provider you use. Run
+`"$HOME/.local/bin/agent-kit" link --check` in the agent's shell to verify which
+entry its PATH resolves. Link placement leaves the daemon's environment unchanged.
+
 Work Board uses the Paseo daemon's environment to find `machine.toml`. With
 neither config override set, it reads `~/.config/agent-kit/machine.toml` under the
 daemon user's home. If you set `AGENT_KIT_CONFIG_HOME` or `XDG_CONFIG_HOME` for

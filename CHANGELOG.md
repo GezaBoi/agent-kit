@@ -6,6 +6,12 @@
 - Add opt-in `[agents_md] mode = "compact"` for shared and private sync. The short instruction block keeps the essentials and links to a guide with full rules, role skills, and any safety prelude too long to inline. Doctor validates the guide and its targets.
 - `board goal reopen` also clears a goal's parked state.
 - Orchestrator rule: goals waiting on the owner stay open with a `board ask` on a deliverable; park only work deliberately on hold.
+- Add a stable `agent-kit` PATH link that selects the current repository's
+  private pin or shared vendored copy. Generated rules, skills and kickoffs use
+  the stable command for the kit tools. Guided setup previews link placement and
+  asks before creating the link.
+- Suggest nearby commands on CLI typos and show the correct `--text` form
+  when a board answer is supplied positionally.
 
 # 0.9.2
 

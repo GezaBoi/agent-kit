@@ -8,14 +8,33 @@ daemons, LaunchAgents or project rollout are installed automatically.
 ## Use
 
 Clone this private repository from your organization’s authorized URL and keep
-its release tags. From the clone, run `./agent-kit setup` to configure the machine,
-install the Paseo Work Board and user-level skills, and optionally enroll and
-launch your first project. The wizard asks for an explicit yes before making
-changes. Use `./agent-kit setup --dry-run` or `./agent-kit setup --json` for a
-read-only preview. See the [onboarding guide](docs/onboarding.md) for prerequisites,
-your first conversation, and manual setup.
+its release tags. Run `./agent-kit setup` from the clone. The wizard offers to
+configure the machine, install the Paseo Work Board and user-level skills, add
+the stable command link, and enroll and launch your first project. It asks for
+an explicit yes before making changes. Use `./agent-kit setup --dry-run` or
+`./agent-kit setup --json` for a read-only preview. See the
+[onboarding guide](docs/onboarding.md) for prerequisites and manual setup.
 
-Add the clone directory to your `PATH` to run `agent-kit` from other checkouts.
+Keep the clone in a durable location. To install the link separately, preview it
+from that checkout. Apply it after the machine operator approves the destination
+and target.
+
+```sh
+./agent-kit link
+./agent-kit link --apply
+```
+
+By default this creates `~/.local/bin/agent-kit`, pointing to the checkout's
+`agent-kit` executable. Use `--bin-dir DIR` if agents use another directory.
+Check visibility from each agent's own shell with `command -v agent-kit`. Run
+`agent-kit link --check` there once the command is visible to verify that PATH
+selects the installed link. The apply step never edits shell or daemon settings.
+
+The link selects the pinned private release by the current repository's Git
+common directory, or the `.agent-kit/` copy in the current shared worktree.
+Outside a registered repository it runs the current checkout. `sync`, `link`
+and `setup` use the current checkout for installation and maintenance. Running
+an explicit checkout launcher (for example `./agent-kit`) selects that copy.
 For manual enrollment, choose a release tag in the clone and replace
 `RELEASE_TAG` below. Private mode keeps the overlay outside the checkout.
 Shared mode produces project files you can review and commit.
@@ -55,13 +74,14 @@ under `.claude/skills`, `.codex/skills` (compatibility), and `.agents/skills`
 ```sh
 python3 .agent-kit/generate.py . --check
 python3 .agent-kit/generate.py .
-.agent-kit/tools/heavy unit-test -- python3 -m unittest
+agent-kit heavy unit-test -- python3 -m unittest
 ```
 
-The owning project decides which generated files to commit and how to review the
-diff; agent-kit does not alter its delivery policy. No automatic cross-mode
-conversion is offered, because it could remove tracked files or publish private
-rules. Reconcile existing files and the registry explicitly before changing mode.
+If PATH is unavailable in shared mode, run `.agent-kit/agent-kit` from the
+repository root after syncing to a release with the tool subcommands. The
+owning project decides which generated files to commit and how to review the
+diff. Reconcile existing files and the registry explicitly before changing mode
+to preserve tracked files and private rules.
 
 Set `[agents_md]` / `mode = "compact"` in the overlay to keep the generated
 instruction block within 1,500 UTF-8 bytes, including its markers. The block links
@@ -104,8 +124,9 @@ Git metadata is machine-local and is not cloned/pushed to collaborators.
   it imports `@AGENTS.md` explicitly, because local Claude memory can suppress
   AGENTS auto-discovery. Existing local memory outside the generated markers is
   retained. No `.claude/settings.local.json` or user-level skills are needed.
-* Each tool's native role adapters are local/excluded. Tool paths embedded in
-  local instructions resolve to the pinned machine release, not another checkout.
+* Each tool's native role adapters are local/excluded. New releases generate
+  `agent-kit` commands. Sync to a release containing this change to refresh
+  previously generated instructions that contain release paths.
 
 **Materialization uses a local Git hook dispatcher**, installed by private sync
 with repository-local `core.hooksPath=<common-git-dir>/agent-kit-hooks`. It chains
@@ -576,7 +597,7 @@ project-orchestrator confirmation.
   Logs can contain command secrets: choose commands carefully and inspect only
   relevant failure ranges. See [instruction sizes](docs/instruction-sizes.md).
 
-* `tools/pr-watch --repo OWNER/REPO --pr 123 --notify AGENT_ID --background`:
+* `agent-kit pr-watch --repo OWNER/REPO --pr 123 --notify AGENT_ID --background`:
   bounded exact-head GitHub check/review report. Watches all checks by default;
   `--required-only` opts into protected-branch requirements. An empty check list
   waits for registration until `--no-checks-grace` (10 minutes by default), then
@@ -598,7 +619,7 @@ project-orchestrator confirmation.
   review state, and review deadline on each poll.
   Logs default to `$XDG_STATE_HOME/pr-watch` (fallback `~/.local/state/pr-watch`);
   override with `PR_WATCH_LOG_DIR`. `gh` and `paseo` are optional until invoked.
-* `tools/heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
+* `agent-kit heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
   resolves the scheduler from `HEAVY_SCHEDULER`, then `heavy_scheduler` in the
   machine-local `machine.toml` below the resolved config directory, then runs
   directly. An explicitly empty `HEAVY_SCHEDULER` forces direct execution even
@@ -621,9 +642,9 @@ project-orchestrator confirmation.
   delivery limits, archive precautions and manual orphan handling.
   No wrapper can send after its own SIGKILL or host failure. Commands are executed
   as argument arrays, never through an implicit shell.
-* `tools/checkpoint schema` emits a JSON checkpoint skeleton (successor handoff or the
+* `agent-kit checkpoint schema` emits a JSON checkpoint skeleton (successor handoff or the
   living checkpoint a long-lived role re-reads after every compaction). Fill all fields and pipe
-  it to `tools/checkpoint write FILE`; `tools/checkpoint validate FILE` checks it.
+  it to `agent-kit checkpoint write FILE`; `agent-kit checkpoint validate FILE` checks it.
   Writes are atomic, permissions private, and require a nonempty full safety prelude.
 
 The machine scheduler is deliberately outside this repository. No scheduler or
@@ -741,7 +762,7 @@ names. Translation paths are configured per project; `messages/**` counts by def
 
 ### Optional PR review requests and carry-over
 
-Run `tools/pr-watch` from the enrolled repository. Shared and private project
+Run `agent-kit pr-watch` from the enrolled repository. Shared and private project
 overlays can opt in with these independently optional keys (unknown keys and
 invalid values are rejected):
 

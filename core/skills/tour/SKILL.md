@@ -28,7 +28,7 @@ Finish any investigation first. Explain the current topic and why it matters in 
 
 ## Record the first goal
 
-After the four topics, run `agent-kit board goal list --json` from the project's checkout. When kickoff supplies an absolute agent-kit runner, use it for all board commands.
+After the four topics, run `agent-kit board goal list --json` from the project's checkout. If the stable command is unavailable during setup, use the fallback in the kickoff.
 
 - If a goal already exists, show it to the owner and end the tour. This makes a manual `/tour` retry safe even if the earlier tour already recorded the goal.
 - If the board is empty, ask in chat what the owner wants this project to achieve first. Clarify the outcome and short next steps with the owner, one question at a time. Once the owner confirms the goal, check the board again so an earlier attempt or another session has a chance to show up.

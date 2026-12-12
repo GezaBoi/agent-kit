@@ -4,6 +4,16 @@ for candidate in "${AGENT_KIT_PYTHON:-}" "$(command -v python3)" /opt/homebrew/b
     [ -f "$candidate" ] && [ -x "$candidate" ] || continue
     case "$candidate" in */*) ;; *) candidate=./$candidate ;; esac
     if version=$("$candidate" -c 'import sys; print("{}.{} at {}".format(*sys.version_info[:2], sys.executable)); sys.exit(sys.version_info < (3, 11))' 2>/dev/null); then
+        if [ -L "$0" ]; then
+            AGENT_KIT_LAUNCHED_BY_RUNNER=1 exec "$candidate" -c '
+import os
+from pathlib import Path
+import sys
+
+script = Path(sys.argv[1]).resolve().with_name("sync.py")
+os.execv(sys.executable, [sys.executable, str(script), "_launch", *sys.argv[2:]])
+' "$0" "$@"
+        fi
         AGENT_KIT_LAUNCHED_BY_RUNNER=1 exec "$candidate" "$(dirname "$0")/sync.py" "$@"
     fi
     if [ "$found" = 'no usable python3' ] && [ -n "$version" ]; then found=$version; fi

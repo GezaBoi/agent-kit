@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Pinned, offline agent-kit sync with machine-local repository visibility."""
-import argparse
 import contextlib
 import fcntl
 import hashlib
@@ -9,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,14 +16,25 @@ import tarfile
 import tempfile
 import tomllib
 
-if __name__ == '__main__' and sys.argv[1:2] == ['setup']:
-    sys.dont_write_bytecode = True
+if __name__ == '__main__':
+    command_index = 2 if sys.argv[1:2] == ['_launch'] else 1
+    if sys.argv[command_index:command_index+1] in (['setup'], ['link']):
+        sys.dont_write_bytecode = True
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
+from tools.cli import ArgumentParser
 from tools.machine import config_dir, heavy_mode
 
 ROOT = Path(__file__).resolve().parent
 SETUP_MARKER = 'setup-completed'
+TOOL_COMMANDS = {
+    'heavy': 'run resource-intensive jobs',
+    'friction': 'manage machine-local friction history',
+    'checkpoint': 'write or validate a checkpoint',
+    'pr-watch': 'watch pull request checks and review',
+    'run-quiet': 'log command output',
+}
+CURRENT_COMMANDS = {'sync', 'link', 'setup'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
 def git(repo, *args, check=True):
@@ -348,54 +359,20 @@ def json_output(args):
                 return flag in ('add', 'amend', 'show', 'set-state', 'import-md', 'import-json')
     return False
 
-def main():
-    args = sys.argv[1:]
-    from_runner = os.environ.pop('AGENT_KIT_LAUNCHED_BY_RUNNER', None) == '1'
-    if args[:1] == ['setup']:
-        from tools.setup import main as setup_main
-        return setup_main(args[1:], sys.modules[__name__])
-    if (from_runner and args[:1] != ['_hook'] and not json_output(args)
-            and '--help' not in args and '-h' not in args):
-        config = config_dir()
-        if not any(os.path.lexists(config/name) for name in (SETUP_MARKER, 'repos.toml')):
-            print('First time? Run `agent-kit setup`.', file=sys.stderr)
-    if len(sys.argv)>1 and sys.argv[1]=='board':
-        from tools.board import main as board_main
-        return board_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='agents':
-        from tools.agents import main as agents_main
-        return agents_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='evidence':
-        from tools.evidence import main as evidence_main
-        return evidence_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='worktrees':
-        from tools.worktrees import main as worktrees_main
-        return worktrees_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='orchestrator':
-        from tools.orchestrator import main as orchestrator_main
-        return orchestrator_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='machine-setup':
-        from tools.machine_setup import main as machine_setup_main
-        return machine_setup_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='pr-size':
-        from tools.pr_size import main as pr_size_main
-        return pr_size_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='spec-hygiene':
-        from tools.spec_hygiene import main as spec_hygiene_main
-        return spec_hygiene_main(sys.argv[2:])
-    if len(sys.argv)>1 and sys.argv[1]=='run-quiet':
-        os.execv(str(ROOT/'tools/run-quiet'),[str(ROOT/'tools/run-quiet'),*sys.argv[2:]])
-    if len(sys.argv)>1 and sys.argv[1]=='friction':
-        os.execv(str(ROOT/'tools/friction'),[str(ROOT/'tools/friction'),*sys.argv[2:]])
-    if len(sys.argv)>1 and sys.argv[1]=='_hook': return hook_run(sys.argv[2],sys.argv[3],sys.argv[4:])
-    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='action',required=True)
+def run_tool(kit, command, args):
+    script = kit / 'tools' / command
+    os.execv(sys.executable, [sys.executable, str(script), *args])
+
+
+def command_parser():
+    p=ArgumentParser(prog='agent-kit',description=__doc__); sub=p.add_subparsers(dest='action',required=True)
     s=sub.add_parser('sync'); s.add_argument('repo',type=Path); s.add_argument('--mode',choices=('shared','private')); s.add_argument('--version'); s.add_argument('--source',type=Path,default=ROOT); s.add_argument('--overlay',type=Path)
     s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
     sub.add_parser('status')
     sub.add_parser('pr-size',help='report PR size; pr-size --help for options')
     sub.add_parser('spec-hygiene',help='report specification change hygiene; spec-hygiene --help for options')
-    sub.add_parser('run-quiet',help='log command output; run-quiet --help for options')
-    sub.add_parser('friction',help='machine-local friction history; friction --help for commands')
+    for name, description in TOOL_COMMANDS.items():
+        sub.add_parser(name, help=description)
     sub.add_parser('board',help='machine-local work board; board --help for commands')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
@@ -403,9 +380,109 @@ def main():
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
     sub.add_parser('machine-setup',help='preview or configure machine-local agent profiles and settings')
     sub.add_parser('setup',help='guide the first machine and project setup')
-    a=p.parse_args()
+    link = sub.add_parser('link', help='preview, install, or check the stable PATH entry point')
+    link.add_argument('--bin-dir', type=Path, help='directory for the link (default: ~/.local/bin)')
+    operation = link.add_mutually_exclusive_group()
+    operation.add_argument('--apply', action='store_true', help='create the link after reviewing the preview')
+    operation.add_argument('--check', action='store_true', help='verify that this process finds the installed link on PATH')
+    return p, sub.choices
+
+
+def launch(args):
+    """Select the kit for a call through the stable link in this worktree."""
+    command = args[0] if args else None
+    if command not in CURRENT_COMMANDS and command not in (None, '-h', '--help'):
+        try:
+            repo, common = identity(Path.cwd())
+        except subprocess.CalledProcessError:
+            return main(args)
+        entry = load_registry().get(str(common))
+        if entry is not None:
+            mode = entry.get('mode')
+            if mode == 'private' and entry.get('kit'):
+                kit = Path(entry['kit'])
+            elif mode == 'shared':
+                kit = repo / '.agent-kit'
+            else:
+                raise ValueError(f'invalid agent-kit registry entry for {repo}')
+            launcher = kit / 'agent-kit'
+            target = kit / 'tools' / command if command in TOOL_COMMANDS else launcher
+            if not target.is_file() or not os.access(target, os.X_OK):
+                repair = shlex.join(['agent-kit', 'sync', str(repo)])
+                raise ValueError(f'agent-kit {entry["version"]} is missing executable {target}. Restore the pin with {repair}.')
+            if command in TOOL_COMMANDS:
+                run_tool(kit, command, args[1:])
+            if launcher.resolve() != (ROOT / 'agent-kit').resolve():
+                if not (kit/'tools/cli.py').is_file():
+                    # Old releases predate stable aliases and argparse guidance.
+                    # Validate their command lines here and leave execution to the pin.
+                    parser, commands = command_parser()
+                    if command not in commands:
+                        parser.parse_args(args)
+                    if command == 'board' and '-h' not in args and '--help' not in args:
+                        from tools.board import parse_cli
+                        parse_cli(args[1:])
+                os.execv(str(launcher), [str(launcher), *args])
+    return main(args)
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ['_launch']:
+        return launch(args[1:])
+    from_runner = os.environ.pop('AGENT_KIT_LAUNCHED_BY_RUNNER', None) == '1'
+    if args[:1] == ['setup']:
+        from tools.setup import main as setup_main
+        return setup_main(args[1:], sys.modules[__name__])
+    if (from_runner and args[:1] not in (['_hook'], ['link']) and not json_output(args)
+            and '--help' not in args and '-h' not in args):
+        config = config_dir()
+        if not any(os.path.lexists(config/name) for name in (SETUP_MARKER, 'repos.toml')):
+            print('First time? Run `agent-kit setup`.', file=sys.stderr)
+    if args[:1] == ['board']:
+        from tools.board import main as board_main
+        return board_main(args[1:])
+    if args[:1] == ['agents']:
+        from tools.agents import main as agents_main
+        return agents_main(args[1:])
+    if args[:1] == ['evidence']:
+        from tools.evidence import main as evidence_main
+        return evidence_main(args[1:])
+    if args[:1] == ['worktrees']:
+        from tools.worktrees import main as worktrees_main
+        return worktrees_main(args[1:])
+    if args[:1] == ['orchestrator']:
+        from tools.orchestrator import main as orchestrator_main
+        return orchestrator_main(args[1:])
+    if args[:1] == ['machine-setup']:
+        from tools.machine_setup import main as machine_setup_main
+        return machine_setup_main(args[1:])
+    if args[:1] == ['pr-size']:
+        from tools.pr_size import main as pr_size_main
+        return pr_size_main(args[1:])
+    if args[:1] == ['spec-hygiene']:
+        from tools.spec_hygiene import main as spec_hygiene_main
+        return spec_hygiene_main(args[1:])
+    if args and args[0] in TOOL_COMMANDS:
+        run_tool(ROOT, args[0], args[1:])
+    if args[:1] == ['_hook']: return hook_run(args[1],args[2],args[3:])
+    p, _ = command_parser()
+    a=p.parse_args(args)
     if a.action=='sync': sync(a.repo,a.mode,a.version,a.source,a.overlay)
     elif a.action=='doctor': return doctor(a.repo)
+    elif a.action=='link':
+        from tools.command_link import apply_link, check_link, plan_link
+        plan = plan_link(ROOT / 'agent-kit', a.bin_dir)
+        if a.check:
+            check_link(plan)
+            print(f'PATH finds {plan.destination}')
+        else:
+            if a.apply:
+                plan = apply_link(plan)
+            status = 'Installed' if plan.installed else 'Proposed'
+            print(f'{status} link: {plan.destination} -> {plan.source}')
+            if not plan.installed:
+                print('Pass --apply to install the link.')
     else: print(json.dumps(load_registry(),indent=2))
     return 0
 

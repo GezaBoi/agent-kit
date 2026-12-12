@@ -217,6 +217,8 @@ class SetupTests(unittest.TestCase):
         parsed = json.loads(plan.stdout)
         self.assertTrue(parsed['ok'])
         self.assertEqual(parsed['machine_setup']['action'], 'dry-run')
+        self.assertIn(f'Link {self.home / ".local/bin/agent-kit"} to {self.source / "agent-kit"}.', parsed['actions'])
+        self.assertFalse((self.home / '.local/bin/agent-kit').is_symlink())
         self.assertIn('trusted unsandboxed plugins', '\n'.join(parsed['actions']))
         self.assertLess('\n'.join(parsed['actions']).index('Trust and install'),
                         '\n'.join(parsed['actions']).index('Refresh the machine-setup preview'))
@@ -236,12 +238,14 @@ class SetupTests(unittest.TestCase):
         existing_skill.parent.mkdir(parents=True)
         existing_skill.write_text('Existing Claude skill')
         result = self.cli('setup', answers=(
-            'yes', 'yes', 'yes', 'yes', 'yes', 'yes',  # Runner, gate, install, profiles, tour, marker.
+            'yes', 'yes', 'yes', 'yes', 'yes', 'yes', 'yes',  # Link, runner, gate, install, profiles, tour, marker.
             str(self.project), 'Project Owner', '', 'yes', 'yes', 'yes',
         ))
         self.assertEqual(result.stderr, '')
         self.assertIn(AGENT_ID, result.stdout)
         self.assertIn('Doctor summary', result.stdout)
+        self.assertEqual((self.home / '.local/bin/agent-kit').readlink(), self.source / 'agent-kit')
+        self.assertIn('PATH visibility from each Paseo agent', result.stdout)
         self.assertIn('Project: ready.', result.stdout)
         self.assertIn('Confirm that the local Paseo daemon uses this configuration path', result.stdout)
         self.assertIn('Board runner path [unverified]', result.stdout)
@@ -288,7 +292,7 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.project / 'AGENTS.override.md').exists())
 
     def test_fresh_setup_backup_restores_profiles_and_preserves_plugin_config(self):
-        setup = self.cli('setup', answers=('yes', 'yes', 'yes', 'yes', 'no', 'no', 'no', ''))
+        setup = self.cli('setup', answers=('no', 'yes', 'yes', 'yes', 'yes', 'no', 'no', 'no', ''))
         config_path = self.paseo / 'config.json'
         applied = json.loads(config_path.read_text())
         self.assertTrue(applied['daemon']['agentProfiles'])
@@ -308,7 +312,7 @@ class SetupTests(unittest.TestCase):
     def test_stale_machine_plan_clears_pending_reload_without_writing_settings(self):
         self.data['stale_plan'] = True
         self.state_path.write_text(json.dumps(self.data))
-        failed = self.cli('setup', answers=('no', 'no', 'yes', 'no', 'no', 'no', ''),
+        failed = self.cli('setup', answers=('no', 'no', 'no', 'yes', 'no', 'no', 'no', ''),
                           status=2)
         self.assertIn('clear the marker if the apply fails before any settings are written', failed.stdout)
         self.assertIn('approved plan no longer matches; run a new preview', failed.stdout)
@@ -322,7 +326,7 @@ class SetupTests(unittest.TestCase):
     def test_recovers_failed_reload_after_profile_write_without_reapplying(self):
         self.data['reload_fail'] = True
         self.state_path.write_text(json.dumps(self.data))
-        failed = self.cli('setup', answers=('no', 'no', 'yes', 'no', 'no'), status=2)
+        failed = self.cli('setup', answers=('no', 'no', 'no', 'yes', 'no', 'no'), status=2)
         marker = self.paseo / '.agent-kit-reload-pending'
         self.assertIn(str(marker), failed.stdout)
         self.assertTrue(marker.exists())
@@ -339,14 +343,14 @@ class SetupTests(unittest.TestCase):
         self.assertIn('Machine profiles [pending reload]', dry_run)
         self.assertIn('Work Board [pending reload]', dry_run)
         self.assertTrue(marker.exists())
-        refused = self.cli('setup', answers=('no', 'no', 'no', 'no', 'no'), status=2)
+        refused = self.cli('setup', answers=('no', 'no', 'no', 'no', 'no', 'no'), status=2)
         self.assertIn('before setting up or launching the first project', refused.stdout)
         self.assertEqual(self.commands().count(['reload']), 1)
 
         data = json.loads(self.state_path.read_text())
         data['reload_fail'] = False
         self.state_path.write_text(json.dumps(data))
-        recovered = self.cli('setup', answers=('yes', 'no', 'no', 'no', 'no', 'no', ''))
+        recovered = self.cli('setup', answers=('no', 'yes', 'no', 'no', 'no', 'no', 'no', ''))
         self.assertIn('The previous configuration change was reloaded', recovered.stdout)
         self.assertFalse(marker.exists())
         self.assertEqual(list(backups.glob('*/manifest.json')), manifests)
@@ -355,7 +359,7 @@ class SetupTests(unittest.TestCase):
     def test_recovers_failed_reload_after_enabling_plugins_without_enabling_again(self):
         self.data['reload_fail'] = True
         self.state_path.write_text(json.dumps(self.data))
-        self.cli('setup', answers=('no', 'yes', 'no', 'no'), status=2)
+        self.cli('setup', answers=('no', 'no', 'yes', 'no', 'no'), status=2)
         data = json.loads(self.state_path.read_text())
         self.assertTrue(data['gate'])
         self.assertFalse(data['active_gate'])
@@ -364,7 +368,7 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(marker.exists())
         data['reload_fail'] = False
         self.state_path.write_text(json.dumps(data))
-        recovered = self.cli('setup', answers=('yes', 'no', 'yes', 'no', 'no', 'no', 'no', ''))
+        recovered = self.cli('setup', answers=('no', 'yes', 'no', 'yes', 'no', 'no', 'no', 'no', ''))
         self.assertIn('Work Board is installed and running', recovered.stdout)
         self.assertFalse(marker.exists())
         commands = self.commands()
@@ -372,8 +376,9 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(commands.count(['reload']), 2)
 
     def test_cancellation_and_hint_with_marker_or_registry(self):
-        declined = self.cli('setup', answers=('y', 'n', 'n', 'n', 'n', 'n', ''))
+        declined = self.cli('setup', answers=('y', 'n', 'n', 'n', 'n', 'n', 'n', ''))
         self.assertEqual(declined.stderr, '')
+        self.assertFalse((self.home / '.local/bin/agent-kit').is_symlink())
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(json.loads(self.state_path.read_text()), self.data)
         self.assertEqual(self.cli('machine-setup').stderr, HINT)
@@ -409,7 +414,7 @@ class SetupTests(unittest.TestCase):
         self.data['plugins'] = [{'id': 'work-board', 'enabled': False, 'status': 'disabled'}]
         self.state_path.write_text(json.dumps(self.data))
         result = self.cli('setup', answers=(
-            'no', 'no', 'no', 'no', 'no',  # Profiles, runner, skills, marker.
+            'no', 'no', 'no', 'no', 'no', 'no',  # Link, runner, profiles, skills, marker.
             str(self.project), 'Test', 'shared', 'yes', 'yes', 'yes',
         ))
         self.assertIn('Project: ready.', result.stdout)
