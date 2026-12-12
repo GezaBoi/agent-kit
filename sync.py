@@ -19,7 +19,7 @@ import tomllib
 if __name__ == '__main__' and sys.argv[1:2] == ['setup']:
     sys.dont_write_bytecode = True
 
-from generate import BEGIN, END, outputs, overlay
+from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
 from tools.machine import config_dir, heavy_mode
 
 ROOT = Path(__file__).resolve().parent
@@ -99,11 +99,19 @@ def state_path(common, repo): return common/'agent-kit-state'/f'{digest(str(repo
 def tracked(repo, name):
     return bool(git(repo,'ls-files','--',name))
 
+def output_symlink(repo, name):
+    path = repo/name
+    while path != repo:
+        if path.is_symlink():
+            return path
+        path = path.parent
+    return None
+
 def validate_write(repo, out, private, old_state):
     for name, value in out.items():
         path = repo/name
-        for parent in (path, *list(path.parents)[:len(Path(name).parts)-1]):
-            if parent.is_symlink(): raise ValueError(f'refusing symlink: {parent}')
+        if symlink := output_symlink(repo, name):
+            raise ValueError(f'refusing symlink: {symlink}')
         if private and tracked(repo,name): raise ValueError(f'private output is tracked: {name}')
         if path.exists() and path.read_text() != value:
             old_hash = old_state.get('outputs',{}).get(name)
@@ -114,6 +122,20 @@ def validate_write(repo, out, private, old_state):
                 raise ValueError(f'unmanaged or modified output: {name}')
             if name == 'CLAUDE.local.md' and path.read_text().count(BEGIN) not in (0,1):
                 raise ValueError('malformed local instructions')
+
+def obsolete_guide(repo, out, private, old_state):
+    guide = repo/GUIDE
+    if GUIDE in out or not (guide.exists() or guide.is_symlink()):
+        return None
+    owned = is_generated_guide(guide)
+    old_hash = old_state.get('outputs', {}).get(GUIDE)
+    if not owned and not old_hash:
+        return None
+    if not owned or (old_hash and digest(guide.read_bytes()) != old_hash):
+        raise ValueError(f'unmanaged or modified output: {GUIDE}')
+    if private and tracked(repo, GUIDE):
+        raise ValueError(f'private output is tracked: {GUIDE}')
+    return guide
 
 def check_hooks(repo, common):
     current = git(repo,'config','--local','--get','core.hooksPath',check=False)
@@ -202,11 +224,12 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
             (kit/'core/templates/agent-kit.toml').read_text())
         # Validate before touching the repository.
         with tempfile.TemporaryDirectory(prefix='agent-kit-overlay-') as tmp:
-            validation = Path(tmp)/'overlay.toml'; validation.write_text(config_text); overlay(validation)
+            validation = Path(tmp)/'overlay.toml'; validation.write_text(config_text)
             out = outputs(repo,kit,validation,mode == 'private')
         state = state_path(common,repo)
         old_state = json.loads(state.read_text()) if state.exists() else {}
         validate_write(repo,out,mode == 'private',old_state)
+        remove_guide = obsolete_guide(repo,out,mode == 'private',old_state)
         if mode == 'private': check_hooks(repo,common)
         if mode == 'shared':
             vendor = repo/'.agent-kit'
@@ -223,6 +246,7 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
             if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n')
         if not keep_overlay: atomic(overlay_path,config_text)
         for name,text in out.items(): atomic(repo/name,text)
+        if remove_guide: remove_guide.unlink()
         atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
         registry[key] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}
         save_registry(registry)
@@ -256,7 +280,10 @@ def doctor_report(path):
             if not (kit/'MANIFEST.json').exists(): errors.append('release missing')
             else:
                 manifest=json.loads((kit/'MANIFEST.json').read_text())
-                if hashes(kit)!=manifest['files'] or manifest['hash']!=data['hash']: errors.append('release drift')
+                files = hashes(kit)
+                if (files != manifest['files'] or manifest['hash'] != data['hash'] or
+                    digest(json.dumps(files, sort_keys=True).encode()) != data['hash']):
+                    errors.append('release drift')
             for tool in ('heavy','pr-watch','checkpoint'):
                 executable=kit/'tools'/tool
                 if not executable.is_file() or not os.access(executable,os.X_OK): errors.append('tool missing or not executable: '+tool)
@@ -265,10 +292,23 @@ def doctor_report(path):
                 expected=outputs(repo,kit,config,mode=='private')
                 for name,value in expected.items():
                     p=repo/name
-                    if p.is_symlink() or not p.exists() or p.read_text()!=value: errors.append('missing or stale: '+name)
+                    if output_symlink(repo, name) or not p.is_file() or p.read_text()!=value: errors.append('missing or stale: '+name)
                     if mode=='private':
                         if tracked(repo,name): errors.append('tracked private file: '+name)
                         if not git(repo,'check-ignore','--no-index','--',name,check=False): errors.append('not excluded: '+name)
+                if GUIDE in expected:
+                    # The expected guide links to the outputs checked above and
+                    # to the release files already checked against the manifest.
+                    if kit.is_symlink():
+                        errors.append('symlinked release: '+str(kit))
+                    for rule in (kit/'core/rules').glob('*.md'):
+                        if output_symlink(kit, rule.relative_to(kit)):
+                            errors.append('symlinked rule: '+rule.name)
+                    runner = kit/'tools/run-quiet'
+                    if not runner.is_file() or not os.access(runner,os.X_OK):
+                        errors.append('tool missing or not executable: run-quiet')
+                elif is_generated_guide(repo/GUIDE):
+                    errors.append('stale: '+GUIDE)
                 if mode=='private' and git(repo,'config','--get','core.hooksPath',check=False)!=str(common/'agent-kit-hooks'): errors.append('worktree materialization hook inactive')
                 if mode=='private':
                     dispatcher=common/'agent-kit-hooks/post-checkout'

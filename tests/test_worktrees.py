@@ -590,11 +590,18 @@ os.execv({real_git!r}, [{real_git!r}]+args)
         self.assertTrue(any('personal-notes' in path for path in row['ignored_data']))
 
     def test_user_excludes_after_kit_marker_are_not_kit_outputs(self):
-        with (self.repo/'.git/info/exclude').open('a') as f: f.write('/valuable-private-data\n')
+        from generate import GUIDE, GUIDE_HEADER
+        with (self.repo/'.git/info/exclude').open('a') as f:
+            f.write(f'/valuable-private-data\n/{GUIDE}\n')
         wt=self.worktree('custom-exclude'); (wt/'valuable-private-data').write_text('valuable')
+        guide = wt/GUIDE
+        guide.write_text('Project notes')
         row=self.rows()['custom-exclude']
         self.assertNotEqual(row['verdict'],'auto')
         self.assertIn('valuable-private-data',row['ignored_data'])
+        self.assertIn(GUIDE,row['ignored_data'])
+        guide.write_text(GUIDE_HEADER+'# Agent-kit guide\n')
+        self.assertIn(GUIDE,self.rows()['custom-exclude']['disposable_ignored'])
 
     def test_detached_head_with_surviving_ref_requires_remote_ref(self):
         wt=self.worktree('referenced',detached=True); head=self.commit(wt)

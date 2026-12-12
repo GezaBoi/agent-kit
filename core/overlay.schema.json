@@ -31,6 +31,16 @@
     ]
   },
   "properties": {
+    "agents_md": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": ["inline", "compact"],
+          "default": "inline"
+        }
+      }
+    },
     "orchestrator": {
       "type": "object",
       "additionalProperties": false,

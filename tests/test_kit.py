@@ -3,11 +3,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import unquote
 
 ROOT=Path(__file__).resolve().parents[1]
 TAG='v'+(ROOT/'VERSION').read_text().strip()
@@ -56,6 +58,139 @@ class KitTests(unittest.TestCase):
         self.assertNotEqual(self.sync_failure('shared').returncode,0)
         self.assertEqual(skill.read_text(),'owner edit')
     def sync_failure(self,mode): return self.cli('sync',self.repo,'--mode',mode,'--source',self.source,ok=False)
+
+    def test_instruction_mode_round_trip(self):
+        overlay = ROOT/'core/templates/agent-kit.toml'
+        config = self.base/'compact.toml'
+        config.write_text(overlay.read_text()+'\n[agents_md]\nmode = "compact"\n')
+        explicit_inline = self.base/'inline.toml'
+        explicit_inline.write_text(overlay.read_text()+'\n[agents_md]\nmode = "inline"\n')
+        for mode in ('shared', 'private'):
+            with self.subTest(mode=mode):
+                repo = self.base/mode
+                run('git', 'clone', self.origin, repo)
+                self.sync(mode, repo)
+                entrypoints = ('AGENTS.md', 'CLAUDE.md') if mode == 'shared' else (
+                    'AGENTS.override.md', 'CLAUDE.local.md')
+                inline = {name: (repo/name).read_text() for name in entrypoints}
+                self.assertIn('# Model Routing', inline[entrypoints[0]])
+                role_skill = repo/'.agents/skills/agent-kit-lead/SKILL.md'
+                inline_skill = role_skill.read_bytes()
+                self.cli('sync', repo, '--source', self.source, '--overlay', config)
+                compact = {name: (repo/name).read_text() for name in entrypoints}
+                for name, text in compact.items():
+                    if name == 'CLAUDE.md':
+                        self.assertEqual(text, inline[name])
+                        self.assertIn('@AGENTS.md', text)
+                        continue
+                    block = generate.BEGIN + text.split(generate.BEGIN)[1].split(generate.END)[0] + generate.END
+                    self.assertLessEqual(len(block.encode('utf-8')), 1500)
+                    for essential in ('role=<exact Paseo profile name>', 'Before acting',
+                                      'after every compaction', 'agent-kit run-quiet',
+                                      'Follow the repository instructions.', generate.GUIDE):
+                        self.assertIn(essential, block)
+                    self.assertNotIn('# Model Routing', block)
+                self.assertEqual(role_skill.read_bytes(), inline_skill)
+                guide = repo/generate.GUIDE
+                guide_text = guide.read_text()
+                links = [(repo/unquote(url)).resolve() for url in re.findall(r'\]\(([^)]+)\)', guide_text)]
+                release = repo/'.agent-kit' if mode == 'shared' else next((self.base/'data').iterdir())
+                rules = sorted((release/'core/rules').glob('*.md'))
+                skills = [repo/generate.skill_path(tool, role) for tool in generate.SKILL_DIRS
+                          for role in generate.ROLES]
+                self.assertCountEqual(links, [path.resolve() for path in rules + skills])
+                self.assertTrue(all(path.is_file() for path in links))
+                self.cli('doctor', repo)
+                self.cli('sync', repo, '--source', self.source)
+                self.assertEqual(guide.read_text(), guide_text)
+                self.assertEqual({name: (repo/name).read_text() for name in entrypoints}, compact)
+                if mode == 'private':
+                    self.assertEqual(run('git', 'status', '--porcelain', cwd=repo).stdout, '')
+                    worktree = self.base/'compact-worktree'
+                    run('git', 'worktree', 'add', '-b', 'compact', worktree, cwd=repo, env=self.env)
+                    self.cli('doctor', worktree)
+                for inline_config in (explicit_inline, overlay):
+                    self.cli('sync', repo, '--source', self.source, '--overlay', inline_config)
+                    self.assertFalse(guide.exists())
+                    self.assertEqual({name: (repo/name).read_text() for name in entrypoints}, inline)
+                    self.cli('doctor', repo)
+                if mode == 'private':
+                    self.assertFalse((worktree/generate.GUIDE).exists())
+                    self.cli('doctor', worktree)
+
+    def test_compact_offline_generation_links_long_safety(self):
+        self.sync('shared')
+        kit = self.repo/'.agent-kit'
+        config = self.repo/'agent-kit.toml'
+        inline = config.read_text()
+        original = (self.repo/'AGENTS.md').read_bytes()
+        safety = 'é' * 700
+        compact = re.sub(r'^safety_prelude = .*$', f'safety_prelude = "{safety}"', inline, flags=re.M)
+        config.write_text(compact+'\n[agents_md]\nmode = "compact"\n')
+        run(sys.executable, kit/'generate.py', self.repo)
+        block = (self.repo/'AGENTS.md').read_bytes().split(generate.BEGIN.encode(), 1)[1]
+        self.assertLessEqual(len(block) + len(generate.BEGIN), 1500)
+        self.assertIn(b'#project-safety', block)
+        self.assertNotIn(safety.encode(), block)
+        self.assertIn(f'## Project safety\n\n{safety}\n', (self.repo/generate.GUIDE).read_text())
+        run(sys.executable, kit/'generate.py', self.repo, '--check')
+        self.cli('doctor', self.repo)
+        config.write_text(inline)
+        self.assertEqual(run(sys.executable, kit/'generate.py', self.repo, '--check', ok=False).returncode, 1)
+        run(sys.executable, kit/'generate.py', self.repo)
+        self.assertFalse((self.repo/generate.GUIDE).exists())
+        self.assertEqual((self.repo/'AGENTS.md').read_bytes(), original)
+        run(sys.executable, kit/'generate.py', self.repo, '--check')
+        self.cli('doctor', self.repo)
+
+    def test_doctor_checks_compact_targets_and_manifest(self):
+        config = self.base/'compact.toml'
+        config.write_text((ROOT/'core/templates/agent-kit.toml').read_text()+'\n[agents_md]\nmode = "compact"\n')
+        self.cli('sync', self.repo, '--mode', 'shared', '--source', self.source, '--overlay', config)
+        self.cli('doctor', self.repo)
+        guide = self.repo/generate.GUIDE
+        skill = self.repo/'.claude/skills/agent-kit-orchestrator/SKILL.md'
+        rule = self.repo/'.agent-kit/core/rules/model-routing.md'
+        saved = guide.read_bytes()
+        guide.write_bytes(saved.replace(b'core/rules/model-routing.md', b'core/rules/missing.md'))
+        result = self.cli('doctor', self.repo, ok=False)
+        self.assertIn('missing or stale: '+generate.GUIDE, json.loads(result.stdout)['errors'])
+        result = self.cli('sync', self.repo, '--source', self.source,
+                          '--overlay', ROOT/'core/templates/agent-kit.toml', ok=False)
+        self.assertIn('unmanaged or modified output: '+generate.GUIDE, result.stderr)
+        self.assertIn(b'core/rules/missing.md', guide.read_bytes())
+        guide.write_bytes(saved)
+        saved = skill.read_bytes()
+        skill.unlink()
+        result = self.cli('doctor', self.repo, ok=False)
+        self.assertIn('missing or stale: '+str(skill.relative_to(self.repo)), json.loads(result.stdout)['errors'])
+        skill.write_bytes(saved)
+        saved = rule.read_bytes()
+        for content in (None, b'modified vendored rule'):
+            if content is None:
+                rule.unlink()
+            else:
+                rule.write_bytes(content)
+            result = self.cli('doctor', self.repo, ok=False)
+            self.assertIn('release drift', json.loads(result.stdout)['errors'])
+            rule.write_bytes(saved)
+        identical = self.base/'same-rule.md'
+        identical.write_bytes(saved)
+        rule.unlink()
+        rule.symlink_to(identical)
+        result = self.cli('doctor', self.repo, ok=False)
+        self.assertIn('symlinked rule: model-routing.md', json.loads(result.stdout)['errors'])
+        rule.unlink()
+        rule.write_bytes(saved)
+        self.cli('doctor', self.repo)
+
+    def test_agents_md_overlay_rejects_invalid_settings(self):
+        config = ROOT/'core/templates/agent-kit.toml'
+        data = generate.overlay(config)
+        for options in ('compact', {'mode': 'short'}, {'mode': 'compact', 'unknown': True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, 'agents_md'):
+                generate.validate_overlay({**data, 'agents_md': options})
+
     def test_private_clean_excluded_and_plain_worktree(self):
         self.sync('private')
         self.assertEqual(run('git','status','--porcelain',cwd=self.repo).stdout,'')

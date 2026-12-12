@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 
+from generate import GUIDE, is_generated_guide
 from .machine import disposable, janitor_paths, project_context
 
 REGENERABLE = {'.venv', 'venv', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache',
@@ -69,7 +70,7 @@ def kit_paths(common):
     if marker not in lines:
         return set()
     roles = '(?:orchestrator|lead|implementer|reviewer|risk-reviewer|watcher)'
-    known = re.compile(r'(?:AGENTS\.override\.md|CLAUDE\.local\.md|'
+    known = re.compile(r'(?:AGENTS\.override\.md|CLAUDE\.local\.md|'+re.escape(GUIDE)+r'|'
                        r'\.(?:claude|codex|agents)/skills/agent-kit-'+roles+r'/SKILL\.md|'
                        r'\.claude/commands/agent-kit-'+roles+r'\.md)')
     return {line.lstrip('/') for line in lines[lines.index(marker)+1:]
@@ -346,7 +347,8 @@ def ignored_paths(path, entries, kit, extra, *, preserve=(), identical=(), main=
         elif clean in identical:
             (regenerated if identical_file(target, main, clean) else data).append(name)
         else:
-            disposable_path = inherited or clean in kit or is_disposable(clean, extra)
+            kit_output = clean in kit and (clean != GUIDE or is_generated_guide(target))
+            disposable_path = inherited or kit_output or is_disposable(clean, extra)
             directory = not target.is_symlink() and target.is_dir()
             prefix = clean+'/'
             inspect_children = any(prefix.startswith(part) or part.startswith(prefix) for part in prefixes)

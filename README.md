@@ -63,6 +63,21 @@ diff; agent-kit does not alter its delivery policy. No automatic cross-mode
 conversion is offered, because it could remove tracked files or publish private
 rules. Reconcile existing files and the registry explicitly before changing mode.
 
+Set `[agents_md]` / `mode = "compact"` in the overlay to keep the generated
+instruction block within 1,500 UTF-8 bytes, including its markers. The block links
+to `.agent-kit-guide.md`, which lists the generated role skills and the full rules
+already vendored under `.agent-kit/core/rules/`. Commit the guide in shared mode.
+The project safety prelude stays in the block when it fits. Longer preludes are
+linked from the block and must be read before acting. The byte limit applies to
+the generated block. The project still owns its surrounding instructions.
+
+The default is `mode = "inline"`. Run generation or sync after changing the
+overlay option. Shared Claude continues to import `AGENTS.md`. Private sync uses
+the selected format in `AGENTS.override.md` and `CLAUDE.local.md`, excludes the
+compact guide locally, and points its rule links at the pinned machine release.
+`doctor` checks the generated guide and its targets against the expected
+outputs and release manifest.
+
 ## Private mode and worktrees
 
 **Private installation and upgrades are a one-time human/orchestrator step per
@@ -149,6 +164,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `targeted_tests` | string array | Iteration/review checks |
 | `heavy_classes` | string array | Classes used by the project |
 | `profiles` | string map, optional | Role to local profile name; documentation only |
+| `agents_md.mode` | `inline` or `compact`, optional | Entrypoint format for generated instruction files |
 | `friction` | table, optional | Machine-local storage and fix-proposal thresholds; see [friction contract](docs/friction.md) |
 | `disposable` | string array, optional | Ignored paths/globs safe to regenerate during workspace cleanup; project opt-in |
 | `preserve` | string array, optional | Ignored paths/globs treated as data even when a disposal rule matches |

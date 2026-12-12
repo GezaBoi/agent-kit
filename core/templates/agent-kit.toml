@@ -9,6 +9,10 @@ heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test",
 [profiles]
 # lead = "Local profile name"
 
+# Optional short instruction entrypoint; defaults to inline.
+# [agents_md]
+# mode = "compact"
+
 # Optional per-project cap; 0 = unlimited and overrides the machine default.
 # [heavy]
 # project_max = 1

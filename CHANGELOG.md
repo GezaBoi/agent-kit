@@ -1,7 +1,11 @@
-# Unreleased
+# 0.9.3
 
-- Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the existing `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project.
-- The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time.
+- Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project. Agent-kit commands on a machine without setup print a one-line hint.
+- The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time. `/tour` replays it.
+- Add the `/o` owner walk-through skill: the orchestrator checks the board against live state, fixes stale entries, then asks about each item needing the owner one question at a time, records decisions and owner to-dos on the board.
+- Add opt-in `[agents_md] mode = "compact"` for shared and private sync. The short instruction block keeps the essentials and links to a guide with full rules, role skills, and any safety prelude too long to inline. Doctor validates the guide and its targets.
+- `board goal reopen` also clears a goal's parked state.
+- Orchestrator rule: goals waiting on the owner stay open with a `board ask` on a deliverable; park only work deliberately on hold.
 
 # 0.9.2
 
