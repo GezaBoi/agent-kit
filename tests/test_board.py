@@ -717,10 +717,18 @@ esac
                          [{'deliverable': 'work', **latest_wait}])
         self.assertTrue(self.board('show', 'work', '--viewer', 'Alex')['item']['derived']['waiting_on_you'])
         again = self.board('ask', 'work', 'Which host?')['question']
+        for state in ('open', 'seen'):
+            if state == 'seen':
+                self.board('seen', 'work', again['id'])
+            item = self.board('show', 'work', '--viewer', 'Alex')['item']
+            self.assertEqual(item['questions'][-1]['state'], state)
+            self.assertEqual(item['owner_wait'], latest_wait)
+            self.assertTrue(item['derived']['owner_wait_suppressed'])
+            self.assertFalse(item['derived']['waiting_on_you'])
+            self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
         again = self.board('with-owner', 'work', again['id'])['question']
-        ambiguous = self.board('goal', 'list')['goals'][0]['owner_waits']
-        self.assertEqual(ambiguous, [
-            {'deliverable': 'work', **latest_wait},
+        routed_waits = self.board('goal', 'list')['goals'][0]['owner_waits']
+        self.assertEqual(routed_waits, [
             {'deliverable': 'work', 'question_id': again['id'], 'reason': again['text'],
              'for': 'Alex', 'since': again['with_owner_at']},
         ])

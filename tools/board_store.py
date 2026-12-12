@@ -363,12 +363,12 @@ def visible_owner_wait(item, owner, *, synthesized):
     wait = item['owner_wait']
     if not wait or not synthesized or wait['for'].casefold() != owner.casefold():
         return wait
-    # A checkpoint can mirror a unique board question. A wait renewed after
-    # its answer may be asking again.
-    matches = [question for question in item['questions'] if question['text'] == wait['reason']]
-    if len(matches) == 1:
-        answer = matches[0]['answer']
-        if answer is None or datetime.fromisoformat(wait['since']) <= datetime.fromisoformat(answer['at']):
+    # An unanswered match takes precedence over older answers. A checkpoint
+    # renewed after all matching answers may be asking again.
+    since = datetime.fromisoformat(wait['since'])
+    for question in item['questions']:
+        answer = question['answer']
+        if question['text'] == wait['reason'] and (answer is None or since <= datetime.fromisoformat(answer['at'])):
             return None
     return wait
 

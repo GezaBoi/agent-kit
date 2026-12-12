@@ -15,8 +15,8 @@ through the Lead to the Orchestrator. The shared delivery rule avoids producing
 duplicate acknowledgments and unchanged interim forwards, while explicitly
 reporting questions, errors, permission needs, completions and material status
 changes from notification-only turns, including already-followed turns. Pure
-reports to the parent use `send_agent_prompt` with `notifyOnFinish:false` or
-`paseo send --no-wait` when MCP is unavailable. Keep native callbacks enabled
+reports to a caller use `send_agent_prompt` with `notifyOnFinish:false` or
+`paseo send --no-wait CALLER_ID "REPORT"` when MCP is unavailable. Keep native callbacks enabled
 for delegated work. Fleet-watch-managed heartbeats still end blocked runs with one
 stable `BLOCKED: <description>` line, report first or changed status, and route
 human gates through the board.
