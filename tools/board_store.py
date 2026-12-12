@@ -383,7 +383,7 @@ def goal_items(data, identifier):
     return (item for item in data['items'].values() if item['_goal_id'] == identifier)
 
 
-def goal_waits(item, owner):
+def goal_waits(item, owner, *, synthesized):
     if item['status'] == 'done':
         return []
     deliverable = item['deliverable']
@@ -393,12 +393,16 @@ def goal_waits(item, owner):
              for question in questions if question['answer'] is None and question.get('resolution') is None]
     wait = item['owner_wait']
     if item['status'] == 'waiting_on_owner' and wait:
-        # A recorded wait or checkpoint can repeat the board question. Exact
-        # text and recipient identify it only when there is one matching ask.
-        same_question = (wait['for'].casefold() == owner.casefold()
-                         and sum(question['text'] == wait['reason'] for question in questions) == 1)
-        if not same_question:
-            waits.append({'deliverable': deliverable, **wait})
+        # A saved wait is independent. A checkpoint wait can mirror a
+        # unique board question, but a checkpoint renewed after the answer
+        # may be asking again.
+        if synthesized and wait['for'].casefold() == owner.casefold():
+            matches = [question for question in questions if question['text'] == wait['reason']]
+            if len(matches) == 1:
+                answer = matches[0]['answer']
+                if answer is None or datetime.fromisoformat(wait['since']) <= datetime.fromisoformat(answer['at']):
+                    return waits
+        waits.append({'deliverable': deliverable, **wait})
     return waits
 
 
@@ -408,7 +412,8 @@ def project_goal(goal, items, repository, timestamp, viewer):
     running = next((status for status in RUNNING if status in statuses), None)
     deliverables = [project_item(item, repository, timestamp, viewer)
                     for item in items]
-    waits = [wait for item in deliverables for wait in goal_waits(item, repository['project_owner'])]
+    waits = [wait for saved, item in zip(items, deliverables, strict=True)
+             for wait in goal_waits(item, repository['project_owner'], synthesized=saved['owner_wait'] is None)]
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
     status = ('done' if goal['closure'] else 'active' if running else
               'waiting_on_owner' if waits else 'paused')

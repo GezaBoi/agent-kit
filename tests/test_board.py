@@ -242,11 +242,19 @@ esac
         self.board('answer', 'blocked', second['id'], '--text', 'Approved')
         self.assertEqual(release()['status'], 'paused')
         self.assertEqual(release()['owner_waits'], [])
-        self.board('waiting', 'work', '--reason', 'Choose scope')
-        self.assertEqual(release()['owner_waits'], [])
+        repeated = self.board('waiting', 'work', '--reason', 'Choose scope')['item']['owner_wait']
+        self.assertEqual(release()['owner_waits'], [{'deliverable': 'work', **repeated}])
+        self.assertEqual(release()['status'], 'waiting_on_owner')
+        new_ask = self.board('ask', 'work', 'Choose scope')['question']
+        self.assertEqual(release()['owner_waits'], [
+            {'deliverable': 'work', **repeated},
+            {'deliverable': 'work', 'question_id': new_ask['id'], 'reason': new_ask['text'],
+             'for': 'Alex', 'since': new_ask['asked_at']},
+        ])
         self.assertEqual(self.board('show', 'work')['item']['status'], 'waiting_on_owner')
-        self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')
-        self.assertEqual(release()['owner_waits'][0]['for'], 'Vendor')
+        vendor = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')['item']['owner_wait']
+        self.assertEqual([wait for wait in release()['owner_waits'] if 'question_id' not in wait],
+                         [{'deliverable': 'work', **vendor}])
 
     def test_goal_stale_thresholds_and_movement(self):
         ages = {'day-one': 47, 'day-two': 48, 'day-five': 120, 'closed': 120}
@@ -573,6 +581,17 @@ esac
         self.assertEqual([(wait['question_id'], wait['since']) for wait in waits], [(asked['id'], asked['asked_at'])])
         self.board('answer', 'work', asked['id'], '--text', 'Host A')
         self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        self.run_cmd(ROOT/'tools'/'checkpoint', 'write', path, input=json.dumps(cp))
+        latest_wait = self.board('show', 'work')['item']['owner_wait']
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'],
+                         [{'deliverable': 'work', **latest_wait}])
+        again = self.board('ask', 'work', 'Which host?')['question']
+        ambiguous = self.board('goal', 'list')['goals'][0]['owner_waits']
+        self.assertEqual(ambiguous, [
+            {'deliverable': 'work', **latest_wait},
+            {'deliverable': 'work', 'question_id': again['id'], 'reason': again['text'],
+             'for': 'Alex', 'since': again['asked_at']},
+        ])
         self.board('start', 'work', '--next', 'Overrides old checkpoint', cwd=linked)
         self.assertEqual(self.board('show', 'work')['item']['status'], 'in_progress')
         cp.update(repository=str(self.make_repo('unrelated')), objective='Wrong repo')
