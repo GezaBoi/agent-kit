@@ -246,6 +246,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('record candidate smoke evidence',
                       self.release('--branch', 'plugin', '--apply', '--yes', code=2).stderr)
         screenshot.write_bytes(b'fixture screenshot')
+        self.assertIn('check out the exact candidate',
+                      self.release('--branch', 'plugin', *options, code=2).stderr)
         self.release(*options, cwd=worktree)
         artifacts = list((self.data/'evidence'/'release-command'/TAG).glob('*'))
         self.assertEqual(len(artifacts), 1)
@@ -260,6 +262,87 @@ class ReleaseTests(unittest.TestCase):
         self.release('--branch', 'plugin', '--apply', '--yes')
         self.release('--apply', '--yes')
         self.assertEqual(self.seen(), ['gate', 'paseo plugin reload work-board'])
+
+    def test_s3_resume_after_published_main_advances(self):
+        self.branch('plugin', 'plugins/work-board/client/pills.tsx')
+        self.git('checkout', 'main')
+        reload_fail = self.base/'fail-reload'
+        reload_fail.touch()
+        self.script(self.fake/'paseo', '[ "$*" = "plugin reload work-board" ] || exit 99\n'
+                    f'[ ! -f {shlex.quote(str(reload_fail))} ] || exit 1\n'
+                    'echo "paseo $*" >> "$FIXTURE_CALLS"\n')
+        failed = self.release('--branch', 'plugin', '--skip-smoke', 'fixture preview',
+                              '--apply', '--yes', code=2)
+        self.assertIn('work-board reload failed', failed.stderr)
+        released = self.git('rev-parse', TAG).stdout.strip()
+        other = self.base/'other'
+        self.git('clone', self.origin, other)
+        (other/'advance').touch()
+        self.commit('advance main after published release', cwd=other)
+        self.git('push', 'origin', 'main', cwd=other)
+        reload_fail.unlink()
+        self.assertIn('git fetch origin main', self.release('--apply', '--yes', code=2).stderr)
+        self.git('fetch', 'origin', 'main')
+        self.git('merge', '--ff-only', 'FETCH_HEAD')
+        advanced = self.git('rev-parse', 'HEAD').stdout.strip()
+        result = self.release('--apply', '--yes')
+        self.assertIn('Atomic publish | verified', result.stdout)
+        self.assertEqual(self.git('rev-parse', 'HEAD', TAG).stdout.split(), [advanced, released])
+        self.assertEqual(self.git('--git-dir', self.origin, 'rev-parse', 'main', TAG).stdout.split(),
+                         [advanced, released])
+        self.assertEqual(self.seen(), ['gate', 'paseo plugin reload work-board'])
+
+    def test_s4_preserves_a_marked_file_edited_during_validate_write(self):
+        repo = self.register('private', 'private')
+        marked = repo/'CLAUDE.local.md'
+        original = marked.read_bytes()
+        real_git = shlex.quote(shutil.which('git'))
+        self.script(self.fake/'git', f'''
+if [ "$2" = {shlex.quote(str(repo))} ] && [ "$3 $4 $5 $6" = "--literal-pathspecs ls-files -z --" ]; then
+    printf '\nconcurrent owner edit\n' >> {shlex.quote(str(marked))}
+fi
+exec {real_git} "$@"
+''')
+        result = self.release('--apply', '--yes', code=2)
+        self.assertIn('skipped: dirty managed files', result.stdout)
+        self.assertEqual(marked.read_bytes(), original + b'\nconcurrent owner edit\n')
+        self.assertEqual(self.pins(), [OLD])
+        (self.fake/'git').unlink()
+        marked.write_bytes(original)
+        self.release('--apply', '--yes')
+        self.assertEqual(self.pins(), [TAG])
+
+    def test_s4_interrupted_snapshot_staging_is_safe_to_retry(self):
+        repo = self.base/'fresh'
+        self.git('init', '--initial-branch=main', repo)
+        (repo/'README.md').write_text('rollout target\n')
+        self.commit('target baseline', cwd=repo)
+        fault = self.base/'fault'
+        fault.mkdir()
+        (fault/'sitecustomize.py').write_text(
+            'import os, shutil\n'
+            'from pathlib import Path\n'
+            'original = shutil.copytree\n'
+            'def interrupted(source, dest, *args, **kwargs):\n'
+            '    dest = Path(dest)\n'
+            '    if dest.parent.name.startswith(".agent-kit-install-"):\n'
+            '        dest.mkdir()\n'
+            '        (dest / "partial").touch()\n'
+            '        os._exit(37)\n'
+            '    return original(source, dest, *args, **kwargs)\n'
+            'shutil.copytree = interrupted\n')
+        self.env['PYTHONPATH'] = str(fault)
+        self.cli('sync', '--source', self.source, '--version', OLD, '--mode', 'shared', repo, code=37)
+        self.assertFalse(list(self.data.glob(f'{OLD}-*')))
+        self.assertTrue(list(self.data.glob('.agent-kit-install-*/release/partial')))
+        self.env.pop('PYTHONPATH')
+        self.cli('sync', '--source', self.source, '--version', OLD, '--mode', 'shared', repo)
+        self.assertEqual(self.pins(), [OLD])
+        cached, = self.data.glob(f'{OLD}-*')
+        (cached/'MANIFEST.json').write_text('{}')
+        self.assertIn('installed release was modified',
+                      self.cli('sync', '--source', self.source, '--version', OLD, repo, code=2).stderr)
+        self.assertEqual((cached/'MANIFEST.json').read_text(), '{}')
 
     def fail_hook_install(self, repo):
         real_git = shlex.quote(shutil.which('git'))
@@ -330,18 +413,21 @@ exec {real_git} "$@"
         self.assertEqual(self.seen(), ['gate'])
 
     def test_s4_shared_pinned_sync_doctor_and_retry(self):
-        repo = self.register('shared', 'shared')
+        repo = self.register('shared', 'first')
+        later = self.register('shared', 'second')
         self.commit('adopt generated files', cwd=repo)
+        self.commit('adopt generated files', cwd=later)
         rules = repo/'AGENTS.md'
         clean = rules.read_bytes()
         rules.write_bytes(clean + b'\nowner edit\n')
         result = self.release('--apply', '--yes', code=2)
         self.assertIn('skipped: dirty managed files', result.stdout)
-        self.assertEqual(self.pins(), [OLD])
+        self.assertEqual(self.pins(), [OLD, OLD])
+        self.assertNotIn(f"Sync {str(later)!r}", result.stdout)
         self.assertEqual(rules.read_bytes(), clean + b'\nowner edit\n')
         rules.write_bytes(clean)
         self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
-        self.assertEqual(self.pins(), [TAG])
+        self.assertEqual(self.pins(), [TAG, TAG])
         self.assertEqual(json.loads((repo/'.agent-kit/MANIFEST.json').read_text())['version'], TAG)
         self.release('--apply', '--yes')
         self.assertEqual(self.seen(), ['gate'])

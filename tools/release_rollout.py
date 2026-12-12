@@ -1,10 +1,14 @@
 """Release-only sync checks, held under the same lock as ordinary sync and hooks."""
 import json
+import os
 from pathlib import Path
+import shutil
+import stat
+import tempfile
 
 from sync import (atomic, check_hooks, digest, existing_worktrees, hashes, identity,
                   load_registry, prepare_sync, registry_lock, snapshot, state_path,
-                  write_sync)
+                  sync_overlay_path, write_sync)
 from tools.release import git, ref
 
 
@@ -36,6 +40,72 @@ def safe_path(repo, name, directory=False):
 def file_hash(path):
     return digest(path.read_bytes()) if path.exists() else None
 
+
+def file_input(path):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise DirtyManagedFiles(path.name)
+        return stat.S_IMODE(info.st_mode), digest(path.read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def vendor_input(path):
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise DirtyManagedFiles(path.name)
+    if not path.exists():
+        return None
+    entries = {}
+    for member in [path, *path.rglob('*')]:
+        info = member.lstat()
+        key = str(member.relative_to(path))
+        entries[key] = stat.S_IMODE(info.st_mode) if stat.S_ISDIR(info.st_mode) else file_input(member)
+    return entries
+
+
+def replace_checked_vendor(kit, vendor, expected):
+    stage = Path(tempfile.mkdtemp(prefix='.agent-kit-rollout-', dir=vendor.parent))
+    new, backup = stage/'release', stage/'previous'
+    try:
+        shutil.copytree(kit, new, ignore=shutil.ignore_patterns('__pycache__'))
+        if vendor_input(vendor) != expected:
+            raise DirtyManagedFiles(vendor.name)
+        if expected is not None:
+            os.rename(vendor, backup)
+            if vendor_input(backup) != expected:
+                raise DirtyManagedFiles(vendor.name)
+        if os.path.lexists(vendor):
+            raise DirtyManagedFiles(vendor.name)
+        os.rename(new, vendor)
+        if backup.exists():
+            if vendor_input(backup) != expected:
+                raise DirtyManagedFiles(vendor.name)
+            shutil.rmtree(backup)
+    finally:
+        if backup.exists() and not os.path.lexists(vendor):
+            os.rename(backup, vendor)
+        if not backup.exists():
+            shutil.rmtree(stage)
+
+
+def write_checked(tree, common, mode, kit, manifest, registry, prepared, inputs, vendor,
+                  *, register):
+    overlay = prepared[0]
+    dependencies = (overlay, tree/'AGENTS.md', tree/'CLAUDE.md') if mode == 'private' else (overlay,)
+    outputs = {tree/name for name in prepared[2]}
+
+    def check_inputs(path):
+        dependencies_to_check = dependencies if path in outputs else ()
+        for other in (*dependencies_to_check, path):
+            if other.is_relative_to(tree):
+                safe_path(tree, other.relative_to(tree))
+            if file_input(other) != inputs[other]:
+                raise DirtyManagedFiles(other.name)
+
+    write_sync(tree, common, mode, kit, manifest, registry, prepared, register=register,
+               keep_overlay=True, before_replace=check_inputs,
+               replace_vendor=lambda kit, path: replace_checked_vendor(kit, path, vendor))
 
 def rollout_check(repo, mode, out, old_state, pending, manifest):
     prior = old_state.get('outputs', {})
@@ -99,8 +169,6 @@ def guarded_sync(path, source, tag, expected_common, mode, old_pin, commit):
         kit, manifest = snapshot(source, tag)
         if manifest['commit'] != commit:
             raise ValueError('pinned source commit changed')
-        if read_state(kit/'MANIFEST.json') != manifest:
-            raise ValueError('installed release manifest differs from the tagged source')
         trees = [repo]
         if mode == 'private':
             trees.extend(tree for tree in existing_worktrees(repo) if tree != repo)
@@ -122,29 +190,43 @@ def guarded_sync(path, source, tag, expected_common, mode, old_pin, commit):
         plans = {}
         try:
             for tree, old_state in entries.items():
-                # Generation reads these instructions and the shared overlay.
-                for name in ('AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md') if mode == 'private' else (
-                        'AGENTS.md', 'CLAUDE.md', 'agent-kit.toml'):
-                    safe_path(tree, name)
+                overlay = sync_overlay_path(tree, common, mode)
+                managed_readers = ['AGENTS.md', 'CLAUDE.md']
+                if mode == 'private':
+                    managed_readers.append('CLAUDE.local.md')
+                inputs = {safe_path(tree, name): file_input(tree/name) for name in managed_readers}
+                if overlay.is_relative_to(tree):
+                    safe_path(tree, overlay.relative_to(tree))
+                inputs[overlay] = file_input(overlay)
+                if inputs[overlay] is None:
+                    raise DirtyManagedFiles('registered overlay is missing')
+                if mode == 'private':
+                    inputs[common/'info/exclude'] = file_input(common/'info/exclude')
+                vendor = vendor_input(tree/'.agent-kit') if mode == 'shared' else None
                 prepared = prepare_sync(tree, common, mode, kit, None)
+                for name in prepared[2]:
+                    path = safe_path(tree, name)
+                    if path not in inputs:
+                        inputs[path] = file_input(path)
                 pending = state_path(common, tree).with_suffix('.release.json')
                 checkpoint = rollout_check(tree, mode, prepared[2], old_state,
                                            read_state(pending), manifest)
                 if mode == 'private':
                     check_hooks(tree, common)
-                plans[tree] = prepared, pending, checkpoint
+                plans[tree] = prepared, pending, checkpoint, inputs, vendor
+
+            for tree, (prepared, pending, checkpoint, inputs, vendor) in plans.items():
+                if identity(tree) != (tree, common):
+                    raise ValueError('registered worktree identity changed')
+                # The registry lock coordinates kit writers. A final byte/mode
+                # comparison after staging each write catches intervening user edits.
+                rollout_check(tree, mode, prepared[2], prepared[4], read_state(pending), manifest)
+                if mode == 'private':
+                    atomic(pending, json.dumps(checkpoint) + '\n')
+                write_checked(tree, common, mode, kit, manifest, registry, prepared,
+                              inputs, vendor, register=tree == repo)
+                if mode == 'private':
+                    pending.unlink()
         except DirtyManagedFiles:
             return 3
-
-        for tree, (prepared, pending, checkpoint) in plans.items():
-            if identity(tree) != (tree, common):
-                raise ValueError('registered worktree identity changed')
-            # Repeat the content check immediately before writing. The lock
-            # excludes sync/hook writers, while users can still edit files.
-            rollout_check(tree, mode, prepared[2], prepared[4], read_state(pending), manifest)
-            if mode == 'private':
-                atomic(pending, json.dumps(checkpoint) + '\n')
-            write_sync(tree, common, mode, kit, manifest, registry, prepared, register=tree == repo)
-            if mode == 'private':
-                pending.unlink()
     return 0

@@ -67,8 +67,10 @@ and the tag in one atomic, non-forced push. Origin must support atomic pushes.
 For changes under `plugins/` since the latest reachable published version, use
 the plan's visual checklist in the Paseo browser on the exact candidate.
 Capture a screenshot and record what you checked. From the candidate branch
-worktree the helper uses its committed HEAD. Supply the same ordered
-`--branch` arguments as the release to record evidence from a staged preview.
+worktree the helper uses its committed HEAD. For a preview, check out the
+exact candidate commit printed in the release plan in a linked worktree.
+The plugin files must be clean. When you supply the ordered `--branch`
+arguments, the helper checks that they resolve to the checked-out candidate.
 
 ```sh
 agent-kit release v0.9.3 --record-smoke --screenshot /path/to/screenshot.png \
@@ -88,22 +90,30 @@ After publication, release uses the machine registry and runs pinned
 repository. Keep the release checkout separate from registered shared
 rollout worktrees. Private sync checks all existing worktrees under the
 registry lock, including excluded files, and runs doctor in each. Release
-reports and skips a repository with dirty managed files and exits nonzero
-until all repositories pass. Other project files can have ongoing edits.
+reports a repository with dirty managed files as skipped and stops before
+touching later repositories. Other project files can have ongoing edits.
+After staging a replacement, sync checks the managed bytes and mode again.
+The registry lock coordinates agent-kit writers. Editors still need to avoid
+changing managed files during rollout because the filesystem check and
+replacement are separate operations.
 Shared upgrades leave generated changes for each project's normal review.
 
 After a failure, resolve the reported problem and rerun
 `agent-kit release TAG --apply` from the same main checkout. Once the Git-local
 recovery record exists, the branch list, immutable candidate and smoke override
 are retained. Release verifies the saved progress and re-runs doctor even
-for repositories already pinned to the target. For a test failure, run the
+for repositories already pinned to the target. If main advanced after
+publication, release can resume reload and rollout once it verifies the tag
+and main history. Fetch origin/main if prompted. For a test failure, run the
 gate directly in the release checkout to inspect diagnostics. Release hides
 subprocess output, including Git, test, sync and Paseo diagnostics, because
 it can contain credentials. For an interrupted shared sync that leaves
 partially written managed files, inspect the target's Git status. Restore the
 managed paths to the clean pre-rollout revision and move aside any newly
-created untracked managed files before retrying. Preserve any owner changes
-while reconciling; ordinary shared upgrades should be committed through the
+created untracked managed files before retrying. If a race prevented
+restoring the previous vendor directory, look for it under
+`.agent-kit-rollout-*/previous` in the affected checkout. Preserve owner changes
+while reconciling. Commit ordinary shared upgrades through the
 project's workflow before a later release. If a process stops during the
 Paseo reload before success is recorded, a retry can request the reload again.
 

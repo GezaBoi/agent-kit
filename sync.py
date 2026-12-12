@@ -56,11 +56,12 @@ def save_registry(repos):
         for k,v in sorted(item.items()): text += k + ' = ' + json.dumps(v) + '\n'
     atomic(path, text)
 
-def atomic(path, text):
+def atomic(path, text, *, before_replace=None):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.agent-kit-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as f: f.write(text)
+        if before_replace is not None: before_replace(path)
         os.replace(name, path)
     finally:
         if os.path.exists(name): os.unlink(name)
@@ -86,12 +87,22 @@ def snapshot(source, version):
         release_hash = digest(json.dumps(hashes(temp),sort_keys=True).encode())
         target = locations()[1]/f'{version}-{release_hash[:16]}'
         manifest = {'version':version, 'commit':commit, 'hash':release_hash, 'files':hashes(temp)}
-        if target.exists():
-            if hashes(target) != manifest['files']: raise ValueError('installed release was modified')
-        else:
+        if not os.path.lexists(target):
             target.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copytree(temp,target)
-            atomic(target/'MANIFEST.json',json.dumps(manifest,indent=2)+'\n')
+            with tempfile.TemporaryDirectory(prefix='.agent-kit-install-', dir=target.parent) as stage:
+                installed = Path(stage)/'release'
+                shutil.copytree(temp,installed)
+                atomic(installed/'MANIFEST.json',json.dumps(manifest,indent=2)+'\n')
+                if not os.path.lexists(target):
+                    try:
+                        os.rename(installed, target)
+                    except OSError:
+                        if not os.path.lexists(target): raise
+        receipt = target/'MANIFEST.json'
+        if (target.is_symlink() or not target.is_dir() or receipt.is_symlink() or not receipt.is_file()
+                or json.loads(receipt.read_text()) != manifest or hashes(target) != manifest['files']
+                or any(path.is_symlink() for path in target.rglob('*'))):
+            raise ValueError('installed release was modified')
     return target, manifest
 
 def state_path(common, repo): return common/'agent-kit-state'/f'{digest(str(repo).encode())[:24]}.json'
@@ -197,25 +208,30 @@ def prepare_sync(repo, common, mode, kit, config, *, first_overlay=None):
     return overlay_path, config_text, out, state, old_state
 
 
-def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, register=True, keep_overlay=False):
+def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, register=True, keep_overlay=False,
+               before_replace=None, replace_vendor=None):
     overlay_path, config_text, out, state, old_state = prepared
     validate_write(repo,out,mode == 'private',old_state)
     if mode == 'private': check_hooks(repo,common)
     if mode == 'shared':
         vendor = repo/'.agent-kit'
-        if vendor.exists():
-            if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
-            old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
-            if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
-            shutil.rmtree(vendor)
-        shutil.copytree(kit,vendor,ignore=shutil.ignore_patterns('__pycache__'))
+        if replace_vendor is not None:
+            replace_vendor(kit, vendor)
+        else:
+            if vendor.exists():
+                if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
+                old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
+                if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
+                shutil.rmtree(vendor)
+            shutil.copytree(kit,vendor,ignore=shutil.ignore_patterns('__pycache__'))
     else:
         exclude = common/'info/exclude'; existing = exclude.read_text() if exclude.exists() else ''
         exclusions = list(out)
         missing = ['/'+name for name in exclusions if '/'+name not in existing.splitlines()]
-        if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n')
-    if not keep_overlay: atomic(overlay_path,config_text)
-    for name,text in out.items(): atomic(repo/name,text)
+        if missing: atomic(exclude,existing.rstrip()+'\n# agent-kit local instruction files\n'+'\n'.join(missing)+'\n',
+                           before_replace=before_replace)
+    if not keep_overlay: atomic(overlay_path,config_text,before_replace=before_replace)
+    for name,text in out.items(): atomic(repo/name,text,before_replace=before_replace)
     atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
     if register:
         registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}

@@ -167,12 +167,23 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
     if resume:
         plan = resume['plan']
         commit = resume.get('commit')
-        allowed = {plan['base'], *(tip for _, tip in plan['branches'])}
-        if (tag != plan['tag'] or origin != plan['origin'] or local not in allowed | {commit}
-                or ((local_tag or remote_tag) and
-                    (not commit or local != commit or local_tag not in ('', commit) or remote_tag not in ('', commit)))
-                or refs[MAIN] != (commit if remote_tag else plan['base'])):
-            raise ReleaseError('main or the target tag conflicts with the approved release')
+        if tag != plan['tag'] or origin != plan['origin']:
+            raise ReleaseError('release tag or origin changed since approval')
+        if remote_tag:
+            if not commit or local_tag != commit or remote_tag != commit:
+                raise ReleaseError('target tag conflicts with the approved release')
+            live_main = refs[MAIN]
+            if not ref(repo, live_main + '^{commit}'):
+                raise ReleaseError('live origin/main is unavailable locally; run git fetch origin main, then retry')
+            if not local or not ancestor(repo, commit, local) or not ancestor(repo, local, live_main):
+                raise ReleaseError('local or live origin/main diverged from the published release')
+        else:
+            if resume.get('published'):
+                raise ReleaseError('published target tag disappeared from origin')
+            allowed = {plan['base'], *(tip for _, tip in plan['branches'])}
+            if (local not in allowed | {commit} or refs[MAIN] != plan['base']
+                    or (local_tag and (local != commit or local_tag != commit))):
+                raise ReleaseError('main or the target tag conflicts with the approved release')
         if commit:
             tested_commit(repo, plan, commit)
         if names and list(names) != [name for name, _ in plan['branches']]:
@@ -194,6 +205,8 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
                 raise ReleaseError('preview HEAD is not descended from live origin/main')
         plan = {'tag': tag, 'origin': origin, 'base': local, 'candidate': candidate,
                 'branches': steps, 'targets': rollout_targets()}
+    if resume and remote_tag:
+        return plan, True
     prior = list(prior_tag(repo, tag, plan['candidate'], refs))
     if prior[0] and version_tuple(tag) <= version_tuple(prior[0]):
         raise ReleaseError('release version must be greater than the prior published tag')
@@ -261,9 +274,13 @@ def record_smoke(repo, plan, args):
         raise ReleaseError('the candidate has no plugin changes')
     if not args.screenshot or not args.note or not args.note.strip():
         raise ReleaseError('--record-smoke requires --screenshot and a nonempty --note')
-    if git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--',
-           'plugins/').stdout:
-        raise ReleaseError('commit plugin changes before recording smoke evidence')
+    if ref(repo, 'HEAD') != plan['candidate']:
+        raise ReleaseError('check out the exact candidate before recording smoke evidence')
+    flags = git(repo, 'ls-files', '-v', '-z', '--', 'plugins/').stdout.split(b'\0')
+    if (any(entry and entry[:1] != b'H' for entry in flags)
+            or git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+                   '--ignore-submodules=none', '--', 'plugins/').stdout):
+        raise ReleaseError('commit plugin changes and use a fully visible index before recording smoke evidence')
     if args.screenshot.is_symlink() or not args.screenshot.is_file():
         raise ReleaseError('smoke screenshot must be a regular file')
     image = args.screenshot.read_bytes()
@@ -368,15 +385,9 @@ def release_lock(path):
         yield
 
 
-def execute(repo, plan, state, state_file, skip, rows):
+def publish(repo, plan, state, save, rows):
     tag = plan['tag']
     tag_ref = f'refs/tags/{tag}'
-
-    def save():
-        atomic(state_file, json.dumps(state, indent=2) + '\n')
-
-    state['skip_smoke'] = skip
-    save()
     candidate = plan['candidate']
     commit = state.get('commit')
     head = ref(repo, 'HEAD')
@@ -446,8 +457,29 @@ def execute(repo, plan, state, state_file, skip, rows):
             raise ReleaseError('origin did not publish the approved main and tag')
         rows[-1] = ('Atomic publish', 'done')
 
+    return commit
+
+
+def execute(repo, plan, published, state, state_file, skip, rows):
+    def save():
+        atomic(state_file, json.dumps(state, indent=2) + '\n')
+
+    state['skip_smoke'] = skip
+    save()
+    tag = plan['tag']
+    if published:
+        commit = state['commit']
+        rows.extend((f'Fast-forward {name}', 'verified') for name, _ in plan['branches'])
+        rows.extend([('Release files and full unittest gate', 'verified'), ('Release commit', commit),
+                     ('Local tag', 'verified'), ('Atomic publish', 'verified')])
+    else:
+        commit = publish(repo, plan, state, save, rows)
+        state['published'] = True
+        save()
+
     if skip or plan['plugin']:
-        rows.append(('Paseo visual smoke', f'override: {skip}' if skip else 'evidence verified'))
+        result = f'override: {skip}' if skip else f'evidence verified at {str(evidence_path(repo, plan)[1])!r}'
+        rows.append(('Paseo visual smoke', result))
     if plan['plugin']:
         rows.append(('Reload work-board', 'verified' if state.get('reloaded') else 'failed'))
         if not state.get('reloaded'):
@@ -456,7 +488,6 @@ def execute(repo, plan, state, state_file, skip, rows):
             save()
             rows[-1] = ('Reload work-board', 'done')
 
-    skipped = False
     for key, path, mode, old_pin in plan['targets']:
         action = f'Sync {path!r}'
         rows.append((action, 'failed'))
@@ -465,8 +496,7 @@ def execute(repo, plan, state, state_file, skip, rows):
                          action, allowed=(0, 3), timeout=600, output=False)
         if result.returncode == 3:
             rows[-1] = (action, 'skipped: dirty managed files')
-            skipped = True
-            continue
+            return False
         rows[-1] = (action, 'done or already pinned')
         target = Path(path)
         worktrees = list(existing_worktrees(target)) if mode == 'private' else [target]
@@ -477,7 +507,7 @@ def execute(repo, plan, state, state_file, skip, rows):
                 raise ReleaseError('rollout worktree identity changed')
             capture(repo, (str(ROOT/'agent-kit'), 'doctor', str(worktree)), action, output=False)
             rows[-1] = (action, 'passed')
-    return not skipped
+    return True
 
 
 def main(argv=None):
@@ -554,7 +584,7 @@ def main(argv=None):
             check_checkout(repo, plan, state)
             if evidence_ok and not read_evidence(repo, plan):
                 raise ReleaseError('smoke evidence changed while awaiting approval')
-            if not execute(repo, plan, state or {'plan': plan}, pending, skip, rows):
+            if not execute(repo, plan, published, state or {'plan': plan}, pending, skip, rows):
                 summarize(rows, resume)
                 return 2
         summarize(rows)
