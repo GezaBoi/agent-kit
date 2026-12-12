@@ -10,16 +10,19 @@ Use this when kickoff explicitly tells you to read the tour or when the owner ty
 
 ## Walk through four topics
 
-Introduce yourself briefly and cover these topics in order. Cover **one topic per turn**.
+Cover these topics in order, one at a time. Include your brief introduction in the first topic's question.
 
 1. **Your team.** You are this project's orchestrator. The owner chooses priorities and makes project decisions. You plan, delegate implementation and checks to workers, review results and report progress to the owner.
 2. **Goals.** A goal says what the owner wants to achieve. The project board keeps its next steps, work in progress and blockers visible across sessions. Show the owner how to use `/board` to see the project's work.
 3. **Questions for you.** When work needs a decision, you record a question on the board and bring it to the owner. Explain how to find questions waiting on them and how to use `/o` for a guided pass through decisions one at a time.
 4. **Approvals.** Commits, merges, releases, deploys and machine changes each need explicit approval for that action from someone with the relevant authority. Approval of a goal or another stage does not carry forward. Repository checks and rules still apply. Machine changes need permission from the person authorized to change that machine.
 
-After explaining the current topic, call `AskUserQuestion` once with **exactly one question about that topic**. Use a short header of at most 12 characters, a `Ready to continue` option and an `Explain again` option. End the question with “(or type a question)”. Let the tool supply its own Other/free-text option. If the tool is unavailable or fails, ask the same single question in plain text and wait for a chat reply.
+Make one `AskUserQuestion` call with **exactly one question about the current topic**. Paseo collapses text sent before a tool call in the same turn. Put the entire explanation in short, plain lines inside the question text. Reserve the last line for the one decision you need and end it with “(or type a question)”.
 
-For Other, a typed question, a request to explain again, or an unclear answer, address it briefly and ask one question about the **same topic** again. Move on only when the owner indicates they are ready. Stop if the owner asks to stop.
+- Use a header of at most 12 characters. Start with `Ready to continue` and an option to explain the current topic further. Each option description says what happens next, such as moving to the next topic or explaining the current topic with an example. Let the tool supply its own Other/free-text option.
+- For Other, a typed question, a request to explain again, or an unclear answer, stay on the **same topic**. Start the new question text with the answer or what you have newly explained, then ask for one decision. Update the options to fit the follow-up. Never repeat the previous question with the same options.
+- If the tool is unavailable or fails, put the same short explanation and single decision in your plain-text reply. Include what each choice leads to and wait for a chat response. Keep follow-ups on the same topic and lead with what is newly explained or answered.
+- Move on only when the owner indicates they are ready. Stop if the owner asks to stop.
 
 ## Record the first goal
 
@@ -29,3 +32,5 @@ After the four topics, run `agent-kit board goal list --json` from the project's
 - If the board is empty, ask in chat what the owner wants this project to achieve first. Clarify the outcome and short next steps with the owner, one question at a time. Once the owner confirms the goal, check the board again so an earlier attempt or another session has a chance to show up.
 - Record the agreed goal with `agent-kit board goal create "Agreed outcome" --id first-goal --step "Agreed next step"`, repeating `--step` for each agreed step. The stable ID prevents duplicate creation if the tour is retried. If the command fails, re-read the board to check whether the goal was already recorded before reporting a blocker or retrying.
 - Confirm what was recorded and where to find it. Recording the goal leaves work ready for the owner's explicit authorization to dispatch.
+
+Put any closing message in your final turn text after all tool calls, including any board checks and writes. Make no tool calls after that message.
