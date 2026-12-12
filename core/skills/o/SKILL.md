@@ -39,34 +39,35 @@ Do this quietly. Don't ask the owner anything yet.
    4. other goals or deliverables that need an owner decision.
 
    Leave out anything that needs nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
-5. Post one short message:
-   - what you checked;
+5. Prepare a short check summary:
    - what you fixed, one line per fix;
    - the agenda as a numbered list, one line per item.
 
-   If the agenda is empty, say so and stop.
+   Put it at the top of the first item's question text, not in a separate message (see Phase 2). If the agenda is empty, end your turn with the summary as your final message.
 
 ## Phase 2 — Walk through, one item at a time
 
 For the current item only:
 
-1. Write a brief as normal text before the question, every time, at most 6 lines:
-   - what the item is;
-   - where it really stands, with the evidence;
-   - what you need from the owner;
-   - your recommendation in one line: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no.
-2. Call the question tool with **exactly one question, about this item only**.
-   - Never put several agenda items in one call. Never ask several questions in one call.
-   - Keep the question to at most two sentences. The context belongs in the brief, not in the question.
+Paseo collapses text you write before a tool call in the same turn into a one-line summary, so the owner never sees it. Everything the owner needs goes **inside the question tool call**.
+
+1. Call the question tool with **exactly one question, about this item only**. Never put several agenda items in one call. Never ask several questions in one call.
+   - The question text carries the brief, in short plain lines:
+     - what the item is and why it matters;
+     - where it really stands, with the evidence;
+     - your recommendation: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no;
+     - the decision you need, as the last line.
+   - Option descriptions state what happens after each choice.
    - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Then "Skip for now".
    - End the question text with "(or type a question)". The free-text answer is how the owner asks back.
    - The header is the item's short name, at most 12 characters.
-3. If the answer is a question, an objection or unclear:
-   - answer it briefly, investigating first if you need to;
-   - then ask about **the same item** again, with options updated to what you now know.
+2. If the answer is a question, an objection, a request to explain, or unclear:
+   - investigate first if you need to;
+   - ask about **the same item** again, and put the answer or the fuller explanation **in the new question text**;
+   - start the new question with what is new ("You asked X: …"), and change the options when what you now know changes them. Never repeat the previous question with the same options.
 
    Repeat until the owner decides or skips. There is no limit on rounds. Depth on one item beats speed through the list.
-4. Once the owner decides, act right away:
+3. Once the owner decides, act right away:
    - record the decision on the board: `board resolve` (or `board ask --follow-up` if a new question remains), `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
    - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
@@ -75,11 +76,11 @@ For the current item only:
    - move to the next item.
 
    Do not prepare later items while the current one is open.
-5. If the owner says stop, or writes something unrelated, end the walk-through. Leave the remaining items as they are.
+4. If the owner says stop, or writes something unrelated, end the walk-through. Leave the remaining items as they are.
 
 ## Wrap-up
 
-Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. Then list the owner's to-dos as recorded on the board, with each draft's file path. If a to-do is not on the board, record it first. Then list what is still open and when it will come back:
+Make all board writes first, so the wrap-up is your final message of the turn with no tool call after it. Otherwise Paseo collapses it. Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. Then list the owner's to-dos as recorded on the board, with each draft's file path. If a to-do is not on the board, record it first. Then list what is still open and when it will come back:
 - skipped items show up again on the next `/o`;
 - dispatched work reports back through the board.
 
