@@ -39,31 +39,31 @@ Do this quietly. Don't ask the owner anything yet.
    4. other goals or deliverables that need an owner decision.
 
    Leave out anything that needs nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
-5. Prepare a short check summary:
+5. Write a short check summary:
    - what you fixed, one line per fix;
    - the agenda as a numbered list, one line per item.
 
-   Put it at the top of the first item's question text, not in a separate message (see Phase 2). If the agenda is empty, end your turn with the summary as your final message.
+   Post it right before the first item's brief. Do all checking and fixing before it, so no tool call comes between the summary and the first question. If the agenda is empty, end your turn with the summary.
 
 ## Phase 2 — Walk through, one item at a time
 
 For the current item only:
 
-Paseo collapses text you write before a tool call in the same turn into a one-line summary, so the owner never sees it. Everything the owner needs goes **inside the question tool call**.
+Write the brief as normal text **immediately** before the question tool call, with no other tool call in between, and make the question stand on its own too. A brief separated from its question by other tool work has shown up condensed in Paseo.
 
 1. Call the question tool with **exactly one question, about this item only**. Never put several agenda items in one call. Never ask several questions in one call.
-   - The question text carries the brief, in short plain lines:
+   - The brief, at most 8 lines:
      - what the item is and why it matters;
      - where it really stands, with the evidence;
-     - your recommendation: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no;
-     - the decision you need, as the last line.
+     - your recommendation: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no.
+   - The question text repeats the core in 2–4 short lines (the point, the recommendation and the decision needed), so it reads on its own.
    - Option descriptions state what happens after each choice.
    - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Then "Skip for now".
    - End the question text with "(or type a question)". The free-text answer is how the owner asks back.
    - The header is the item's short name, at most 12 characters.
 2. If the answer is a question, an objection, a request to explain, or unclear:
    - investigate first if you need to;
-   - ask about **the same item** again, and put the answer or the fuller explanation **in the new question text**;
+   - answer in text immediately before the new question, and repeat the core of the answer in the new question text;
    - start the new question with what is new ("You asked X: …"), and change the options when what you now know changes them. Never repeat the previous question with the same options.
 
    Repeat until the owner decides or skips. There is no limit on rounds. Depth on one item beats speed through the list.
