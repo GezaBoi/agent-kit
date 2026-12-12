@@ -1,3 +1,8 @@
+# Unreleased
+
+- Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the existing `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project.
+- The project orchestrator starts the tour on first launch, taking the owner through the Work Board and their first goal one question at a time.
+
 # 0.9.2
 
 - The Board composer pill and `/board` open the work board beside the agent chat when splits are available. Orchestrators see their project’s goals and can open goal details in the pane. Leads and workers see their scoped deliverable. The plugin requires Paseo 0.20.0 or later.

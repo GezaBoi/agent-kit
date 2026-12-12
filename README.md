@@ -7,14 +7,24 @@ daemons, LaunchAgents or project rollout are installed automatically.
 
 ## Use
 
-Clone this private repository, put its directory on `PATH`, and retain its release
-tags. Releases are pinned tags, never a floating branch:
+Clone this private repository from your organization’s authorized URL and keep
+its release tags. From the clone, run `./agent-kit setup` to configure the machine,
+install the Paseo Work Board and user-level skills, and optionally enroll and
+launch your first project. The wizard asks for an explicit yes before making
+changes. Use `./agent-kit setup --dry-run` or `./agent-kit setup --json` for a
+read-only preview. See the [onboarding guide](docs/onboarding.md) for prerequisites,
+your first conversation, and manual setup.
+
+Add the clone directory to your `PATH` to run `agent-kit` from other checkouts.
+For manual enrollment, choose a release tag in the clone and replace
+`RELEASE_TAG` below. Private mode keeps the overlay outside the checkout.
+Shared mode produces project files you can review and commit.
 
 ```sh
-agent-kit sync /path/to/repo --mode shared --version v0.2.0
-agent-kit sync /path/to/private-repo --mode private --version v0.2.0
-agent-kit status
-agent-kit doctor /path/to/repo
+./agent-kit sync /path/to/repo --mode shared --version RELEASE_TAG
+./agent-kit sync /path/to/private-repo --mode private --version RELEASE_TAG
+./agent-kit status
+./agent-kit doctor /path/to/repo
 ```
 
 `--overlay /path/to/agent-kit.toml` supplies project-specific rules. Without it,
@@ -420,8 +430,9 @@ disable sends, including when the daemon's legacy
 `AGENT_KIT_WORK_BOARD_SEND=true` setting was present at plugin registration.
 If `send` is absent, that legacy setting can opt in. Otherwise sends default
 off. Omit `agent_kit` to search the absolute entries on the daemon's `PATH`.
-An explicit path must identify an absolute executable file. Invalid settings
-cause an error before a board action runs.
+An explicit path must identify the absolute path to the `agent-kit` launcher.
+The daemon user must be able to read and execute it. Invalid settings cause an
+error before a board action runs.
 
 SDK 0.20.0 exposes no authenticated RPC caller principal, so every RPC-capable
 client on an opted-in host is effectively the configured owner for board actions.
@@ -455,10 +466,9 @@ live state (agents, PRs, branches) and fixes stale entries itself. It then asks
 about each item that needs the owner, one question per item, using Claude's
 question tool. A free-text answer works as a question back. It stays on the same
 item until the owner decides or skips, records each decision on the board, then
-moves on. The skill source is `core/skills/o/SKILL.md`. It is installed
-machine-wide as a symlink:
-`ln -s <agent-kit>/core/skills/o ~/.claude/skills/o`. `/o <deliverable>` starts
-with that item.
+moves on. Setup links the skill source at `core/skills/o/SKILL.md` through your
+user-level Claude skills directory. See the [manual setup steps](docs/onboarding.md#install-the-work-board-and-link-the-skills)
+to link it yourself. `/o <deliverable>` starts with that item.
 
 ## Worktree cleanup
 
