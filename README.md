@@ -298,7 +298,7 @@ come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 
 `agent-kit board` records project deliverables, status, next action, blockers,
 checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
-`start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `ask`, `answer`,
+`start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `lint`, `ask`, `answer`,
 `resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
 The plugin also uses `identity` for Git verification and `delivery` to record
 recipient outcomes.
@@ -368,8 +368,8 @@ checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`.
 
-`board check stale [--days N] [--all]` always emits JSON in the same shape with
-only open goals that have reached the threshold or are paused with remaining
+`board check stale [--days N] [--all]` emits JSON with a `lint_command` pointer and
+open goals that have reached the threshold or are paused with remaining
 steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
 two, `orchestrator` from day two, `owner` from day five), and `action`
@@ -377,6 +377,18 @@ two, `orchestrator` from day two, `owner` from day five), and `action`
 movement from saved goal or deliverable changes. Reads, checkpoint projections,
 delivery receipts and parking notes leave that timestamp as stored, so a day-two
 parking note still allows day-five escalation.
+
+`board lint [--json] [--all]` reports board inconsistencies with suggested fix
+commands. It reads legacy boards without migrating files or taking write locks.
+JSON includes `findings` and `unavailable_pr_checks` per repository. Findings
+leave the exit status at 0. Deliberately parked goals skip the no-work check.
+Goal reads project orphaned items under implicit goals. Use
+`board goal attach OPEN_GOAL_ID DELIVERABLE` to repair the saved link.
+Owner to-dos inferred from step text are low confidence. For exact links, use
+`board waiting DELIVERABLE --reason "..." --question q-N` for an unanswered
+question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
+Legacy reasons can reference a GitHub PR URL, `PR #123` or standalone `#123`.
+When `gh` cannot verify a PR, lint still performs the local checks.
 
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board
