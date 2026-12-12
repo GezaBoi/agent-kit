@@ -206,6 +206,7 @@ case "${PWD##*/}:$5:$3" in
     other:github.com/owner/second:7) printf '%s' '{"state":"OPEN"}' ;;
     other:github.com/owner/second:8) printf '%s' 'private gh failure' >&2; exit 1 ;;
     other:github.com/owner/second:10997) printf '%s' '{"state":"MERGED"}' ;;
+    :github.com/upstream/project:42) [ "$PWD" = / ] || exit 99; printf '%s' '{"state":"CLOSED"}' ;;
     *) exit 99 ;;
 esac
 """)
@@ -223,11 +224,14 @@ esac
         self.assertEqual([row['pr_number'] for row in terminal], [10997])
         path = self.state_file()
         data = json.loads(path.read_text())
-        data['repository']['cwd'] = str(other)
-        path.write_text(json.dumps(data))
-        repos = self.board('lint', '--all', cwd=self.base)['repositories']
-        report = next(row for row in repos if row['repository_key'] == data['repository']['repository_key'])
-        self.assertEqual(report['unavailable_pr_checks'], 2)
+        for saved_cwd in (other, self.base/'missing'):
+            with self.subTest(saved_cwd=saved_cwd):
+                data['repository']['cwd'] = str(saved_cwd)
+                path.write_text(json.dumps(data))
+                repos = self.board('lint', '--all', cwd=self.base)['repositories']
+                report = next(row for row in repos if row['repository_key'] == data['repository']['repository_key'])
+                self.assertEqual(report['unavailable_pr_checks'], 1)
+                self.assertEqual([row['pr_number'] for row in report['findings'] if row['code'] == 'terminal_pr_wait'], [42])
 
     def test_pr_lookup_timeout_preserves_local_findings(self):
         self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/owner/project.git')

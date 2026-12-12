@@ -388,6 +388,7 @@ Owner to-dos inferred from step text are low confidence. For exact links, use
 `board waiting DELIVERABLE --reason "..." --question q-N` for an unanswered
 question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
 Legacy reasons can reference a GitHub PR URL, `PR #123` or standalone `#123`.
+Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
 
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
@@ -711,7 +712,8 @@ changes in their own PRs and identify them in `## Size` if they reach `split`.
 Run `agent-kit pr-size` before opening or updating a PR. `--base REF` overrides
 `--pr N`'s `origin/<baseRefName>`, then overlay `base`, then `origin/HEAD`.
 With `--pr`, the CLI reads the PR body and compares the exact GitHub head commit.
-The commit must be available locally. The CLI fetches no refs and prints no body text.
+The commit must be available locally. PR checks read attributes from its tree.
+The CLI fetches no refs and prints no body text.
 `--json` reports counts, exclusions by reason, file counts and the five largest
 counted files. Status is `ok` at or below target, `large` through split_above,
 `split` above it, or `exempt` for a configured head or base match. For `split`,

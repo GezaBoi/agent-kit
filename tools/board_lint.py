@@ -62,11 +62,12 @@ class PullRequests:
 
     def lookup(self, repository, number):
         remaining = self.deadline - monotonic()
-        if not self.verified or not repository or remaining <= 0:
+        if not repository or remaining <= 0:
             return None
         try:
             result = subprocess.run(['gh', 'pr', 'view', str(number), '--repo', repository,
-                                     '--json', 'state'], cwd=self.cwd, stdin=subprocess.DEVNULL,
+                                     '--json', 'state'], cwd=self.cwd if self.verified else '/',
+                                    stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                     timeout=min(3, remaining))
             if result.returncode == 0:

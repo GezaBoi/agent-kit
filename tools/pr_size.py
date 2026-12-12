@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 from .machine import project_context, pr_size
 
@@ -14,15 +16,16 @@ LOCKFILES = {'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'bun.lockb',
              'composer.lock'}
 DEFAULT_PATTERNS = ['**/__snapshots__/**', '*.snap', '*.min.js', '*.min.css']
 HEADING = re.compile(r'^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$')
+SETEXT_UNDERLINE = re.compile(r'^ {0,3}(?:=+|-+)[ \t]*$')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 PLACEHOLDER = re.compile(r'(?:todo|tbd|tba|n/?a|none|placeholder|reason|justification|'
                          r'(?:add|insert|provide|explain|describe)\s+(?:a |the |your )?'
                          r'(?:size )?(?:reason|justification|why(?: this PR cannot be split)?)(?: here)?)', re.I)
 
 
-def git(*args, input=None):
+def git(*args, input=None, env=None):
     result = subprocess.run(['git', *args], capture_output=True, input=input,
-                            env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'})
+                            env={**os.environ, 'GIT_NO_LAZY_FETCH': '1', **(env or {})})
     if result.returncode:
         raise ValueError(result.stderr.decode(errors='replace').strip() or 'git command failed')
     return result.stdout
@@ -96,11 +99,25 @@ def diff_files(base, head):
     return files, binary
 
 
-def generated_paths(files):
+def generated_paths(files, source=None):
     if not files:
         return set()
     paths = b''.join(f['path'].encode(errors='surrogateescape') + b'\0' for f in files)
-    fields = git('check-attr', '-z', '--stdin', 'linguist-generated', input=paths).split(b'\0')
+    options = ('-z', '--stdin', 'linguist-generated')
+    if source is None:
+        raw = git('check-attr', *options, input=paths)
+    else:
+        try:
+            raw = git('check-attr', f'--source={source}', *options, input=paths, env={'LC_ALL': 'C'})
+        except ValueError as error:
+            if 'unknown option' not in str(error):
+                raise
+            # Older Git can read the same tree's attributes from a scratch index.
+            with tempfile.TemporaryDirectory(prefix='agent-kit-pr-size-') as scratch:
+                env = {'GIT_INDEX_FILE': str(Path(scratch) / 'index')}
+                git('read-tree', source, env=env)
+                raw = git('check-attr', '--cached', *options, input=paths, env=env)
+    fields = raw.split(b'\0')
     return {fields[i].decode(errors='surrogateescape')
             for i in range(0, len(fields) - 1, 3)
             if fields[i + 2] not in (b'unspecified', b'unset', b'false')}
@@ -120,7 +137,8 @@ def has_size_justification(body):
     in_size = False
     fence = None
     body = re.sub(r'<!--.*?(?:-->|\Z)', '', body, flags=re.S)
-    for line in body.splitlines():
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
         marker = FENCE.match(line)
         if fence:
             if marker and marker[1].startswith(fence) and not marker[2].strip():
@@ -133,6 +151,9 @@ def has_size_justification(body):
         if heading:
             in_size = heading[1] == '##' and heading[2].strip().casefold() == 'size'
         elif in_size and not line.startswith(('    ', '\t')) and not line.lstrip().startswith('>'):
+            if line.strip() and index + 1 < len(lines) and SETEXT_UNDERLINE.fullmatch(lines[index + 1]):
+                in_size = False
+                continue
             reason = re.sub(r'^\s*[-+*]\s+\[[ xX]\]\s*', '', line)
             reason = reason.strip(' \t*-_+.!:`[]<>()')
             if (any(char.isalpha() for char in reason) and not PLACEHOLDER.fullmatch(reason)
@@ -147,7 +168,7 @@ def report(base=None, pr=None):
     config = pr_size(data)
     base, head, branch, base_branch, body = comparison_refs(base, pr, config)
     changed, binary = diff_files(base, head)
-    generated = generated_paths(changed)
+    generated = generated_paths(changed, source=head if pr else None)
     files = []
     excluded = {'default': 0, 'overlay': 0, 'generated': 0}
     excluded_files = 0

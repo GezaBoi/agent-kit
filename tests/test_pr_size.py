@@ -1,4 +1,4 @@
-import unittest, json, os, sys
+import unittest, json, os, shutil, sys
 from test_kit import KitTests as _Fixture, run, ROOT, generate
 from tools import machine
 
@@ -72,11 +72,14 @@ class PrSizeTests(unittest.TestCase):
 
     def test_pr_body_reports_justification_without_printing_it(self):
         (self.repo/'work.py').write_text('line\n'*4)
+        (self.repo/'generated.py').write_text('generated\n'*10)
+        (self.repo/'.gitattributes').write_text('generated.py linguist-generated\n')
         run('git','branch','feature',cwd=self.repo)
         run('git','checkout','-b','pr-commit',cwd=self.repo)
         self.commit()
         head = run('git','rev-parse','HEAD',cwd=self.repo).stdout.strip()
         run('git','checkout','feature',cwd=self.repo)
+        (self.repo/'.gitattributes').write_text('work.py linguist-generated\n')
         (self.repo/'agent-kit.toml').write_text('[pr_size]\ntarget=2\nsplit_above=3\n')
         bin_dir = self.base/'bin'
         bin_dir.mkdir()
@@ -90,6 +93,7 @@ class PrSizeTests(unittest.TestCase):
         cases = {
             '## Summary\nPrivate reason text': 'missing',
             '## Size\n\n## Testing\nPrivate testing text': 'missing',
+            '## Size\n\nTesting\n-------\nPrivate testing text': 'missing',
             '## Size\n<!-- Private template text -->\n- **TBD**': 'missing',
             '~~~markdown\n## Size\nPrivate example text\n~~~': 'missing',
             '## Size\n> Private quoted text\n```\nPrivate sample\n```': 'missing',
@@ -102,7 +106,8 @@ class PrSizeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 report = json.loads(result.stdout)
                 self.assertEqual((report['status'],report['size_justification']), ('split',expected))
-                self.assertEqual(report['counted_lines'], 4)
+                self.assertEqual(report['counted_lines'], 5)
+                self.assertEqual(report['excluded_lines']['generated'], 10)
                 self.assertNotIn('Private',result.stdout + result.stderr)
         self.env['TEST_PR_METADATA'] = json.dumps(
             dict(metadata, body='## Size\n<!-- Private template text -->'))
@@ -112,6 +117,19 @@ class PrSizeTests(unittest.TestCase):
         (self.repo/'agent-kit.toml').write_text('[pr_size]\nexempt_branches=["feature"]\n')
         exempt = json.loads(self.size('--pr','12','--json','--strict').stdout)
         self.assertEqual((exempt['status'], exempt['size_justification']), ('exempt','not_required'))
+
+        git = bin_dir/'git'
+        git.write_text("""#!/bin/sh
+case "$1:$2" in
+    check-attr:--source=*) printf '%s\n' 'error: unknown option' >&2; exit 129 ;;
+esac
+exec "$TEST_REAL_GIT" "$@"
+""")
+        git.chmod(0o700)
+        self.env['TEST_REAL_GIT'] = shutil.which('git')
+        older_git = json.loads(self.size('--pr','12','--json').stdout)
+        self.assertEqual(older_git['counted_lines'], 5)
+        self.assertEqual(older_git['excluded_lines']['generated'], 10)
 
     def test_rename_keeps_existing_counts_and_configured_exclusions(self):
         (self.repo/'old.txt').write_text('same\n'*20)
