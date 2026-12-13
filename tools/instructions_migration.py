@@ -29,6 +29,7 @@ DEFAULT_SHEETS = {
     'domain': 'domain.md',
 }
 ATX = re.compile(r'^( {0,3})(#{1,6})(?:[ \t]+(.*)|$)')
+FRONT_MATTER_OPEN = re.compile(r'^\ufeff?---[ \t]*\r?\n')
 SETEXT = re.compile(r'^ {0,3}(=+|-+)[ \t]*$')
 FENCE = re.compile(r'^ {0,3}(\x60{3,}|~{3,})(.*)$')
 RAW_HTML_BLOCK = re.compile(r'^ {0,3}<(?:/?[a-z][\w-]*(?:[\s/>]|$)|[!?])', re.I)
@@ -98,7 +99,7 @@ def find_headings(text):
     in_comment = False
     paragraph = None
     front_matter = 0
-    if opening := re.match(r'^\ufeff?---[ \t]*\r?\n', text):
+    if opening := FRONT_MATTER_OPEN.match(text):
         closing = re.search(r'^(?:---|\.\.\.)[ \t]*\r?$', text[opening.end():], re.M)
         if closing is None:
             raise ValueError('unclosed YAML front matter')
@@ -329,7 +330,7 @@ def migration_plan(root, *, moves=(), migrate_claude=False):
                     return plan
                 if managed_block(claude) or link_markup(claude):
                     raise ValueError('contains a managed block, link, or import')
-                if re.match(r'^---[ \t]*\r?\n', claude):
+                if FRONT_MATTER_OPEN.match(claude):
                     raise ValueError('may contain document front matter')
                 if any(heading.title.casefold() == ROUTING_HEADING.casefold() for heading in find_headings(claude)):
                     raise ValueError('contains an existing instruction routing heading')
@@ -366,6 +367,8 @@ def measurement(edit):
 def run(args):
     if args.submit != bool(args.deliverable):
         raise ValueError('--submit and --deliverable must be provided together')
+    if args.reissue and not args.submit:
+        raise ValueError('--reissue requires --submit')
     root = layout.worktree_root(args.root).resolve()
     plan = migration_plan(root, moves=args.move, migrate_claude=args.migrate_claude)
     diff = proposals.render_diff(plan.edits)
@@ -373,7 +376,7 @@ def run(args):
     proposal = None
     if args.submit and plan.edits:
         proposal = proposals.submit(root, deliverable=args.deliverable, source='migration',
-                                    source_ref='instructions-plan', edits=plan.edits)
+                                    source_ref='instructions-plan', edits=plan.edits, reissue=args.reissue)
     if args.json:
         report = {**asdict(plan), 'measurements': measurements, 'diff': diff}
         if proposal is not None:
@@ -397,7 +400,7 @@ def run(args):
     else:
         print('No file edits proposed.')
     if proposal is not None:
-        print(f'Queued proposal {proposal["id"]} for {proposal["deliverable"]}.')
+        print(f'Proposal {proposal["id"]} for {proposal["deliverable"]} is {proposal["status"]}.')
 
 
 def register(subparsers):
@@ -409,5 +412,7 @@ def register(subparsers):
                         help='include standalone root Claude instructions in the shared root guide')
     parser.add_argument('--json', action='store_true', help='show the plan as JSON')
     parser.add_argument('--submit', action='store_true', help='queue the displayed edits for review')
+    parser.add_argument('--reissue', action='store_true',
+                        help='submit an identical discarded or invalidated batch for another review')
     parser.add_argument('--deliverable', type=slug, metavar='SLUG', help='Work Board deliverable for --submit')
     parser.set_defaults(func=run)

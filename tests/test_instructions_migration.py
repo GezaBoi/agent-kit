@@ -123,9 +123,21 @@ class MigrationTest(unittest.TestCase):
         listed = cli('instructions', 'proposal-list', '--root', str(self.root))
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertIn(plan['proposal']['id'], {item['id'] for item in json.loads(listed.stdout)})
+        original = plan['proposal']['id']
+        discarded = cli('instructions', 'proposal-discard', original)
+        self.assertEqual(discarded.returncode, 0, discarded.stderr)
+        duplicate = cli('instructions', 'plan', '--submit', '--deliverable', 'migration')
+        self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+        self.assertIn(f'Proposal {original} for migration is discarded.', duplicate.stdout)
+        reissued = cli('instructions', 'plan', '--submit', '--deliverable', 'migration', '--reissue', '--json')
+        self.assertEqual(reissued.returncode, 0, reissued.stderr)
+        fresh = json.loads(reissued.stdout)['proposal']
+        self.assertEqual(fresh['reissued_from'], original)
+        self.assertEqual(fresh['status'], 'pending')
+        self.assertNotEqual(fresh['id'], original)
         self.assertEqual((self.root / 'AGENTS.md').read_text(), source)
         self.assertFalse((self.root / '.agent-kit-instructions.toml').exists())
-        for args in (('--move', 'Invalid'), ('--submit', '--deliverable', 'Invalid slug')):
+        for args in (('--move', 'Invalid'), ('--submit', '--deliverable', 'Invalid slug'), ('--reissue',)):
             with self.subTest(args=args):
                 invalid = cli('instructions', 'plan', *args)
                 self.assertEqual(invalid.returncode, 2, invalid.stderr)
@@ -241,6 +253,14 @@ class MigrationTest(unittest.TestCase):
         plan = self.plan(migrate_claude=True)
         self.assertFalse(plan.edits)
         self.assertRegex('\n'.join(plan.notes), 'CLAUDE.md.*manual')
+
+    def test_bom_prefixed_claude_front_matter_requires_manual_review(self):
+        body = '\ufeff---\ntitle: Claude project notes\n---\n\n# Legacy project notes\n'
+        self.write('CLAUDE.md', body)
+        plan = self.plan(migrate_claude=True)
+        self.assertEqual(plan.edits, [])
+        self.assertRegex('\n'.join(plan.notes), 'CLAUDE.md.*manual.*front matter')
+        self.assertEqual((self.root / 'CLAUDE.md').read_bytes(), body.encode())
 
     def test_incomplete_markdown_does_not_hide_routing_or_move_sections(self):
         for body in ('## Lead\n\n```markdown\n## UI\n', '## Lead\n\n<!-- open comment'):

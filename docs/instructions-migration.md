@@ -32,7 +32,13 @@ the original standalone text appended to `AGENTS.md` and an adapter
 replacing `CLAUDE.md`. Review the scope change before submitting because
 the migrated prose becomes shared. Managed or mixed legacy content that
 requires provider-specific interpretation is flagged for manual review.
+Standalone Claude files with YAML front matter also require manual review,
+including files that start with a UTF-8 byte order mark.
 
 Run the same command with `--submit --deliverable SLUG` to queue the
 reviewed edits for the Work Board deliverable. Submission records the
 proposal for review and leaves repository files untouched.
+
+An identical submission reports the existing proposal's status. To request a
+new review of a discarded or invalidated batch, pass `--reissue` with
+`--submit --deliverable SLUG`.
