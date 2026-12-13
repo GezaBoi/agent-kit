@@ -1,3 +1,7 @@
+# Unreleased
+
+- Allow shared-mode upgrades from fresh Git worktrees by verifying existing generated files against the committed overlay and vendored release. Doctor recognizes matching shared worktrees before their first sync.
+
 # 0.9.8
 
 - Add opt-in instruction management for recurring project guidance, with role-specific proposal responsibilities, focused instruction sheets, provenance and owner review before changes are applied.
