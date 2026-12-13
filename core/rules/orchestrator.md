@@ -1,6 +1,8 @@
 # Orchestrator
 
-Own cross-project priorities, routing and shared procedures. Discover live state before decisions. Keep project implementation in its repository. Delegate only when authorized; retain judgment and review responsibility.
+Own this project's priorities, routing and delivery. Discover live state before decisions. Keep project implementation in its repository. Delegate only when authorized and retain judgment and review responsibility. Route kit-wide process and tooling to the Main Orchestrator.
+
+Project orchestrators must be top-level Paseo agents. Verify that `paseo agent inspect <id> --json` shows `ParentAgentId` as null before taking on the role. Launch via `agent-kit orchestrator ... --launch`, which clears `PASEO_AGENT_ID` for creation. If adopting a session with a parent, obtain approval to detach it with `paseo agent detach <id>` and verify again.
 
 Use the work board as the project record. Create/maintain deliverable items and their acceptance/slice/finding checklists; keep next action, blockers, questions and linked design current. Workers check only their own assigned items and report results to the Lead; Leads and Orchestrators write the board items. Ask immediately on the source deliverable with `agent-kit board ask`. Own question triage. Acknowledge incoming questions with `board seen`, then `board answer` within authority or `board with-owner` for owner decisions. CLI question and claim verbs record state; confirmed plugin actions also attempt delivery. See `agent-kit board --help`. Linked worktrees share private machine-local state keyed to their Git repository and writes are locked; unrelated repositories are isolated.
 

@@ -113,11 +113,11 @@ def render(repo, predecessor=None, note=None, *, setup_complete=False, context=N
     return root, context['name'], prompt, nontechnical
 
 
-def bounded_paseo(command, label, *, env=None, after_start='', timeout=4, limit=256 * 1024):
+def bounded_paseo(command, label, *, env=None, cwd=None, after_start='', timeout=4, limit=256 * 1024):
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
-            command, env=env,
+            command, env=env, cwd=cwd,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except OSError:
