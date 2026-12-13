@@ -586,8 +586,8 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   const claimed = await f.rpc(boardActionRpc, { ...confirmedClaim, note: "reviewing soak-test logs myself today" });
   assert.deepEqual(claimed.deliveries, claimPreview.recipients.map((row) => ({ ...row, status: "accepted" })));
   assert.deepEqual(f.messages.splice(0), [
-    ["lead", 'Casey is handling "Milestone 6 — staging rollout" himself. Pause or work around it — don\'t ask again until he resumes it. Note: "reviewing soak-test logs myself today".'],
-    ["parent", 'FYI — Casey claimed "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless he asks.'],
+    ["lead", 'Casey is handling "Milestone 6 — staging rollout". Pause or work around it — don\'t ask again until they resume it. Note: "reviewing soak-test logs myself today".'],
+    ["parent", 'FYI — Casey claimed "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless they ask.'],
   ]);
   const resume = { ...await f.actionTarget(), kind: "resume" } as const;
   const resumed = await f.rpc(boardActionRpc, { ...resume, note: "logs checked", confirmedRecipients: await f.confirmation(resume) });
@@ -595,7 +595,7 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   assert.equal(resumed.item.activity[0].text, "Resumed work: logs checked");
   assert.deepEqual(f.messages.splice(0), [
     ["lead", 'Casey is done handling "Milestone 6 — staging rollout". Please resume. Note: "logs checked".'],
-    ["parent", 'FYI — Casey finished handling "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless he asks.'],
+    ["parent", 'FYI — Casey finished handling "Milestone 6 — staging rollout" directly (owner: Lead-Sample-Milestone). No action needed from you unless they ask.'],
   ]);
   await assert.rejects(f.rpc(boardActionRpc, confirmedClaim), /deliverable changed/);
   assert.equal(f.messages.length, 0);
@@ -664,7 +664,7 @@ test("archived owner follows persisted project placement and sends one message t
   const claimed = await f.rpc(boardActionRpc, confirm);
   await f.rpc(boardActionRpc, { ...confirm, kind: "resume", revision: claimed.item.updated_at });
   assert.deepEqual(f.messages, [
-    ["parent", 'Casey is handling "Milestone 6 — staging rollout" himself. Pause or work around it — don\'t ask again until he resumes it.'],
+    ["parent", 'Casey is handling "Milestone 6 — staging rollout". Pause or work around it — don\'t ask again until they resume it.'],
     ["parent", 'Casey is done handling "Milestone 6 — staging rollout". Please resume.'],
   ]);
 });
@@ -898,6 +898,51 @@ test("a successful response crossing activation schedules one bounded retry per 
   assert.equal(boardRefreshDelay(query, activation + 1_000, activation + 1_050), 60_000);
 });
 
+test("the configured machine owner sees their waits in project goals and workspace badges", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const f = await fixture(t);
+  const owner = "Machine Owner";
+  await writeFile(f.machine, `[work_board]\nowner_name = "${owner}"\n`);
+  f.cli(f.linked, "waiting", "work", "--for", owner, "--reason", "Verify result");
+
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.derived.waiting_on_you, true);
+  const { repositories } = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
+  assert.notEqual(repositories[0].project_owner, owner);
+  assert.deepEqual(goalOverview(repositories, Date.now()).waiting.map(({ text }) => text), ["Verify result"]);
+  const expected = [
+    { workspaceId: "linked", count: 1 }, { workspaceId: "main", count: 1 },
+  ];
+  assert.deepEqual((await f.rpc(boardAttentionRpc, {})).workspaces, expected);
+
+  f.cli(f.linked, "with-owner", "work", "q-rate");
+  f.cli(f.linked, "waiting", "work", "--for", owner, "--reason", "Verify result", "--question", "q-rate");
+  assert.equal((await f.rpc(boardShowRpc, f.target)).item.derived.owner_wait_suppressed, true);
+  const updated = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
+  assert.deepEqual(goalOverview(updated.repositories, Date.now()).waiting.map(({ question }) => question?.id), ["q-rate"]);
+  assert.deepEqual((await f.rpc(boardAttentionRpc, {})).workspaces, expected);
+
+  const previousOwner = repositories[0].project_owner;
+  f.cli(f.linked, "waiting", "work", "--for", previousOwner, "--reason", "Verify result", "--question", "q-rate");
+  const overlay = '[orchestrator]\nowner = "Project Owner"\n';
+  await writeFile(join(f.repo, "agent-kit.toml"), overlay);
+  await writeFile(join(f.linked, "agent-kit.toml"), overlay);
+  const global = (await f.rpc(boardListRpc, { scope: { kind: "global" } })).repositories
+    .find(({ repository_key }) => repository_key === f.target.repositoryKey)!;
+  assert.equal(global.project_owner, "Project Owner");
+  assert.equal(global.items[0].derived.owner_wait_suppressed, false);
+  assert.equal((await f.rpc(boardShowRpc, f.target)).item.derived.owner_wait_suppressed, false);
+
+  await writeFile(join(f.repo, "agent-kit.toml"), 'project = "Sample"\n');
+  await writeFile(join(f.linked, "agent-kit.toml"), 'project = "Sample"\n');
+  for (const scope of [f.target.scope, { kind: "global" } as const]) {
+    const row = (await f.rpc(boardGoalListRpc, { scope })).repositories
+      .find(({ repository_key }) => repository_key === f.target.repositoryKey)!;
+    assert.equal(row.project_owner, owner);
+    assert.equal(row.goals[0].owner_waits.find(({ question_id }) => question_id === "q-rate")?.for, owner);
+  }
+});
+
 test("sidebar attention verifies linked worktrees even when SDK project placement varies", async (t) => {
   const f = await fixture(t);
   f.cli(f.linked, "waiting", "work", "--reason", "Verify result");
@@ -974,8 +1019,8 @@ test("agent-authored fields cannot insert quotation boundaries or raw controls",
   assert.deepEqual(f.messages, [
     ["reviewer", `Board answer — quotes: ${escaped} → Casey: ${escaped}. Resume from here.\n`
       + 'Reply on the board with agent-kit board ask quotes "..." --follow-up q-quotes for a question back. Pass the new question ID up for triage if it needs the owner. Use agent-kit board resolve quotes q-quotes --note "..." when it’s handled. Chat replies are optional.'],
-    ["lead", `Casey is handling ${escapedTitle} himself. Pause or work around it — don't ask again until he resumes it. Note: ${escaped}.`],
-    ["parent", `FYI — Casey claimed ${escapedTitle} directly (owner: ${escaped}). No action needed from you unless he asks.`],
+    ["lead", `Casey is handling ${escapedTitle}. Pause or work around it — don't ask again until they resume it. Note: ${escaped}.`],
+    ["parent", `FYI — Casey claimed ${escapedTitle} directly (owner: ${escaped}). No action needed from you unless they ask.`],
   ]);
 });
 

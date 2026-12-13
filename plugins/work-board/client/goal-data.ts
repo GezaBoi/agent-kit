@@ -46,7 +46,7 @@ export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): Go
       add(question, question.text, ownerQuestionSince(question));
     }
     const wait = waits.get(item.deliverable);
-    if (wait && wait.for.toLowerCase() === repo.project_owner.toLowerCase()) {
+    if (wait && item.derived.waiting_on_you) {
       add(null, wait.reason, wait.since);
     }
   }

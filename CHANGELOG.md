@@ -4,6 +4,7 @@
 - Match the Work Board’s sidebar waiting count to each workspace’s Git repository so linked worktrees show the same count as the main checkout.
 
 - Release rollout skips shared repositories for owner-managed adoption, resolves legacy registry checkout paths through Git's primary worktree, and keeps registration roots stable across linked-worktree materialization.
+- Use the configured board owner as the default viewer for owner waits and use neutral wording in Work Board claim and resume messages.
 
 # 0.9.5
 

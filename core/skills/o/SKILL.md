@@ -18,7 +18,7 @@ Do this quietly. Don't ask the owner anything yet.
 
 1. Read the board from this project:
    - `agent-kit board goal list --json`;
-   - `agent-kit board list --json`;
+   - `agent-kit board list --json` (keep the resolved `viewer` for recording any owner to-dos);
    - `agent-kit board lint`;
    - `agent-kit board check stale`.
 2. Check each open goal, deliverable, unresolved question and "waiting" marker (`owner_wait`) against live evidence before trusting it:
@@ -49,7 +49,7 @@ Do this quietly. Don't ask the owner anything yet.
    3. goals with no movement for 2 days or more;
    4. other goals or deliverables that need an owner decision.
 
-   Include independent to-dos for the project owner from the goal's `owner_waits` rows without a `question_id`. Leave out items that need nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
+   Include independent to-dos from the goal's `owner_waits` rows without a `question_id` when the corresponding deliverable has `derived.waiting_on_you: true`. Leave out items that need nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
 5. Write a short check summary:
    - meaningful fixes to active work, one line per completed fix. Keep Later
      lint details private. If the check also led to an independent fix, report
@@ -86,7 +86,7 @@ Write the brief as normal text **immediately** before the question tool call, wi
    - if the board question is unanswered, record the decision with `board answer DELIVERABLE QUESTION_ID --text "DECISION" --by "PROJECT OWNER"`, using the exact recorded choice when required. Once handled, use `board resolve` or `board ask --follow-up`. Route a follow-up that needs the owner with `board with-owner`;
    - update other board state as needed with `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
-   - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). When the owner names an earliest date or time, add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` here or on `board ask`. Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
+   - if the decision gives the owner something to do (send a message, run a query, approve later), record it with `board waiting <deliverable> --for "<resolved viewer>" --reason "<the to-do, with any time window>"` so it shows under "Waiting on you" and comes back at the next `/o`. When the owner names an earliest date or time, add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` here or on `board ask`. Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
    - save any draft the owner has to send or use (a message, a query) to a file under `agent-kit evidence path <deliverable> --create`, then reference that path in the reason. Never leave a draft only in the chat;
    - confirm in one line;
    - move to the next item.

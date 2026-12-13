@@ -457,7 +457,7 @@ def parser():
         cmd = parent.add_parser(name, allow_abbrev=False)
         cmd.add_argument('--json', action='store_true', help='emit the result as JSON')
         if viewer:
-            cmd.add_argument('--viewer', type=nonempty, default='Casey', help='name used for waiting_on_you')
+            cmd.add_argument('--viewer', type=nonempty, help='override the owner name used for waiting_on_you')
         return cmd
 
     listing = command('list', viewer=True)
@@ -603,7 +603,8 @@ def locate(items, deliverable):
 
 def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
-    return {**repo, 'items': [store.project_item(item, repo, timestamp, args.viewer, discover_design=args.all)
+    viewer = args.viewer or repo['project_owner']
+    return {**repo, 'items': [store.project_item(item, repo, timestamp, viewer, discover_design=args.all)
                                for item in sorted(matches, key=lambda row: row['deliverable'])]}
 
 def attention_count(data, viewer, timestamp, repository_matches):
@@ -716,7 +717,7 @@ def mutate_goal(args, directory, root, common, repo):
         timestamp = store.now()
         goal = change_goal(data, args, repo, store.iso(timestamp))
     items = list(store.goal_items(data, goal['id']))
-    return {'goal': store.project_goal(goal, items, repo, timestamp, 'Casey')}
+    return {'goal': store.project_goal(goal, items, repo, timestamp, args.viewer)}
 
 
 def goal_listing(data, repo, args, timestamp):
@@ -728,9 +729,9 @@ def goal_listing(data, repo, args, timestamp):
             store.implicit_goal(saved_goals, item)
         grouped.setdefault(store.goal_id(item), []).append(item)
     goals = []
+    viewer = args.viewer or repo['project_owner']
     for identifier, goal in sorted(saved_goals.items()):
-        projected = store.project_goal(goal, grouped.get(identifier, []), repo, timestamp,
-                                       getattr(args, 'viewer', 'Casey'))
+        projected = store.project_goal(goal, grouped.get(identifier, []), repo, timestamp, viewer)
         if args.verb == 'check':
             stale = store.stale_goal(projected, timestamp, args.days)
             if stale is None:
@@ -764,7 +765,7 @@ def mutate(args, directory, root, common, repo):
         with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
             item = locate(data['items'], args.deliverable)
             record_delivery(item, args)
-        return {'item': store.project_item(item, repo, store.now(), 'Casey')}
+        return {'item': store.project_item(item, repo, store.now(), args.viewer)}
     plan = getattr(args, 'delivery_plan', None)
     if plan and (not expected or not args.if_updated_at):
         raise ValueError('delivery plans require repository and revision guards')
@@ -815,7 +816,7 @@ def mutate(args, directory, root, common, repo):
             store.refresh_design(item, repo)
             item['updated_at'] = stamp
             item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
-    projected = store.project_item(item, repo, datetime.fromisoformat(stamp), 'Casey')
+    projected = store.project_item(item, repo, datetime.fromisoformat(stamp), args.viewer)
     if 'question' in extras:
         extras['question'] = find(projected['questions'], extras['question']['id'], 'question')
     return {'item': projected, **extras}
@@ -908,22 +909,26 @@ def main(argv=None):
         if args.verb == 'lint':
             board_lint.emit(board_lint.report(directory, args.all, timestamp), args.json)
             return 0
+        configured_owner = cache(store.configured_owner_name)
+        args.viewer = getattr(args, 'viewer', None) or configured_owner()
         reading_goals = ((args.verb == 'goal' and args.goal == 'list')
                          or (args.verb == 'check' and args.check == 'stale'))
         if reading_goals and args.all:
             result = {'repositories': [goal_listing(store.migrate(data), data['repository'], args, timestamp)
-                                       for data in store.discovery(directory)]}
+                                       for data in store.discovery(directory, configured_owner=configured_owner)]}
         elif args.verb == 'list' and args.all:
-            boards = store.discovery(directory)
+            boards = store.discovery(directory, configured_owner=configured_owner)
             if args.attention_counts:
                 repository_matches = cache(store.same_repository)
-                result = {'repositories': [attention_count(data, args.viewer, timestamp, repository_matches)
+                result = {'repositories': [attention_count(data, args.viewer or data['repository']['project_owner'],
+                                                           timestamp, repository_matches)
                                            for data in boards]}
             else:
                 result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
                                            for data in boards]}
         else:
-            root, common, repo = store.context(Path.cwd())
+            root, common, repo = store.context(Path.cwd(), configured_owner=configured_owner)
+            args.viewer = args.viewer or repo['project_owner']
             if reading_goals:
                 data = store.local_goals(directory, repo, root, common)
                 result = goal_listing(data, repo, args, timestamp)
@@ -938,6 +943,7 @@ def main(argv=None):
                                                         lambda key: not args.deliverable or key == args.deliverable)
                     result = listing(items, repo, args, timestamp)
                     result['workspace_root'] = str(root)
+                    result['viewer'] = args.viewer
                 else:
                     label = None
                     if args.deliverable is None:

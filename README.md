@@ -546,6 +546,10 @@ project's questions routed to the owner and standalone waits addressed to the
 board viewer. Zero counts are hidden. Toggle the badge under the sidebar's **Show**
 menu. The badge requires the agent-kit launcher from this release.
 
+The viewer defaults to `[work_board].owner_name` in `machine.toml`, then the
+project overlay's `[orchestrator].owner`, then `Owner`. Use `--viewer` to
+override it. A scoped `board list --json` includes the resolved `viewer`.
+
 Leads and Orchestrators create and maintain items. Workers check their own
 assigned checklist items, record questions on the source deliverable with
 `agent-kit board ask DELIVERABLE "QUESTION"` and give the Lead the question ID.
@@ -626,9 +630,8 @@ Action display attribution and saved answer/claim records resolve per repository
 `[orchestrator].owner` in the project overlay takes precedence over
 `[work_board].owner_name` in the daemon's `machine.toml`; if neither is set, the
 display name is `Owner`. The resolved name is sent with private action data over
-stdin to the board CLI, never as an argument. When the resolved name is `Casey`,
-messages keep the existing Casey-specific wording. Other names use neutral
-singular-they wording, and names containing delimiters are escaped in messages.
+stdin to the board CLI, never as an argument. Claim and resume messages use
+singular-they wording, with delimiters in display names escaped.
 
 The plugin checks project membership, recipient worktrees and parent routing.
 If the confirmed recipient IDs or roles change, review the refreshed preview and

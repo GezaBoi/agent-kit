@@ -627,6 +627,78 @@ esac
         (config/'machine.toml').write_text('[work_board]\nsend = true\n')
         self.assertEqual(self.board('list')['project_owner'], 'Owner')
 
+    def test_default_viewer_uses_machine_owner_then_project_owner_then_generic_owner(self):
+        config = Path(self.env['AGENT_KIT_CONFIG_HOME'])
+        config.mkdir(parents=True, exist_ok=True)
+        machine = config/'machine.toml'
+        machine.write_text('[work_board]\nowner_name = "Machine Owner"\n')
+        self.board('add', 'Review work')
+        waiting = self.board('waiting', '--for', 'Machine Owner', '--reason', 'Check the result')['item']
+        self.assertTrue(waiting['derived']['waiting_on_you'])
+        local = self.board('list')
+        key = local['repository_key']
+        self.assertEqual(local['project_owner'], 'Alex')
+        self.assertEqual(local['viewer'], 'Machine Owner')
+        self.assertTrue(local['items'][0]['derived']['waiting_on_you'])
+        self.assertTrue(self.board('show', 'work')['item']['derived']['waiting_on_you'])
+        self.assertFalse(self.board('show', 'work', '--viewer', 'Alex')['item']['derived']['waiting_on_you'])
+        goals = self.board('goal', 'list')['goals']
+        self.assertTrue(goals[0]['deliverables'][0]['derived']['waiting_on_you'])
+        counts = ['list', '--all', '--attention-counts']
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 1}])
+        self.assertEqual(self.board(*counts, '--viewer', 'Alex', cwd=self.base)['repositories'],
+                         [{'repository_key': key, 'count': 0}])
+
+        machine.write_text('[work_board]\nowner_name = 42\n')
+        self.assertIn('owner_name must be a string', self.rejected('list'))
+        self.assertEqual(self.board('list', '--viewer', 'Alex')['viewer'], 'Alex')
+        self.assertEqual(self.board(*counts, '--viewer', 'Machine Owner', cwd=self.base)['repositories'],
+                         [{'repository_key': key, 'count': 1}])
+        machine.unlink()
+        self.assertFalse(self.board('show', 'work')['item']['derived']['waiting_on_you'])
+        self.board('waiting', '--reason', 'Overlay owner review')
+        self.assertTrue(self.board('show', 'work')['item']['derived']['waiting_on_you'])
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 1}])
+        (self.repo/'agent-kit.toml').write_text('project = "Shared title"\n')
+        fallback = self.board('waiting', '--reason', 'Generic owner review')['item']
+        self.assertEqual(fallback['owner_wait']['for'], 'Owner')
+        self.assertTrue(fallback['derived']['waiting_on_you'])
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 1}])
+
+    def test_global_default_viewer_refreshes_overlay_owner_read_only(self):
+        self.board('add', 'Review work')
+        self.board('waiting', '--for', 'Release Owner', '--reason', 'Check the result')
+        path = self.state_file()
+        saved = path.read_bytes()
+        key = self.board('identity')['repository_key']
+        (self.repo/'agent-kit.toml').write_text('[orchestrator]\nowner = "Release Owner"\n')
+
+        self.assertTrue(self.board('show', 'work')['item']['derived']['waiting_on_you'])
+        items = self.board('list', '--all', cwd=self.base)['repositories'][0]['items']
+        self.assertTrue(items[0]['derived']['waiting_on_you'])
+        goals = self.board('goal', 'list', '--all', cwd=self.base)['repositories'][0]['goals']
+        self.assertTrue(goals[0]['deliverables'][0]['derived']['waiting_on_you'])
+        counts = ['list', '--all', '--attention-counts']
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 1}])
+        self.assertEqual(path.read_bytes(), saved)
+
+        self.repo.rename(self.base/'offline')
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 0}])
+
+    def test_global_owner_refresh_bounds_git_probes_and_keeps_saved_owners(self):
+        from unittest.mock import patch
+        from tools import board_store as store
+
+        self.board('add', 'First work')
+        self.board('add', 'Second work', cwd=self.make_repo('second'))
+        self.board('add', 'Third work', cwd=self.make_repo('third'))
+        directory = self.state/'agent-kit'/'board'
+        times = [0, 0, store.OWNER_REFRESH_SECONDS - 0.125, store.OWNER_REFRESH_SECONDS]
+        with patch.object(store, 'monotonic', side_effect=times), patch.object(store, 'git', return_value=None) as git:
+            boards = list(store.discovery(directory, configured_owner=store.configured_owner_name))
+        self.assertEqual([board['repository']['project_owner'] for board in boards], ['Alex'] * 3)
+        self.assertEqual([call.kwargs['timeout'] for call in git.call_args_list], [store.OWNER_PROBE_SECONDS, 0.125])
+
     def test_not_before_cli_uses_owner_timezone_and_preserves_input(self):
         self.board('add', 'Schedule')
         date = '2099-12-16'
@@ -837,7 +909,7 @@ esac
         self.assertEqual((row['status'], row['blockers'][0]['severity']), ('blocked', 'high'))
         row = self.board('waiting', '--reason', 'Approval')['item']
         self.assertEqual(row['owner_wait']['for'], 'Alex')
-        self.assertFalse(row['derived']['waiting_on_you'])
+        self.assertTrue(row['derived']['waiting_on_you'])
         self.assertTrue(self.board('show', 'work', '--viewer', 'alex')['item']['derived']['waiting_on_you'])
         self.assertEqual(self.board('next', '--next', 'Push')['item']['next'], 'Push')
         row = self.board('link', 'work', '--design', 'wireframes',

@@ -85,7 +85,6 @@ function displayName(value: string) {
 
 function messages(item: BoardItem, action: Action, actorName: string, ownerTitle?: string) {
   const actor = displayName(actorName);
-  const isCasey = actorName === "Casey";
   if (action.kind === "answer") {
     const { id, text } = openQuestion(item, action.questionId);
     const board = "agent-kit board";
@@ -101,19 +100,13 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
   const itemOwner = ownerTitle ? displayName(ownerTitle) : "Owner";
   if (action.kind === "claim") {
     return {
-      primary: isCasey
-        ? `Casey is handling ${title} himself. Pause or work around it — don't ask again until he resumes it.${note}`
-        : `${actor} is handling ${title}. Pause or work around it — don't ask again until they resume it.${note}`,
-      notice: isCasey
-        ? `FYI — Casey claimed ${title} directly (owner: ${itemOwner}). No action needed from you unless he asks.`
-        : `FYI — ${actor} claimed ${title} directly (owner: ${itemOwner}). No action needed from you unless they ask.`,
+      primary: `${actor} is handling ${title}. Pause or work around it — don't ask again until they resume it.${note}`,
+      notice: `FYI — ${actor} claimed ${title} directly (owner: ${itemOwner}). No action needed from you unless they ask.`,
     };
   }
   return {
-    primary: isCasey ? `Casey is done handling ${title}. Please resume.${note}` : `${actor} is done handling ${title}. Please resume.${note}`,
-    notice: isCasey
-      ? `FYI — Casey finished handling ${title} directly (owner: ${itemOwner}). No action needed from you unless he asks.`
-      : `FYI — ${actor} finished handling ${title} directly (owner: ${itemOwner}). No action needed from you unless they ask.`,
+    primary: `${actor} is done handling ${title}. Please resume.${note}`,
+    notice: `FYI — ${actor} finished handling ${title} directly (owner: ${itemOwner}). No action needed from you unless they ask.`,
   };
 }
 

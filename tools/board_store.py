@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import tempfile
+from time import monotonic
 import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -23,8 +24,11 @@ OPTIONAL_FILE_LIMIT = 256 * 1024
 DAY = timedelta(days=1)
 RUNNING = ('in_progress', 'in_review')
 DEFAULT_NEXT = 'Start work'
+DEFAULT_OWNER = 'Owner'
 OPEN_QUESTIONS = ('open', 'seen', 'with_owner')
 LOCAL_DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?\Z')
+OWNER_REFRESH_SECONDS = 2
+OWNER_PROBE_SECONDS = 0.5
 
 
 def text(value):
@@ -39,11 +43,11 @@ def iso(value):
     return value.isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
-def git(cwd, *args):
+def git(cwd, *args, timeout=3):
     env = {key: value for key, value in os.environ.items()
            if key not in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_CEILING_DIRECTORIES')}
     result = subprocess.run(['git', '-C', str(cwd), *args], env=env, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
     return result.stdout.rstrip('\n') if result.returncode == 0 else None
 
 
@@ -79,6 +83,25 @@ def work_board_settings():
     return settings
 
 
+def configured_owner_name():
+    owner = work_board_settings().get('owner_name', '')
+    if not isinstance(owner, str):
+        raise ValueError('machine.toml work_board.owner_name must be a string')
+    return checked_owner_name(owner)
+
+
+def checked_owner_name(value):
+    owner = text(value)
+    if len(owner) > 256 or '\0' in owner:
+        raise ValueError('owner display name must be at most 256 characters and contain no NUL')
+    return owner
+
+
+def overlay_owner_name(overlay):
+    orchestrator = overlay.get('orchestrator')
+    return checked_owner_name(orchestrator.get('owner')) if isinstance(orchestrator, dict) else ''
+
+
 def not_before_fields(value, root, common):
     if not LOCAL_DATE.fullmatch(value):
         raise ValueError('--not-before requires YYYY-MM-DD or YYYY-MM-DDTHH:MM')
@@ -104,24 +127,16 @@ def not_before_fields(value, root, common):
     return {'not_before': iso(instant), 'not_before_input': value}
 
 
-def context(cwd):
+def context(cwd, *, configured_owner=configured_owner_name):
     root, common = identity(cwd)
     overlay = project_overlay(identity=(root, common))
     canonical = common.parent if common.name == '.git' else root
-    orchestrator = overlay.get('orchestrator')
-    owner = text(orchestrator.get('owner')) if isinstance(orchestrator, dict) else ''
-    if not owner:
-        configured = work_board_settings().get('owner_name', '')
-        if not isinstance(configured, str):
-            raise ValueError('machine.toml work_board.owner_name must be a string')
-        owner = text(configured)
-    if len(owner) > 256 or '\0' in owner:
-        raise ValueError('owner display name must be at most 256 characters and contain no NUL')
+    owner = overlay_owner_name(overlay) or configured_owner() or DEFAULT_OWNER
     return root, common, {
         'repository_key': repository_key(common),
         'project': text(overlay.get('project')) or canonical.name,
         'cwd': str(canonical),
-        'project_owner': owner or 'Owner',
+        'project_owner': owner,
     }
 
 
@@ -239,15 +254,43 @@ def local_goals(directory, repository, root, common):
     return data or {'items': {}, 'goals': {}}
 
 
-def discovery(directory):
+def discovery(directory, *, configured_owner=None):
     if not directory.exists():
         return
     ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
+    deadline = monotonic() + OWNER_REFRESH_SECONDS if configured_owner is not None else None
     for path in sorted(directory.glob('*.json')):
         if REPO_KEY.fullmatch(path.stem):
             data = read_board(directory, path.stem)
             if data is not None:
+                if deadline is not None:
+                    repository = data['repository']
+                    owner = current_overlay_owner(repository, deadline)
+                    if owner is not None:
+                        repository['project_owner'] = owner or configured_owner() or DEFAULT_OWNER
                 yield data
+
+
+def current_overlay_owner(repository, deadline):
+    """Read the current overlay owner, or return None for an unverified checkout."""
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        root = Path(repository['cwd']).resolve()
+        # The saved path must still be a checkout root, rather than a directory
+        # that now inherits the identity of an enclosing checkout.
+        result = git(root, 'rev-parse', '--show-cdup', '--path-format=absolute', '--git-common-dir',
+                     timeout=min(remaining, OWNER_PROBE_SECONDS))
+        if result is not None:
+            parent, _, common_path = result.partition('\n')
+            if not parent and common_path:
+                common = Path(common_path).resolve()
+                if repository_key(common) == repository['repository_key']:
+                    return overlay_owner_name(project_overlay(identity=(root, common)))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
 
 
 def optional_json(path):
@@ -440,17 +483,16 @@ def project_schedule(item, timestamp, synthesized):
     return questions + bool(wait_schedule['scheduled'] and linked is None)
 
 
-def visible_owner_wait(item, owner, *, synthesized):
+def visible_owner_wait(item, owner, viewer, *, synthesized):
     wait = item['owner_wait']
-    if wait and is_scheduled(wait):
+    if not wait or is_scheduled(wait):
         return None
-    if not wait or wait['for'].casefold() != owner.casefold():
-        return wait
+    recipient = wait['for'].casefold()
     if reference := wait.get('question_id'):
-        if any(question['id'] == reference and question['state'] == 'with_owner'
-               for question in item['questions']):
+        if recipient in (owner.casefold(), viewer.casefold()) and any(
+                question['id'] == reference for question in active_owner_questions(item)):
             return None
-    if not synthesized:
+    if not synthesized or recipient != owner.casefold():
         return wait
     # An unanswered match takes precedence over older answers. A checkpoint
     # renewed after all matching answers may be asking again.
@@ -481,7 +523,7 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     status = item['status']
     synthesized = saved['owner_wait'] is None
     scheduled_count = project_schedule(item, timestamp, synthesized)
-    wait = visible_owner_wait(item, repository['project_owner'], synthesized=synthesized)
+    wait = visible_owner_wait(item, repository['project_owner'], viewer, synthesized=synthesized)
     open_count = sum(question['state'] in OPEN_QUESTIONS and not is_scheduled(question)
                      for question in item['questions'])
     explicit_next = item['next'] and (saved.get('_next_at') or item['next'] != DEFAULT_NEXT)
