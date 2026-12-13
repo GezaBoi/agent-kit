@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pinned, offline agent-kit sync with machine-local repository visibility."""
+from argparse import SUPPRESS
 import contextlib
 import fcntl
 import hashlib
@@ -409,7 +410,7 @@ def run_tool(kit, command, args):
 def command_parser():
     p=ArgumentParser(prog='agent-kit',description=__doc__); sub=p.add_subparsers(dest='action',required=True)
     s=sub.add_parser('sync'); s.add_argument('repo',type=Path); s.add_argument('--mode',choices=('shared','private')); s.add_argument('--version'); s.add_argument('--source',type=Path,default=ROOT); s.add_argument('--overlay',type=Path)
-    s.add_argument('--release-guard', nargs=4, help=argparse.SUPPRESS)
+    s.add_argument('--release-guard', nargs=4, help=SUPPRESS)
     s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
     sub.add_parser('status')
     sub.add_parser('release',help='plan or publish an approved release; release --help for options')
