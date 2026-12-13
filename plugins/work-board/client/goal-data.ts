@@ -65,7 +65,7 @@ const statusNames = {
 
 export function goalStatusLabel(goal: BoardGoal): string {
   const label = statusNames[goal.status];
-  if (goal.status === "active" && goal.running_status === "in_review") return "In review";
+  if (goal.status === "active" && goal.live_running_status === "in_review") return "In review";
   if (goal.status === "scheduled" && goal.activation_at) {
     const date = new Date(goal.activation_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
     return `${label} · ${date}`;

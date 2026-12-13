@@ -504,7 +504,8 @@ timestamps, even when a sibling is running. A question with the owner
 includes its `question_id` and uses its routing time or activation time, whichever is later. A standalone owner wait or
 checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
-with `in_progress` taking precedence over `in_review`.
+with `in_progress` taking precedence over `in_review`. `live_running_status`
+applies that precedence only to deliverables with current live agent evidence.
 
 `board check --stale [--days N] [--idle-hours N] [--all]` emits JSON with a
 `lint_command` pointer. `board check stale` accepts the same flags and returns
@@ -526,18 +527,14 @@ The `findings` list for each repository includes these checks:
   records. Idle and closed owners require a known last activity older than
   `--idle-hours` (default 24).
 - `next_already_merged` covers actions such as `Merge commit abc1234 into main`
-  or `Merge PR PR_NUMBER` when local Git proves integration. The check uses the
-  local `origin/HEAD` target or `origin/main`. PR matching requires a linked
-  GitHub PR for origin and the locally fetched exact
-  `refs/pull/PR_NUMBER/head` commit to be an ancestor of that integration tip.
-  Subject suffixes such as `(#PR_NUMBER)` do not prove a merge; squash merges
-  need explicit commit evidence when the PR tip ancestry cannot be proved.
+  when local Git proves integration through the local `origin/HEAD` target or
+  `origin/main`. PR-only actions and subject suffixes such as `(#PR_NUMBER)` do
+  not prove a merge; squash merges need explicit commit evidence.
 - `next_already_released` covers actions such as `Release v1.2.3`,
-  `Ship commit abc1234`, or `Merged, release in next version`. The pending
-  release phrase requires the linked PR proof, its verified integrated commit,
-  and a locally recorded release tag containing that commit. Git checks have
-  a time budget and use local evidence without fetching. Unverified actions
-  produce no finding.
+  `Ship commit abc1234`, or `Merged commit abc1234, release in next version`.
+  Both commit forms require a locally recorded release tag containing that
+  commit. A bare pending-release phrase is unverified. Git checks have a time
+  budget and use local evidence without fetching.
 - `goal_step_deliverable_mismatch` reports a goal with both steps and
   deliverables when one group is complete and the other has work remaining.
 

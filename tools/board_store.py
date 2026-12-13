@@ -656,6 +656,8 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
         if activity and not activity['archived'] and activity['status'] in LIVE_STATUSES:
             live.append(item)
     running = next((status for status in RUNNING if any(item['status'] == status for item in items)), None)
+    live_running = next((status for status in RUNNING
+                         if any(item['status'] == status for item in live)), None)
     owner_waiting = any(wait['for'].casefold() == repository['project_owner'].casefold() for wait in waits)
     scheduled_slugs = {item['deliverable'] for item in open_items if item['derived']['scheduled_only']}
     scheduled = (bool(open_items) and len(scheduled_slugs) == len(open_items)
@@ -679,6 +681,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
             'remaining_steps': remaining, 'scheduled_only': status == 'scheduled',
             'activation_at': activation, 'idle_hours': idle_hours,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
+            'live_running_status': live_running,
             'wait_since': waits[0]['since'] if waits else None}
 
 

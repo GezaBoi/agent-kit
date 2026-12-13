@@ -33,7 +33,7 @@ function statusLine(goal: BoardGoal, now: number) {
   const label = goalStatusLabel(goal);
   if (goal.status === "done" && goal.done_at) return `${label} ${sinceLabel(goal.done_at, now).replace(/^since /, "")}`;
   if (goal.status === "idle" && goal.parked) return `${label} · ${goal.parked.reason}`;
-  if (goal.status === "active" && goal.running_status === "in_review") {
+  if (goal.status === "active" && goal.live_running_status === "in_review") {
     const review = goal.deliverables.find((item) => item.status === "in_review");
     const pr = review?.pr;
     if (pr) return `${label} · PR #${pr.number}${pr.review ? ` · ${pr.review}` : ""}`;

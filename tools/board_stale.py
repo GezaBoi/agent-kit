@@ -10,7 +10,6 @@ import sys
 from time import monotonic
 
 from . import board_store as store
-from .board_lint import ORIGIN, PR_URL
 
 OWNER_CHECK_STATUSES = ('planned', 'in_progress')
 OPEN_STATUSES = (*OWNER_CHECK_STATUSES, 'in_review', 'blocked', 'waiting_on_owner')
@@ -21,9 +20,7 @@ NEXT_ACTION = re.compile(
     rf'(?: into (?P<destination>[\w./-]+))?[.!]?', re.I)
 VERSION_ACTION = re.compile(
     rf'(?:release|ship|cut(?: the)? release) (?:in )?(?:version )?v?(?P<version>{VERSION})[.!]?', re.I)
-PR_ACTION = re.compile(r'merge (?:pr|pull request) #?(?P<number>[1-9][0-9]{0,11})'
-                       r'(?: into (?P<destination>[\w./-]+))?[.!]?', re.I)
-PENDING_RELEASE = re.compile(r'(?:merged[,.;] )?(?:release|ship) in (?:the )?next version[.!]?', re.I)
+MERGED_RELEASE = re.compile(rf'merged commit (?P<commit>{OID}),? release in (?:the )?next version[.!]?', re.I)
 ORIGIN_REF = re.compile(r'refs/remotes/origin/(?!HEAD\Z)[A-Za-z0-9_][\w./-]*\Z')
 GIT_PROBE_SECONDS = 0.5
 GIT_REPORT_SECONDS = 4
@@ -107,6 +104,17 @@ class LocalGit:
                         self.common = common
         return self.common is not None
 
+    def matches_repository(self):
+        if not self.cwd.is_absolute():
+            return False
+        common = self.run('rev-parse', '--path-format=absolute', '--git-common-dir')
+        if common:
+            try:
+                return store.repository_key(Path(common).resolve()) == self.repository_key
+            except (OSError, RuntimeError):
+                return False
+        return False
+
     def commit(self, prefix):
         matches = (self.run('rev-parse', '--disambiguate=' + prefix.lower()) or '').splitlines()
         if len(matches) == 1 and self.run('cat-file', '-t', matches[0]) == 'commit':
@@ -141,25 +149,6 @@ class LocalGit:
             return ref, tip
         return None, None
 
-    @cached_property
-    def origin(self):
-        return ORIGIN.fullmatch(self.run('remote', 'get-url', 'origin') or '')
-
-    def linked_pr(self, item, expected=None):
-        pr = item.get('pr')
-        if not isinstance(pr, dict):
-            return None, None
-        url = PR_URL.fullmatch(store.text(pr.get('url')))
-        if (not url or not self.origin or str(pr.get('number')) != url[2]
-                or self.origin[1].lower().removesuffix('.git') != url[1].lower()
-                or (expected is not None and expected != url[2])):
-            return None, None
-        head = self.ref_commit(f'refs/pull/{url[2]}/head')
-        _, tip = self.integration
-        if head and self.ancestor(head, tip):
-            return head, int(url[2])
-        return None, int(url[2])
-
     def ancestor(self, commit, tip):
         return tip and self.run('merge-base', '--is-ancestor', commit, tip) == ''
 
@@ -191,9 +180,8 @@ def next_finding(item, git):
     parsed_action = action[:-1] if action.endswith('.') else action
     version = VERSION_ACTION.fullmatch(parsed_action)
     match = NEXT_ACTION.fullmatch(parsed_action)
-    merge_pr = PR_ACTION.fullmatch(parsed_action)
-    pending_release = PENDING_RELEASE.fullmatch(parsed_action)
-    if not (version or match or merge_pr or pending_release) or not git.verify():
+    merged_release = MERGED_RELEASE.fullmatch(parsed_action)
+    if not (version or match or merged_release) or not git.verify():
         return None
     if version:
         number = version['version']
@@ -205,17 +193,14 @@ def next_finding(item, git):
     if match:
         kind, prefix, destination = match.group('action', 'commit', 'destination')
         commit = git.commit(prefix)
-        pr_number = None
     else:
-        kind = 'merge' if merge_pr else 'release'
-        destination = merge_pr['destination'] if merge_pr else None
-        commit, pr_number = git.linked_pr(item, merge_pr['number'] if merge_pr else None)
+        kind = 'release' if merged_release else None
+        destination = None
+        commit = git.commit(merged_release['commit']) if merged_release else None
     if not commit:
         return None
 
     scope = dict(commit=commit, next=action)
-    if pr_number:
-        scope['pr_number'] = pr_number
     if kind.lower() == 'merge':
         ref, tip = git.integration_for(destination)
         if git.ancestor(commit, tip):
@@ -223,8 +208,6 @@ def next_finding(item, git):
     elif not destination:
         evidence = git.shipped(commit)
         if evidence:
-            if pr_number:
-                scope['integration_ref'], scope['integration_commit'] = git.integration
             return dict(code='next_already_released', **scope, **evidence)
     return None
 

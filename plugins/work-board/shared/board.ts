@@ -168,6 +168,7 @@ const boardGoal = z.object({
     deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
   })),
   running_status: z.enum(["in_progress", "in_review"]).nullish(),
+  live_running_status: z.enum(["in_progress", "in_review"]).nullish(),
   wait_since: timestamp.nullable(),
   closure: goalClosure.nullable(),
   prior_closures: z.array(goalClosure),

@@ -455,6 +455,22 @@ esac
         self.board('goal', 'attach', 'other', 'fresh')
         group, = [row for row in self.board('goal', 'list')['goals'] if row['id'] == identifier]
         self.assertEqual(group['status'], 'done')
+        alias, = group['aliases']
+        self.assertIn('goal is done', self.rejected('goal', 'step', 'add', identifier, 'Closed work'))
+        self.assertIn('goal is done', self.rejected('goal', 'step', 'add', alias, 'Closed alias work'))
+        self.assertIn('goal is done', self.rejected('add', 'Another child', '--goal-id', alias,
+                                                    '--deliverable', 'another'))
+        self.board('goal', 'reopen', identifier)
+        self.board('goal', 'step', 'add', alias, 'Reopened work')
+        self.board('add', 'Another child', '--goal-id', alias, '--deliverable', 'another')
+
+    def test_attach_cannot_move_work_out_of_closed_member(self):
+        self.board('add', 'Original', '--goal', 'Shared goal', '--deliverable', 'old')
+        original, = self.board('goal', 'list')['goals']
+        self.board('goal', 'done', original['id'], '--as-owner')
+        self.board('goal', 'create', 'Other goal', '--id', 'other')
+        self.board('add', 'Fresh sibling', '--goal', 'Shared goal', '--deliverable', 'fresh')
+        self.assertIn('goal is done', self.rejected('goal', 'attach', 'other', 'old'))
 
     def test_goal_status_precedence_uses_exact_persisted_activity_and_schedule(self):
         self.board('goal', 'create', 'Work together', '--id', 'team')
@@ -653,6 +669,10 @@ esac
         self.agent_record('reviewer-full', status='running')
         self.assertEqual(release()['status'], 'active')
         self.assertEqual(release()['running_status'], 'in_review')
+        self.assertEqual(release()['live_running_status'], 'in_review')
+        self.agent_record('reviewer-full', status='idle')
+        self.assertEqual(release()['running_status'], 'in_review')
+        self.assertIsNone(release()['live_running_status'])
         self.board('done', 'review')
         self.board('answer', 'work', first['id'], '--text', 'Proceed')
         self.assertEqual(release()['wait_since'], second['with_owner_at'])
@@ -764,36 +784,31 @@ esac
         integrated = self.run_cmd('git', 'rev-parse', 'HEAD').stdout.strip()
         self.run_cmd('git', 'tag', 'v1.2.3', original)
         self.run_cmd('git', 'tag', 'refs/remotes/origin/main', integrated)
-        self.run_cmd('git', 'update-ref', 'refs/pull/42/head', integrated)
         actions = {'merge': f'Merge commit {integrated[:12]} into main.',
                    'untrusted': f'Merge {integrated} into feature',
                    'branch-only': 'Merge feature', 'release': 'Merged, release in next version',
                    'release-other': 'Release in the next version', 'version': 'Release v1.2.4',
                    'version-other': 'Release v1.2.40',
                    'commit-release': f'Ship commit {integrated}',
-                   'ambiguous': f'Merge {integrated} or {original}', 'pr-merge': 'Merge PR #42 into main.',
-                   'pr-subject-only': 'Merge PR #43'}
+                   'merged-sha-release': f'Merged commit {integrated}, release in next version',
+                   'ambiguous': f'Merge {integrated} or {original}',
+                   'pr-subject-only': 'Merge PR #42'}
         for slug, action in actions.items():
             self.board('add', slug, '--deliverable', slug, '--next', action, cwd=linked)
-        for slug in ('release', 'release-other', 'pr-merge', 'pr-subject-only'):
-            repo = 'other' if slug == 'release-other' else 'example'
-            number = 43 if slug == 'pr-subject-only' else 42
-            pr = json.dumps({'number': number, 'url': f'https://github.com/example/{repo}/pull/{number}',
-                             'ci': None, 'review': None})
-            self.board('link', slug, '--pr', pr)
+        pr = json.dumps({'number': 42, 'url': 'https://github.com/example/example/pull/42',
+                         'ci': None, 'review': None})
+        self.board('link', 'pr-subject-only', '--pr', pr)
         self.assertEqual(self.board('check', '--stale', cwd=linked)['findings'], [])
         self.run_cmd('git', 'update-ref', 'refs/remotes/origin/main', integrated)
         self.run_cmd('git', 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
         before_release = {row['deliverable']: row for row in self.board('check', '--stale', cwd=linked)['findings']}
-        self.assertEqual(set(before_release), {'merge', 'pr-merge'})
+        self.assertEqual(set(before_release), {'merge'})
         self.assertEqual(before_release['merge']['commit'], integrated)
         self.assertEqual(before_release['merge']['integration_ref'], 'refs/remotes/origin/main')
         self.run_cmd('git', 'tag', 'v1.2.4', integrated)
         shipped = {row['deliverable']: row for row in self.board('check', '--stale', cwd=linked)['findings']}
-        self.assertEqual(set(shipped), {'merge', 'pr-merge', 'release', 'version', 'commit-release'})
-        self.assertEqual(shipped['release']['pr_number'], 42)
-        self.assertEqual(shipped['release']['tag'], 'v1.2.4')
-        self.assertEqual(shipped['release']['tag_commit'], integrated)
+        self.assertEqual(set(shipped), {'merge', 'version', 'commit-release', 'merged-sha-release'})
+        self.assertEqual(shipped['merged-sha-release']['tag'], 'v1.2.4')
         self.assertEqual(shipped['version']['version'], '1.2.4')
         self.run_cmd('git', 'tag', '1.2.4', original)
         ambiguous_version = {row['deliverable'] for row in self.board('check', '--stale')['findings']}
@@ -1402,7 +1417,7 @@ esac
         path = directory/'lead-full.json'
         cp = json.loads(self.run_cmd(ROOT/'tools'/'checkpoint', 'schema').stdout)
         cp.update(safety_prelude='Fixture', objective='Deliver the work board',
-                  repository=str(linked), branch='feature', head='abcdef', authority='Fixture',
+                  repository=str(linked/'design'), branch='feature', head='abcdef', authority='Fixture',
                   remaining=['Wire the CLI', 'Blocker: Await lock fix'], questions=['Which host?'])
         self.run_cmd(ROOT/'tools'/'checkpoint', 'write', path, input=json.dumps(cp))
         row = self.board('show', 'work')['item']

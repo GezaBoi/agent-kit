@@ -233,9 +233,12 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
     updated_at: new Date(now).toISOString(), deliverables: [], owner_waits: [], wait_since: null };
   const old = { ...recent, id: "old", done_at: new Date(now - 7 * 86_400_000).toISOString() };
-  const review = { ...active.goal, id: "review", running_status: "in_review" as const, deliverables: [{
+  const savedReview = { ...active.goal, id: "saved-review", running_status: "in_review" as const,
+    live_running_status: null, deliverables: [{
     ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
   }], owner_waits: [], wait_since: null };
+  assert.equal(goalStatusLabel(savedReview), "Active");
+  const review = { ...savedReview, id: "review", live_running_status: "in_review" as const };
   const idle = { ...review, id: "idle", status: "idle" as const, idle_hours: 3, deliverables: [] };
   const blocked = { ...idle, id: "blocked", status: "blocked" as const };
   const many = Array.from({ length: 10 }, (_, index) => ({ ...idle, id: `idle-${index}` }));

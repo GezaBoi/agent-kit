@@ -673,7 +673,10 @@ def require_open_goal(goal):
         raise ValueError('goal is done; use board goal reopen first')
 
 
-def open_goal_member(members, preferred):
+def open_goal_member(members, preferred, items=()):
+    aggregate = store.combined_goal(members, items)
+    if aggregate['closure']:
+        require_open_goal(aggregate)
     goal = preferred if not preferred['closure'] else next((row for row in members if not row['closure']), preferred)
     require_open_goal(goal)
     return goal
@@ -728,7 +731,7 @@ def change_goal(data, args, repo, stamp):
             if member['parked']:
                 member.update(parked=None, updated_at=stamp)
         return identifier
-    goal = open_goal_member(members, goal)
+    goal = open_goal_member(members, goal, items)
 
     if args.goal == 'attach':
         item = locate(data['items'], args.deliverable)
@@ -736,8 +739,9 @@ def change_goal(data, args, repo, stamp):
         if previous in members:
             return identifier
         if previous is not None:
-            previous_members, _ = locate_goal(data, previous['id'])
+            previous_members, previous_items = locate_goal(data, previous['id'])
             require_open_goal(previous)
+            require_open_goal(store.combined_goal(previous_members, previous_items))
             if any(step.get('deliverable') == args.deliverable
                    for member in previous_members for step in member['steps']):
                 raise ValueError('deliverable is linked to a goal step; unlink it first')
@@ -818,7 +822,7 @@ def stale_report(directory, args, timestamp, configured_owner):
     activity = board_stale.owner_activity(boards)
     deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
     repository_matches = cache(lambda path, key: board_stale.LocalGit(
-        path, key, deadline).verify())
+        path, key, deadline).matches_repository())
     repositories = []
     for data in boards:
         data = store.migrate(data)
@@ -880,8 +884,8 @@ def mutate(args, directory, root, common, repo):
             note, extras = 'Added deliverable', {}
             item['updated_at'] = stamp
             if args.goal_id:
-                members, _ = locate_goal(data, args.goal_id)
-                goal = open_goal_member(members, data['goals'][args.goal_id])
+                members, goal_items = locate_goal(data, args.goal_id)
+                goal = open_goal_member(members, data['goals'][args.goal_id], goal_items)
                 item['_goal_id'] = goal['id']
                 goal['updated_at'] = stamp
             else:
