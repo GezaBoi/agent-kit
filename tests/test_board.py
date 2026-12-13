@@ -1268,6 +1268,7 @@ esac
                                                      '--design-workspace', 'workspace-local'))
         self.board('with-owner', 'work', question)
         unsafe = (
+            'HTTP://127.0.0.1:8400/mockup',
             'https://127.0.0.1:8400/mockup', 'http://localhost:8400/mockup',
             'http://127.0.0.1/mockup', 'http://127.0.0.1:8399/mockup',
             'http://127.0.0.1:65536/mockup', 'http://user@127.0.0.1:8400/mockup',

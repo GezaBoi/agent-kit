@@ -48,6 +48,8 @@ def positive_int(value):
 def design_review_url(value):
     if any(ord(char) < 0x20 or ord(char) == 0x7f or char == '\\' or char.isspace() for char in value):
         raise argparse.ArgumentTypeError('unsafe design URL: whitespace, controls and backslashes are not allowed')
+    if not value.startswith('http://'):
+        raise argparse.ArgumentTypeError('unsafe design URL: scheme must be lowercase http')
     try:
         parsed = urlsplit(value)
     except ValueError:

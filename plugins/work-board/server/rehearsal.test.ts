@@ -617,6 +617,19 @@ test("Queue ranks questions before standalone waits across projects and Skip is 
 test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.foreign, "waiting", "work", "--reason", "Ordinary owner wait");
+  assert.throws(() => f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
+    "--design-url", "HTTP://127.0.0.1:8400/mockup/index.html", "--design-workspace", "workspace-local"),
+  (error: unknown) => error instanceof Error && "stderr" in error
+    && String(error.stderr).includes("unsafe design URL"));
+  const beforeReview = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const ordinary = beforeReview.repositories.flatMap(({ items }) => items)
+    .find(({ owner_wait }) => owner_wait?.reason === "Ordinary owner wait");
+  assert.ok(ordinary);
+  assert.ok(ordinary.owner_wait);
+  assert.equal(ordinary.owner_wait.reason, "Ordinary owner wait");
+  assert.equal(ordinary.owner_wait.design_url, undefined);
+
   f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
     "--design-url", "http://127.0.0.1:8400/mockup/index.html?mode=review#board",
     "--design-workspace", "workspace-local");
