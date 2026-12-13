@@ -448,12 +448,23 @@ class SetupTests(unittest.TestCase):
         network.assert_not_called()
         return {step['id']: step for step in json.loads(output.getvalue())['steps']}
 
+    def impeccable_entry_apply(self, interview, approval, *, status=0):
+        import sync
+        from tools.setup import main as setup_main
+
+        output = io.StringIO()
+        input_stream = io.TextIOWrapper(io.BytesIO(json.dumps(interview).encode()))
+        with (patch.dict(os.environ, self.env, clear=True), patch('sys.stdin', input_stream),
+              redirect_stdout(output)):
+            code = setup_main(['apply', 'impeccable-install', '--approve', approval], sync)
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, status, result.get('stop', ''))
+        return result
+
     def impeccable_fixture_apply(self, interview, approval, *, status=0):
         # Exercise the setup entry point and real guard/journal with fake artifact
         # bytes. The separately enabled integration case uses the real downloads.
-        import sync
         from tools import impeccable, setup_impeccable
-        from tools.setup import main as setup_main
 
         fake_engine = f'#!{sys.executable}\n' + '''
 import json, os, sys
@@ -472,27 +483,48 @@ print(json.dumps({
         with ZipFile(data, 'w') as archive:
             for provider, prefix in [('claude', '.claude'), ('codex', '.agents')]:
                 for name in setup_impeccable.skill_files(provider):
+                    metadata = 'metadata:\n  ' if provider == 'codex' else ''
                     content = {
-                        'SKILL.md': f'---\nversion: {impeccable.SKILL_VERSION}\n---\n',
+                        'SKILL.md': f'---\n{metadata}version: {impeccable.SKILL_VERSION}\n---\n',
                         'scripts/VERSION': impeccable.ENGINE_VERSION,
                     }.get(name, 'fixture\n')
                     archive.writestr(f'{prefix}/skills/impeccable/{name}', content)
             for name in setup_impeccable.CLAUDE_AGENTS:
                 archive.writestr(f'.claude/agents/{name}', 'fixture\n')
-        output = io.StringIO()
-        input_stream = io.TextIOWrapper(io.BytesIO(json.dumps(interview).encode()))
-        with (patch.dict(os.environ, self.env, clear=True), patch('sys.stdin', input_stream),
-              redirect_stdout(output), patch.object(setup_impeccable, 'verified_runtime', return_value=runtime),
+        with (patch.object(setup_impeccable, 'verified_runtime', return_value=runtime),
               patch.object(setup_impeccable, 'download', return_value=data.getvalue()) as downloaded):
-            code = setup_main(['apply', 'impeccable-install', '--approve', approval], sync)
-        result = json.loads(output.getvalue())
-        self.assertEqual(code, status, result.get('stop', ''))
+            result = self.impeccable_entry_apply(interview, approval, status=status)
         self.assertEqual(downloaded.call_count, int(status == 0))
         return result
 
+    def impeccable_board_consent(self, *, by='Owner', answer='Yes', **overrides):
+        common = self.git(self.project, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        key = hashlib.sha256(os.fsencode(common)).hexdigest()
+        directory = Path(self.env['XDG_STATE_HOME']) / 'agent-kit/board'
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        destination = directory / f'{key}.json'
+        question = {
+            'id': 'q-design', 'text': 'Enable Impeccable design review for this project?',
+            'choices': ['Yes', 'No'], 'free_text_allowed': False, 'with_owner_at': '2026-01-01T00:00:00Z',
+            'answer': {'text': answer, 'by': by}, **overrides,
+        }
+        destination.write_text(json.dumps({
+            'version': 1, 'repository': {'repository_key': key},
+            'items': {'design-enrollment': {'deliverable': 'design-enrollment', 'questions': [question]}},
+        }))
+        destination.chmod(0o600)
+        return destination
+
+    def impeccable_codex_trust(self, level='trusted', *, file=None, root=None):
+        config = file or Path(self.env['CODEX_HOME']) / 'config.toml'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('approval_policy = "on-request"\n' +
+                          f'[projects.{json.dumps(str(root or self.project))}]\ntrust_level = "{level}"\n')
+
     def fixture_impeccable(self, providers):
         node = self.base / 'bin/node'
-        node.write_text(f'#!{sys.executable}\n' + '''
+        approved_node = node.with_name('node-approved')
+        approved_node.write_text(f'#!{sys.executable}\n' + '''
 import json, os, sys
 if sys.argv[1:] == ["--version"]:
     print("v24.0.0")
@@ -503,7 +535,8 @@ else:
                                    ("DO_NOT_TRACK", "IMPECCABLE_NO_TELEMETRY", "IMPECCABLE_NO_UPDATE_CHECK")],
                       "home": os.environ["IMPECCABLE_HOME"]}))
 ''')
-        node.chmod(0o700)
+        approved_node.chmod(0o700)
+        node.symlink_to(approved_node.name)
         self.env.update(IMPECCABLE_HOME=str(self.home / 'wrong'),
                         DO_NOT_TRACK='0', IMPECCABLE_NO_TELEMETRY='0',
                         IMPECCABLE_NO_UPDATE_CHECK='0', TEST_IMPECCABLE_UNRELATED='keep')
@@ -535,6 +568,13 @@ else:
         changed.write_bytes(original + b'\n')
         self.impeccable_fixture_apply(interview, preview['approval'], status=2)
         changed.write_bytes(original)
+        alternate_node = node.with_name('node-alternate')
+        shutil.copy2(approved_node, alternate_node)
+        node.unlink()
+        node.symlink_to(alternate_node.name)
+        self.impeccable_fixture_apply(interview, preview['approval'], status=2)
+        node.unlink()
+        node.symlink_to(approved_node.name)
         applied = self.impeccable_fixture_apply(interview, preview['approval'])
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertEqual((root / 'home').stat().st_mode & 0o777, 0o700)
@@ -544,6 +584,11 @@ else:
         cli = self.cli('impeccable', 'detect', '--json', 'fixture.css')
         self.assertEqual(json.loads(cli.stdout)['args'], ['detect', '--json', 'fixture.css'])
         self.assertEqual(json.loads(cli.stdout)['opt_outs'], ['1'] * 3)
+        node.unlink()
+        node.symlink_to(alternate_node.name)
+        self.cli('impeccable', 'detect', '--json', 'fixture.css', status=2)
+        node.unlink()
+        node.symlink_to(approved_node.name)
 
         common = self.git(self.project, 'rev-parse', '--absolute-git-dir')
         private_overlay = self.config / 'overlays' / (hashlib.sha256(common.encode()).hexdigest()[:24] + '.toml')
@@ -576,19 +621,62 @@ else:
                 if provider == 'claude' and tool:
                     payload.update(tool_name=tool, tool_input={'file_path': 'fixture.css'})
                 if provider == 'codex' and tool:
-                    payload.update(tool_name=tool, tool_input={'command': '*** Update File: fixture.css\n'})
+                    payload.update(tool_name=tool, tool_input={'command':
+                        '*** Begin Patch\n*** Update File: fixture.css\n@@\n+body{}\n*** End Patch\n'})
 
-                def invoke(data):
-                    return subprocess.run(['/bin/sh', '-c', command], input=data, env=self.env,
+                def invoke(data, **overrides):
+                    return subprocess.run(['/bin/sh', '-c', command], input=data, env={**self.env, **overrides},
                                           cwd=self.project, text=True, capture_output=True,
                                           check=True, timeout=10)
 
                 raw = json.dumps(payload, indent=1) + '\n'
                 for value in ('false', '"true"'):
+                    self.impeccable_board_consent()
                     private_overlay.write_text(f'[design]\nimpeccable = {value}\n')
                     self.assertEqual(invoke(raw).stdout, '')
                 private_overlay.write_text('[design]\nimpeccable = true\n')
+                board = self.impeccable_board_consent()
+                substitute_state = self.project / 'fake-state'
+                substitute_board = substitute_state / 'agent-kit/board' / board.name
+                substitute_board.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                shutil.copy2(board, substitute_board)
+                board.unlink()
+                self.assertEqual(invoke(raw).stdout, '')
+                self.assertEqual(invoke(raw, XDG_STATE_HOME=str(substitute_state)).stdout, '')
+                for evidence in ({'by': 'Other viewer'}, {'answer': 'No'}, {'with_owner_at': None},
+                                 {'free_text_allowed': True}, {'choices': ['No', 'Yes']},
+                                 {'text': 'A different question?'}):
+                    self.impeccable_board_consent(**evidence)
+                    self.assertEqual(invoke(raw).stdout, '')
+                self.impeccable_board_consent()
+                if provider == 'codex':
+                    codex_config.write_text('approval_policy = "on-request"\n')
+                    self.assertEqual(invoke(raw).stdout, '')
+                    self.impeccable_codex_trust('untrusted')
+                    substitute = self.base / 'other-codex/config.toml'
+                    self.impeccable_codex_trust(file=substitute)
+                    self.assertEqual(invoke(raw, CODEX_HOME=str(substitute.parent)).stdout, '')
+                    self.impeccable_codex_trust(root=self.base)
+                    self.assertEqual(invoke(raw).stdout, '')
+                    self.impeccable_codex_trust()
+                    if tool:
+                        for hunk in ('*** Delete File: ../outside.css',
+                                     '*** Update File: fixture.css\n*** Move to: ../outside.css',
+                                     '*** Update File: ../outside.css\n*** Move to: fixture.css',
+                                     '*** Update File: fixture.css\n@@\n+body{}\n*** Unknown: fixture.css'):
+                            rejected = {**payload, 'tool_input': {
+                                'command': f'*** Begin Patch\n{hunk}\n*** End Patch\n',
+                            }}
+                            self.assertEqual(invoke(json.dumps(rejected)).stdout, '')
+                        accepted = {**payload, 'tool_input': {'command':
+                            '*** Begin Patch\n*** Delete File: unused.css\n*** Update File: fixture.css\n'
+                            '*** Move to: renamed.css\n*** Add File: other.css\n+body{}\n*** End Patch\n'}}
+                        self.assertEqual(json.loads(invoke(json.dumps(accepted)).stdout)['harness'], 'codex')
                 self.assertEqual(invoke(json.dumps({**payload, 'cwd': str(self.base)})).stdout, '')
+                private_overlay.write_text('[orchestrator]\nowner = "Project Owner"\n'
+                                           '[design]\nimpeccable = true\n')
+                self.assertEqual(invoke(raw).stdout, '')
+                self.impeccable_board_consent(by='Project Owner')
                 reply = json.loads(invoke(raw).stdout)
                 self.assertEqual(reply, {'payload': raw, 'harness': provider, 'home': str(root / 'home'),
                                          'opt_outs': ['1'] * 3, 'unrelated': 'keep'})
@@ -614,7 +702,8 @@ else:
     def test_impeccable_mixed_fixture(self):
         self.fixture_impeccable(['claude', 'codex'])
 
-    @unittest.skipUnless(os.environ.get('AGENT_KIT_TEST_IMPECCABLE_DOWNLOAD') == '1', 'requires public downloads')
+    @unittest.skipUnless(os.environ.get('AGENT_KIT_TEST_IMPECCABLE_DOWNLOAD') == '1'
+                         or os.environ.get('AGENT_KIT_TEST_IMPECCABLE_ARCHIVES'), 'requires pinned release archives')
     def test_impeccable_pinned_rehearsal(self):
         node = shutil.which('node')
         self.assertIsNotNone(node)
@@ -625,6 +714,8 @@ else:
         (self.project / '.impeccable').mkdir()
         (self.project / '.impeccable/config.json').write_text(
             '{"hook":{"auditLog":".impeccable/audit.jsonl"}}\n')
+        self.impeccable_board_consent()
+        self.impeccable_codex_trust()
         alternate = self.base / 'alternate-engine'
         marker = self.base / 'alternate-ran'
         alternate.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 83\n')
@@ -634,7 +725,19 @@ else:
         for providers in (['claude'], ['codex'], ['claude', 'codex']):
             with self.subTest(providers=providers):
                 interview = self.impeccable_interview(providers)
-                applied = self.agent_apply('impeccable-install', interview)
+                archive_dir = os.environ.get('AGENT_KIT_TEST_IMPECCABLE_ARCHIVES')
+                if archive_dir:
+                    from tools import setup_impeccable
+
+                    sources = setup_impeccable.sources(setup_impeccable.target_platform())
+                    names = {'skill': 'universal.zip', 'npm_entrypoint': 'cli.tgz', 'engine': 'engine.tgz'}
+                    archives = {source['url']: Path(archive_dir) / names[key] for key, source in sources.items()}
+                    preview = self.impeccable_fixture_plan(interview)['impeccable-install']
+                    with patch.object(setup_impeccable.urllib.request, 'urlopen',
+                                      side_effect=lambda url, **_: archives[url].open('rb')):
+                        applied = self.impeccable_entry_apply(interview, preview['approval'])
+                else:
+                    applied = self.agent_apply('impeccable-install', interview)
                 self.assertEqual(self.cli('impeccable', '--version').stdout.strip(), '4.13.11')
                 result = subprocess.run(
                     [self.source / 'agent-kit', 'impeccable', 'detect', '--json', '--no-config', 'fixture.html'],
@@ -649,7 +752,8 @@ else:
                     hooks = json.loads(config.read_text())['hooks']
                     edit = {'tool_name': 'Write', 'tool_input': {'file_path': 'fixture.html'}} if is_claude else {
                         'tool_name': 'apply_patch',
-                        'tool_input': {'command': '*** Update File: fixture.html\n'},
+                        'tool_input': {'command':
+                            '*** Begin Patch\n*** Update File: fixture.html\n@@\n+<p>Fixture</p>\n*** End Patch\n'},
                     }
                     for event in ('PostToolUse', 'Stop'):
                         command = hooks[event][-1]['hooks'][0]['command']

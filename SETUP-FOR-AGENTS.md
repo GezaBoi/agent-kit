@@ -200,10 +200,11 @@ schedule removal as a general rollback facility.
 The managed launchers use the absolute path of the approved durable checkout.
 Keep that checkout at the same location while the extension is installed.
 The managed hooks check the effective agent-kit overlay for the Git worktree,
-including its registered private overlay. Automatic checks run only with
-`[design]` and `impeccable = true`. The user chooses this separately for each
-project. The skill launcher, managed CLI, and hooks use a private Impeccable
-home with telemetry and update checks off.
+including its registered private overlay. Automatic checks require both
+`[design]` with `impeccable = true` and the project owner's matching **Yes**
+to the enrollment question in the machine-private Work Board. The skill
+launcher, managed CLI, and hooks use a private Impeccable home with telemetry
+and update checks off.
 
 - In Claude, start a session using the configured user settings. Claude Agent
   SDK sessions need the `user`, `project`, and `local` settings sources for
@@ -211,9 +212,10 @@ home with telemetry and update checks off.
 - In Codex, follow the normal project trust process and review and trust the
   exact installed hook definitions in `/hooks`. The kit installs user-scope
   definitions, which Codex can load even in an untrusted project. Codex loads
-  project-scope definitions only for trusted projects. The kit wrapper
-  independently checks the effective project opt-in. Tool approval is
-  separate from both project and hook trust. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+  project-scope definitions only for trusted projects. The kit wrapper checks
+  for the current worktree's trust entry in the configured Codex user settings.
+  If the entry is missing or unsupported, use the explicit detector. Tool
+  approval is separate from project and hook trust. [Codex hooks](https://learn.chatgpt.com/docs/hooks), [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 - Use the explicit detector by default until a real hooked edit returns output
   for the current setup. Use it for final coverage of changed UI files,
   including shell edits outside the edit hook's matcher.
@@ -227,3 +229,5 @@ include it in the interview and preview and approve `setup-file-rollback`
 as above. Review each planned removal or restoration. If a target has newer
 edits, reconcile those locally before applying rollback. Setup retains the
 private runtime home and its data when removing the installation.
+If the approved Node executable changes, use the same guarded rollback and
+review a new install with the current Node executable.

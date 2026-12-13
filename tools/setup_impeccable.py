@@ -12,10 +12,11 @@ import stat
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 import zipfile
 
-from tools import impeccable, machine_setup
+from tools import board_store, impeccable, machine_setup
 from tools.impeccable_files import CLAUDE_AGENTS, CODEX_FILES, SKILL_FILES
 from tools.setup_agent import BuiltinSteps, SetupStop, Step
 
@@ -91,8 +92,13 @@ def sources(target):
 
 
 def download(source):
-    with urllib.request.urlopen(source['url'], timeout=30) as response:
-        payload = response.read(MAX_ARTIFACT + 1)
+    try:
+        with urllib.request.urlopen(source['url'], timeout=30) as response:
+            payload = response.read(MAX_ARTIFACT + 1)
+    except urllib.error.HTTPError as error:
+        raise SetupStop(f'An Impeccable download returned HTTP {error.code}. Replan before retrying.') from None
+    except OSError:
+        raise SetupStop('Could not reach an Impeccable download source. Check access to GitHub Releases and npm, then replan.') from None
     if 'sha256' in source:
         actual = hashlib.sha256(payload).hexdigest()
         expected = source['sha256']
@@ -140,7 +146,11 @@ def runner(root, *, replace=False):
 
 
 def hooks_for(provider, root, git):
-    command = f'{runner(root)} _impeccable-hook {provider} {shlex.quote(git)}'
+    state = shlex.quote(str(board_store.board_directory().parents[1]))
+    command = f'XDG_STATE_HOME={state} {runner(root)} _impeccable-hook {provider} {shlex.quote(git)}'
+    if provider == 'codex':
+        codex_home = shlex.quote(str(machine_setup.locations()[0]['codex'].parent))
+        command = f'CODEX_HOME={codex_home} {command}'
     edit = 'Edit|Write' if provider == 'claude' else 'Edit|Write|apply_patch'
     return {
         'PostToolUse': [{'matcher': edit, 'hooks': [{'type': 'command', 'command': command, 'timeout': 5}]}],
@@ -182,8 +192,10 @@ def skill_payload(archive, provider, directory, root):
             raise ValueError('invalid pinned skill member')
         content = archive.read(info)
         if name == 'SKILL.md':
-            if f'\nversion: {VERSION}\n'.encode() not in content:
-                raise ValueError('unexpected skill release version')
+            front_matter = content.split(b'---', 2)
+            version = f'\nversion: {VERSION}\n' if provider == 'claude' else f'\nmetadata:\n  version: {VERSION}\n'
+            if len(front_matter) != 3 or not content.startswith(b'---\n') or version.encode() not in front_matter[1]:
+                raise SetupStop('The pinned skill bundle has unexpected version metadata for ' + provider + '.')
             hint = f' (on Windows without `sh`, call `{prefix}{LAUNCHER}.cmd`)'
             content = content.replace(hint.encode(), b'')
             content = content.replace(f'{prefix}{LAUNCHER}'.encode(),
@@ -224,7 +236,7 @@ def plan(session):
     node = shutil.which('node')
     if not node:
         raise SetupStop('Impeccable needs Node.js 18.19 or later on PATH. Install Node and replan.')
-    node = str(Path(node).absolute())
+    node = impeccable.node_identity(Path(node).absolute())
     git_path = shutil.which('git')
     if not git_path:
         raise SetupStop('Git is unavailable for the managed Impeccable hooks. Restore it and replan.')
@@ -236,13 +248,14 @@ def plan(session):
         'providers': {provider: {'skill': str(directory), 'hooks': str(targets[f'impeccable-{provider}-hooks']),
                                  'events': list(hooks_for(provider, root, git))}
                       for provider, directory in directories.items()},
-        'hook_scope': 'User hooks run only in a Git worktree with an effective design.impeccable = true.',
+        'hook_scope': 'User hooks require an effective design.impeccable = true and the project owner’s Yes in Work Board.',
         'detector_fallback': 'Run agent-kit impeccable detect on changed UI files before finishing.',
         'environment': 'Telemetry and update checks are off for managed Impeccable invocations.',
         'rollback': 'Setup backs up all published files. The private runtime home is retained.',
     }
     if 'codex' in providers:
-        review['codex_trust'] = 'Use normal project trust and separately approve the exact user hooks in /hooks.'
+        review['codex_trust'] = ('Codex user settings must trust the current worktree. '
+                                 'Separately approve the exact user hooks in /hooks.')
     if 'claude' in providers:
         review['claude_sources'] = 'Use SDK settings sources user, project, and local.'
         review['providers']['claude']['agents'] = str(config['claude'].parent / 'agents')
@@ -281,10 +294,11 @@ def plan(session):
         saved = machine_setup.json_object(receipt.data, 'Impeccable install receipt')
         if (saved.get('skills') != {provider: str(directory) for provider, directory in directories.items()}
                 or saved.get('version') != VERSION or saved.get('engine') != ENGINE_VERSION
-                or not isinstance(saved.get('node'), str) or not os.access(saved['node'], os.X_OK)
+                or not isinstance(saved.get('node'), dict)
+                or impeccable.node_identity(saved['node'].get('path', '')) != saved['node']
                 or saved.get('managed') != {name: snapshot.fingerprint() for name, snapshot in managed.items()}):
             raise SetupStop('The managed Impeccable install has changed. Review its original setup rollback.')
-        return Step(summary, 'complete', review)
+        return Step(summary, 'complete', {**review, 'node': saved['node']})
     if any(snapshot.data is not None for snapshot in managed.values()):
         raise SetupStop('An earlier Impeccable setup has files without a receipt. Review its guarded rollback first.')
     fingerprint = {
@@ -298,8 +312,12 @@ def plan(session):
         env = impeccable.runner_env(root, next(iter(directories.values())))
         env.pop('NODE_OPTIONS', None)
         try:
-            version = subprocess.run([node, '--version'], env=env, capture_output=True, timeout=5, check=True)
+            if impeccable.node_identity(node['path']) != node:
+                raise SetupStop('The selected Node executable changed during approval. Replan before retrying.')
+            version = subprocess.run([node['resolved'], '--version'], env=env, capture_output=True, timeout=5, check=True)
             node_version = tuple(map(int, version.stdout.decode().strip().removeprefix('v').split('.')))
+        except SetupStop:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             raise SetupStop('Could not verify the selected Node executable. Restore Node 18.19 or later and replan.') from None
         if node_version < (18, 19, 0):
