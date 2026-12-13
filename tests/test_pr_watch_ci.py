@@ -1,0 +1,196 @@
+"""Replay the #208 cancellation via the normal watcher with a fake gh."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_pr_watch import watch
+
+
+FIXTURE = Path(__file__).parent / 'fixtures/pr-watch/project-a-208.json'
+CASE = json.loads(FIXTURE.read_text())
+REPO = CASE['repository']
+HEAD = CASE['head']
+CANCELLED = CASE['cancelled_run']
+REPLACEMENT = CASE['replacement_run']
+OLD_CHECKS = CASE['cancelled_checks']
+NEW_CHECKS = CASE['replacement_checks']
+UNRELATED_PASS = {'name': 'External check', 'bucket': 'pass'}
+
+FAKE_GH = '''
+import json
+import os
+from pathlib import Path
+import sys
+
+scenario = json.loads(Path(os.environ["CI_SCENARIO"]).read_text())
+counter = Path(os.environ["CI_SCENARIO"]).with_name("poll")
+poll = int(counter.read_text()) if counter.exists() else -1
+args = sys.argv[1:]
+base = "repos/" + scenario["repository"] + "/actions"
+pr = str(scenario["pr"])
+if args[:2] == ["pr", "view"]:
+    assert args == ["pr", "view", pr, "-R", scenario["repository"], "--json", "headRefOid"]
+    result = {"headRefOid": scenario["head"]}
+elif args[:2] == ["pr", "checks"]:
+    expected = ["pr", "checks", pr, "-R", scenario["repository"]]
+    if scenario["required"]:
+        expected.append("--required")
+    assert args == expected + ["--json", "name,state,bucket,link,workflow"]
+    poll += 1
+    counter.write_text(str(poll))
+    result = scenario["polls"][min(poll, len(scenario["polls"]) - 1)]["checks"]
+elif args[0] == "api":
+    snapshot = scenario["polls"][min(poll, len(scenario["polls"]) - 1)]
+    if snapshot.get("api_error"):
+        print("Actions run metadata unavailable", file=sys.stderr)
+        sys.exit(1)
+    active = snapshot["runs"]
+    if args[1].startswith(base + "/runs/"):
+        assert len(args) == 2
+        run_id = int(args[1].rsplit("/", 1)[-1])
+        result = next(run for run in active if run["id"] == run_id)
+    else:
+        workflow_id = scenario["cancelled_run"]["workflow_id"]
+        endpoint = base + f"/workflows/{workflow_id}/runs?head_sha={scenario['head']}&per_page=100"
+        assert args == ["api", endpoint, "--paginate", "--slurp"]
+        result = [{"workflow_runs": active}]
+elif args[:2] == ["run", "view"]:
+    assert args[3:] == ["-R", scenario["repository"], "--log-failed"]
+    print("Error: fake log for workflow run " + args[2])
+    sys.exit(0)
+else:
+    raise AssertionError(args)
+
+print(json.dumps(result))
+if args[:2] == ["pr", "checks"]:
+    if any(check["bucket"] in ("fail", "cancel") for check in result):
+        sys.exit(1)
+    if any(check["bucket"] == "pending" for check in result):
+        sys.exit(8)
+'''
+
+
+def poll(checks, replacement=REPLACEMENT, cancelled=CANCELLED):
+    return {'checks': checks, 'runs': [replacement, cancelled]}
+
+
+class SupersededWorkflowTests(unittest.TestCase):
+    def invoke(self, polls, *, required=False):
+        args = ['--repo', REPO, '--pr', str(CASE['pr']), '--notify', 'agent',
+                '--dry-run', '--no-post', '--review-wait', '0s', '--timeout', '4m']
+        if required:
+            args.append('--required-only')
+        opts = watch.parser().parse_args(args)
+        out = io.StringIO()
+        clock = [0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gh = root / 'gh'
+            gh.write_text('#!' + sys.executable + '\n' + FAKE_GH)
+            gh.chmod(0o755)
+            scenario = root / 'scenario.json'
+            scenario.write_text(json.dumps({**CASE, 'polls': polls, 'required': required}))
+            env = {'PATH': directory + os.pathsep + os.environ['PATH'], 'GH_HOST': 'github.com',
+                   'CI_SCENARIO': str(scenario)}
+            fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+            with patch.dict(os.environ, env), patch.object(watch.machine, 'project_overlay', return_value={}), \
+                    patch.object(watch, 'time', fake_time), contextlib.redirect_stdout(out):
+                self.assertEqual(watch.watch(opts, None), 0)
+            count = int((root / 'poll').read_text()) + 1
+        return out.getvalue(), count
+
+    def test_waits_for_same_head_replacement_after_old_rows_disappear(self):
+        queued = {**REPLACEMENT, 'status': 'queued', 'conclusion': None}
+        running = {**queued, 'status': 'in_progress'}
+        report, count = self.invoke([
+            poll(OLD_CHECKS + [UNRELATED_PASS], queued),
+            poll([UNRELATED_PASS], running),
+            poll(NEW_CHECKS + [UNRELATED_PASS], running),
+            poll(NEW_CHECKS + [UNRELATED_PASS]),
+        ])
+        self.assertEqual(count, 5, report)
+        self.assertIn('cancelled run 8001 superseded by 8002', report)
+        self.assertIn('Overall: pass', report)
+        self.assertNotIn('Failing check:', report)
+
+    def test_required_projection_can_contain_only_failed_summary_from_cancelled_run(self):
+        report, count = self.invoke([poll(OLD_CHECKS[1:] + NEW_CHECKS)], required=True)
+        self.assertEqual(count, 2, report)
+        self.assertIn('Overall: pass', report)
+        self.assertNotIn('Failing check:', report)
+
+    def test_unrelated_or_older_run_does_not_replace_cancelled_run(self):
+        for field, value in (('head_sha', 'a' * 40), ('workflow_id', 1),
+                             ('run_number', 54), ('pull_requests', [{'number': 207}])):
+            with self.subTest(field=field):
+                report, count = self.invoke([poll(OLD_CHECKS, {**REPLACEMENT, field: value})])
+                self.assertEqual(count, 1, report)
+                self.assertIn('Overall: fail', report)
+                self.assertIn('Failing check: QA Summary', report)
+
+    def test_genuine_failure_is_not_replaced(self):
+        failure = {**CANCELLED, 'conclusion': 'failure'}
+        report, count = self.invoke([poll(OLD_CHECKS[1:] + NEW_CHECKS, cancelled=failure)])
+        self.assertEqual(count, 1, report)
+        self.assertIn('Overall: fail', report)
+        self.assertIn('Failing check: QA Summary', report)
+
+    def test_replacement_job_failure_is_reported_without_old_job_failures(self):
+        current = {**REPLACEMENT, 'conclusion': 'failure'}
+        failed = {**NEW_CHECKS[0], 'bucket': 'fail', 'state': 'FAILURE'}
+        report, count = self.invoke([poll(OLD_CHECKS + [failed], replacement=current)])
+        self.assertEqual(count, 1, report)
+        self.assertIn('Overall: fail', report)
+        self.assertIn('Failing check: QA Summary', report)
+        final_report = report[report.index('PR watch:'):]
+        self.assertNotIn(str(CANCELLED['id']), final_report)
+        self.assertIn(str(REPLACEMENT['id']), final_report)
+
+    def test_completion_rereads_selected_checks_before_passing(self):
+        complete = {**REPLACEMENT, 'conclusion': 'failure'}
+        early_pass = {**NEW_CHECKS[0], 'name': 'PR Metadata'}
+        late_failure = {**NEW_CHECKS[0], 'bucket': 'fail', 'state': 'FAILURE'}
+        for required in (False, True):
+            with self.subTest(required=required):
+                report, count = self.invoke([
+                    poll(OLD_CHECKS + [early_pass], replacement=complete),
+                    poll([early_pass, late_failure], replacement=complete),
+                ], required=required)
+                self.assertEqual(count, 2, report)
+                self.assertIn('Overall: fail', report)
+                self.assertIn('Failing check: QA Summary', report)
+
+    def test_completed_replacement_waits_for_projected_checks(self):
+        report, count = self.invoke([poll(OLD_CHECKS + [UNRELATED_PASS]), poll([UNRELATED_PASS])])
+        self.assertEqual(count, 5, report)
+        self.assertIn('Overall: timeout', report)
+        self.assertNotIn('Failing check:', report)
+
+    def test_external_failure_still_fails_fast(self):
+        link = OLD_CHECKS[0]['link'].replace('github.com', 'checks.example.test')
+        failure = {'name': 'External check', 'bucket': 'fail', 'link': link}
+        report, count = self.invoke([poll(OLD_CHECKS + [failure])])
+        self.assertEqual(count, 1, report)
+        self.assertIn('Overall: fail', report)
+        self.assertIn('Failing check: External check', report)
+        self.assertIn('Remaining checks were not awaited: QA Gates replacement run', report)
+
+    def test_external_failure_still_fails_fast_when_actions_metadata_unavailable(self):
+        failure = {'name': 'External check', 'bucket': 'fail', 'link': 'https://checks.example.test/1'}
+        unavailable = {**poll(OLD_CHECKS + [failure]), 'api_error': True}
+        report, count = self.invoke([unavailable])
+        self.assertEqual(count, 1, report)
+        self.assertIn('Overall: fail', report)
+        self.assertIn('Failing check: External check', report)
+        self.assertNotIn('Failing check: QA Summary', report)

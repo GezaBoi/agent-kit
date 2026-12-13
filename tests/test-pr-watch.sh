@@ -60,25 +60,11 @@ import importlib.machinery, importlib.util, sys
 loader = importlib.machinery.SourceFileLoader("watch", sys.argv[1])
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
-msg = mod.make_report("owner/repo", 7, "abc", "fail", [{"name":"CI", "link":"https://x"}], [("Issue", "P1")], 1800)
+msg = mod.make_report("owner/repo", 7, "abc", "fail",
+                      [{"name": "CI", "link": "https://x"}], skip_review=True)
 assert "owner/repo#7" in msg and "Overall: fail" in msg
-assert "Failing check: CI" in msg and "Codex reviews: 1 finding(s)" in msg and "P1" in msg
+assert "Failing check: CI" in msg and "review phase skipped" in msg
 assert len(msg.encode()) < 4000
-head = "a" * 40
-def comment(status, sha=head, login="chatgpt-codex-connector[bot]"):
-    return {"user": {"login": login}, "body": 'Codex review\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"%s","has_any_findings":false,"has_unresolved_findings":false,"status":%s},"security_review":{}} -->' % (sha, status)}
-running = mod.review_state([comment('"running"')], head)
-assert running[0] and running[1]["status"] == "running"
-# A running summary is not completion, even though the old summary heuristic would have stopped.
-assert not mod.review_done([("Codex review", "summary")], running)
-assert not mod.review_done([], mod.review_state([comment('"completed"', sha="b" * 40)], head))
-assert mod.review_state([comment('"completed"', login="someone")], head) == (False, None)
-done = mod.review_state([comment('"completed"')], head)
-assert mod.review_done([], done)
-assert mod.review_done([("x", "summary")], (False, None)) and not mod.review_done([], (False, None))
-assert "still running" in mod.make_report("o/r", 7, head, "pass", [], [], 1800, running)
-assert "Codex review: completed — any findings: False, unresolved: False" in mod.make_report("o/r", 7, head, "pass", [], [], 1800, done)
-assert "no state for this head" in mod.make_report("o/r", 7, head, "pass", [], [], 1800, (True, None))
 PY
 python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify agent \
   --timeout 0s --review-wait 0s

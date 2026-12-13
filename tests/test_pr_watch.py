@@ -128,7 +128,7 @@ class RequestTests(unittest.TestCase):
     def test_carried(self): self.assertEqual(self.invoke(reviewed=True,carried=True),(None,[]))
 
 class CarryWatchTests(unittest.TestCase):
-    def invoke(self, findings=(), thread=False, state=(False,None), config=None):
+    def invoke(self, findings=(), thread=False, marker=None, config=None):
         opts=watch.parser().parse_args(['--repo','owner/repo','--pr','7','--notify','agent',
                                       '--review-wait','0s','--no-post','--dry-run'])
         overlay={'pr_watch':config} if config is not None else {'pr_watch':{'review_carryover_verifier':['verify']}}
@@ -136,7 +136,8 @@ class CarryWatchTests(unittest.TestCase):
         with patch.object(watch.machine,'project_overlay',return_value=overlay), \
              patch.object(policy,'git',return_value='/repo'),patch.object(watch,'get_head',return_value=HEAD), \
              patch.object(watch,'json_cmd',return_value=[PASS]), \
-             patch.object(watch,'review_findings',side_effect=[([],state),(list(findings),state)]), \
+             patch.object(policy,'review_evidence',side_effect=[policy.ReviewEvidence(marker=marker),
+                 policy.ReviewEvidence(marker=marker, findings=tuple(findings))]), \
              patch.object(policy,'history',return_value=([('2026',OLD)],True,[])), \
              patch.object(policy,'verify',return_value=(EVIDENCE,None)),patch.object(policy,'unresolved',return_value=thread),patch.object(policy,'api',return_value=[]), \
              contextlib.redirect_stdout(out):
@@ -148,9 +149,9 @@ class CarryWatchTests(unittest.TestCase):
     def test_p1_blocked(self): self.assertIn('Overall: blocked',self.invoke([('bug','P1')]))
     def test_unresolved_blocked(self): self.assertIn('Overall: blocked',self.invoke(thread=True))
     def test_negative_state_blocked(self):
-        self.assertIn('Overall: blocked',self.invoke(state=(True,{'status':'running','has_unresolved_findings':True})))
+        self.assertIn('Overall: blocked',self.invoke(marker={'status':'running','has_unresolved_findings':True}))
     def test_opt_out_golden(self):
-        self.assertEqual(self.invoke(config={}),f'PR watch: owner/repo#7\nHead: {HEAD}\nOverall: pass\nNo Codex review within 0 min\n')
+        self.assertEqual(self.invoke(config={}),f'PR watch: owner/repo#7\nHead: {HEAD}\nOverall: pass\n')
 
 class GitComparisonTests(unittest.TestCase):
     def setUp(self):
@@ -273,8 +274,8 @@ elif args[:2]==['api','graphql']:
     value=[{'data':{'repository':{'pullRequest':{'reviewThreads':{'nodes':[]}}}}}]
 elif args[0]=='api':
     endpoint=args[1]
-    if endpoint.endswith('/reviews'): value=[[{'user':{'login':'codex'},'commit_id':old,'state':'COMMENTED','submitted_at':'2026'}]]
-    elif '/issues/' in endpoint: value=[[{'user':{'login':'codex'},'body':marker,'created_at':'2025'}]]
+    if endpoint.endswith('/reviews'): value=[[{'user':{'login':'chatgpt-codex-connector[bot]'},'commit_id':old,'state':'COMMENTED','submitted_at':'2026'}]]
+    elif '/issues/' in endpoint: value=[[{'user':{'login':'chatgpt-codex-connector[bot]'},'body':marker,'created_at':'2025'}]]
     elif endpoint.endswith('/comments'): value=[[]]
     elif '/commits/' in endpoint: value={'commit':{'committer':{'date':'2026'}}}
     else: raise Exception(args)
@@ -302,7 +303,7 @@ print(json.dumps(value))
 
 class TimeoutAndDiscoveryTests(WatchTests):
     def test_opt_out_unavailable_config_is_legacy(self):
-        expected='PR watch: owner/repo#7\nHead: exact-head\nOverall: pass\nNo Codex review within 0 min\n'
+        expected='PR watch: owner/repo#7\nHead: exact-head\nOverall: pass\n'
         for failure in (ValueError('bad unrelated overlay'), FileNotFoundError('private overlay missing'),
                         subprocess.TimeoutExpired(['git'],30)):
             with self.subTest(failure=failure), patch.object(machine,'project_overlay',side_effect=failure):
@@ -344,7 +345,7 @@ class TimeoutAndDiscoveryTests(WatchTests):
                  patch.object(machine,'project_overlay',return_value={'pr_watch':{'codex_request':'on-demand'}}), \
                  patch.object(policy,'git',return_value=str(root)),patch.object(policy,'GH_TIMEOUT',0.1), \
                  patch.object(watch,'get_head',return_value=HEAD),patch.object(watch,'json_cmd',return_value=[PASS]), \
-                 patch.object(watch,'review_findings',return_value=([],(False,None))),contextlib.redirect_stdout(out):
+                 patch.object(policy,'review_evidence',return_value=policy.ReviewEvidence()),contextlib.redirect_stdout(out):
                 self.assertEqual(watch.watch(opts,None),0)
             self.assertLess(time.monotonic()-started,3)
             self.assertIn('codex request undetermined: gh api timed out',out.getvalue())
@@ -376,7 +377,7 @@ class FailFastAndPhaseTests(unittest.TestCase):
         with patch.object(machine,'project_overlay',return_value=overlay or {}), \
              patch.object(watch,'get_head',side_effect=heads,return_value=HEAD), \
              patch.object(watch,'json_cmd',side_effect=checks) as gh, \
-             patch.object(watch,'review_findings',side_effect=reviews,return_value=([('clean','summary')],(False,None))) as review, \
+             patch.object(policy,'review_evidence',side_effect=reviews,return_value=policy.ReviewEvidence(formal_verdict='clean')) as review, \
              patch.object(policy,'git',return_value='/repo'), \
              patch.object(policy,'verify') as verify, patch.object(policy,'request_review',return_value=None) as request, \
              patch.object(watch.notifications,'interim',side_effect=update) as interim, \
@@ -436,6 +437,14 @@ class FailFastAndPhaseTests(unittest.TestCase):
         result=self.invoke([[PASS]],reviews=[error]*5)
         self.assertEqual(result.review.call_count,5); self.assertEqual(result.events,['interim','final'])
         self.assertIn('Review polling failed: gh api timed out',result.report)
+
+    def test_policy_review_timeout_keeps_operation_in_report(self):
+        error = subprocess.TimeoutExpired(['gh', 'api', 'reviews'], 30)
+        with patch.object(policy.subprocess, 'run', side_effect=error):
+            with self.assertRaises(ValueError) as caught:
+                policy.review_evidence('owner/repo', 7, HEAD)
+        result = self.invoke([[PASS]], reviews=[caught.exception] * 5)
+        self.assertIn('Review polling failed: gh api timed out', result.report)
 
     def test_success_resets_consecutive_errors(self):
         error=subprocess.TimeoutExpired(['gh','pr'],30)
@@ -518,7 +527,7 @@ class FailureExcerptTests(unittest.TestCase):
         from types import SimpleNamespace
         with patch.object(watch, 'run', return_value=SimpleNamespace(stdout=self.fixture('env'))):
             report = watch.make_report('o/r', 7, 'abc', 'fail',
-                [{'link': 'https://github.com/o/r/actions/runs/123'}], [], 0, skip_review=True)
+                [{'link': 'https://github.com/o/r/actions/runs/123'}], skip_review=True)
         for expected in ('FAIL', 'AssertionError', 'auth.test.ts:42', 'Test Files', 'Tests', 'exit code 1'):
             self.assertIn(expected, report)
         for excluded in ('fake-', '5432', 'env:', 'shell:', 'npm test', '##[group]'):

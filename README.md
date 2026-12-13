@@ -698,8 +698,11 @@ project-orchestrator confirmation.
   `--required-only` opts into protected-branch requirements. An empty check list
   waits for registration until `--no-checks-grace` (10 minutes by default), then
   reports `no checks`; it never reports an empty set as passing. `--dry-run` prints
-  without sending. Failures/cancellations notify immediately, listing pending
-  checks that were not awaited; `--no-fail-fast` waits for all checks. Red heads
+  without sending. Failures and standalone cancellations notify immediately,
+  listing pending checks that were not awaited. `--no-fail-fast` waits for all
+  checks. When GitHub Actions confirms a cancelled run has a newer run for the
+  same workflow, head, source branch, repository and event, the watcher follows
+  the replacement and waits for its selected checks to register and finish. Red heads
   always skip the Codex review phase, including requests and carry-over verification,
   as do `no checks`, `timeout` and `polling failed`: the review phase runs only after green CI.
   Passing CI sends an immediate interim update when a review phase will run
@@ -713,6 +716,9 @@ project-orchestrator confirmation.
   errors in either phase produce a final polling-failed report with a redacted
   error summary. Flushed UTC progress lines show phase, head, check counts or
   review state, and review deadline on each poll.
+  An expired review window reports `Overall: review timeout` and `CI: pass`,
+  with the missing exact-head review, completion, findings verdict, or successful
+  poll. A review that reports a terminal error has its own status in the report.
   Logs default to `$XDG_STATE_HOME/pr-watch` (fallback `~/.local/state/pr-watch`);
   override with `PR_WATCH_LOG_DIR`. `gh` and `paseo` are optional until invoked.
 * `agent-kit heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
@@ -856,6 +862,32 @@ For example, project-a can use `exempt_branches = ["staging", "project/*",
 names. Translation paths are configured per project; `messages/**` counts by default.
 
 
+### Codex review evidence
+
+The watcher reads formal reviews, inline review comments, and conversation
+comments from `chatgpt-codex-connector[bot]`. Formal reviews use GitHub's full
+`commit_id`, and inline findings use `original_commit_id` when available.
+Conversation comments require a marker for the full watched SHA. Unstructured
+receipts, timestamps, and prose cannot establish a verdict.
+
+```html
+<!-- codex-review-state:v1 {"code_review":{"commit_sha":"<full SHA>","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->
+```
+
+The most recently updated applicable marker supplies the state. A marker on a
+formal review must agree with the review's GitHub commit. Only `code_review`
+is read. With `status: "completed"`, two JSON `false` flags mean no findings.
+A JSON `true` for either flag establishes findings, except for the contradictory
+combination of `has_any_findings: false` and `has_unresolved_findings: true`.
+Missing, null, mistyped, or contradictory flags leave the verdict unknown
+when there is no explicit positive finding. Exact-head inline findings and a
+formal `CHANGES_REQUESTED` decision also establish findings. A formal
+`APPROVED` decision can establish a clean review when no exact-head marker or
+findings apply. `COMMENTED` alone supplies activity without a verdict.
+Pending and dismissed formal reviews are excluded. Explicit revocation or a
+terminal marker status of `failed`, `error`, `cancelled`, `canceled`, or
+`skipped` carries that status. Other statuses still require completion.
+
 ### Optional PR review requests and carry-over
 
 Run `agent-kit pr-watch` from the enrolled repository. Shared and private project
@@ -868,7 +900,7 @@ codex_request = "on-demand" # default "off"
 review_carryover_verifier = ["node", "--import", "tsx", "scripts/agent-work-routing/delivery.ts", "verify-refresh-carryover"]
 ```
 
-Without these keys the check/review report retains its existing behavior.
+Without these keys the watcher only reads check and review evidence.
 The verifier argv runs without a shell, in the repository root, with
 `--repository OWNER/REPO --pr N --head CURRENT_FULL_SHA --reviewed-source ORIGINAL_FULL_SHA`.
 It runs only when the current head lacks a completed review and a previous head

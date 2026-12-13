@@ -1,0 +1,24 @@
+{
+  "repo": "example-org/project-a",
+  "pr": 205,
+  "friction": "000000000002",
+  "head": "0000000000000000000000000000000000000002",
+  "reviews": [],
+  "inline": [],
+  "conversation": [
+    {
+      "id": 6001,
+      "user": {"login": "chatgpt-codex-connector[bot]"},
+      "created_at": "2026-12-12T16:29:53Z",
+      "updated_at": "2026-12-12T16:30:43Z",
+      "body": "<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"0000000000000000000000000000000000000002\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->"
+    },
+    {
+      "id": 6002,
+      "user": {"login": "chatgpt-codex-connector[bot]"},
+      "created_at": "2026-12-12T16:30:41Z",
+      "updated_at": "2026-12-12T16:30:41Z",
+      "body": "Unstructured Codex receipt (prose omitted)."
+    }
+  ]
+}
