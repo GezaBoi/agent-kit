@@ -123,7 +123,10 @@ class SetupOrchestratorTests(unittest.TestCase):
         self.scaffold()
         self.assertEqual(self.control.stat().st_mode & 0o777, 0o700)
         self.assertTrue((self.control / '.git').is_dir())
-        self.assertIn('Main Orchestrator', (self.control / 'AGENTS.md').read_text())
+        rules = (self.control / 'AGENTS.md').read_text()
+        self.assertIn('Main Orchestrator', rules)
+        self.assertIn('On a "Lead finished" notification', rules)
+        self.assertIn('make sure each has an active owner', rules)
         self.assertEqual((self.control / 'CLAUDE.md').read_text(), '@AGENTS.md\n')
         decisions = self.control / 'docs/decisions.md'
         decisions.write_text('An existing owner decision.\n')

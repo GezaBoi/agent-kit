@@ -4,6 +4,7 @@
 - Generate owner- and project-specific agent rules and role skills for Claude Code, Codex, or both, including provider-aware setup and routing overrides while preserving unrecognized local profiles.
 - Add staged Main Orchestrator setup with a private control workspace and explicit approval to adopt an eligible top-level session or transfer the role to a new top-level session.
 - Offer optional efficiency setup for Dev Insights, macOS quota collection, and a weekly Paseo usage schedule; the `agent-kit usage` command is available without installing those options.
+- Require Leads to record dependencies before waiting and Orchestrators to verify that open dependencies have active owners when a Lead finishes.
 
 # 0.9.6
 

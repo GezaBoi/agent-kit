@@ -380,6 +380,33 @@ class KitTests(unittest.TestCase):
                         self.assertIn('Do not reload agents routinely',body)
                         self.assertIn('inherit it on every agent that Lead creates',body)
 
+    def test_dependency_handoff_in_generated_role_adapters(self):
+        config = ROOT/'core/templates/agent-kit.toml'
+        expected = {
+            'lead': (
+                'Before ending a turn to wait on a dependency',
+                '`board waiting` for owner waits',
+                '`board block` for other dependencies',
+                'what you are waiting for, who owns it, and when the wait began',
+                'Continue all work that can proceed independently',
+                'Escalate immediately to the Orchestrator if the dependency has no active owner',
+            ),
+            'orchestrator': (
+                'On a "Lead finished" notification',
+                'check the board for open dependencies',
+                'make sure each has an active owner',
+            ),
+        }
+        for private in (False, True):
+            generated = generate.outputs(self.repo, ROOT, config, private)
+            for role, phrases in expected.items():
+                adapters = [generate.skill_path(tool, role) for tool in ('.claude', '.codex', '.agents')]
+                adapters.append(f'.claude/commands/agent-kit-{role}.md')
+                for path in adapters:
+                    with self.subTest(private=private, path=path):
+                        for phrase in phrases:
+                            self.assertIn(phrase, generated[path])
+
     def test_section_preserves_surrounding_content(self):
         old='before\n'+generate.BEGIN+'\nold\n'+generate.END+'\nafter\n'
         self.assertEqual(generate.section(old,'new'),'before\n'+generate.BEGIN+'\nnew\n'+generate.END+'\nafter\n')
