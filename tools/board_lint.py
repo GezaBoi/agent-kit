@@ -14,7 +14,7 @@ PR_URL = re.compile(r'https://github\.com/(' + REPO_PATH + r')/pull/([1-9][0-9]{
 PR_NUMBER = re.compile(r'\b(?:PR|pull request)\s*#?\s*([1-9][0-9]{0,11})\b', re.I)
 BARE_NUMBER = re.compile(r'(?<![\w./#&=?-])#([1-9][0-9]{0,11})(?![\w/-])')
 ORIGIN = re.compile(r'(?:(?:https|ssh)://(?:[^/@\s]+@)?github\.com/|git@github\.com:)('
-                    + REPO_PATH + r')/?', re.I)
+                    + REPO_PATH + r')(?:\.git)?/?', re.I)
 
 
 def pr_references(wait):
@@ -196,7 +196,7 @@ def lint_repository(data, repository, cwd, timestamp):
         for finding in wait_findings(item, timestamp, prs):
             findings.append(dict(finding, deliverable=deliverable, goal_id=identifier))
     for members, items in store.goal_groups(data, synthesize=False):
-        goal = store.combined_goal(members)
+        goal = store.combined_goal(members, items)
         for finding in goal_findings(goal, items, repository['project_owner']):
             findings.append(dict(finding, goal_id=goal['id']))
     return {**repository, 'findings': findings, 'unavailable_pr_checks': prs.unavailable}

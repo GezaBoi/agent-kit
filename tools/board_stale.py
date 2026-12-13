@@ -24,12 +24,10 @@ VERSION_ACTION = re.compile(
 PR_ACTION = re.compile(r'merge (?:pr|pull request) #?(?P<number>[1-9][0-9]{0,11})'
                        r'(?: into (?P<destination>[\w./-]+))?[.!]?', re.I)
 PENDING_RELEASE = re.compile(r'(?:merged[,.;] )?(?:release|ship) in (?:the )?next version[.!]?', re.I)
-PR_SUBJECT = re.compile(r'\(#([1-9][0-9]{0,11})\)\Z|\AMerge pull request #([1-9][0-9]{0,11}) from ')
 ORIGIN_REF = re.compile(r'refs/remotes/origin/(?!HEAD\Z)[A-Za-z0-9_][\w./-]*\Z')
 GIT_PROBE_SECONDS = 0.5
 GIT_REPORT_SECONDS = 4
 RELEASE_TAG_LIMIT = 32
-INTEGRATION_LOG_LIMIT = 128
 
 
 def owner_activity(boards):
@@ -147,23 +145,6 @@ class LocalGit:
     def origin(self):
         return ORIGIN.fullmatch(self.run('remote', 'get-url', 'origin') or '')
 
-    @cached_property
-    def integrated_prs(self):
-        _, tip = self.integration
-        if not tip:
-            return {}
-        result = self.run('log', '--first-parent', f'--max-count={INTEGRATION_LOG_LIMIT}',
-                          '--format=%H%x09%s', tip, '--')
-        prs = {}
-        for line in (result or '').splitlines():
-            commit, _, subject = line.partition('\t')
-            match = PR_SUBJECT.search(subject)
-            if match:
-                number = match[1] or match[2]
-                # Repeated PR markers in the inspected history are ambiguous.
-                prs[number] = None if number in prs else commit
-        return prs
-
     def linked_pr(self, item, expected=None):
         pr = item.get('pr')
         if not isinstance(pr, dict):
@@ -173,7 +154,11 @@ class LocalGit:
                 or self.origin[1].lower().removesuffix('.git') != url[1].lower()
                 or (expected is not None and expected != url[2])):
             return None, None
-        return self.integrated_prs.get(url[2]), int(url[2])
+        head = self.ref_commit(f'refs/pull/{url[2]}/head')
+        _, tip = self.integration
+        if head and self.ancestor(head, tip):
+            return head, int(url[2])
+        return None, int(url[2])
 
     def ancestor(self, commit, tip):
         return tip and self.run('merge-base', '--is-ancestor', commit, tip) == ''
@@ -203,10 +188,11 @@ def next_finding(item, git):
     action = store.text(item.get('next'))
     if item['status'] == 'done' or len(action) > 256:
         return None
-    version = VERSION_ACTION.fullmatch(action)
-    match = NEXT_ACTION.fullmatch(action)
-    merge_pr = PR_ACTION.fullmatch(action)
-    pending_release = PENDING_RELEASE.fullmatch(action)
+    parsed_action = action[:-1] if action.endswith('.') else action
+    version = VERSION_ACTION.fullmatch(parsed_action)
+    match = NEXT_ACTION.fullmatch(parsed_action)
+    merge_pr = PR_ACTION.fullmatch(parsed_action)
+    pending_release = PENDING_RELEASE.fullmatch(parsed_action)
     if not (version or match or merge_pr or pending_release) or not git.verify():
         return None
     if version:
@@ -245,7 +231,7 @@ def next_finding(item, git):
 
 def goal_findings(data):
     for members, items in store.goal_groups(data):
-        goal = store.combined_goal(members)
+        goal = store.combined_goal(members, items)
         items = list(items)
         if not items or not goal['steps']:
             continue

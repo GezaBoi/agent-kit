@@ -511,7 +511,7 @@ with `in_progress` taking precedence over `in_review`.
 the same JSON. The check is read-only, including on legacy boards. With
 `--all`, results include a row per known repository and can be requested from
 outside a Git checkout. The `goals` list includes open goals that have reached
-the day threshold (default 2) or are paused with remaining steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
+the day threshold (default 2), or have remaining steps and no active work. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
 two, `orchestrator` from day two, `owner` from day five), and `action`
 (`restart_or_park` or `escalate_to_owner`). The goal's `updated_at` tracks
@@ -526,15 +526,18 @@ The `findings` list for each repository includes these checks:
   records. Idle and closed owners require a known last activity older than
   `--idle-hours` (default 24).
 - `next_already_merged` covers actions such as `Merge commit abc1234 into main`
-  or `Merge PR #42` when local Git proves integration. The check uses the local
-  `origin/HEAD` target or `origin/main`. PR matching requires a linked GitHub PR
-  for origin and a unique merge or squash subject in the first 128 commits
-  of that integration ref's first-parent history.
+  or `Merge PR PR_NUMBER` when local Git proves integration. The check uses the
+  local `origin/HEAD` target or `origin/main`. PR matching requires a linked
+  GitHub PR for origin and the locally fetched exact
+  `refs/pull/PR_NUMBER/head` commit to be an ancestor of that integration tip.
+  Subject suffixes such as `(#PR_NUMBER)` do not prove a merge; squash merges
+  need explicit commit evidence when the PR tip ancestry cannot be proved.
 - `next_already_released` covers actions such as `Release v1.2.3`,
-  `Ship commit abc1234`, or `Merged, release in next version`. The latter
-  requires the linked PR proof and a locally recorded release tag containing
-  the resulting commit. Git checks have a time budget and use local evidence
-  without fetching. Unverified actions produce no finding.
+  `Ship commit abc1234`, or `Merged, release in next version`. The pending
+  release phrase requires the linked PR proof, its verified integrated commit,
+  and a locally recorded release tag containing that commit. Git checks have
+  a time budget and use local evidence without fetching. Unverified actions
+  produce no finding.
 - `goal_step_deliverable_mismatch` reports a goal with both steps and
   deliverables when one group is complete and the other has work remaining.
 
@@ -551,7 +554,7 @@ Goal reads project orphaned items under implicit goals. Use
 Owner to-dos inferred from step text are low confidence. For exact links, use
 `board waiting DELIVERABLE --reason "..." --question q-N` for an unanswered
 question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
-Legacy reasons can reference a GitHub PR URL, `PR #123` or standalone `#123`.
+Legacy reasons can reference a GitHub PR URL, `PR PR_NUMBER` or standalone `#PR_NUMBER`.
 Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
 

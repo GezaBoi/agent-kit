@@ -445,6 +445,17 @@ esac
         self.assertEqual(group['status'], 'idle')
         self.assertIsNone(group['closure'])
 
+    def test_implicit_empty_alias_does_not_veto_closed_group(self):
+        self.board('add', 'Original', '--goal', 'Shared goal', '--deliverable', 'old')
+        group = self.board('goal', 'list')['goals'][0]
+        identifier = group['id']
+        self.board('goal', 'done', identifier, '--as-owner')
+        self.board('goal', 'create', 'Other goal', '--id', 'other')
+        self.board('add', 'Fresh', '--goal', 'Shared goal', '--deliverable', 'fresh')
+        self.board('goal', 'attach', 'other', 'fresh')
+        group, = [row for row in self.board('goal', 'list')['goals'] if row['id'] == identifier]
+        self.assertEqual(group['status'], 'done')
+
     def test_goal_status_precedence_uses_exact_persisted_activity_and_schedule(self):
         self.board('goal', 'create', 'Work together', '--id', 'team')
         self.board('add', 'First', '--goal-id', 'team')
@@ -753,18 +764,21 @@ esac
         integrated = self.run_cmd('git', 'rev-parse', 'HEAD').stdout.strip()
         self.run_cmd('git', 'tag', 'v1.2.3', original)
         self.run_cmd('git', 'tag', 'refs/remotes/origin/main', integrated)
-        actions = {'merge': f'Merge commit {integrated[:12]} into main',
+        self.run_cmd('git', 'update-ref', 'refs/pull/42/head', integrated)
+        actions = {'merge': f'Merge commit {integrated[:12]} into main.',
                    'untrusted': f'Merge {integrated} into feature',
                    'branch-only': 'Merge feature', 'release': 'Merged, release in next version',
                    'release-other': 'Release in the next version', 'version': 'Release v1.2.4',
                    'version-other': 'Release v1.2.40',
                    'commit-release': f'Ship commit {integrated}',
-                   'ambiguous': f'Merge {integrated} or {original}', 'pr-merge': 'Merge PR #42'}
+                   'ambiguous': f'Merge {integrated} or {original}', 'pr-merge': 'Merge PR #42 into main.',
+                   'pr-subject-only': 'Merge PR #43'}
         for slug, action in actions.items():
             self.board('add', slug, '--deliverable', slug, '--next', action, cwd=linked)
-        for slug in ('release', 'release-other', 'pr-merge'):
+        for slug in ('release', 'release-other', 'pr-merge', 'pr-subject-only'):
             repo = 'other' if slug == 'release-other' else 'example'
-            pr = json.dumps({'number': 42, 'url': f'https://github.com/example/{repo}/pull/42',
+            number = 43 if slug == 'pr-subject-only' else 42
+            pr = json.dumps({'number': number, 'url': f'https://github.com/example/{repo}/pull/{number}',
                              'ci': None, 'review': None})
             self.board('link', slug, '--pr', pr)
         self.assertEqual(self.board('check', '--stale', cwd=linked)['findings'], [])
@@ -857,6 +871,18 @@ esac
         self.assertIsNone(reopened['parked'])
         listed = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
         self.assertIsNone(listed['owner-wait']['parked'])
+
+    def test_live_goal_with_planned_deliverable_is_not_paused(self):
+        self.board('goal', 'create', 'Active work', '--id', 'active', '--step', 'Finish work')
+        self.board('add', 'Planned item', '--deliverable', 'planned', '--goal-id', 'active', '--owner', 'lead-full')
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        saved['goals']['active']['updated_at'] = '2024-01-01T00:00:00Z'
+        path.write_text(json.dumps(saved))
+        self.agent_record('lead-full', lastStatus='running')
+        row, = [goal for goal in self.board('check', 'stale')['goals'] if goal['id'] == 'active']
+        self.assertEqual(row['status'], 'active')
+        self.assertEqual(row['stale']['reasons'], ['no_movement'])
 
     def test_stale_skips_empty_parked_implicit_goals(self):
         for deliverable in ('superseded', 'unparked', 'attached'):

@@ -789,14 +789,15 @@ def mutate_goal(args, directory, root, common, repo):
         identifier = change_goal(data, args, repo, store.iso(timestamp))
     members, items = locate_goal(data, identifier)
     activities = read_agent_activity(item.get('owner') for item in items)
-    return {'goal': store.project_goal(store.combined_goal(members), items, repo, timestamp, args.viewer, activities)}
+    return {'goal': store.project_goal(store.combined_goal(members, items), items, repo, timestamp, args.viewer, activities)}
 
 
-def goal_listing(data, repo, args, timestamp, activities):
+def goal_listing(data, repo, args, timestamp, activities, repository_matches=None):
     goals = []
     viewer = args.viewer or repo['project_owner']
     for members, items in store.goal_groups(data):
-        projected = store.project_goal(store.combined_goal(members), items, repo, timestamp, viewer, activities)
+        projected = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, viewer, activities,
+                                       repository_matches=repository_matches)
         if args.verb == 'check':
             stale = store.stale_goal(projected, timestamp, args.days)
             if stale is None:
@@ -816,13 +817,15 @@ def stale_report(directory, args, timestamp, configured_owner):
 
     activity = board_stale.owner_activity(boards)
     deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
+    repository_matches = cache(lambda path, key: board_stale.LocalGit(
+        path, key, deadline).verify())
     repositories = []
     for data in boards:
         data = store.migrate(data)
         repo = data['repository']
         cwd = repo['cwd'] if args.all else root
         findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours, deadline)
-        result = goal_listing(data, repo, args, timestamp, activity)
+        result = goal_listing(data, repo, args, timestamp, activity, repository_matches)
         result['findings'] = findings
         repositories.append(result)
 

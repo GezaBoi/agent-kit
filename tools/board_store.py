@@ -583,13 +583,16 @@ def goal_groups(data, *, synthesize=True):
     return sorted(groups.values(), key=lambda group: group[0][0]['id'])
 
 
-def combined_goal(members):
+def combined_goal(members, items=()):
     goal = members[0]
     if len(members) == 1:
         return goal
     closures = sorted((row['closure'] for row in members if row['closure']),
                       key=lambda row: datetime.fromisoformat(row['at']))
-    closure = closures[-1] if len(closures) == len(members) else None
+    occupied = {goal_id(item) for item in items}
+    meaningful = [row for row in members if (row['id'] in occupied or row['closure']
+                  or row['steps'] or row['parked'] or not row['implicit'])]
+    closure = closures[-1] if meaningful and all(row['closure'] for row in meaningful) else None
     history = []
     for row in [*(entry for member in members for entry in member['prior_closures']), *closures]:
         if row != closure and row not in history:
@@ -634,9 +637,10 @@ def goal_waits(item, owner):
     return waits
 
 
-def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None):
+def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None,
+                 repository_matches=None):
     items = sorted(items, key=lambda row: row['deliverable'])
-    repository_matches = cache(same_repository)
+    repository_matches = repository_matches or cache(same_repository)
     deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches)
                     for item in items]
     waits = [wait for item in deliverables for wait in goal_waits(item, repository['project_owner'])]
@@ -651,7 +655,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
         activity = activities.get(item.get('owner'))
         if activity and not activity['archived'] and activity['status'] in LIVE_STATUSES:
             live.append(item)
-    running = next((status for status in RUNNING if any(item['status'] == status for item in live)), None)
+    running = next((status for status in RUNNING if any(item['status'] == status for item in items)), None)
     owner_waiting = any(wait['for'].casefold() == repository['project_owner'].casefold() for wait in waits)
     scheduled_slugs = {item['deliverable'] for item in open_items if item['derived']['scheduled_only']}
     scheduled = (bool(open_items) and len(scheduled_slugs) == len(open_items)
@@ -687,7 +691,7 @@ def stale_goal(goal, timestamp, threshold):
     if days >= threshold:
         reasons.append('no_movement')
     # Keep the existing stale-check reasons while projected goal labels evolve.
-    if (goal['remaining_steps'] and not goal['owner_waits']
+    if (goal['status'] != 'active' and goal['remaining_steps'] and not goal['owner_waits']
             and not any(item['status'] in RUNNING for item in goal['deliverables'])):
         reasons.append('paused_with_steps')
     if not reasons:
