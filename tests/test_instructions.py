@@ -70,7 +70,7 @@ class InstructionsTests(InstructionsFixture, unittest.TestCase):
         self.assertFalse((self.base / 'config').exists())
 
     def test_init_scaffolds_custom_rules_path_safely(self):
-        for unsafe in ('../outside', '.git/rules', 'docs/decisions'):
+        for unsafe in ('../outside', '.git/rules', 'docs/decisions', '.agent-kit/rules', '.codex/skills/agent-kit-lead'):
             with self.subTest(path=unsafe):
                 result = self.cli('init', '--rules-path', unsafe)
                 self.assertNotEqual(result.returncode, 0)
@@ -81,6 +81,15 @@ class InstructionsTests(InstructionsFixture, unittest.TestCase):
         self.assertTrue((self.repo / 'handbook/working rules/verification.md').is_file())
         self.assertIn('](handbook/working%20rules/verification.md)', (self.repo / 'AGENTS.md').read_text())
         self.assertFalse((self.repo / 'docs/rules').exists())
+
+    def test_explicit_root_ignores_inherited_git_repository_selection(self):
+        other = self.base / 'other'
+        subprocess.run(['git', 'init', '-q', other], check=True, env=self.env)
+        self.env.update(GIT_DIR=str(other / '.git'), GIT_COMMON_DIR=str(other / '.git'),
+                        GIT_WORK_TREE=str(other), GIT_INDEX_FILE=str(other / '.git/index'))
+        self.init_layout('--root', str(self.repo), cwd=self.base)
+        self.assertTrue((self.repo / CONFIG).is_file())
+        self.assertFalse((other / CONFIG).exists())
 
     def test_init_preserves_legacy_files_and_points_to_migration(self):
         for name in ('AGENTS.md', 'CLAUDE.md', 'AGENTS.override.md', 'CLAUDE.local.md'):
