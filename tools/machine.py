@@ -72,14 +72,14 @@ def _project_overlay_for(root, common):
     return tomllib.loads(config.read_text()) if config.exists() else {}
 
 
-def project_context(cwd=None):
+def project_context(cwd=None, *, git_executable='git'):
     """Common Git directory is identity; overlay project is a display name, never a key."""
     import subprocess
     cwd = Path(cwd or Path.cwd()).resolve()
     machine = config_dir()/'machine.toml'
     default = project_max(tomllib.loads(machine.read_text())) if machine.exists() else 0
     def git(*args):
-        result = subprocess.run(['git', '-C', str(cwd), *args], text=True,
+        result = subprocess.run([git_executable, '-C', str(cwd), *args], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         return result.stdout.strip() if result.returncode == 0 else None
     common = git('rev-parse', '--path-format=absolute', '--git-common-dir')

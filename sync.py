@@ -36,20 +36,20 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage'}
+CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
-def git(repo, *args, check=True):
-    return subprocess.run(['git', '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
+def git(repo, *args, check=True, executable='git'):
+    return subprocess.run([executable, '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
 
 def locations():
     config = config_dir()
     cache = Path(os.environ.get('AGENT_KIT_DATA_HOME') or Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'agent-kit')
     return config, cache
 
-def identity(repo):
-    repo = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
-    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+def identity(repo, *, git_executable='git'):
+    repo = Path(git(repo, 'rev-parse', '--show-toplevel', executable=git_executable)).resolve()
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir', executable=git_executable)).resolve()
     return repo, common
 
 def digest(value): return hashlib.sha256(value).hexdigest()
@@ -437,6 +437,7 @@ def command_parser():
     sub.add_parser('setup',help='guide the first machine and project setup')
     sub.add_parser('setup-orchestrator',help='plan or apply Main Orchestrator setup')
     sub.add_parser('usage',help='local usage reporting and optional efficiency tooling')
+    sub.add_parser('impeccable',help='run the optional pinned Impeccable CLI')
     link = sub.add_parser('link', help='preview, install, or check the stable PATH entry point')
     link.add_argument('--bin-dir', type=Path, help='directory for the link (default: ~/.local/bin)')
     operation = link.add_mutually_exclusive_group()
@@ -494,6 +495,15 @@ def main(argv=None):
     if args[:1] == ['setup-orchestrator']:
         from tools.setup_orchestrator import main as setup_orchestrator_main
         return setup_orchestrator_main(args[1:])
+    if args[:1] == ['impeccable']:
+        from tools.impeccable import main as impeccable_main
+        return impeccable_main(args[1:])
+    if args[:2] in (['_impeccable-skill', 'claude'], ['_impeccable-skill', 'codex']):
+        from tools.impeccable import main as impeccable_main
+        return impeccable_main(args[2:], provider=args[1])
+    if len(args) == 3 and args[:2] in (['_impeccable-hook', 'claude'], ['_impeccable-hook', 'codex']):
+        from tools.impeccable import hook as impeccable_hook
+        return impeccable_hook(args[1], args[2], identity)
     if (from_runner and args[:1] not in (['_hook'], ['link']) and not json_output(args)
             and '--help' not in args and '-h' not in args):
         config = config_dir()

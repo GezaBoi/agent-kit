@@ -84,6 +84,13 @@ Efficiency is optional and its settings are also provided under
 operations. Do not enable them by default. `agent-kit usage` ships with the kit
 and can be offered without installing an extension.
 
+Ask whether the owner wants to install the optional Impeccable design skill
+and detector for the selected providers. Record an affirmative answer as
+`extensions.impeccable.enabled: true`. Setup pins the skill and npm entrypoint
+to 4.13.11 and the engine to 0.1.46. The separate `impeccable-install` approval
+allows downloads from GitHub Releases and the npm registry and installs into
+user-private directories on macOS or Linux with Node.js 18.19 or later.
+
 ## 5. Preview all steps
 
 Write interview answers as JSON to a private transient file, then pass that
@@ -118,7 +125,8 @@ owner-approved optional extension configuration can look like this:
     "quota_launch_agent": false,
     "weekly_schedule": false,
     "timezone": "Etc/UTC"
-  }
+  },
+  "impeccable": {"enabled": true}
 }
 ```
 
@@ -186,3 +194,36 @@ Before an owner approves an efficiency operation, disclose its actual scope:
 Each selected efficiency operation has its own preview and approval. Leave
 unselected operations disabled. Do not describe the separate uninstall or
 schedule removal as a general rollback facility.
+
+### Impeccable hooks and removal
+
+The managed launchers use the absolute path of the approved durable checkout.
+Keep that checkout at the same location while the extension is installed.
+The managed hooks check the effective agent-kit overlay for the Git worktree,
+including its registered private overlay. Automatic checks run only with
+`[design]` and `impeccable = true`. The user chooses this separately for each
+project. The skill launcher, managed CLI, and hooks use a private Impeccable
+home with telemetry and update checks off.
+
+- In Claude, start a session using the configured user settings. Claude Agent
+  SDK sessions need the `user`, `project`, and `local` settings sources for
+  the expected combination of user, shared project, and local settings.
+- In Codex, follow the normal project trust process and review and trust the
+  exact installed hook definitions in `/hooks`. The kit installs user-scope
+  definitions, which Codex can load even in an untrusted project. Codex loads
+  project-scope definitions only for trusted projects. The kit wrapper
+  independently checks the effective project opt-in. Tool approval is
+  separate from both project and hook trust. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+- Use the explicit detector by default until a real hooked edit returns output
+  for the current setup. Use it for final coverage of changed UI files,
+  including shell edits outside the edit hook's matcher.
+
+  ```sh
+  agent-kit impeccable detect --json path/to/changed-ui-file
+  ```
+
+Keep the `rollback.input` stamp from `impeccable-install`. To uninstall,
+include it in the interview and preview and approve `setup-file-rollback`
+as above. Review each planned removal or restoration. If a target has newer
+edits, reconcile those locally before applying rollback. Setup retains the
+private runtime home and its data when removing the installation.
