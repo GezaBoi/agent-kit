@@ -146,20 +146,23 @@ const goalClosure = z.object({
   approved_by: z.string(),
   approval: z.string().nullable(),
 });
+const goalStatus = z.enum(["active", "waiting_on_owner", "scheduled", "blocked", "idle", "done"]);
+const compareTimestamps = (a: string, b: string) => Date.parse(a) - Date.parse(b);
+
 const boardGoal = z.object({
   id: slug,
   aliases: z.array(slug).optional(),
   title: z.string(),
   implicit: z.boolean(),
-  status: z.enum(["active", "waiting_on_owner", "scheduled", "blocked", "idle", "done"]),
+  status: z.union([goalStatus, z.literal("paused")]),
   created_at: timestamp,
   updated_at: timestamp,
   done_at: timestamp.nullable(),
   steps: z.array(goalStep),
   remaining_steps: z.array(goalStep),
   scheduled_only: z.boolean().optional(),
-  activation_at: timestamp.nullable(),
-  idle_hours: z.number().int().nonnegative().nullable(),
+  activation_at: timestamp.nullable().default(null),
+  idle_hours: z.number().int().nonnegative().nullable().default(null),
   deliverables: z.array(boardItem),
   owner_waits: z.array(z.object({
     deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
@@ -169,6 +172,22 @@ const boardGoal = z.object({
   closure: goalClosure.nullable(),
   prior_closures: z.array(goalClosure),
   parked: z.object({ reason: z.string(), at: timestamp }).nullable(),
+}).transform(({ status, ...goal }) => {
+  // A scoped CLI read can come from an older project pin.
+  if (status !== "paused") return { ...goal, status };
+  const { deliverables, steps, remaining_steps } = goal;
+  if (goal.scheduled_only) {
+    const activations = deliverables.flatMap((item) => [...item.questions, item.owner_wait].flatMap((row) =>
+      row?.derived?.scheduled && row.derived.activation_at ? [row.derived.activation_at] : []));
+    return { ...goal, status: "scheduled" as const, activation_at: activations.sort(compareTimestamps)[0] ?? null };
+  }
+  if ((deliverables.length || steps.length) && !remaining_steps.length && deliverables.every((item) => item.status === "done")) {
+    const times = [...deliverables.map((item) => item.done_at ?? item.updated_at),
+      ...steps.flatMap((step) => step.completed_at ?? [])];
+    return { ...goal, status: "done" as const, done_at: times.sort(compareTimestamps).at(-1) ?? goal.updated_at };
+  }
+  const blocked = deliverables.some((item) => item.status === "blocked" || (item.status !== "done" && item.blockers.length));
+  return { ...goal, status: blocked ? "blocked" as const : "idle" as const };
 });
 export const goalRepository = boardRepository.omit({ items: true }).extend({ goals: z.array(boardGoal) });
 

@@ -28,6 +28,7 @@ import {
   boardGoalListRpc,
   boardItem,
   boardListRpc,
+  goalRepository,
   boardPreviewRpc,
   boardQuestion,
   boardQueueActionRpc,
@@ -1069,6 +1070,18 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   assert.equal(goalStatusSummary([{ ...scoped.repositories[0], goals: [
     group, { ...group, status: "blocked" }, { ...group, status: "idle" },
   ] }]), "Scheduled 1 · Blocked 1 · Idle 1");
+
+  const { activation_at: _activation, idle_hours: _hours, ...goal } = group;
+  const legacy = { ...goal, status: "paused" };
+  const parsed = goalRepository.parse({ ...scoped.repositories[0], goals: [
+    legacy,
+    { ...legacy, scheduled_only: false, deliverables: [{ ...goal.deliverables[0], status: "blocked" }] },
+    { ...legacy, scheduled_only: false },
+    { ...legacy, status: "active" },
+  ] });
+  assert.deepEqual(parsed.goals.map(({ status }) => status), ["scheduled", "blocked", "idle", "active"]);
+  assert.equal(parsed.goals[0].activation_at, group.activation_at);
+  assert.equal(parsed.goals[2].idle_hours, null);
 });
 
 test("board refresh waits for the earliest boundary and retains polling on older responses", async () => {
