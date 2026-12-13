@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.5
 
 - Add **Walk me through open items** to project goals and deliverables in Work Board. It sends `/o` to the project orchestrator and opens the chat. Paseo queues the prompt if the orchestrator is busy.
 - Show a **Waiting on you** count on Paseo sidebar workspace rows when the project has questions routed to the owner or standalone waits addressed to the board viewer.
