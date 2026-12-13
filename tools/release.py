@@ -15,6 +15,7 @@ import tempfile
 from sync import ROOT, atomic, digest, existing_worktrees, identity, load_registry, locations
 from tools.evidence import private_dirs
 from tools.machine import evidence_directory, project_context
+from tools.registry_paths import checkout_identity, registered_root
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
 SMOKE_PATHS = {
@@ -156,8 +157,24 @@ def branch_tips(repo, names, base):
 
 
 def rollout_targets():
-    return [[key, entry['repo'], entry['mode'], entry['version']]
-            for key, entry in sorted(load_registry().items())]
+    targets = []
+    for key, entry in sorted(load_registry().items()):
+        common = Path(key).resolve()
+        # Older hooks could replace repo with a transient linked-worktree path.
+        # Git's first -z porcelain worktree record identifies the primary root.
+        root = registered_root(common, entry['repo'])
+        targets.append([key, str(root), entry['mode'], entry['version']])
+    return targets
+
+
+def validate_rollout_targets(targets):
+    for key, path, mode, _ in targets:
+        if mode != 'private':
+            continue
+        target = Path(path).resolve()
+        common = Path(key).resolve()
+        if checkout_identity(target) != (target, common):
+            raise ReleaseError('private rollout target cannot be resolved; re-register it with explicit agent-kit sync before release')
 
 
 def build_plan(repo, tag, names, resume=None, evidence=False):
@@ -165,7 +182,10 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
     local = ref(repo, MAIN)
     local_tag, remote_tag = tag_state(repo, tag, refs)
     if resume:
-        plan = resume['plan']
+        # A legacy journal may name a linked checkout. Compare its resolved
+        # write target with the current canonical target while retaining exact
+        # approval checks for private destinations and pins.
+        plan = dict(resume['plan'])
         commit = resume.get('commit')
         if tag != plan['tag'] or origin != plan['origin']:
             raise ReleaseError('release tag or origin changed since approval')
@@ -189,10 +209,17 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
         if names and list(names) != [name for name, _ in plan['branches']]:
             raise ReleaseError('branch arguments differ from the approved release')
         targets = rollout_targets()
-        if ([row[:3] for row in targets] != [row[:3] for row in plan['targets']]
+        current_private = [row for row in targets if row[2] == 'private']
+        approved_private = []
+        for row in plan['targets']:
+            if row[2] == 'private':
+                approved_private.append([row[0], str(registered_root(row[0], row[1])), row[2], row[3]])
+        if ([(row[0], row[1], row[2]) for row in current_private]
+                != [(row[0], row[1], row[2]) for row in approved_private]
                 or any(current[3] not in (approved[3], tag)
-                       for current, approved in zip(targets, plan['targets']))):
-            raise ReleaseError('registered rollout destinations or pins changed since approval')
+                       for current, approved in zip(current_private, approved_private))):
+            raise ReleaseError('registered private rollout destinations or pins changed since approval')
+        plan['targets'] = targets
     else:
         if not local or local != refs[MAIN]:
             raise ReleaseError('local main must match live origin/main')
@@ -205,6 +232,13 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
                 raise ReleaseError('preview HEAD is not descended from live origin/main')
         plan = {'tag': tag, 'origin': origin, 'base': local, 'candidate': candidate,
                 'branches': steps, 'targets': rollout_targets()}
+    validate_rollout_targets(plan['targets'])
+    source_common = identity(repo)[1]
+    source_root = Path(repo).resolve()
+    if any(mode == 'shared'
+           and (Path(key).resolve() == source_common or Path(path).resolve() == source_root)
+           for key, path, mode, _ in plan['targets']):
+        raise ReleaseError('release checkout is registered in shared mode; publish from a separate repository')
     if resume and remote_tag:
         return plan, True
     prior = list(prior_tag(repo, tag, plan['candidate'], refs))
@@ -223,8 +257,6 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
     else:
         plan.update(prior=prior, plugin=plugin)
     release_files(repo, tag, plan['candidate'])
-    if any(Path(path) == repo and mode == 'shared' for _, path, mode, _ in plan['targets']):
-        raise ReleaseError('use a separate main checkout from the registered shared rollout worktree')
     return plan, bool(remote_tag)
 
 
@@ -362,8 +394,10 @@ def show_plan(plan, published, skip, evidence_ok):
     if plan['plugin']:
         print('  Run paseo plugin reload work-board after publication')
     for _, repo, mode, pin in plan['targets']:
-        print(f'  {repo!r}: check managed files ({mode}, {pin}), sync to {plan["tag"]}, then doctor'
-              + (' in every worktree' if mode == 'private' else ''))
+        if mode == 'shared':
+            print(f'  {repo!r}: shared mode — adopt via your own flow (no release sync or writes)')
+        else:
+            print(f'  {repo!r}: check managed files ({mode}, {pin}), sync to {plan["tag"]}, then doctor in every worktree')
 
 
 def summarize(rows, resume=None):
@@ -489,6 +523,9 @@ def execute(repo, plan, published, state, state_file, skip, rows):
             rows[-1] = ('Reload work-board', 'done')
 
     for key, path, mode, old_pin in plan['targets']:
+        if mode == 'shared':
+            rows.append((f'Adopt shared repository {path!r}', 'adopt via your own flow; release skipped'))
+            continue
         action = f'Sync {path!r}'
         rows.append((action, 'failed'))
         result = capture(repo, (str(ROOT/'agent-kit'), 'sync', '--version', tag, path,

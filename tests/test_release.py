@@ -106,6 +106,32 @@ class ReleaseTests(unittest.TestCase):
     def pins(self):
         return [entry['version'] for entry in json.loads(self.cli('status').stdout).values()]
 
+    def registry(self):
+        return json.loads(self.cli('status').stdout)
+
+    def save_registry(self, entries):
+        self.config.mkdir(parents=True, exist_ok=True)
+        text = '# Fixture registry.\n'
+        for key, item in sorted(entries.items()):
+            text += '\n[repos.' + json.dumps(key) + ']\n'
+            for name, value in sorted(item.items()):
+                text += name + ' = ' + json.dumps(value) + '\n'
+        (self.config/'repos.toml').write_text(text)
+
+    @staticmethod
+    def tree_bytes(root):
+        result = {}
+        for path in sorted(root.rglob('*')):
+            relative = str(path.relative_to(root))
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            if path.is_symlink():
+                result[relative] = ('symlink', mode, os.readlink(path))
+            elif path.is_dir():
+                result[relative] = ('directory', mode)
+            elif path.is_file():
+                result[relative] = ('file', mode, path.read_bytes())
+        return result
+
     def seen(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
@@ -405,12 +431,13 @@ exec {real_git} "$@"
         self.branch('plugin', 'plugins/work-board/client/pills.tsx')
         self.git('checkout', 'main')
         repo = self.register('private', 'private')
-        older = self.base/'linked'
-        self.git('worktree', 'add', '-b', 'linked', older, cwd=repo)
-        # The checkout hook records the newest worktree as the registry
-        # destination, so rollout writes it before the original checkout.
-        repo, older = older, repo
-        local = older/'CLAUDE.local.md'
+        linked = self.base/'linked'
+        self.git('worktree', 'add', '-b', 'linked', linked, cwd=repo)
+        # The registry stays rooted at the primary checkout; private rollout
+        # still inspects each linked worktree before it writes either one.
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo).stdout.strip()
+        self.assertEqual(self.registry()[common]['repo'], str(repo))
+        local = linked/'CLAUDE.local.md'
         original = local.read_bytes()
         local.write_bytes(original + b'\nlocal amendment\n')
         dirty = self.release('--branch', 'plugin', '--skip-smoke', 'fixture override',
@@ -420,15 +447,15 @@ exec {real_git} "$@"
         self.assertEqual(local.read_bytes(), original + b'\nlocal amendment\n')
         local.unlink()
         self.assertIn('skipped: dirty managed', self.release('--apply', '--yes', code=2).stdout)
-        local.symlink_to(older/'README.md')
+        local.symlink_to(repo/'README.md')
         self.assertIn('skipped: dirty managed', self.release('--apply', '--yes', code=2).stdout)
         local.unlink()
         local.write_bytes(original)
-        self.git('add', '-f', 'CLAUDE.local.md', cwd=older)
-        self.git('commit', '-m', 'track a private output in fixture', cwd=older)
-        self.git('rm', '--cached', 'CLAUDE.local.md', cwd=older)
+        self.git('add', '-f', 'CLAUDE.local.md', cwd=linked)
+        self.git('commit', '-m', 'track a private output in fixture', cwd=linked)
+        self.git('rm', '--cached', 'CLAUDE.local.md', cwd=linked)
         self.assertIn('skipped: dirty managed', self.release('--apply', '--yes', code=2).stdout)
-        self.git('reset', '--mixed', 'HEAD^', cwd=older)
+        self.git('reset', '--mixed', 'HEAD^', cwd=linked)
 
         self.fail_hook_install(repo)
         stalled = self.release('--apply', '--yes', code=2)
@@ -439,7 +466,7 @@ exec {real_git} "$@"
         result = self.release('--apply', '--yes')
         self.assertIn('Doctor', result.stdout)
         self.assertIn('fixture override', result.stdout)
-        states = list((older/'.git/agent-kit-state').glob('*.json'))
+        states = list((repo/'.git/agent-kit-state').glob('*.json'))
         self.assertEqual(len(states), 2)
         self.assertEqual({json.loads(path.read_text())['version'] for path in states}, {TAG})
         self.assertEqual(local.read_bytes(), original)
@@ -449,17 +476,30 @@ exec {real_git} "$@"
 
     def test_s4_retries_hook_install_after_single_tree_and_registry_are_pinned(self):
         repo = self.register('private', 'private')
+        linked = self.base/'legacy-linked'
+        self.git('worktree', 'add', '-b', 'legacy', linked, cwd=repo)
+        entries = self.registry()
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo).stdout.strip()
+        entries[common]['repo'] = str(linked)
+        self.save_registry(entries)
         self.fail_hook_install(repo)
-        self.release('--apply', '--yes', code=2)
+        first = self.release('--apply', '--yes', code=2)
+        self.assertIn(f'Sync {str(repo)!r}', first.stderr)
         self.assertEqual(self.pins(), [TAG])
+        self.assertEqual(self.registry()[common]['repo'], str(repo))
         state = repo/'.git/agent-kit-state'
         pending, = state.glob('*.release.json')
-        materialized, = (path for path in state.glob('*.json') if path != pending)
-        self.assertEqual(json.loads(materialized.read_text())['version'], TAG)
+        materialized = [path for path in state.glob('*.json') if path != pending]
+        self.assertEqual(len(materialized), 2)
+        self.assertEqual({json.loads(path.read_text())['version'] for path in materialized},
+                         {OLD, TAG})
         self.assertIn('Sync', self.release('--apply', '--yes', code=2).stderr)
         (self.fake/'git').unlink()
         self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
         self.assertFalse(pending.exists())
+        states = list(state.glob('*.json'))
+        self.assertEqual(len(states), 2)
+        self.assertEqual({json.loads(path.read_text())['version'] for path in states}, {TAG})
         self.assertEqual(self.seen(), ['gate'])
 
     def test_s4_preserves_an_unmanaged_guide_in_inline_mode(self):
@@ -511,22 +551,158 @@ exec {real_git} "$@"
         self.assertFalse(guide.exists())
         self.assertEqual(self.seen(), ['gate'])
 
-    def test_s4_shared_pinned_sync_doctor_and_retry(self):
-        repo = self.register('shared', 'first')
-        later = self.register('shared', 'second')
-        self.commit('adopt generated files', cwd=repo)
-        self.commit('adopt generated files', cwd=later)
-        rules = repo/'AGENTS.md'
-        clean = rules.read_bytes()
-        rules.write_bytes(clean + b'\nowner edit\n')
-        result = self.release('--apply', '--yes', code=2)
-        self.assertIn('skipped: dirty managed files', result.stdout)
-        self.assertEqual(self.pins(), [OLD, OLD])
-        self.assertNotIn(f"Sync {str(later)!r}", result.stdout)
-        self.assertEqual(rules.read_bytes(), clean + b'\nowner edit\n')
-        rules.write_bytes(clean)
-        self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
-        self.assertEqual(self.pins(), [TAG, TAG])
-        self.assertEqual(json.loads((repo/'.agent-kit/MANIFEST.json').read_text())['version'], TAG)
-        self.release('--apply', '--yes')
+    def test_s4_shared_repositories_are_read_only_on_apply_and_resume(self):
+        clean = self.register('shared', 'shared-clean')
+        dirty = self.register('shared', 'shared-dirty')
+        self.commit('adopt generated files', cwd=clean)
+        dirty_rules = dirty/'AGENTS.md'
+        dirty_rules.write_bytes(dirty_rules.read_bytes() + b'\nowner edit\n')
+
+        before_registry = (self.config/'repos.toml').read_bytes()
+        before_trees = {repo: self.tree_bytes(repo) for repo in (clean, dirty)}
+        applied = self.release('--apply', '--yes')
+        for repo in (clean, dirty):
+            self.assertIn(f'Adopt shared repository {str(repo)!r}', applied.stdout)
+        self.assertIn('adopt via your own flow', applied.stdout)
+        self.assertNotIn('Sync ', applied.stdout)
+        self.assertNotIn('Doctor ', applied.stdout)
+        self.assertEqual((self.config/'repos.toml').read_bytes(), before_registry)
+        for repo in (clean, dirty):
+            self.assertEqual(self.tree_bytes(repo), before_trees[repo])
         self.assertEqual(self.seen(), ['gate'])
+
+        # Registry changes made between apply and resume affect only the
+        # refreshed adoption report; no shared entry is part of resume checks.
+        added = self.register('shared', 'shared-added')
+        entries = self.registry()
+        dirty_key = next(key for key, entry in entries.items() if entry['repo'] == str(dirty))
+        del entries[dirty_key]
+        self.save_registry(entries)
+        before_registry = (self.config/'repos.toml').read_bytes()
+        before_trees = {repo: self.tree_bytes(repo) for repo in (clean, dirty, added)}
+
+        resumed = self.release('--apply', '--yes')
+        for repo in (clean, added):
+            self.assertIn(f'Adopt shared repository {str(repo)!r}', resumed.stdout)
+        self.assertNotIn(str(dirty), resumed.stdout)
+        self.assertNotIn('Sync ', resumed.stdout)
+        self.assertNotIn('Doctor ', resumed.stdout)
+        self.assertEqual((self.config/'repos.toml').read_bytes(), before_registry)
+        for repo in (clean, dirty, added):
+            self.assertEqual(self.tree_bytes(repo), before_trees[repo])
+        self.assertEqual(self.seen(), ['gate'])
+
+    def test_s5_shared_release_is_adoption_only_even_at_internal_guard(self):
+        repo = self.register('shared', 'shared-adoption')
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo).stdout.strip()
+        target = self.release()
+        self.assertIn('adopt via your own flow', target.stdout)
+        self.assertNotIn(f'Sync {str(repo)!r}', target.stdout)
+        before = (self.config/'repos.toml').read_bytes()
+        commit = self.git('rev-parse', f'refs/tags/{OLD}^{{commit}}').stdout.strip()
+        rejected = self.cli('sync', '--version', TAG, repo, '--source', self.source,
+                            '--release-guard', common, 'shared', OLD, commit, code=2)
+        self.assertIn('shared repositories must adopt releases via their own flow', rejected.stderr)
+        self.assertEqual((self.config/'repos.toml').read_bytes(), before)
+        self.assertEqual(self.pins(), [OLD])
+
+    def test_s5_manual_shared_sync_keeps_linked_overlay_root(self):
+        repo = self.register('shared', 'shared-root')
+        linked = self.base/'shared-linked'
+        self.git('worktree', 'add', '-b', 'shared-link', linked, cwd=repo)
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo).stdout.strip()
+
+        self.cli('sync', '--source', self.source, '--version', OLD, '--mode', 'shared', linked)
+
+        self.assertEqual(self.registry()[common]['repo'], str(linked))
+        self.assertTrue((repo/'agent-kit.toml').is_file())
+        self.assertTrue((linked/'agent-kit.toml').is_file())
+
+    def test_s5_release_preflight_rejects_shared_source_before_publication(self):
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=self.source).stdout.strip()
+        self.save_registry({common: {'kit': str(self.source), 'mode': 'shared',
+                                     'repo': str(self.source), 'version': OLD}})
+        version = (self.source/'VERSION').read_bytes()
+        changelog = (self.source/'CHANGELOG.md').read_bytes()
+        head = self.git('rev-parse', 'HEAD').stdout.strip()
+
+        rejected = self.release('--apply', '--yes', code=2)
+
+        self.assertIn('release checkout is registered in shared mode', rejected.stderr)
+        self.assertEqual((self.source/'VERSION').read_bytes(), version)
+        self.assertEqual((self.source/'CHANGELOG.md').read_bytes(), changelog)
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), head)
+        self.assertEqual(self.git('--git-dir', self.origin, 'rev-parse', 'main').stdout.strip(), self.initial)
+        self.git('--git-dir', self.origin, 'rev-parse', '--verify', f'refs/tags/{TAG}', code=128)
+        self.assertEqual(self.seen(), [])
+
+    def test_s5_primary_resolution_supports_a_separate_git_dir(self):
+        repo = self.base/'separate-primary'
+        git_dir = self.base/'separate-admin'
+        self.git('init', '--separate-git-dir', git_dir, '--initial-branch=main', repo)
+        (repo/'README.md').write_text('separate git directory fixture\n')
+        self.commit('separate git directory baseline', cwd=repo)
+        relative_worktree = os.path.relpath(repo, git_dir)
+        self.git('--git-dir', git_dir, 'config', 'core.worktree', relative_worktree)
+        self.cli('sync', '--source', self.source, '--version', OLD, '--mode', 'private', repo)
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo).stdout.strip()
+        linked = self.base/'separate-linked'
+        self.git('worktree', 'add', '-b', 'linked', linked, cwd=repo)
+        entries = self.registry()
+        entries[common]['repo'] = str(linked)
+        self.save_registry(entries)
+        self.git('worktree', 'remove', linked, cwd=repo)
+        self.git('worktree', 'prune', cwd=repo)
+
+        preview = self.release()
+
+        self.assertIn(f'{str(repo)!r}: check managed files', preview.stdout)
+        self.assertNotIn(str(linked), preview.stdout)
+
+        self.git('--git-dir', git_dir, 'config', '--unset', 'core.worktree')
+        shutil.rmtree(repo)
+        self.git('--git-dir', git_dir, 'worktree', 'prune')
+        unresolved = self.release(code=2)
+        self.assertIn('re-register it with explicit agent-kit sync before release', unresolved.stderr)
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), self.initial)
+        self.assertEqual(self.git('--git-dir', self.origin, 'rev-parse', 'main').stdout.strip(), self.initial)
+
+    def test_s5_deleted_legacy_checkout_path_uses_primary_for_release_apply(self):
+        repo = self.register('private', 'primary')
+        legacy = self.base/'legacy-linked'
+        self.git('worktree', 'add', '-b', 'legacy', legacy, cwd=repo)
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo).stdout.strip()
+        entries = self.registry()
+        entries[common]['repo'] = str(legacy)
+        self.save_registry(entries)
+        self.git('worktree', 'remove', legacy, cwd=repo)
+        self.git('worktree', 'prune', cwd=repo)
+
+        preview = self.release()
+        self.assertIn(f'{str(repo)!r}: check managed files', preview.stdout)
+        self.assertNotIn(str(legacy), preview.stdout)
+        result = self.release('--apply', '--yes')
+        self.assertIn(f'Sync {str(repo)!r}', result.stdout)
+        self.assertIn('Doctor', result.stdout)
+        self.assertEqual(self.pins(), [TAG])
+        self.assertEqual(self.registry()[common]['repo'], str(repo))
+
+        # Both explicit sync and a successful same-pin guarded resume repair
+        # the stale registry path; hook materialization is covered separately.
+        entries = self.registry()
+        entries[common]['repo'] = str(legacy)
+        self.save_registry(entries)
+        self.cli('sync', '--source', self.source, repo)
+        self.assertEqual(self.registry()[common]['repo'], str(repo))
+
+        entries = self.registry()
+        entries[common]['repo'] = str(legacy)
+        self.save_registry(entries)
+        journal = self.source/'.git'/f'agent-kit-release-{TAG}.json'
+        saved = json.loads(journal.read_text())
+        private_row = next(row for row in saved['plan']['targets'] if row[2] == 'private')
+        private_row[1] = str(legacy)
+        journal.write_text(json.dumps(saved, indent=2) + '\n')
+        resumed = self.release('--apply', '--yes')
+        self.assertIn('Sync ', resumed.stdout)
+        self.assertEqual(self.registry()[common]['repo'], str(repo))

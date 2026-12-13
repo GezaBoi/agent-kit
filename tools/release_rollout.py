@@ -9,9 +9,10 @@ import tempfile
 
 from generate import GUIDE, is_generated_guide
 from sync import (atomic, check_hooks, digest, existing_worktrees, hashes, identity,
-                  load_registry, prepare_sync, registry_lock, snapshot, state_path,
+                  load_registry, prepare_sync, registry_lock, save_registry, snapshot, state_path,
                   sync_overlay_path, write_sync)
 from tools.release import git, ref
+from tools.registry_paths import checkout_identity, registered_root
 
 
 class DirtyManagedFiles(ValueError):
@@ -204,17 +205,22 @@ def rollout_check(repo, mode, out, old_state, pending, manifest):
 
 
 def guarded_sync(path, source, tag, expected_common, mode, old_pin, commit):
-    if mode not in ('private', 'shared'):
+    if mode == 'shared':
+        raise ValueError('shared repositories must adopt releases via their own flow')
+    if mode != 'private':
         raise ValueError('invalid registered rollout mode')
     repo = path.absolute()
-    common = Path(expected_common)
+    common = Path(expected_common).resolve()
     with registry_lock():
         # Resolve under the registry lock, before even looking at output paths.
-        if identity(path) != (repo, common):
+        if checkout_identity(path) != (repo, common):
             raise ValueError('registered Git identity changed')
         registry = load_registry()
         entry = registry.get(expected_common, {})
-        if (entry.get('repo') != str(repo) or entry.get('mode') != mode
+        # Legacy entries may name a worktree that has since been pruned.
+        # The canonical target's identity and the registry key are authoritative.
+        if (repo != registered_root(common, entry.get('repo', repo))
+                or entry.get('mode') != mode
                 or entry.get('version') not in (old_pin, tag)):
             raise ValueError('registered rollout target changed')
         if ref(source, f'refs/tags/{tag}') != commit:
@@ -238,6 +244,9 @@ def guarded_sync(path, source, tag, expected_common, mode, old_pin, commit):
         interrupted = any(state_path(common, tree).with_suffix('.release.json').exists()
                           for tree in trees)
         if same_pin and complete and not interrupted:
+            if entry.get('repo') != str(repo):
+                entry['repo'] = str(repo)
+                save_registry(registry)
             # Release calls doctor even on this fast path, so drift stays visible.
             return 0
         plans = {}

@@ -106,13 +106,17 @@ Evidence is bound to the target, prior tag and exact candidate commit.
 in the release summary and recovery record. After publication, a plugin
 release runs `paseo plugin reload work-board`.
 
-After publication, release uses the machine registry and runs pinned
-`sync --version TAG REPO --source RELEASE_CHECKOUT` and `doctor` for each
-repository. Keep the release checkout separate from registered shared
-rollout worktrees. Private sync checks all existing worktrees under the
-registry lock, including excluded files, and runs doctor in each. Release
-reports a repository with dirty managed files as skipped and stops before
-touching later repositories. Other project files can have ongoing edits.
+After publication, release checks and syncs registered private repositories,
+then runs `doctor` in each existing worktree. It resolves each repository to
+Git's primary worktree (the first record from `git worktree list --porcelain -z`),
+even when an older registry entry points at a linked checkout. Private sync
+continues to materialize every existing worktree under the registry lock,
+including excluded files, and release runs doctor in each. Shared repositories
+are reported as “adopt via your own flow”; release never syncs or writes them,
+even when an approved or resumed plan contains them. Update shared copies
+through the project's normal review workflow. Release reports a private
+repository with dirty managed files as skipped and stops before touching later
+repositories. Other project files can have ongoing edits.
 After staging a replacement, sync moves an existing managed file to a
 private sibling directory and verifies the displaced bytes and mode before
 linking the replacement into the vacant path. If another writer recreates
@@ -126,18 +130,14 @@ After a failure, resolve the reported problem and rerun
 `agent-kit release TAG --apply` from the same main checkout. Once the Git-local
 recovery record exists, the branch list, immutable candidate and smoke override
 are retained. Release verifies the saved progress and re-runs doctor even
-for repositories already pinned to the target. If main advanced after
+for private repositories already pinned to the target. Shared entries remain
+adoption-only during resume. If main advanced after
 publication, release can resume reload and rollout once it verifies the tag
 and main history. Fetch origin/main if prompted. For a test failure, run the
 gate directly in the release checkout to inspect diagnostics. Release hides
 subprocess output, including Git, test, sync and Paseo diagnostics, because
-it can contain credentials. For an interrupted shared sync that leaves
-partially written managed files, inspect the target's Git status. Restore the
-managed paths to the clean pre-rollout revision and move aside any newly
-created untracked managed files before retrying. If a race prevented
-restoring the previous vendor directory, look for it under
-`.agent-kit-rollout-*/previous` in the affected checkout. After a conflict
-or interruption during a regular file install, look for the displaced file
+it can contain credentials. After a conflict or interruption during a
+regular file install, look for the displaced file
 in a private `.agent-kit-displaced-*/` directory beside its original path.
 Compare the displaced file with the current path, preserve both versions
 when they differ, and reconcile the managed file before retrying. Commit ordinary shared upgrades through the

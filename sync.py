@@ -25,6 +25,7 @@ if __name__ == '__main__':
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
 from tools.cli import ArgumentParser
 from tools.machine import config_dir, heavy_mode
+from tools.registry_paths import registered_root
 
 ROOT = Path(__file__).resolve().parent
 SETUP_MARKER = 'setup-completed'
@@ -245,7 +246,7 @@ def prepare_sync(repo, common, mode, kit, config, *, first_overlay=None):
 
 
 def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, register=True, keep_overlay=False,
-               replace_file=None, replace_vendor=None, remove_file=None):
+               replace_file=None, replace_vendor=None, remove_file=None, registered_repo=None):
     overlay_path, config_text, out, state, old_state = prepared
     validate_write(repo,out,mode == 'private',old_state)
     remove_guide = obsolete_guide(repo,out,mode == 'private',old_state)
@@ -276,7 +277,8 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
             remove_file(remove_guide)
     atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
     if register:
-        registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':str(repo)}
+        root = registered_repo or str(repo)
+        registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':root}
         save_registry(registry)
         if mode == 'private': install_hooks(repo,common,kit)
 
@@ -304,7 +306,15 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
             version = version or entry.get('version') or 'v'+(source/'VERSION').read_text().strip()
             kit, manifest = snapshot(source,version)
         prepared = prepare_sync(repo, common, mode, kit, config, first_overlay=first_overlay)
-        write_sync(repo, common, mode, kit, manifest, registry, prepared, keep_overlay=keep_overlay)
+        if materialize:
+            registered_repo = entry.get('repo')
+        elif mode == 'private':
+            registered_repo = str(registered_root(common, entry.get('repo', repo), fallback=repo))
+        else:
+            # Shared overlays belong to the checkout where the manual sync ran.
+            registered_repo = str(repo)
+        write_sync(repo, common, mode, kit, manifest, registry, prepared,
+                   keep_overlay=keep_overlay, registered_repo=registered_repo)
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
     if mode == 'private' and not materialize:
         print('Private installation is a one-time human/orchestrator step: it installs local Git hooks. New worktrees are materialized automatically; agents need no follow-up sync.')
