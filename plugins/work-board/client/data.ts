@@ -3,6 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import type { output } from "zod";
 import { boardAttentionRpc, boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
+import { boardRefreshDelay, earliestActivation, itemActivationTimes } from "./refresh";
 import { boardRefreshMs } from "./scope";
 
 export type Repository = output<typeof boardListRpc.output>["repositories"][number];
@@ -19,7 +20,9 @@ export function useGoalList(input: RpcInput<typeof boardGoalListRpc>) {
     queryKey: [...goalKey, "list", input],
     queryFn: () => list(input),
     retry: false,
-    refetchInterval: boardRefreshMs,
+    refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
+      (repo) => repo.goals.flatMap((goal) => goal.status === "done" ? [] : itemActivationTimes(goal.deliverables)),
+    ) ?? []), Date.now()),
   });
 }
 
@@ -29,7 +32,9 @@ export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc
     queryKey: [...boardKey(hostId), "list", scope, deliverable],
     queryFn: () => list({ scope, deliverable }),
     retry: false,
-    refetchInterval: boardRefreshMs,
+    refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
+      (repo) => itemActivationTimes(repo.items),
+    ) ?? []), Date.now()),
   });
 }
 
@@ -41,10 +46,7 @@ export function useBoardAttention(hostId: string) {
     retry: false,
     // Keep sidebar rows on one poll schedule, even when they mount at different times.
     staleTime: boardRefreshMs,
-    refetchInterval: ({ state }) => {
-      const lastRequest = Math.max(state.dataUpdatedAt, state.errorUpdatedAt);
-      return lastRequest ? Math.max(1000, lastRequest + boardRefreshMs - Date.now()) : boardRefreshMs;
-    },
+    refetchInterval: (query) => boardRefreshDelay(query, earliestActivation([query.state.data?.next_activation]), Date.now()),
   });
 }
 

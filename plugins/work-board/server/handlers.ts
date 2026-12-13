@@ -135,9 +135,13 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   server.handle(boardAttentionRpc, async (_input, { paseo }) => {
     const cli = await BoardCli.forRequest();
     const { repositories } = await cli.attentionCounts();
-    if (!repositories.some(({ count }) => count > 0)) return { projects: [] };
+    const hasCounts = repositories.some(({ count }) => count > 0);
+    if (!hasCounts && !repositories.some(({ next_activation }) => next_activation)) return { projects: [] };
     const routed = await routedRepositories(paseo, cli, repositories);
-    return { projects: routed.flatMap(({ projectId, count }) => projectId ? [{ projectId, count }] : []) };
+    const projects = hasCounts ? routed.flatMap(({ projectId, count }) => projectId ? [{ projectId, count }] : []) : [];
+    const nextActivation = routed.flatMap(({ projectId, next_activation }) =>
+      projectId && next_activation ? [next_activation] : []).sort()[0];
+    return { projects, ...(nextActivation ? { next_activation: nextActivation } : {}) };
   });
 
   server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar }, { paseo }) => {

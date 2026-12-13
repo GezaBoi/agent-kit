@@ -1,3 +1,7 @@
+# Unreleased
+
+- Schedule owner waits and questions with `board waiting` or `board ask --not-before`. Work Board shows them in a collapsed Later section until activation, when they enter the usual owner queues and reminder timing begins. Board lint flags distant activations and scheduled work on done deliverables.
+
 # 0.9.5
 
 - Add **Walk me through open items** to project goals and deliverables in Work Board. It sends `/o` to the project orchestrator and opens the chat. Paseo queues the prompt if the orchestrator is busy.

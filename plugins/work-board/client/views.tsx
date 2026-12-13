@@ -5,12 +5,14 @@ import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import {
-  answerFeedback, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems, questionKey, recentlyDone,
+  activeSince, answerFeedback, hasCurrentWork, laterRows, ownerQuestions, ownerQuestionSince, overdueThreads,
+  overviewAnswerMutationKey, projectItems, questionKey, recentlyDone,
   visibleOwnerWait,
 } from "./view-data";
 import type { Repository, Target } from "./data";
 import type { RefreshProject } from "./orchestrators";
-import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
+import { age, Button, Card, Chip, Copy, styles, useAppearance, useColors } from "./ui";
+import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 
 export const statusNames: Record<BoardItem["status"], string> = {
@@ -23,13 +25,17 @@ export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_ke
   return resolved ? { scope: resolved, repositoryKey: repo.repository_key, deliverable: item.deliverable } : null;
 }
 
+export function statusLabel(item: BoardItem) {
+  return item.status === "waiting_on_owner" && item.owner_wait?.derived?.scheduled ? "Later" : statusNames[item.status];
+}
+
 function StatusChips({ item }: { item: BoardItem }) {
   const { derived } = item;
   const wait = visibleOwnerWait(item);
   return <View style={styles.row}>
-    <Chip>{statusNames[item.status]}</Chip>
+    <Chip>{statusLabel(item)}</Chip>
     {derived.overdue && <Chip tone="warning">Overdue</Chip>}
-    {wait && <Chip>Waiting {age(wait.since)}</Chip>}
+    {wait && <Chip>Waiting {age(activeSince(wait.since, wait.derived?.activation_at))}</Chip>}
     {derived.stale && <Chip tone="warning">Stale</Chip>}
   </View>;
 }
@@ -146,6 +152,7 @@ export function DeliverableView({ repo, item, scope, now, highlight }: {
   repo: Pick<Repository, "projectId" | "repository_key" | "project">; item: BoardItem; scope?: BoardScope; now: number; highlight?: string;
 }) {
   const target = scopedTarget(repo, item, scope);
+  const { theme } = useAppearance();
   return <>
     <View style={styles.stack}>
       <Copy tone="muted">{repo.project}</Copy>
@@ -161,6 +168,7 @@ export function DeliverableView({ repo, item, scope, now, highlight }: {
       {!item.questions.length && <Copy tone="muted">No questions recorded.</Copy>}
       <QuestionThreads item={item} target={target} now={now} />
     </View>
+    <Later rows={laterRows(item)} theme={theme} />
     <Details item={item} target={target} highlight={highlight} />
   </>;
 }
@@ -175,6 +183,7 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
   repo: Repository; scope?: BoardScope; now: number; compact: boolean; refreshProject: RefreshProject;
 }) {
   const colors = useColors();
+  const { theme } = useAppearance();
   const { host, navigation } = useBoardActions();
   const lanes: BoardItem["status"][] = compact
     ? ["waiting_on_owner", "blocked", "in_review", "in_progress", "planned", "done"]
@@ -191,21 +200,26 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
     <Copy tone="muted">{items.length} {items.length === 1 ? "deliverable" : "deliverables"}
       {items.length ? ` · Updated ${age(items[0].updated_at)}` : ""}</Copy>
   </View>;
-  const groups = lanes.map((status) => {
-    const rows = items.filter((item) => item.status === status);
+  const current = items.filter(hasCurrentWork);
+  const groups = [...lanes, "other" as const].map((status) => {
+    const rows = current.filter((item) => (item.owner_wait?.derived?.scheduled ? "other" : item.status) === status);
+    if (status === "other" && !rows.length) return null;
     if (compact && !rows.length) return null;
     return <View key={status} style={[styles.section, !compact && {
       width: 290, backgroundColor: colors.surface0, borderColor: colors.border,
       borderLeftWidth: 1, paddingLeft: 12, paddingRight: 4,
     }]}>
-      <GroupTitle title={statusNames[status]} count={rows.length} />
+      <GroupTitle title={status === "other" ? "Other work" : statusNames[status]} count={rows.length} />
       {rows.map((item) => <ItemCard key={item.deliverable} item={item}
         target={scopedTarget(repo, item, scope)} now={now} showQuestions />)}
       {!rows.length && <Copy tone="muted">No deliverables</Copy>}
     </View>;
   });
+  const later = items.flatMap((item) => laterRows(item).map((row) => ({ ...row, title: item.title })))
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   return <>
     {title}
+    <Later rows={later} theme={theme} />
     {!items.length ? <Copy tone="muted">No deliverables recorded for this repository.</Copy>
       : compact ? groups
       : <ScrollView horizontal contentContainerStyle={{ gap: 12, paddingBottom: 8 }} keyboardShouldPersistTaps="handled">
@@ -217,12 +231,15 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
 export function Overview({ hostId, repositories, now, openProject }: {
   hostId: string; repositories: Repository[]; now: number; openProject: (key: string) => void;
 }) {
+  const { theme } = useAppearance();
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
   const active = rows.filter(({ item }) => item.status !== "done");
   const recent = recentlyDone(rows);
   const toAnswer = active.flatMap(({ repo, item }) => ownerQuestions(item).map((question) => ({ repo, item, question })))
-    .sort((a, b) => Date.parse(a.question.with_owner_at ?? a.question.asked_at)
-      - Date.parse(b.question.with_owner_at ?? b.question.asked_at));
+    .sort((a, b) => Date.parse(ownerQuestionSince(a.question)) - Date.parse(ownerQuestionSince(b.question)));
+  const later = active.flatMap(({ repo, item }) => laterRows(item).map((row) => ({
+    ...row, title: `${repo.project} · ${item.title}`, open: () => openProject(repo.repository_key),
+  }))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const recentAnswers = new Set(useMutationState({
     filters: { mutationKey: overviewAnswerMutationKey(hostId), status: "success" },
     select: ({ options }) => options.mutationKey?.at(-1),
@@ -235,7 +252,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
   });
   const waiting = active.filter(({ item }) => item.derived.waiting_on_you);
   const othersWaiting = active.filter(({ item }) => visibleOwnerWait(item) && !item.derived.waiting_on_you);
-  const remaining = active.filter(({ item }) => !visibleOwnerWait(item) && !item.derived.waiting_on_you);
+  const remaining = active.filter(({ item }) => hasCurrentWork(item) && !visibleOwnerWait(item) && !item.derived.waiting_on_you);
   const blocked = remaining.filter(({ item }) => item.status === "blocked" || item.blockers.length > 0);
   const unblocked = remaining.filter(({ item }) => item.status !== "blocked" && item.blockers.length === 0);
   const stale = unblocked.filter(({ item }) => item.derived.stale);
@@ -253,7 +270,10 @@ export function Overview({ hostId, repositories, now, openProject }: {
   }
 
   function urgentFirst(a: typeof rows[number], b: typeof rows[number]) {
-    const urgency = (item: BoardItem) => visibleOwnerWait(item)?.since ?? item.blockers[0]?.since ?? item.updated_at;
+    const urgency = (item: BoardItem) => {
+      const wait = visibleOwnerWait(item);
+      return wait ? activeSince(wait.since, wait.derived?.activation_at) : item.blockers[0]?.since ?? item.updated_at;
+    };
     return Number(a.item.derived.attention_suppressed) - Number(b.item.derived.attention_suppressed)
       || Date.parse(urgency(a.item)) - Date.parse(urgency(b.item));
   }
@@ -292,6 +312,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
     {group("Stale", stale.sort(urgentFirst))}
     {group("Waiting on other owners", othersWaiting.sort(urgentFirst), false, true)}
     {group("Everything else", other)}
+    <Later rows={later} theme={theme} />
     {group("Recently done", recent)}
   </>;
 }

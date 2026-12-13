@@ -27,6 +27,10 @@ Do this quietly. Don't ask the owner anything yet.
    - the latest board activity;
    - what was already said in this chat.
 
+   A question or wait with `derived.scheduled: true` belongs in Later. Leave it out of triage,
+   follow-up, and escalation until activation, including when a stale goal points to it.
+   Check independent active work on the same deliverable as usual.
+
    With more than about eight items, send the evidence gathering to a Scout subagent. Keep only its per-item verdicts.
 3. Reconcile lint findings and record each fix on the board. Verify low-confidence owner to-dos before recording them.
    - record progress that actually happened;
@@ -37,16 +41,22 @@ Do this quietly. Don't ask the owner anything yet.
    - restart or re-dispatch stalled work that is within your authority.
 
    Record and route any new deliverable question that needs the owner on its source deliverable.
-4. Refresh `board goal list --json` and build the agenda in this order:
-   1. questions with state `with_owner`, oldest routing time first;
+4. Refresh `board goal list --json` and `board check stale`. Use the stale check's
+   results for the stale-goal slots. Exclude schedule-only goals from those slots.
+   Build the agenda in this order:
+   1. question rows in each goal’s `owner_waits` (rows with a `question_id`), oldest `since` first;
    2. goals with no movement for 5 days or more;
    3. goals with no movement for 2 days or more;
    4. other goals or deliverables that need an owner decision.
 
    Include independent to-dos for the project owner from the goal's `owner_waits` rows without a `question_id`. Leave out items that need nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
 5. Write a short check summary:
-   - what you fixed, one line per fix;
-   - the agenda as a numbered list, one line per item.
+   - meaningful fixes to active work, one line per completed fix. Keep Later
+     lint details private. If the check also led to an independent fix, report
+     the fix itself;
+   - the agenda as a numbered list, one line per item;
+   - a single Later count when nonzero. Sum `derived.scheduled_count` once per open
+     deliverable across open goals. Keep Later entries out of the agenda.
 
    Post it right before the first item's brief. Do all checking and fixing before it, so no tool call comes between the summary and the first question. If the agenda is empty, end your turn with the summary.
 
@@ -76,7 +86,7 @@ Write the brief as normal text **immediately** before the question tool call, wi
    - if the board question is unanswered, record the decision with `board answer DELIVERABLE QUESTION_ID --text "DECISION" --by "PROJECT OWNER"`, using the exact recorded choice when required. Once handled, use `board resolve` or `board ask --follow-up`. Route a follow-up that needs the owner with `board with-owner`;
    - update other board state as needed with `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
-   - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
+   - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). When the owner names an earliest date or time, add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` here or on `board ask`. Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
    - save any draft the owner has to send or use (a message, a query) to a file under `agent-kit evidence path <deliverable> --create`, then reference that path in the reason. Never leave a draft only in the chat;
    - confirm in one line;
    - move to the next item.

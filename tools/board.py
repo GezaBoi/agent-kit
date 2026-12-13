@@ -134,7 +134,7 @@ def add(args, owner, role, root, stamp, deliverable):
     return {
         'deliverable': deliverable, 'title': args.title, 'goal': args.goal or args.title,
         'owner': owner, 'role': role, 'worktree': str(root), 'branch': branch,
-        'status': 'planned', 'next': args.next or 'Start work', 'done_at': None,
+        'status': 'planned', 'next': args.next or store.DEFAULT_NEXT, 'done_at': None,
         'owner_wait': None, 'blockers': [], 'checklist': [], 'pr': None, 'jobs': [],
         'questions': [], 'claim': None, 'design': None, 'created_at': stamp, 'activity': [],
         '_explicit_goal': args.goal is not None, '_next_at': stamp if args.next else None,
@@ -178,7 +178,7 @@ def waiting(item, args, stamp, by):
             raise ValueError('waiting requires an unanswered question')
     transition(item, 'waiting_on_owner', stamp)
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
-                          'since': stamp}
+                          'since': stamp, **args.schedule}
     if args.question:
         item['owner_wait']['question_id'] = args.question
     if args.pr:
@@ -265,7 +265,7 @@ def ask(item, args, stamp, by):
     identifier = unique_id(item['questions'], args.id or next_id(item['questions'], 'q-'), 'question')
     question = {'id': identifier, 'text': args.text, 'choices': list(dict.fromkeys(args.choice)),
                 'free_text_allowed': args.free_text or not args.choice, 'asked_by': agent_id(by),
-                'asked_at': stamp, 'answer': None}
+                'asked_at': stamp, 'answer': None, **args.schedule}
     if args.follow_up:
         parent = answered_question(item, args.follow_up)
         question['follow_up_to'] = parent['id']
@@ -494,6 +494,8 @@ def parser():
     wait = mutation('waiting', waiting)
     wait.add_argument('--for', dest='recipient', type=nonempty)
     wait.add_argument('--reason', type=nonempty, required=True)
+    schedule_help = 'activate on YYYY-MM-DD or YYYY-MM-DDTHH:MM in the board owner time zone'
+    wait.add_argument('--not-before', help=schedule_help)
     reference = wait.add_mutually_exclusive_group()
     reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
@@ -552,6 +554,7 @@ def parser():
     question.add_argument('text', type=nonempty)
     question.add_argument('--id', type=slug)
     question.add_argument('--by', type=nonempty)
+    question.add_argument('--not-before', help=schedule_help)
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--free-text', action='store_true')
     question.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
@@ -606,13 +609,22 @@ def listing(items, repo, args, timestamp):
 def attention_count(data, viewer, timestamp, repository_matches):
     repo = data['repository']
     count = 0
+    next_activation = None
     for saved in data['items'].values():
         if saved['status'] == 'done':
             continue
         item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
         count += item['derived']['waiting_on_you']
-        count += sum(question['state'] == 'with_owner' for question in item['questions'])
-    return {'repository_key': repo['repository_key'], 'count': count}
+        count += sum(1 for _ in store.active_owner_questions(item))
+        for row in [item['owner_wait'], *item['questions']]:
+            if row and store.is_scheduled(row):
+                activation = row['derived']['activation_at']
+                if next_activation is None or activation < next_activation:
+                    next_activation = activation
+    result = {'repository_key': repo['repository_key'], 'count': count}
+    if next_activation:
+        result['next_activation'] = next_activation
+    return result
 
 
 def locate_goal(data, identifier):
@@ -757,6 +769,8 @@ def mutate(args, directory, root, common, repo):
     if plan and (not expected or not args.if_updated_at):
         raise ValueError('delivery plans require repository and revision guards')
     args.project_owner = repo['project_owner']
+    date = getattr(args, 'not_before', None)
+    args.schedule = store.not_before_fields(date, root, common) if date is not None else {}
     by, owner, role, label = actor_context(args)
     deliverable = args.deliverable or label
     if not deliverable:
@@ -807,9 +821,20 @@ def mutate(args, directory, root, common, repo):
     return {'item': projected, **extras}
 
 
+def display_state(row, state):
+    if row and store.is_scheduled(row):
+        return 'later (from '+row['derived']['activation_input']+')'
+    return state
+
+
+def display_status(item):
+    wait = item['owner_wait'] if item['status'] == 'waiting_on_owner' else None
+    return display_state(wait, item['status'])
+
+
 def emit_questions(questions):
     for question in questions:
-        print(f"  {question['id']} · {question['state']} · {question['text']}")
+        print(f"  {question['id']} · {display_state(question, question['state'])} · {question['text']}")
 
 
 def emit(result, as_json, *, show_history=False):
@@ -823,7 +848,7 @@ def emit(result, as_json, *, show_history=False):
             emit(repository, False)
     elif 'items' in result:
         for item in result['items']:
-            print(f"{item['deliverable']}\t{item['status']}\t{item['title']}")
+            print(f"{item['deliverable']}\t{display_status(item)}\t{item['title']}")
             emit_questions(item['questions'])
     elif 'goals' in result:
         for goal in result['goals']:
@@ -835,12 +860,12 @@ def emit(result, as_json, *, show_history=False):
             print(f"  {step['id']}\t{step['text']}")
     elif 'item' in result:
         item = result['item']
-        print(f"{item['deliverable']} · {item['status']} · {item['title']}")
+        print(f"{item['deliverable']} · {display_status(item)} · {item['title']}")
         if item['next']:
             print('Next: '+item['next'])
         if 'question' in result:
             question = result['question']
-            print(f"Question: {question['id']} · {question['state']}")
+            print(f"Question: {question['id']} · {display_state(question, question['state'])}")
             if question.get('resolution') is not None:
                 print('Resolution: '+question['resolution']['note'])
         elif show_history:

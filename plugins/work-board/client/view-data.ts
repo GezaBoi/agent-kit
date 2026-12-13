@@ -22,11 +22,50 @@ export function questionState(question: Question, now: number, followedUp = fals
 }
 
 export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state }) => state === "with_owner");
+  return item.questions.filter(({ state, derived }) => state === "with_owner" && !derived?.scheduled);
 }
 
 export function visibleOwnerWait(item: BoardItem) {
-  return item.derived.owner_wait_suppressed ? null : item.owner_wait;
+  return item.derived.owner_wait_suppressed || item.owner_wait?.derived?.scheduled ? null : item.owner_wait;
+}
+
+export function hasCurrentWork(item: BoardItem) {
+  return !item.derived.scheduled_only;
+}
+
+export function activeSince(since: string, activation?: string) {
+  return activation && Date.parse(activation) > Date.parse(since) ? activation : since;
+}
+
+export function ownerQuestionSince(question: Question) {
+  return activeSince(question.with_owner_at ?? question.asked_at, question.derived?.activation_at);
+}
+
+function fromLabel(input: string) {
+  // Format the original wall date in UTC so the viewer's time zone cannot change it.
+  const day = new Intl.DateTimeFormat("en-GB", {
+    weekday: "short", day: "numeric", month: "short", timeZone: "UTC",
+  }).format(new Date(input.slice(0, 10))).replace(",", "");
+  return `from ${day}${input.length > 10 ? ` at ${input.slice(11)}` : ""}`;
+}
+
+export function laterRows(item: BoardItem) {
+  if (item.status === "done") return [];
+  const rows = [];
+  for (const question of item.questions) {
+    const schedule = question.derived;
+    if (schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
+      rows.push({ key: questionKey(item, question.id), text: question.text,
+        at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
+    }
+  }
+  const wait = item.owner_wait;
+  const schedule = wait?.derived;
+  if (wait && schedule?.scheduled && schedule.activation_at && schedule.activation_input && !schedule.linked_question_id) {
+    rows.push({ key: questionKey(item, "wait/standalone"), text: wait.reason,
+      at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
+  }
+  return rows;
 }
 
 export const overviewAnswerMutationKey = (hostId: string) => ["work-board", hostId, "overview-answer"] as const;
@@ -49,6 +88,7 @@ export function answerFeedback(item: BoardItem, recent: ReadonlySet<unknown>) {
 }
 
 export function questionThreads(questions: Question[]) {
+  questions = questions.filter(({ derived }) => !derived?.scheduled);
   const ids = new Set(questions.map(({ id }) => id));
   const children = new Map(questions.flatMap((question) =>
     question.follow_up_to ? [[question.follow_up_to, question] as const] : []));

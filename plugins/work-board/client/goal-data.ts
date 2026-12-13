@@ -1,5 +1,5 @@
 import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/board";
-import { ownerQuestions } from "./view-data";
+import { laterRows, ownerQuestions, ownerQuestionSince } from "./view-data";
 
 const dayMs = 86_400_000;
 
@@ -43,7 +43,7 @@ export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): Go
     }
 
     for (const question of ownerQuestions(item)) {
-      add(question, question.text, question.with_owner_at ?? question.asked_at);
+      add(question, question.text, ownerQuestionSince(question));
     }
     const wait = waits.get(item.deliverable);
     if (wait && wait.for.toLowerCase() === repo.project_owner.toLowerCase()) {
@@ -64,6 +64,7 @@ export function goalStage(goal: BoardGoal, asks: readonly GoalAsk[], now: number
   if (goal.status === "done") return "done";
   if (goal.status === "active" && asks.length) return runningStage(goal);
   if (asks.length || goal.status === "waiting_on_owner") return "waiting";
+  if (goal.scheduled_only) return "paused";
   if (now - Date.parse(goal.updated_at) >= 2 * dayMs) return "stale";
   if (goal.status === "paused") return "paused";
   return runningStage(goal);
@@ -77,6 +78,10 @@ function runningStage(goal: BoardGoal): "review" | "active" {
 
 export function goalOverview(repos: readonly GoalRepository[], now: number) {
   const waiting: GoalAsk[] = [];
+  const later = repos.flatMap((repo) => repo.goals.flatMap((goal) => goal.status === "done" ? []
+    : goal.deliverables.flatMap((item) => item.repository_key !== repo.repository_key ? []
+      : laterRows(item).map((row) => ({ ...row, repo, goal, item })))))
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.key.localeCompare(b.key));
   const recent: { repo: GoalRepository; goal: BoardGoal }[] = [];
   const groups = repos.flatMap((repo) => {
     const parked: { goal: BoardGoal; asks: GoalAsk[] }[] = [];
@@ -101,7 +106,7 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
   });
   groups.sort((a, b) => b.updated - a.updated || a.repo.project.localeCompare(b.repo.project));
   recent.sort((a, b) => Date.parse(b.goal.done_at!) - Date.parse(a.goal.done_at!));
-  return { waiting: waiting.sort(oldestFirst), groups, recent };
+  return { waiting: waiting.sort(oldestFirst), later, groups, recent };
 }
 
 function newestGoalFirst(a: { goal: BoardGoal }, b: { goal: BoardGoal }) {

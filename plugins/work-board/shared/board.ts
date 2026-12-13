@@ -16,7 +16,19 @@ export const boardScope = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("workspace"), workspaceId: id }),
 ]);
 
+const schedule = {
+  not_before: timestamp.optional(),
+  not_before_input: z.string().optional(),
+  derived: z.object({
+    scheduled: z.boolean(),
+    activation_at: timestamp.optional(),
+    activation_input: z.string().optional(),
+    linked_question_id: slug.optional(),
+  }).optional(),
+};
+
 export const boardQuestion = z.object({
+  ...schedule,
   id: slug,
   text: z.string(),
   choices: z.array(z.string()),
@@ -57,7 +69,9 @@ export const boardItem = z.object({
   status: z.enum(["planned", "in_progress", "in_review", "waiting_on_owner", "blocked", "done"]),
   next: z.string().nullable(),
   done_at: timestamp.nullable(),
-  owner_wait: z.object({ for: z.string(), reason: z.string(), since: timestamp }).nullable(),
+  owner_wait: z.object({
+    ...schedule, for: z.string(), reason: z.string(), since: timestamp, question_id: slug.optional(),
+  }).nullable(),
   blockers: z.array(z.object({ text: z.string(), severity: z.string(), since: timestamp })),
   checklist: z.array(z.object({
     id: slug,
@@ -97,6 +111,9 @@ export const boardItem = z.object({
     stale: z.boolean(),
     overdue: z.boolean(),
     waiting_on_you: z.boolean(),
+    scheduled: z.boolean().optional(),
+    scheduled_only: z.boolean().optional(),
+    scheduled_count: z.number().int().nonnegative().optional(),
     owner_wait_suppressed: z.boolean().optional(),
     open_question_count: z.number().int().nonnegative(),
     attention_suppressed: z.boolean(),
@@ -138,6 +155,7 @@ const boardGoal = z.object({
   done_at: timestamp.nullable(),
   steps: z.array(goalStep),
   remaining_steps: z.array(goalStep),
+  scheduled_only: z.boolean().optional(),
   deliverables: z.array(boardItem),
   owner_waits: z.array(z.object({
     deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
@@ -201,12 +219,16 @@ export const boardListRpc = defineRpc({
 export const boardAttentionCount = z.object({
   repository_key: repositoryKey,
   count: z.number().int().nonnegative(),
+  next_activation: timestamp.optional(),
 });
 
 export const boardAttentionRpc = defineRpc({
   name: "board.attention",
   input: z.strictObject({}),
-  output: z.object({ projects: z.array(z.object({ projectId: id, count: boardAttentionCount.shape.count })) }),
+  output: z.object({
+    projects: z.array(z.object({ projectId: id, count: boardAttentionCount.shape.count })),
+    next_activation: timestamp.optional(),
+  }),
 });
 
 export const boardShowRpc = defineRpc({

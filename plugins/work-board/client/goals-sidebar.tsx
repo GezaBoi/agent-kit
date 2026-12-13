@@ -4,6 +4,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, type GoalAsk, type GoalStage } from "./goal-data";
+import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 
 // The SDK's theme type omits the typography tokens exposed by newer clients.
@@ -172,6 +173,10 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
           {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal} compact={layout.compact} />)}
         </View>}
       </View>
+      <Later theme={theme} rows={model.later.map(({ repo, goal, item, ...row }) => ({
+        ...row, title: `${repo.project} · ${item.title}`,
+        open: () => openGoal({ repositoryKey: repo.repository_key, goalId: goal.id, deliverable: item.deliverable }),
+      }))} />
       {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
       {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
         group={group} theme={theme} now={now} open={openGoal} />)}

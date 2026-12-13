@@ -485,7 +485,7 @@ key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `phase` label. Each goal nests its board items in `deliverables`. `owner_waits`
 contains waiting deliverable slugs, recipients (`for`), reasons and `since`
 timestamps, even when a sibling is running. A question with the owner
-includes its `question_id` and uses its routing time. A standalone owner wait or
+includes its `question_id` and uses its routing time or activation time, whichever is later. A standalone owner wait or
 checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`.
@@ -512,6 +512,20 @@ question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
 Legacy reasons can reference a GitHub PR URL, `PR #123` or standalone `#123`.
 Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
+
+Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
+`board waiting` or `board ask` when the owner names an earliest date or time.
+A date alone starts at local midnight. Set `[work_board].owner_timezone` to
+an IANA time zone in the project overlay or in `machine.toml`. The project takes
+precedence and the default is `Europe/Berlin`. During a daylight-saving overlap
+the first occurrence is used. A time in a daylight-saving gap is rejected.
+JSON records the UTC `not_before` and the original `not_before_input`.
+Work Board shows scheduled entries in **Later**. They enter attention counts and
+the `/o` agenda at activation if otherwise eligible. Linked waits and unanswered
+questions activate at the later of their two dates. A goal with only scheduled
+deliverables skips stale escalation until activation. Remaining goal steps and
+independent deliverable work, including explicit next actions, retain normal
+stale checks.
 
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board

@@ -12,7 +12,7 @@ import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
 import { collectPages } from "../shared/pages";
 import {
-  answerFeedback, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
+  answerFeedback, hasCurrentWork, laterRows, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
   questionKey, questionState, questionThreads, recentlyDone, visibleOwnerWait,
 } from "../client/view-data";
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
@@ -786,6 +786,108 @@ test("global actions use a verified linked workspace when roots disagree and rej
   const action = { ...preview, scope: f.target.scope, confirmedRecipients };
   await f.rpc(boardActionRpc, action);
   assert.deepEqual(f.messages.map(([id]) => id), ["lead", "parent"]);
+});
+
+test("Later preserves independent active asks in Goals and All Deliverables", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const f = await fixture(t);
+  const scope = { kind: "global" } as const;
+  const date = "2099-12-16";
+  f.cli(f.repo, "waiting", "work", "--reason", "Active wait");
+  f.cli(f.repo, "ask", "work", "Scheduled decision", "--by", "reviewer", "--id", "q-later", "--not-before", date);
+  f.cli(f.repo, "with-owner", "work", "q-later");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "add", "Deferred only", "--deliverable", "later");
+  f.cli(f.repo, "waiting", "later", "--reason", "Scheduled wait", "--not-before", `${date}T08:30`);
+  f.cli(f.repo, "add", "Open scheduled question", "--deliverable", "unrouted");
+  f.cli(f.repo, "ask", "unrouted", "Scheduled open question", "--by", "reviewer", "--not-before", date);
+  const { repositories } = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
+  const now = Date.now();
+  const model = goalOverview(repositories, now);
+  assert.deepEqual(model.waiting.map(({ text }) => text).sort(), ["Active wait", question].sort());
+  assert.deepEqual(model.later.map(({ text }) => text).sort(),
+    ["Scheduled decision", "Scheduled open question", "Scheduled wait"]);
+  assert.ok(model.later.every(({ label }) => label.startsWith("from Wed 16 Dec")));
+
+  const list = await f.rpc(boardListRpc, { scope });
+  const { items } = list.repositories.find((repo) => repo.projectId === "project")!;
+  const mixed = items.find((item) => item.deliverable === "work")!;
+  const deferred = items.find((item) => item.deliverable === "later")!;
+  const open = items.find((item) => item.deliverable === "unrouted")!;
+  assert.equal(hasCurrentWork(mixed), true);
+  assert.equal(hasCurrentWork(deferred), false);
+  assert.equal(hasCurrentWork(open), false);
+  assert.deepEqual(ownerQuestions(mixed).map(({ id }) => id), ["q-rate"]);
+  assert.equal(visibleOwnerWait(mixed)?.reason, "Active wait");
+  assert.deepEqual(questionThreads(mixed.questions).map(([row]) => row.id), ["q-rate"]);
+  assert.equal(laterRows(deferred)[0].label, "from Wed 16 Dec at 08:30");
+  const badge = await f.rpc(boardAttentionRpc, {});
+  assert.deepEqual(badge.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 2 });
+
+  // Exercise the configured activation after the CLI projection marks the question active.
+  const scheduled = mixed.questions.find(({ id }) => id === "q-later")!;
+  const at = Date.parse(scheduled.derived!.activation_at!);
+  const activated = { ...scheduled, derived: { ...scheduled.derived!, scheduled: false } };
+  const entry = model.later.find(({ text }) => text === "Scheduled decision")!;
+  const goal = { ...entry.goal, deliverables: [{ ...mixed, questions: [activated] }] };
+  const activeRepo = { ...entry.repo, goals: [goal] };
+  const questionAsk = (timestamp: number) => goalOverview([activeRepo], timestamp).waiting.find((ask) => ask.question)!;
+  assert.equal(questionAsk(at).since, scheduled.not_before);
+  assert.equal(questionAsk(at + 2 * 86_400_000 - 1).aged, false);
+  assert.equal(questionAsk(at + 2 * 86_400_000).aged, true);
+});
+
+test("scheduled-only goals skip the stale label and explicit next work stays visible", async (t) => {
+  const { goalStage } = await import("../client/goal-data");
+  const f = await fixture(t);
+  const scope = { kind: "global" } as const;
+  const date = "2099-12-16";
+  f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", date, "--question", "q-rate");
+  async function current() {
+    const { repositories } = await f.rpc(boardGoalListRpc, { scope });
+    return repositories.find(({ projectId }) => projectId === "project")!.goals[0];
+  }
+  let goal = await current();
+  const afterFiveDays = Date.parse(goal.updated_at) + 5 * 86_400_000;
+  assert.equal(hasCurrentWork(goal.deliverables[0]), false);
+  assert.equal(goalStage(goal, [], afterFiveDays), "paused");
+  const badge = await f.rpc(boardAttentionRpc, {});
+  assert.deepEqual(badge, { projects: [], next_activation: "2099-12-15T23:00:00.000000Z" });
+  f.cli(f.repo, "start", "work", "--next", "Implement validation");
+  f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", date, "--question", "q-rate");
+  goal = await current();
+  assert.equal(goal.deliverables[0].next, "Implement validation");
+  assert.equal(hasCurrentWork(goal.deliverables[0]), true);
+  assert.equal(goalStage(goal, [], afterFiveDays), "stale");
+});
+
+test("board refresh waits for the earliest boundary and retains polling on older responses", async () => {
+  const { boardRefreshDelay, earliestActivation } = await import("../client/refresh");
+  const now = Date.parse("2099-12-16T08:29:55Z");
+  const at = earliestActivation(["2099-12-16T08:31:00Z", "2099-12-16T08:30:00Z", undefined]);
+  const query = { state: { dataUpdatedAt: now, dataUpdateCount: 1, errorUpdatedAt: 0, fetchStatus: "idle" as const } };
+  assert.equal(boardRefreshDelay(query, at, now), 5_000);
+  assert.equal(boardRefreshDelay(query, at, now + 5_000), 1);
+  assert.equal(boardRefreshDelay(query, undefined, now), 60_000);
+});
+
+test("a successful response crossing activation schedules one bounded retry per query", async () => {
+  const { boardRefreshDelay } = await import("../client/refresh");
+  const activation = Date.parse("2099-12-16T08:30:00Z");
+  const query = { state: { dataUpdatedAt: activation - 100, dataUpdateCount: 1, errorUpdatedAt: 0, fetchStatus: "idle" as const } };
+  assert.equal(boardRefreshDelay(query, activation, activation - 100), 100);
+  // A pre-activation projection lands after the boundary. All observers share the retry.
+  query.state = { ...query.state, dataUpdatedAt: activation + 40, dataUpdateCount: 2 };
+  assert.equal(boardRefreshDelay(query, activation, activation + 40), 250);
+  assert.equal(boardRefreshDelay(query, activation, activation + 150), 140);
+  const fetching = { state: { ...query.state, fetchStatus: "fetching" as const } };
+  assert.equal(boardRefreshDelay(fetching, activation, activation + 290), 59_750);
+  query.state = { ...query.state, dataUpdatedAt: activation + 320, dataUpdateCount: 3 };
+  assert.equal(boardRefreshDelay(query, activation, activation + 320), 60_000);
+  assert.equal(boardRefreshDelay(query, activation + 1_000, activation + 320), 680);
+  // A failed boundary read falls back to polling.
+  query.state.errorUpdatedAt = activation + 1_050;
+  assert.equal(boardRefreshDelay(query, activation + 1_000, activation + 1_050), 60_000);
 });
 
 test("sidebar attention sends only counts through verified Git placements", async (t) => {

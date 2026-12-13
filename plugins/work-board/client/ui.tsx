@@ -5,10 +5,14 @@ import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-
 type Appearance = Pick<PluginScreenProps, "theme" | "layout" >;
 export const BoardAppearance = createContext<Appearance | null>(null);
 
-export function useColors() {
+export function useAppearance() {
   const appearance = useContext(BoardAppearance);
   if (!appearance) throw new Error("Missing work board appearance.");
-  return appearance.theme.colors;
+  return appearance;
+}
+
+export function useColors() {
+  return useAppearance().theme.colors;
 }
 
 export const styles = StyleSheet.create({

@@ -627,6 +627,158 @@ esac
         (config/'machine.toml').write_text('[work_board]\nsend = true\n')
         self.assertEqual(self.board('list')['project_owner'], 'Owner')
 
+    def test_not_before_cli_uses_owner_timezone_and_preserves_input(self):
+        self.board('add', 'Schedule')
+        date = '2099-12-16'
+        row = self.board('waiting', 'work', '--reason', 'Review', '--not-before', date)['item']
+        self.assertEqual(row['owner_wait']['not_before'], '2099-12-15T23:00:00.000000Z')
+        self.assertEqual(row['owner_wait']['not_before_input'], date)
+        self.assertTrue(row['derived']['scheduled'])
+        self.assertFalse(row['derived']['waiting_on_you'])
+        listing = self.run_cmd(CLI, 'board', 'list', '--viewer', row['owner_wait']['for']).stdout
+        self.assertIn(f'later (from {date})', listing)
+        self.assertNotIn('waiting_on_owner', listing)
+        config = Path(self.env['AGENT_KIT_CONFIG_HOME'])
+        config.mkdir(parents=True, exist_ok=True)
+        (config/'machine.toml').write_text('[work_board]\nowner_timezone = "America/New_York"\n')
+        local = date+'T08:30'
+        question = self.board('ask', 'work', 'Decide?', '--not-before', local)['question']
+        self.assertEqual(question['not_before'], '2099-12-16T13:30:00.000000Z')
+        self.assertEqual(question['not_before_input'], local)
+        self.assertTrue(question['derived']['scheduled'])
+        with (self.repo/'agent-kit.toml').open('a') as overlay:
+            overlay.write('\n[work_board]\nowner_timezone = "Europe/Berlin"\n')
+        question = self.board('ask', 'work', 'Decide?', '--not-before', '2099-07-01T08:30')['question']
+        self.assertEqual(question['not_before'], '2099-07-01T06:30:00.000000Z')
+        path = self.state_file()
+        saved = path.read_bytes()
+        for value in ('2099-07-01 08:30', '2099-07-01T08:30Z', '2099-02-29', '2099-03-29T02:30'):
+            with self.subTest(value=value):
+                self.rejected('ask', 'work', 'Invalid date', '--not-before', value)
+                self.assertEqual(path.read_bytes(), saved)
+        repeated = self.board('ask', 'work', 'Repeated local time', '--not-before', '2099-10-25T02:30')['question']
+        self.assertEqual(repeated['not_before'], '2099-10-25T00:30:00.000000Z')
+
+    def test_scheduled_linked_question_activation_boundary_and_lint_age(self):
+        from tools import board, board_lint, board_store as store
+
+        self.board('add', 'Scheduled linked work')
+        self.board('ask', 'work', 'Check decision', '--not-before', '2099-12-15', '--id', 'scheduled')
+        self.board('with-owner', 'work', 'scheduled')
+        self.board('waiting', 'work', '--reason', 'Same decision', '--question', 'scheduled',
+                   '--not-before', '2099-12-16T09:00')
+        self.board('ask', 'work', 'Independent decision', '--id', 'active')
+        self.board('with-owner', 'work', 'active')
+        data = json.loads(self.state_file().read_text())
+        repo, saved = data['repository'], data['items']['work']
+        viewer = repo['project_owner']
+        goal = data['goals'][saved['_goal_id']]
+        activation = datetime.fromisoformat('2099-12-16T08:00:00Z')
+        before = activation - timedelta(microseconds=1)
+
+        def project(at):
+            return store.project_item(saved, repo, at, viewer)
+
+        def agenda(at):
+            return store.project_goal(goal, [saved], repo, at, viewer)['owner_waits']
+
+        def count(at):
+            return board.attention_count(data, viewer, at, store.same_repository)['count']
+
+        later = project(before)
+        self.assertEqual(later['derived']['scheduled_count'], 1)
+        self.assertEqual(later['derived']['open_question_count'], 1)
+        self.assertFalse(later['derived']['waiting_on_you'])
+        self.assertTrue(later['owner_wait']['derived']['scheduled'])
+        self.assertEqual(later['owner_wait']['derived']['linked_question_id'], 'scheduled')
+        self.assertTrue(later['questions'][0]['derived']['scheduled'])
+        self.assertEqual([row['question_id'] for row in agenda(before)], ['active'])
+        self.assertEqual(count(before), 1)
+        self.assertEqual(project(activation)['derived']['scheduled_count'], 0)
+        self.assertEqual(project(activation)['derived']['open_question_count'], 2)
+        self.assertEqual(count(activation), 2)
+        self.assertEqual([row['question_id'] for row in agenda(activation)], ['active', 'scheduled'])
+        self.assertEqual(agenda(activation)[1]['since'], store.iso(activation))
+
+        def old_questions(at):
+            findings = board_lint.lint_repository(data, repo, self.repo, at)['findings']
+            return {row['question_id'] for row in findings if row['code'] == 'old_unanswered_question'}
+
+        self.assertEqual(old_questions(before), {'active'})
+        self.assertEqual(old_questions(activation + 3*store.DAY), {'active'})
+        self.assertEqual(old_questions(activation + 3*store.DAY + timedelta(microseconds=1)), {'active', 'scheduled'})
+
+    def test_scheduled_standalone_wait_becomes_actionable_at_activation(self):
+        from tools import board, board_store as store
+
+        self.board('add', 'Scheduled wait')
+        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16')
+        data = json.loads(self.state_file().read_text())
+        repo, saved = data['repository'], data['items']['work']
+        viewer = repo['project_owner']
+        goal = data['goals'][saved['_goal_id']]
+        activation = datetime.fromisoformat(saved['owner_wait']['not_before'])
+        for delta, count, overdue in ((-timedelta(microseconds=1), 0, False),
+                                      (timedelta(), 1, False), (store.DAY, 1, True)):
+            with self.subTest(delta=delta):
+                stamp = activation + delta
+                item = store.project_item(saved, repo, stamp, viewer)
+                self.assertEqual(item['derived']['waiting_on_you'], bool(count))
+                self.assertEqual(item['derived']['overdue'], overdue)
+                self.assertEqual(board.attention_count(data, viewer, stamp, store.same_repository)['count'], count)
+                projected = store.project_goal(goal, [saved], repo, stamp, viewer)
+                waits = projected['owner_waits']
+                self.assertEqual([row['since'] for row in waits], [store.iso(activation)] if count else [])
+                self.assertEqual(store.stale_goal(projected, stamp, 2) is not None, bool(count))
+
+    def test_stale_check_defers_schedule_only_goal_but_not_independent_work(self):
+        self.board('add', 'Deferred')
+        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16')
+        path = self.state_file()
+
+        def age_goal():
+            data = json.loads(path.read_text())
+            goal = data['goals'][data['items']['work']['_goal_id']]
+            goal['updated_at'] = '2000-01-01T00:00:00Z'
+            path.write_text(json.dumps(data))
+            return goal['id']
+
+        identifier = age_goal()
+        self.assertNotIn(identifier, {goal['id'] for goal in self.board('check', 'stale')['goals']})
+        self.assertTrue(self.board('goal', 'list')['goals'][0]['scheduled_only'])
+        counts = self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories']
+        self.assertEqual(counts[0]['count'], 0)
+        self.assertEqual(counts[0]['next_activation'], '2099-12-15T23:00:00.000000Z')
+        self.board('start', 'work', '--next', 'Start work')
+        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16')
+        age_goal()
+        stale = self.board('check', 'stale')['goals'][0]
+        self.assertEqual(stale['id'], identifier)
+        self.assertEqual(stale['stale']['escalation'], 'owner')
+        self.assertFalse(stale['scheduled_only'])
+
+    def test_not_before_lint_future_horizon_and_done(self):
+        from tools import board_lint
+
+        self.board('add', 'Schedule')
+        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16T09:00')
+        self.board('ask', 'work', 'Check decision', '--not-before', '2099-12-16T09:00', '--id', 'scheduled')
+        codes = [row['code'] for row in self.board('lint')['findings']]
+        self.assertEqual(codes.count('schedule_over_90_days'), 2)
+        self.board('done', 'work')
+        path = self.state_file()
+        original = path.read_bytes()
+        findings = [row for row in self.board('lint')['findings'] if row['code'] == 'schedule_on_done_deliverable']
+        self.assertEqual([row['question_id'] for row in findings], ['scheduled'])
+        self.assertEqual(path.read_bytes(), original)
+        data = json.loads(original)
+        repo = data['repository']
+        activation = datetime.fromisoformat('2099-12-16T08:00:00Z')
+        at = activation - timedelta(days=90)
+        codes = {row['code'] for row in board_lint.lint_repository(data, repo, self.repo, at)['findings']}
+        self.assertNotIn('schedule_over_90_days', codes)
+        self.assertIn('schedule_on_done_deliverable', codes)
+
     def test_owner_from_stdin_payload_is_saved_for_answers_and_claims(self):
         self.board('add', 'Implement board')
         question = self.board('ask', 'work', 'Which one?', '--choice', 'A')['question']

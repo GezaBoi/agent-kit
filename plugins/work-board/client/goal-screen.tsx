@@ -10,7 +10,7 @@ import { GoalsOverview, sinceLabel } from "./goals-sidebar";
 import { boardRefreshMs } from "./scope";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
-import { DeliverableView, scopedTarget, statusNames } from "./views";
+import { DeliverableView, scopedTarget, statusLabel } from "./views";
 
 type Props = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "params"> & {
   open: (params: PluginScreenParams) => void;
@@ -183,7 +183,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
       {goal.deliverables.filter((item) => item.repository_key === repo.repository_key).map((item) => <Card key={item.deliverable}>
         <Button label={`${item.title} ›`} press={() => openItem(item.deliverable)} />
         <View style={styles.row}>
-          <Chip>{statusNames[item.status]}</Chip>
+          <Chip>{statusLabel(item)}</Chip>
           {item.derived.open_question_count > 0 && <Copy tone="muted">
             {item.derived.open_question_count} {item.derived.open_question_count === 1 ? "open question" : "open questions"}
           </Copy>}

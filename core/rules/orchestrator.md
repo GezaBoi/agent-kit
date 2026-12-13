@@ -10,6 +10,8 @@ Use goals as durable memory across sessions. From your project, read `agent-kit 
 
 Run `agent-kit board lint` and reconcile findings, verifying low-confidence owner to-dos first. Record owner to-dos with `board waiting`, using `--question q-N` or `--pr N` when the wait depends on that question or PR. Run `agent-kit board check stale` for open goals without movement and paused goals with steps. At day two, restart or park with a reason. At day five without movement, escalate with the decision or action you need.
 
+When the owner names a date or time to revisit a to-do or ask a question, record it on the source deliverable with `board waiting --not-before YYYY-MM-DD` or `board ask --not-before YYYY-MM-DD`. Use `YYYY-MM-DDTHH:MM` for a named time of day. The CLI interprets dates in the board owner's time zone. Leave scheduled work in Later until it activates. Triage and escalate independent active work as usual.
+
 Own friction triage and the weekly top-three report under the Delivery friction rule. Propose fixes when thresholds are reached, retain lifecycle evidence, and route `scope=kit` items to the Main Orchestrator within existing authority.
 
 ## Attribution labels

@@ -1,4 +1,5 @@
 """Read-only checks on saved work-board state."""
+from copy import deepcopy
 from datetime import datetime
 import json
 from pathlib import Path
@@ -87,10 +88,29 @@ def wait_findings(item, timestamp, prs):
         f'agent-kit board done {deliverable}',
         f'agent-kit board block {deliverable} --text "<current blocker>"',
     ]
-    questions = {question['id']: question for question in item['questions']}
+    # Use the same effective activation for linked waits and questions as the board.
+    scheduled = deepcopy(item)
+    for question in scheduled['questions']:
+        question['state'] = store.question_state(question)
+    store.project_schedule(scheduled, timestamp, synthesized=False)
+    questions = {question['id']: question for question in scheduled['questions']}
+    wait = scheduled['owner_wait']
+    for row in [wait, *questions.values()]:
+        if not row or not store.is_scheduled(row) or not row.get('not_before'):
+            continue
+        fields = {'not_before': row['not_before'], 'fixes': [review_wait[0]]}
+        if 'id' in row:
+            fields['question_id'] = row['id']
+        if datetime.fromisoformat(row['not_before']) - timestamp > 90*store.DAY:
+            yield dict(code='schedule_over_90_days',
+                       message='Activation is over 90 days away. Verify the recorded date.', **fields)
+        if item['status'] == 'done':
+            yield dict(code='schedule_on_done_deliverable',
+                       message='Done deliverable has a scheduled wait or unanswered question. Verify where it belongs.',
+                       **fields)
     for identifier, question in questions.items():
         if (question['answer'] is None and question.get('resolution') is None
-                and timestamp - datetime.fromisoformat(question['asked_at']) > 3*store.DAY):
+                and timestamp - datetime.fromisoformat(store.active_since(question, 'asked_at')) > 3*store.DAY):
             routed = store.question_state(question) == 'with_owner'
             follow_up = ('Follow up with the owner.' if routed
                          else 'Triage it and route it if it needs the owner.')
@@ -100,10 +120,9 @@ def wait_findings(item, timestamp, prs):
             fixes.append(f'agent-kit board resolve {deliverable} {identifier} --note "<outcome after answer>"')
             yield dict(code='old_unanswered_question', question_id=identifier,
                        asked_at=question['asked_at'],
-                       message='Question is over three days old. Verify it. ' + follow_up + ' Resolve after an answer.',
+                       message='Question has been active for over three days. Verify it. ' + follow_up + ' Resolve after an answer.',
                        fixes=fixes)
 
-    wait = item['owner_wait']
     if item['status'] == 'done' or not wait:
         return
     if reference := wait.get('question_id'):

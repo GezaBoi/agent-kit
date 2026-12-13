@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import tomllib
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .machine import config_dir, project_overlay
 
@@ -21,6 +22,9 @@ REPO_KEY = re.compile(r'[a-f0-9]{64}\Z')
 OPTIONAL_FILE_LIMIT = 256 * 1024
 DAY = timedelta(days=1)
 RUNNING = ('in_progress', 'in_review')
+DEFAULT_NEXT = 'Start work'
+OPEN_QUESTIONS = ('open', 'seen', 'with_owner')
+LOCAL_DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?\Z')
 
 
 def text(value):
@@ -60,6 +64,46 @@ def repository_key(common):
     return hashlib.sha256(os.fsencode(common)).hexdigest()
 
 
+def work_board_settings():
+    path = config_dir()/'machine.toml'
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(262145)
+    except FileNotFoundError:
+        data = b''
+    if len(data) > 262144:
+        raise ValueError('machine.toml exceeds the work board configuration limit')
+    settings = tomllib.loads(data.decode('utf-8')).get('work_board', {})
+    if not isinstance(settings, dict):
+        raise ValueError('machine.toml work_board must be a table')
+    return settings
+
+
+def not_before_fields(value, root, common):
+    if not LOCAL_DATE.fullmatch(value):
+        raise ValueError('--not-before requires YYYY-MM-DD or YYYY-MM-DDTHH:MM')
+    local = datetime.fromisoformat(value)
+    settings = project_overlay(identity=(root, common)).get('work_board', {})
+    if not isinstance(settings, dict):
+        raise ValueError('agent-kit.toml work_board must be a table')
+    zone_name = settings.get('owner_timezone')
+    if zone_name is None:
+        zone_name = work_board_settings().get('owner_timezone', 'Europe/Berlin')
+    try:
+        zone = ZoneInfo(text(zone_name))
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise ValueError('work_board.owner_timezone must be an IANA time zone') from exc
+    # In a repeated hour, use the first occurrence. Reject a nonexistent local time.
+    try:
+        instant = local.replace(tzinfo=zone).astimezone(timezone.utc)
+        roundtrip = instant.astimezone(zone).replace(tzinfo=None)
+    except OverflowError as exc:
+        raise ValueError('--not-before is outside the supported date range') from exc
+    if roundtrip != local:
+        raise ValueError('--not-before local time does not exist in '+zone.key)
+    return {'not_before': iso(instant), 'not_before_input': value}
+
+
 def context(cwd):
     root, common = identity(cwd)
     overlay = project_overlay(identity=(root, common))
@@ -67,18 +111,7 @@ def context(cwd):
     orchestrator = overlay.get('orchestrator')
     owner = text(orchestrator.get('owner')) if isinstance(orchestrator, dict) else ''
     if not owner:
-        path = config_dir()/'machine.toml'
-        try:
-            with path.open('rb') as stream:
-                data = stream.read(262145)
-        except FileNotFoundError:
-            data = b''
-        if len(data) > 262144:
-            raise ValueError('machine.toml exceeds the work board configuration limit')
-        settings = tomllib.loads(data.decode('utf-8')).get('work_board', {})
-        if not isinstance(settings, dict):
-            raise ValueError('machine.toml work_board must be a table')
-        configured = settings.get('owner_name', '')
+        configured = work_board_settings().get('owner_name', '')
         if not isinstance(configured, str):
             raise ValueError('machine.toml work_board.owner_name must be a string')
         owner = text(configured)
@@ -360,8 +393,57 @@ def question_state(question):
     return 'seen' if question.get('seen_at') else 'open'
 
 
+def scheduled_projection(timestamp, *rows):
+    latest = max((row for row in rows if row and row.get('not_before')),
+                 key=lambda row: datetime.fromisoformat(row['not_before']), default=None)
+    if latest is None:
+        return {'scheduled': False}
+    activation = latest['not_before']
+    return {'scheduled': timestamp < datetime.fromisoformat(activation),
+            'activation_at': activation, 'activation_input': latest['not_before_input']}
+
+
+def is_scheduled(row):
+    return bool(row.get('derived', {}).get('scheduled'))
+
+
+def active_since(row, field):
+    since = row[field]
+    activation = row.get('derived', {}).get('activation_at')
+    return max(since, activation, key=datetime.fromisoformat) if activation else since
+
+
+def active_owner_questions(item):
+    return (question for question in item['questions']
+            if question['state'] == 'with_owner' and not is_scheduled(question))
+
+
+def project_schedule(item, timestamp, synthesized):
+    wait = item['owner_wait']
+    linked = None
+    if wait and item['status'] != 'done':
+        linked = next((question for question in item['questions'] if question['state'] in OPEN_QUESTIONS
+                       and (question['id'] == wait.get('question_id')
+                            or (synthesized and question['text'] == wait['reason']))), None)
+    for question in item['questions']:
+        if question['state'] in OPEN_QUESTIONS:
+            schedule = scheduled_projection(timestamp, question, wait if question is linked else None)
+            if schedule.get('activation_at'):
+                question['derived'] = schedule
+    wait_schedule = scheduled_projection(timestamp, wait, linked)
+    if wait_schedule.get('activation_at'):
+        if linked is not None:
+            wait_schedule['linked_question_id'] = linked['id']
+        wait['derived'] = wait_schedule
+
+    questions = sum(is_scheduled(question) for question in item['questions'])
+    return questions + bool(wait_schedule['scheduled'] and linked is None)
+
+
 def visible_owner_wait(item, owner, *, synthesized):
     wait = item['owner_wait']
+    if wait and is_scheduled(wait):
+        return None
     if not wait or wait['for'].casefold() != owner.casefold():
         return wait
     if reference := wait.get('question_id'):
@@ -397,17 +479,27 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
 
     age = timestamp - datetime.fromisoformat(item['updated_at'])
     status = item['status']
-    wait = visible_owner_wait(item, repository['project_owner'], synthesized=saved['owner_wait'] is None)
+    synthesized = saved['owner_wait'] is None
+    scheduled_count = project_schedule(item, timestamp, synthesized)
+    wait = visible_owner_wait(item, repository['project_owner'], synthesized=synthesized)
+    open_count = sum(question['state'] in OPEN_QUESTIONS and not is_scheduled(question)
+                     for question in item['questions'])
+    explicit_next = item['next'] and (saved.get('_next_at') or item['next'] != DEFAULT_NEXT)
+    scheduled_only = bool(scheduled_count) and not (
+        wait or explicit_next or item['blockers'] or status in (*RUNNING, 'blocked', 'done')
+        or open_count or any(question['state'] == 'answered' for question in item['questions']))
     done_at = item.get('done_at')
     done_age = timestamp - datetime.fromisoformat(done_at) if done_at else None
     item['derived'] = {
         'stale': (status == 'planned' and age >= 7*DAY)
                  or (status in ('in_progress', 'in_review', 'blocked') and age >= DAY),
-        'overdue': bool(wait and timestamp - datetime.fromisoformat(wait['since']) >= DAY),
+        'overdue': bool(wait and timestamp - datetime.fromisoformat(active_since(wait, 'since')) >= DAY),
         'waiting_on_you': bool(wait and wait['for'].casefold() == viewer.casefold()),
         'owner_wait_suppressed': item['owner_wait'] is not None and wait is None,
-        'open_question_count': sum(question['state'] in ('open', 'seen', 'with_owner')
-                                   for question in item['questions']),
+        'scheduled': bool(scheduled_count),
+        'scheduled_count': scheduled_count,
+        'scheduled_only': scheduled_only,
+        'open_question_count': open_count,
         'attention_suppressed': item['claim'] is not None,
         'active': done_age is None or done_age < DAY,
         'recently_done': done_age is not None and done_age < 7*DAY,
@@ -428,14 +520,14 @@ def goal_waits(item, owner):
     if item['status'] == 'done':
         return []
     deliverable = item['deliverable']
-    questions = item['questions']
     waits = [{'deliverable': deliverable, 'question_id': question['id'], 'for': owner,
-              'reason': question['text'], 'since': question['with_owner_at']}
-             for question in questions if question['state'] == 'with_owner']
+              'reason': question['text'], 'since': active_since(question, 'with_owner_at')}
+             for question in active_owner_questions(item)]
     wait = item['owner_wait']
     if item['status'] == 'waiting_on_owner' and wait and not item['derived']['owner_wait_suppressed']:
         waits.append({'deliverable': deliverable, **{key: value for key, value in wait.items()
-                                                     if key != 'question_id'}})
+                                                     if key not in ('question_id', 'derived')},
+                      'since': active_since(wait, 'since')})
     return waits
 
 
@@ -449,14 +541,19 @@ def project_goal(goal, items, repository, timestamp, viewer):
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
     status = ('done' if goal['closure'] else 'active' if running else
               'waiting_on_owner' if waits else 'paused')
+    open_items = [item for item in deliverables if item['status'] != 'done']
+    remaining = [step for step in goal['steps'] if step['completed_at'] is None]
+    scheduled_only = (status == 'paused' and bool(open_items) and not remaining
+                      and all(item['derived']['scheduled_only'] for item in open_items))
     return {**goal, 'status': status, 'done_at': goal['closure']['at'] if goal['closure'] else None,
-            'remaining_steps': [step for step in goal['steps'] if step['completed_at'] is None],
+            'remaining_steps': remaining, 'scheduled_only': scheduled_only,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
             'wait_since': waits[0]['since'] if waits else None}
 
 
 def stale_goal(goal, timestamp, threshold):
-    if goal['status'] == 'done' or (goal['implicit'] and goal['parked'] and not goal['deliverables']):
+    if (goal['status'] == 'done' or goal['scheduled_only']
+            or (goal['implicit'] and goal['parked'] and not goal['deliverables'])):
         return None
     days = (timestamp - datetime.fromisoformat(goal['updated_at'])).days
     reasons = []
