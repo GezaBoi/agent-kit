@@ -153,7 +153,8 @@ function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
   const accept = !!(actionTarget && question && recipients) && !busy && !scheduling;
   const scope = useActionScope(queueActionScope, { active: desktop && accept && !inputFocused });
   const agentId = question?.asked_by ?? item.owner;
-  const doneBlocked = card.kind === "wait" && item.questions.some(({ state }) => state === "with_owner");
+  const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
+    !answer && (state === "with_owner" || derived?.scheduled));
   const since = card.kind === "question" ? `Asked ${age(card.question.asked_at)}` : `Waiting ${age(card.wait.since)}`;
   const context = item.next || (item.goal !== item.title && item.goal) || since;
   const notBefore = date.trim();
@@ -189,7 +190,7 @@ function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
     <Copy heading="item">{card.kind === "question" ? card.question.text : card.wait.reason}</Copy>
     <Copy tone="muted" lines={1}>{context}</Copy>
     {!target && <Copy tone="warning">Open this project in its Paseo workspace to act on this card.</Copy>}
-    {doneBlocked && <Copy tone="muted">Answer the deliverable’s owner questions before marking it done. You can skip this wait and return to it later.</Copy>}
+    {doneBlocked && <Copy tone="muted">This deliverable has unanswered owner or scheduled questions. Skip this wait to keep working through Queue.</Copy>}
     {question && !scheduling && <>
       {question.choices.slice(0, choiceActions.length).map((choice, index) => <ChoiceBinding key={index}
         id={choiceActions[index]} scope={scope} enabled={desktop && accept && !inputFocused} answer={() => answer(choice)} />)}

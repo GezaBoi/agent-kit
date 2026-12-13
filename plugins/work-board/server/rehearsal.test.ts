@@ -674,6 +674,19 @@ test("Queue schedules existing cards in the project owner zone and guards Done a
     waitSince: current.item.owner_wait!.since }), /mark the wait done/);
   assert.equal((await f.rpc(boardShowRpc, f.target)).item.updated_at, current.item.updated_at);
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  f.cli(f.repo, "ask", "work", "Review the checklist?", "--by", "reviewer", "--id", "q-scheduled",
+    "--not-before", "2099-01-03");
+  for (const state of ["open", "seen"] as const) {
+    if (state === "seen") f.cli(f.repo, "seen", "work", "q-scheduled");
+    const { item } = await f.rpc(boardShowRpc, f.target);
+    const scheduled = item.questions.find(({ id }) => id === "q-scheduled");
+    assert.equal(scheduled?.state, state);
+    assert.equal(scheduled?.derived?.scheduled, true);
+    await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: item.updated_at,
+      waitSince: item.owner_wait!.since }), /mark the wait done/);
+    assert.equal((await f.rpc(boardShowRpc, f.target)).item.updated_at, item.updated_at);
+  }
+  f.cli(f.repo, "answer", "work", "q-scheduled", "--text", "Approved");
   const afterAnswer = await f.rpc(boardShowRpc, f.target);
   const result = await f.rpc(boardQueueActionRpc, { ...done, revision: afterAnswer.item.updated_at,
     waitSince: afterAnswer.item.owner_wait!.since });

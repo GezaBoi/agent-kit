@@ -828,8 +828,10 @@ def mutate(args, directory, root, common, repo):
                 if (not wait or wait['since'] != wait_since or wait.get('question_id')
                         or not projected['derived']['waiting_on_you']):
                     raise ValueError('standalone owner wait changed; refresh the board before acting')
-                if args.verb == 'done' and any(question['state'] == 'with_owner' for question in projected['questions']):
-                    raise ValueError('answer the deliverable\'s owner questions before marking it done')
+                if args.verb == 'done' and any(
+                        question['answer'] is None and (question['state'] == 'with_owner' or store.is_scheduled(question))
+                        for question in projected['questions']):
+                    raise ValueError('deliverable has unanswered owner or scheduled questions')
                 args.current_wait = item['owner_wait'] or {
                     key: wait[key] for key in ('for', 'reason', 'since')
                 }
