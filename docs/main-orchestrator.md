@@ -34,6 +34,15 @@ the exact pasted-to session when Paseo reports that it is top-level and already
 belongs to the control workspace. After adoption, that session follows the
 kickoff returned by setup.
 
+The activation plan lists workspace instruction paths and SHA-256 hashes.
+Files that match the kit templates are marked `kit-default`. Other instruction
+files are marked `owner-local`. Review the local instructions privately before
+approving. If they change before adoption or launch, review a fresh plan.
+Claude `@path` imports are reviewed recursively, relative to the importing
+file. Use whitespace-delimited, simple relative paths inside the control
+workspace. Setup rejects unsupported import syntax, traversal, missing files,
+symlinks, and cycles before activation.
+
 Paseo has no supported session move between workspaces. When adoption is
 unavailable, the transfer plan identifies the original session, the dedicated
 control workspace, and the model for a new independent session. With no

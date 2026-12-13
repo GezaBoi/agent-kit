@@ -32,6 +32,8 @@ if args[:2] == ['workspace', 'ls']:
 elif args[:2] == ['workspace', 'create']:
     assert flag('--isolation') == 'local'
     state['workspaces'].append({'cwd': flag('--path'), 'workspaceId': 'control', 'isolation': 'local'})
+    if state.get('edit_rules_during_workspace_creation'):
+        (Path(flag('--path')) / 'CLAUDE.md').write_text('Updated while the workspace was created.\n')
     record('workspace')
     print('{}')
 elif args[:2] == ['agent', 'ls']:
@@ -155,6 +157,86 @@ class SetupOrchestratorTests(unittest.TestCase):
         self.assertIn('ParentAgentId', result['kickoff'])
         self.assertEqual(self.call(*args, '--plan')['details']['action'], 'reuse')
         self.assertEqual(self.writes(), ['adopt'])
+
+    def test_activation_binds_preserved_rules_without_showing_content(self):
+        self.control.mkdir(mode=0o700)
+        rules = self.control / 'AGENTS.md'
+        content = 'Private owner instructions for the adoption test.\n'
+        rules.write_text(content)
+        self.call('--apply', self.call('--plan')['plan_id'])
+        self.configure(adopt=True)
+        args = ('--stage', 'activate')
+        plan = self.call(*args, '--plan')
+        self.assertNotIn(content.strip(), json.dumps(plan))
+        rules.write_text(content + 'Changed after preview.\n')
+        self.call(*args, '--apply', plan['plan_id'], error='plan changed')
+        self.assertEqual(self.writes(), [])
+        by_path = {row['path']: row for row in plan['details']['instructions']}
+        self.assertEqual(by_path[str(rules)]['source'], 'owner-local')
+        claude_rules = str(self.control / 'CLAUDE.md')
+        self.assertEqual(by_path[claude_rules]['source'], 'kit-default')
+        self.assertRegex(by_path[str(rules)]['sha256'], r'^[0-9a-f]{64}$')
+
+    def test_transfer_rejects_instruction_symlink_added_after_preview(self):
+        self.scaffold()
+        args = ('--stage', 'activate', '--provider', 'codex/example-model')
+        plan = self.call(*args, '--plan')
+        outside = self.base / 'outside.md'
+        outside.write_text('Private rules.\n')
+        (self.control / 'AGENTS.override.md').symlink_to(outside)
+        self.call(*args, '--apply', plan['plan_id'], '--approve-transfer', error='symlink')
+        self.assertEqual(self.writes(), [])
+
+    def test_imported_instruction_changes_invalidate_approval(self):
+        self.scaffold()
+        self.configure(adopt=True)
+        (self.control / 'CLAUDE.md').write_text('Contact owner@example.org.\n@AGENTS.md\n@docs/extra.md\n')
+        (self.control / 'docs/extra.md').write_text('@./nested.md\n')
+        nested = self.control / 'docs/nested.md'
+        nested.write_text('Locally imported instructions.\n')
+        args = ('--stage', 'activate')
+        plan = self.call(*args, '--plan')
+        nested.write_text('Changed locally imported instructions.\n')
+        self.call(*args, '--apply', plan['plan_id'], error='plan changed')
+        entries = {row['path']: row for row in plan['details']['instructions']}
+        self.assertEqual(entries[str(nested)]['source'], 'owner-local')
+        self.assertNotIn('Locally imported instructions.', json.dumps(plan))
+        self.assertEqual(self.writes(), [])
+
+    def test_unsafe_instruction_imports_are_rejected(self):
+        self.scaffold()
+        self.configure(adopt=True)
+        rules = self.control / 'CLAUDE.md'
+        outside = self.base / 'outside.md'
+        outside.write_text('Outside instructions.\n')
+        (self.control / 'link.md').symlink_to(outside)
+        (self.control / 'linkdir').symlink_to(self.base, target_is_directory=True)
+        (self.control / 'loop.md').write_text('@CLAUDE.md\n')
+        for token, error in (
+            (f'@{outside}', 'unsafe'),
+            ('@../outside.md', 'unsafe'),
+            ('@~/outside.md', 'unsafe'),
+            ('@docs/with\\ space.md', 'unsafe'),
+            ('(@missing.md)', 'unsafe'),
+            ('@missing.md', 'missing'),
+            ('@link.md', 'symlink'),
+            ('@linkdir/outside.md', 'symlink'),
+            ('@loop.md', 'cycle'),
+        ):
+            with self.subTest(token=token):
+                rules.write_text(token + '\n')
+                self.call('--stage', 'activate', '--plan', error=error)
+        self.assertEqual(self.writes(), [])
+
+    def test_transfer_rechecks_instructions_after_creating_workspace(self):
+        self.scaffold()
+        self.configure(edit_rules_during_workspace_creation=True)
+        args = ('--stage', 'activate', '--provider', 'claude/example-model')
+        plan = self.call(*args, '--plan')
+        self.call(*args, '--apply', plan['plan_id'], '--approve-transfer',
+                  error='workspace instructions changed during apply')
+        self.assertEqual(self.writes(), ['workspace'])
+        self.assertFalse(self.pending.exists())
 
     def test_child_cannot_be_adopted_or_transfer_the_role(self):
         self.scaffold()

@@ -1,5 +1,6 @@
 """Plan or apply one approved Main Orchestrator setup stage."""
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -22,6 +23,11 @@ TITLE = 'Main Orchestrator'
 ROLE = f'role={TITLE}'
 ATTEMPT = 'agent-kit.main-launch'
 PROVIDER = re.compile(r'[\w.-]+/[\w./:@-]+')
+INSTRUCTION_PATHS = ('AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')
+IMPORT_TOKEN = re.compile(r'@(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
+IMPORT_MARKER = re.compile(r'(?<![\w.%+-])@')
+MAX_INSTRUCTION_BYTES = 256 * 1024
+MAX_INSTRUCTION_FILES = 64
 TRANSFER_NOTICE = ('Paseo cannot move the existing session. This transfer starts a new top-level '
                    'agent with the kickoff and leaves the original session available.')
 
@@ -44,6 +50,40 @@ def identifier(value):
     if not isinstance(value, str):
         raise ValueError('Paseo did not return a valid identifier.')
     return agent_id(value)
+
+
+def instruction_bytes(path):
+    try:
+        with machine_setup.directory_fd(path.parent) as parent:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError(f'Use a regular instruction file at {path}.')
+                data = stream.read(MAX_INSTRUCTION_BYTES + 1)
+                if len(data) > MAX_INSTRUCTION_BYTES:
+                    raise ValueError(f'Instruction file is too large to verify: {path}')
+                return data
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(f'Instruction files cannot be symlinks: {path}') from None
+        raise
+
+
+def instruction_imports(path, data):
+    try:
+        content = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'Use UTF-8 for Claude instructions at {path}.') from None
+    for token in content.split():
+        if not IMPORT_MARKER.search(token):
+            continue
+        parts = token[1:].split('/')
+        if (not IMPORT_TOKEN.fullmatch(token) or parts[-1] == '.'
+                or any(part.casefold() in ('..', '.git') for part in parts)):
+            raise ValueError(f'An instruction import in {path} is unsafe or unsupported.')
+        yield path.parent / token[1:]
 
 
 def write_new(path, data):
@@ -271,8 +311,9 @@ class Setup:
         if plan['pending']:
             self.clear_pending()
         if action == 'reuse':
-            return identifier
+            return identifier, None
         if action == 'adopt':
+            kickoff = self.checked_instructions(plan)
             self.paseo('agent', 'update', identifier, '--name', TITLE, '--label', ROLE, as_json=False)
         else:
             if not workspace:
@@ -286,11 +327,12 @@ class Setup:
                 raise ValueError('A Main Orchestrator appeared during setup. Plan again.')
             attempt = uuid.uuid4().hex
             settings = [f'--{option}={plan[option]}' for option in ('provider', 'thinking', 'mode') if option in plan]
+            kickoff = self.checked_instructions(plan)
             identifier = agent_id(self.start_operation(
                 'launch', 'run', '--no-wait', '--workspace', workspace, '--cwd', str(self.control),
                 '--title', TITLE, *settings, '--label', ROLE,
                 '--label', f'{ATTEMPT}={attempt}', '--label', f'predecessor={identifier}',
-                KICKOFF.read_text(), attempt=attempt, as_json=False))
+                kickoff, attempt=attempt, as_json=False))
         holder = self.holder()
         if not holder or self.verify_workspace(holder, workspace) != identifier:
             raise ValueError('Paseo did not confirm the expected Main Orchestrator. Check before retrying.')
@@ -298,7 +340,47 @@ class Setup:
             if holder['labels'].get(ATTEMPT) != attempt:
                 raise ValueError('Paseo did not confirm the launch attempt.')
             self.clear_pending()
-        return identifier
+        return identifier, kickoff if action == 'adopt' else None
+
+    def instruction_review(self):
+        reviewed = {}
+        traversed = set()
+
+        def visit(relative, stack=(), *, imports=False):
+            if relative in stack:
+                raise ValueError(f'Instruction import cycle at {self.control / relative}.')
+            if relative in traversed or (not imports and relative in reviewed):
+                return
+            path = self.control / relative
+            data = instruction_bytes(path)
+            if data is None:
+                if stack:
+                    raise ValueError(f'An instruction import from {self.control / stack[-1]} is missing.')
+                return
+            if relative not in reviewed:
+                if len(reviewed) >= MAX_INSTRUCTION_FILES:
+                    raise ValueError('Too many workspace instructions to verify safely.')
+                source = 'kit-default' if data == self.files.get(relative) else 'owner-local'
+                reviewed[relative] = {'path': str(path), 'sha256': hashlib.sha256(data).hexdigest(),
+                                      'source': source}
+            elif hashlib.sha256(data).hexdigest() != reviewed[relative]['sha256']:
+                raise ValueError('Workspace instructions changed while resolving imports. Plan again.')
+            if imports:
+                for dependency in instruction_imports(relative, data):
+                    visit(dependency, (*stack, relative), imports=True)
+                traversed.add(relative)
+
+        for name in INSTRUCTION_PATHS:
+            relative = Path(name)
+            visit(relative, imports=relative.name.startswith('CLAUDE'))
+        return [reviewed[path] for path in sorted(reviewed)]
+
+    def checked_instructions(self, plan):
+        kickoff = KICKOFF.read_bytes()
+        if (hashlib.sha256(kickoff).hexdigest() != plan['kickoff_sha256']
+                or self.instruction_review() != plan['instructions']):
+            raise ValueError('The workspace instructions changed during apply. Review a new plan before activating.')
+        return kickoff.decode('utf-8')
 
     def plan(self):
         if self.args.stage == 'scaffold':
@@ -306,6 +388,7 @@ class Setup:
         else:
             stage = self.activation_plan()
             stage['kickoff_sha256'] = hashlib.sha256(KICKOFF.read_bytes()).hexdigest()
+            stage['instructions'] = self.instruction_review()
         plan = {'stage': self.args.stage, 'control_dir': str(self.control), 'details': stage}
         if self.args.stage == 'activate':
             plan['paseo_home'] = str(self.home)
@@ -314,6 +397,7 @@ class Setup:
                 plan['notice'] = TRANSFER_NOTICE
         plan['plan_id'] = hashlib.sha256(machine_setup.json_bytes(plan)).hexdigest()
         return plan
+
     def apply(self, approval, *, approve_transfer=False):
         with machine_setup.machine_lock():
             plan = self.plan()
@@ -325,9 +409,9 @@ class Setup:
             else:
                 if details['action'] == 'transfer' and not approve_transfer:
                     raise ValueError('This starts a new session. Obtain explicit owner approval for the transfer.')
-                plan['main_orchestrator_id'] = self.activate(details)
-                if details['action'] == 'adopt':
-                    plan['kickoff'] = KICKOFF.read_text()
+                plan['main_orchestrator_id'], kickoff = self.activate(details)
+                if kickoff is not None:
+                    plan['kickoff'] = kickoff
             plan['applied'] = True
             return plan
 
@@ -428,6 +512,8 @@ def describe(plan):
         if details.get('provider'):
             profile = f' from the {details["profile"]} profile' if 'profile' in details else ''
             lines.append(f'  Use {details["provider"]}{profile}.')
+        lines.extend(f'  {row["path"]} ({row["source"]}, sha256 {row["sha256"]})'
+                     for row in details['instructions'])
     if plan.get('applied'):
         lines.append('Applied.')
         if 'main_orchestrator_id' in plan:
