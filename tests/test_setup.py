@@ -503,7 +503,8 @@ print(json.dumps({
 
         def board(*args, payload=None):
             result = subprocess.run([ROOT/'agent-kit', 'board', *args, '--json'], cwd=self.project, env=env,
-                                    input=payload, text=True, capture_output=True, check=True)
+                                    input=payload, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, f'Board {args[0]} failed: {result.stderr}')
             return json.loads(result.stdout)
 
         identity = board('identity')
@@ -647,12 +648,19 @@ else:
                                           check=True, timeout=10)
 
                 raw = json.dumps(payload, indent=1) + '\n'
-                for value in ('false', '"true"'):
-                    self.impeccable_board_consent()
-                    private_overlay.write_text(f'[design]\nimpeccable = {value}\n')
-                    self.assertEqual(invoke(raw).stdout, '')
-                private_overlay.write_text('[design]\nimpeccable = true\n')
+                enabled_overlay = '[design]\nimpeccable = true\n'
+                private_overlay.write_text(enabled_overlay)
                 board = self.impeccable_board_consent()
+                if provider == 'codex':
+                    self.impeccable_codex_trust()
+                private_overlay.unlink()
+                self.assertEqual(invoke(raw).stdout, '')
+                for overlay in ('[design]\nimpeccable = false\n',
+                                '[design]\nimpeccable = "true"\n',
+                                '[design\nimpeccable = true\n'):
+                    private_overlay.write_text(overlay)
+                    self.assertEqual(invoke(raw).stdout, '')
+                private_overlay.write_text(enabled_overlay)
                 substitute_state = self.project / 'fake-state'
                 substitute_board = substitute_state / 'agent-kit/board' / board.name
                 substitute_board.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
