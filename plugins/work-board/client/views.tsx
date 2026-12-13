@@ -1,13 +1,14 @@
-import { useAgent, usePaseo, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useMutationState, useQuery } from "@tanstack/react-query";
+import { useAgent } from "@getpaseo/plugin/client";
+import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
 import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
-import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads } from "./actions";
+import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import { answerFeedback, openQuestions, overdueThreads, overviewAnswerMutationKey, projectItems, questionKey, recentlyDone } from "./view-data";
-import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
-import { boardKey, type Repository, type Target } from "./data";
+import type { Repository, Target } from "./data";
+import type { RefreshProject } from "./orchestrators";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
+import { ProjectWalkthrough } from "./walkthrough";
 
 export const statusNames: Record<BoardItem["status"], string> = {
   planned: "Planned", in_progress: "In progress", in_review: "In review",
@@ -165,40 +166,11 @@ function GroupTitle({ title, count }: { title: string; count: number }) {
 
 const newest = (a: BoardItem, b: BoardItem) => Date.parse(b.updated_at) - Date.parse(a.updated_at);
 
-function ProjectOrchestrator({ repo, host }: { repo: Repository; host: PluginScreenProps["host"] }) {
-  const paseo = usePaseo();
-  const orchestrator = useQuery({
-    queryKey: [...boardKey(host.id), "orchestrator", repo.projectId],
-    enabled: Boolean(repo.projectId),
-    staleTime: 60_000,
-    retry: false,
-    queryFn: async () => {
-      if (!repo.projectId) return null;
-      const candidates = new Map<string, string>();
-      for (const role of orchestratorRoleLabels) {
-        const { entries, pageInfo } = await paseo.agents.list({
-          filter: { projectKeys: [repo.projectId], labels: { role }, includeArchived: false },
-          page: { limit: 3 },
-        });
-        if (pageInfo.hasMore) return null;
-        for (const { agent } of entries) {
-          if (isOrchestratorRole(agent.labels.role) && !agent.archivedAt) candidates.set(agent.id, agent.title?.trim() || agent.id);
-        }
-      }
-      if (candidates.size !== 1) return null;
-      const [match] = candidates;
-      return match;
-    },
-  });
-  return orchestrator.data ? <Copy tone="muted">
-    Orchestrator · {orchestrator.data[1]} · {orchestrator.data[0].slice(0, 8)}
-  </Copy> : null;
-}
-
-export function ProjectView({ repo, scope, now, compact, host }: {
-  repo: Repository; scope?: BoardScope; now: number; compact: boolean; host: PluginScreenProps["host"];
+export function ProjectView({ repo, scope, now, compact, refreshProject }: {
+  repo: Repository; scope?: BoardScope; now: number; compact: boolean; refreshProject: RefreshProject;
 }) {
   const colors = useColors();
+  const { host, navigation } = useBoardActions();
   const lanes: BoardItem["status"][] = compact
     ? ["waiting_on_owner", "blocked", "in_review", "in_progress", "planned", "done"]
     : ["planned", "in_progress", "in_review", "waiting_on_owner", "blocked", "done"];
@@ -209,8 +181,8 @@ export function ProjectView({ repo, scope, now, compact, host }: {
       {/* Agent and PR context lives in the project dashboard (example-org/project-d). */}
       <Copy tone="muted">Agent and PR detail · Dev Insights → Projects</Copy>
     </View>
-    <ProjectOrchestrator repo={repo} host={host} />
-    {!scope && !repo.projectId && <Copy tone="warning">Open the work board from the intended workspace’s Command Center to act on this repository.</Copy>}
+    <ProjectWalkthrough key={`${host.id}/${repo.repository_key}/${repo.projectId}`} host={host}
+      navigation={navigation} repo={repo} refreshProject={refreshProject} compact={compact} />
     <Copy tone="muted">{items.length} {items.length === 1 ? "deliverable" : "deliverables"}
       {items.length ? ` · Updated ${age(items[0].updated_at)}` : ""}</Copy>
   </View>;

@@ -7,7 +7,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { boardItem, boardRepository, goalRepository, repositoryKey, slug, type boardActionRpc, type boardPreviewRpc } from "../shared/board";
+import { boardAttentionCount, boardItem, boardRepository, goalRepository, repositoryKey, slug, type boardActionRpc, type boardPreviewRpc } from "../shared/board";
 
 const exec = promisify(execFile);
 const itemResult = z.object({ item: boardItem });
@@ -207,6 +207,11 @@ export class BoardCli {
   listAll(deliverable?: string) {
     return this.run(homedir(), ["list", "--all", ...deliverableFilter(deliverable)],
       z.object({ repositories: z.array(boardRepository) }), "Could not read the work board.");
+  }
+
+  attentionCounts() {
+    return this.run(homedir(), ["list", "--all", "--attention-counts"],
+      z.object({ repositories: z.array(boardAttentionCount) }), "Could not read Work Board attention counts.");
   }
 
   list(cwd: string, deliverable?: string) {

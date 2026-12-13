@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardActionRpc,
+  boardAttentionRpc,
   boardChatRpc,
   boardGoalLeadRpc,
   boardGoalListRpc,
@@ -128,6 +129,14 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     }
     const { repositories } = await cli.listAll(deliverable);
     return { repositories: await routedRepositories(paseo, cli, repositories) };
+  });
+
+  server.handle(boardAttentionRpc, async (_input, { paseo }) => {
+    const cli = await BoardCli.forRequest();
+    const { repositories } = await cli.attentionCounts();
+    if (!repositories.some(({ count }) => count > 0)) return { projects: [] };
+    const routed = await routedRepositories(paseo, cli, repositories);
+    return { projects: routed.flatMap(({ projectId, count }) => projectId ? [{ projectId, count }] : []) };
   });
 
   server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar }, { paseo }) => {

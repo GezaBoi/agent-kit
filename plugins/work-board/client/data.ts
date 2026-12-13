@@ -1,13 +1,14 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import { boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
+import { boardAttentionRpc, boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
 import { boardRefreshMs } from "./scope";
 
 export type Repository = RpcOutput<typeof boardListRpc>["repositories"][number];
 export type Target = RpcInput<typeof boardShowRpc>;
 
 export const boardKey = (hostId: string) => ["work-board", hostId] as const;
+export const attentionKey = (hostId: string) => [...boardKey(hostId), "attention"] as const;
 // The SDK isolates the query cache per host installation, including sidebar views.
 export const goalKey = ["work-board-goals"] as const;
 
@@ -28,6 +29,21 @@ export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc
     queryFn: () => list({ scope, deliverable }),
     retry: false,
     refetchInterval: boardRefreshMs,
+  });
+}
+
+export function useBoardAttention(hostId: string) {
+  const attention = useRpc(boardAttentionRpc);
+  return useQuery({
+    queryKey: attentionKey(hostId),
+    queryFn: () => attention({}),
+    retry: false,
+    // Keep sidebar rows on one poll schedule, even when they mount at different times.
+    staleTime: boardRefreshMs,
+    refetchInterval: ({ state }) => {
+      const lastRequest = Math.max(state.dataUpdatedAt, state.errorUpdatedAt);
+      return lastRequest ? Math.max(1000, lastRequest + boardRefreshMs - Date.now()) : boardRefreshMs;
+    },
   });
 }
 

@@ -26,8 +26,11 @@ function goalScope(params: PluginScreenParams) {
 }
 
 export function GoalScreen(props: Props) {
-  if (!props.params.goalId) return <GoalsOverview {...props} scope={goalScope(props.params)}
-    repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data} />;
+  if (!props.params.goalId) return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout }}>
+    <GoalsOverview {...props} scope={goalScope(props.params)}
+      repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
+      walkthrough={{ host: props.host, navigation: props.navigation }} />
+  </BoardAppearance.Provider>;
   return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout }}>
     <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
       <Page><GoalContent key={props.host.id} {...props} /></Page>

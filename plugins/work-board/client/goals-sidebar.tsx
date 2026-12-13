@@ -1,9 +1,10 @@
-import type { PluginScreenParams, PluginSidebarViewProps } from "@getpaseo/plugin/client";
+import type { PluginScreenParams, PluginScreenProps, PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, type GoalAsk, type GoalStage } from "./goal-data";
+import { ProjectWalkthrough } from "./walkthrough";
 
 // The SDK's theme type omits the typography tokens exposed by newer clients.
 type Theme = PluginSidebarViewProps["theme"] & { fontSize?: { sm?: number; base?: number } };
@@ -124,9 +125,10 @@ function ProjectGoals({ group, theme, now, open }: {
   </View>;
 }
 
-export function GoalsOverview({ theme, layout, open, openDeliverables, projectOnly, scope = { kind: "global" }, repositoryKey }: {
+export function GoalsOverview({ theme, layout, open, openDeliverables, projectOnly, scope = { kind: "global" }, repositoryKey, walkthrough }: {
   theme: Theme; layout: PluginSidebarViewProps["layout"]; open: OpenGoal;
   openDeliverables?: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
+  walkthrough?: Pick<PluginScreenProps, "host" | "navigation">;
 }) {
   const list = useGoalList({ scope, repositoryKey, sidebar: true });
   const now = list.dataUpdatedAt;
@@ -157,6 +159,9 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
         <RowText theme={theme} text={list.isFetching ? "Refreshing…" : "Refresh"} small muted />
       </Pressable>
     </View>
+    {project && walkthrough && <ProjectWalkthrough key={`${walkthrough.host.id}/${project.repository_key}/${project.projectId}`}
+      {...walkthrough} repo={project} compact={layout.compact}
+      refreshProject={async () => (await list.refetch({ throwOnError: true })).data} />}
     {list.isError && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
     {list.isPending && <RowText theme={theme} text="Loading goals…" small muted />}
     {list.data && <>

@@ -4,6 +4,7 @@ import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardCommands } from "./client/commands";
 import { GoalScreen } from "./client/goal-screen";
 import { GoalsOverview } from "./client/goals-sidebar";
+import { OwnerWaitBadge, ownerWaitIcon } from "./client/owner-wait-badge";
 import { BoardPill } from "./client/pills";
 import { agentPanelId, goalScreenId, screenId } from "./client/scope";
 
@@ -44,6 +45,15 @@ export default function contribute(client: PluginClientContext) {
     }),
     ...registerBoardCommands(client),
   ];
+
+  if (client.addWorkspaceRowBadgeItem) {
+    removers.push(client.addWorkspaceRowBadgeItem({
+      id: "owner-wait",
+      title: "Waiting on you",
+      icon: ownerWaitIcon,
+      Component: OwnerWaitBadge,
+    }));
+  }
 
   return () => {
     for (const remove of removers.reverse()) remove();
