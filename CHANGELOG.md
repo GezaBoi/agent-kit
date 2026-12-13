@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.8
 
 - Add opt-in instruction management for recurring project guidance, with role-specific proposal responsibilities, focused instruction sheets, provenance and owner review before changes are applied.
 - Show projected goal states and group same-title implicit goals by repository in the CLI and Work Board. Queue summaries use the same goal states.
