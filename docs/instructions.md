@@ -26,6 +26,11 @@ specific to a directory, put `AGENTS.md` and an importing `CLAUDE.md` in that
 directory. Keep project text outside any `agent-kit:begin` and `agent-kit:end`
 markers so sync can update the kit-managed section.
 
+Launch Claude Code from the project root to load the root adapter at startup.
+Claude loads nested instructions on demand when it reads files in their
+directories. A launch from a subdirectory can require trust approval for
+parent imports outside the working directory.
+
 The following values are the defaults in `.agent-kit-instructions.toml`.
 
 ```toml
