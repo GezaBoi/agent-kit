@@ -82,6 +82,7 @@ export const boardItem = z.object({
   next: z.string().nullable(),
   done_at: timestamp.nullable(),
   owner_wait: z.object({
+    pr_number: z.number().int().positive().optional(),
     ...schedule, for: z.string(), reason: z.string(), since: timestamp, question_id: slug.optional(),
     design_url: designReviewUrl.optional(), design_workspace: id.optional(),
   }).nullable(),
@@ -308,6 +309,39 @@ export const boardQueueActionRpc = defineRpc({
     z.strictObject({ ...actionTarget, kind: z.literal("done"), waitSince: timestamp }),
   ]),
   output: z.object({ item: boardItem }),
+});
+
+export const githubLogin = z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?(?![\s\S])/i);
+export const githubRepository = z.string().regex(/^[a-z0-9-]+\/[a-z0-9_.-]+(?![\s\S])/i)
+  .refine((value) => !/\/\.{1,2}$/.test(value));
+export const githubHead = z.string().length(40).regex(/^[a-f0-9]{40}$/);
+const mergeReviewTarget = {
+  repository: githubRepository,
+  number: z.number().int().positive(),
+  head: githubHead,
+  approver: githubLogin,
+};
+const mergeApprovalTarget = {
+  ...actionTarget,
+  scope: z.strictObject({ kind: z.literal("global") }),
+  ...mergeReviewTarget,
+};
+export function mergeApprovalKey({ repository, number, head }: z.output<z.ZodObject<typeof mergeReviewTarget>>) {
+  return `${repository}/${number}/${head}`;
+}
+
+export const boardMergeApprovalsRpc = defineRpc({
+  name: "board.merge-approvals",
+  input: z.strictObject({}),
+  output: z.object({
+    approvals: z.array(z.object(mergeApprovalTarget)),
+    unavailable: z.boolean(),
+  }),
+});
+export const boardMergeApproveRpc = defineRpc({
+  name: "board.merge-approve",
+  input: z.strictObject({ ...mergeApprovalTarget, confirmed: z.literal(true) }),
+  output: z.object({ reviewId: z.number().int().positive() }),
 });
 
 export type BoardScope = z.infer<typeof boardScope>;

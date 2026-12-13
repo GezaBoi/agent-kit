@@ -1,0 +1,20 @@
+name: Merge train
+
+on:
+  # GitHub runs schedules on a best-effort basis.
+  schedule:
+    - cron: '__AGENT_KIT_WORKFLOW_CRON__'
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize, edited, converted_to_draft, labeled, unlabeled]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  merge-train:
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    uses: __AGENT_KIT_WORKFLOW_REPOSITORY__/.github/workflows/merge-train.yml@__AGENT_KIT_WORKFLOW_SHA__

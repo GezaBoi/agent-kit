@@ -35,6 +35,9 @@ import {
   boardQueueActionRpc,
   boardRepository,
   boardShowRpc,
+  boardMergeApprovalsRpc,
+  boardMergeApproveRpc,
+  mergeApprovalKey,
   type GoalRepository,
 } from "../shared/board";
 
@@ -370,6 +373,7 @@ type Agent = {
   cwd: string;
   status: "closed" | "idle";
   archivedAt: string | null;
+  provider?: "claude" | "codex";
   labels: Record<string, string>;
 };
 
@@ -564,8 +568,279 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
+
+const sampleRepository = "example-org/example-repo";
+const pullNumber = 17;
+const approver = "review-operator";
+const oldHead = "a".repeat(40);
+const newHead = "b".repeat(40);
+const samplePolicy = `[merge_train]
+enabled = true
+branch_prefixes = ["train/"]
+authors = ["automation[bot]"]
+approvers = ["${approver}"]
+`;
+const samplePull = {
+  state: "open", draft: false, number: pullNumber, user: { login: "contributor" },
+  head: { sha: oldHead, ref: "train/sample" }, base: { ref: "main", repo: { full_name: sampleRepository } },
+};
+
+async function approvalFixture(t: TestContext) {
+  const f = await fixture(t, false);
+  const settings = join(f.repo, "agent-kit.toml");
+  const statePath = join(f.base, "github-state.json");
+  const callsPath = join(f.base, "github-calls.jsonl");
+  const endpoint = `repos/${sampleRepository}/pulls/${pullNumber}`;
+  f.execute("git", f.repo, "remote", "add", "origin", `git@github.com:${sampleRepository}.git`);
+  const setPolicy = (policy = samplePolicy) => writeFile(settings, policy);
+  const optIn = (login = approver) => writeFile(f.machine, `[work_board]\nsend = false\nmerge_train_approver = "${login}"\n`);
+  await setPolicy();
+  await optIn();
+  const request = () => f.cli(f.repo, "waiting", "work", "--reason", "Review the train candidate", "--pr", String(pullNumber));
+  request();
+
+  const review = {
+    id: 501, user: { login: approver }, state: "APPROVED", commit_id: oldHead,
+    submitted_at: "2026-01-01T00:00:00Z",
+    pull_request_url: `https://api.github.com/${endpoint}`,
+  };
+  const state = {
+    login: approver, repository: { full_name: sampleRepository, default_branch: "main" },
+    pull: samplePull, reviews: [[]] as (typeof review)[][], review, postError: false, rejection: false,
+  };
+  const setGitHub = (overrides: Partial<typeof state> = {}) => writeFile(statePath, JSON.stringify({ ...state, ...overrides }));
+  await setGitHub();
+  await writeFile(join(f.bin, "gh"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
+fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n");
+const emit = value => process.stdout.write(JSON.stringify(value));
+if (JSON.stringify(args) === JSON.stringify(["auth", "token", "--hostname", "github.com"])) {
+  process.stdout.write("fixture-credential\\n");
+} else if (args[0] !== "api" || args[1] !== "--hostname" || args[2] !== "github.com" ||
+           args[3] !== "--method" || process.env.GH_TOKEN !== "fixture-credential") {
+  process.exitCode = 2;
+} else if (args[4] === "GET" && args[5] === "user") {
+  emit({login: state.login});
+} else if (args[4] === "GET" && args[5] === ${JSON.stringify(`repos/${sampleRepository}`)}) {
+  emit(state.repository);
+} else if (args[4] === "GET" && args[5] === ${JSON.stringify(endpoint)}) {
+  emit(state.pull);
+} else if (args[4] === "GET" && args[5] === ${JSON.stringify(`${endpoint}/reviews?per_page=100`)} &&
+           args[6] === "--paginate" && args[7] === "--slurp") {
+  emit(state.reviews);
+} else if (args[4] === "POST" && args[5] === ${JSON.stringify(`${endpoint}/reviews`)}) {
+  if (state.rejection) {
+    if (args.includes("--include")) process.stdout.write("HTTP/2.0 422 Unprocessable Entity\\r\\nContent-Type: application/json\\r\\n\\r\\n");
+    emit({message: "internal fixture detail"});
+    process.exitCode = 1;
+  } else if (state.postError) {
+    process.stderr.write("internal fixture detail");
+    process.exitCode = 1;
+  } else {
+    if (args.includes("--include")) process.stdout.write("HTTP/2.0 201 Created\\r\\nContent-Type: application/json\\r\\n\\r\\n");
+    emit(state.review);
+  }
+} else {
+  process.exitCode = 2;
+}
+`, { mode: 0o700 });
+  const calls = async (): Promise<string[][]> => (await readFile(callsPath, "utf8").catch(() => ""))
+    .split("\n").filter(Boolean).map((value) => JSON.parse(value));
+  const reviewsPosted = async () => (await calls()).filter((args) => args[4] === "POST");
+  const listApprovals = () => f.rpc(boardMergeApprovalsRpc, {});
+  const queue = async () => {
+    const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+    const { approvals } = await listApprovals();
+    return mergeQueue(projectQueue(repositories).cards, [], approvals);
+  };
+  async function confirmation() {
+    const { approvals } = await listApprovals();
+    assert.equal(approvals.length, 1);
+    return { ...approvals[0], confirmed: true as const };
+  }
+  return { ...f, settings, review, endpoint, optIn, setPolicy, setGitHub, calls, reviewsPosted, listApprovals, queue, confirmation, request };
+}
+
+for (const [mode, providers] of [
+  ["Claude-only", ["claude", "claude"]],
+  ["Codex-only", ["codex", "codex"]],
+  ["mixed", ["claude", "codex"]],
+] as const) {
+  test(`Queue and the approval RPC share the same exact GitHub target on ${mode} hosts`, async (t) => {
+    const f = await approvalFixture(t);
+    f.agents.get("lead")!.provider = providers[0];
+    f.agents.get("parent")!.provider = providers[1];
+    f.hooks.onAgentList = () => assert.fail("Approval selected an agent provider");
+    f.hooks.onRefresh = () => assert.fail("Approval refreshed an agent");
+    const [card] = await f.queue();
+    assert.equal(card.kind, "merge-approval");
+    assert.deepEqual(card.approval, {
+      scope: { kind: "global" }, repositoryKey: f.target.repositoryKey, deliverable: f.target.deliverable,
+      revision: card.item.updated_at, repository: sampleRepository, number: pullNumber, head: oldHead, approver,
+    });
+    assert.equal(queueTurn([card], new Set([card.key])).card, undefined);
+    assert.match(card.key, /a{40}$/);
+    assert.deepEqual(await f.reviewsPosted(), []);
+    await assert.rejects(f.rpc(boardMergeApproveRpc, { ...card.approval, confirmed: false as true }));
+    assert.deepEqual(await f.rpc(boardMergeApproveRpc, { ...card.approval, confirmed: true }), { reviewId: 501 });
+    const calls = await f.calls();
+    assert.deepEqual(calls.slice(-5), [
+      ["api", "--hostname", "github.com", "--method", "GET", "user"],
+      ["api", "--hostname", "github.com", "--method", "GET", `repos/${sampleRepository}`],
+      ["api", "--hostname", "github.com", "--method", "GET", `${f.endpoint}/reviews?per_page=100`, "--paginate", "--slurp"],
+      ["api", "--hostname", "github.com", "--method", "GET", f.endpoint],
+      ["api", "--hostname", "github.com", "--method", "POST", `${f.endpoint}/reviews`,
+        "--include", "--raw-field", "event=APPROVE", "--raw-field", `commit_id=${oldHead}`],
+    ]);
+    await f.setGitHub({ reviews: [[f.review]] });
+    assert.deepEqual((await f.listApprovals()).approvals, []);
+    assert.deepEqual(f.messages, []);
+  });
+}
+
+test("Queue approval requires a current linked owner wait and the canonical checkout's opt-in", async (t) => {
+  const f = await approvalFixture(t);
+  const stale = await f.confirmation();
+  await writeFile(f.machine, '[work_board]\nsend = true\nowner_name = "review-operator"\n');
+  assert.deepEqual(await f.listApprovals(), { approvals: [], unavailable: false });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
+  await f.optIn();
+  // Even if only a linked checkout appears in Paseo, its overlay cannot grant approval.
+  f.directory[0].projectRootPath = f.linked;
+  await writeFile(join(f.linked, "agent-kit.toml"), samplePolicy);
+  await f.setPolicy(samplePolicy.replace("enabled = true", "enabled = false"));
+  assert.deepEqual(await f.listApprovals(), { approvals: [], unavailable: false });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
+  await f.setPolicy(samplePolicy.replace(approver, "other-reviewer"));
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
+  await f.setPolicy();
+  await f.setGitHub({ login: "other-reviewer" });
+  assert.deepEqual(await f.listApprovals(), { approvals: [], unavailable: true });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /verify merge approval/);
+  await f.setGitHub();
+  assert.equal((await f.listApprovals()).approvals.length, 1);
+  f.cli(f.repo, "waiting", "work", "--reason", "Wait for a deployment");
+  assert.equal((await f.queue())[0].kind, "wait");
+  await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
+  assert.deepEqual(await f.reviewsPosted(), []);
+});
+
+test("Queue rechecks the PR candidate, its review history and exact SHA before approval", async (t) => {
+  const f = await approvalFixture(t);
+  const old = await f.confirmation();
+  for (const pull of [
+    { ...samplePull, state: "closed" },
+    { ...samplePull, draft: true },
+    { ...samplePull, user: { login: approver } },
+    { ...samplePull, head: { ...samplePull.head, ref: "unrelated" } },
+    { ...samplePull, number: pullNumber + 1 },
+    { ...samplePull, base: { ref: "main", repo: { full_name: "example-org/other-repo" } } },
+    { ...samplePull, base: { ...samplePull.base, ref: "maintenance" } },
+  ]) {
+    await f.setGitHub({ pull });
+    assert.deepEqual((await f.listApprovals()).approvals, []);
+    await assert.rejects(f.rpc(boardMergeApproveRpc, old), /changed/);
+  }
+  await f.setGitHub({ repository: { full_name: sampleRepository, default_branch: "maintenance" } });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, old), /changed/);
+  await f.setGitHub({ repository: { full_name: "example-org/other-repo", default_branch: "main" } });
+  assert.deepEqual(await f.listApprovals(), { approvals: [], unavailable: true });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, old), /verify merge approval/);
+
+  await f.setPolicy(samplePolicy.replace(/^authors = .*\n/m, ""));
+  await f.setGitHub();
+  assert.equal((await f.listApprovals()).approvals.length, 1);
+  await f.setPolicy(samplePolicy.replace(/^branch_prefixes = .*\n/m, ""));
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await f.setPolicy();
+
+  await f.setGitHub({ reviews: [[], [f.review]] });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, old), /changed/);
+  const laterDecision = { ...f.review, id: 502, state: "CHANGES_REQUESTED", commit_id: newHead };
+  await f.setGitHub({ reviews: [[laterDecision], [f.review]] });
+  assert.equal((await f.listApprovals()).approvals.length, 1);
+  await f.setGitHub({ reviews: [[laterDecision, { ...laterDecision, state: "COMMENTED" }, { ...f.review, id: 503 }]] });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+
+  const pull = { ...samplePull, user: { login: "Automation[bot]" }, head: { sha: newHead, ref: "unrelated" } };
+  await f.setPolicy(samplePolicy.replace(/^branch_prefixes = .*\n/m, ""));
+  await f.setGitHub({ pull, reviews: [[f.review]] });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, old), /changed/);
+  const [card] = await f.queue();
+  assert.equal(card.kind, "merge-approval");
+  assert.equal(card.approval.head, newHead);
+  assert.equal(queueTurn([card], new Set([`approve/${mergeApprovalKey(old)}`])).card, card);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, { ...old, repository: "example-org/other-repo" }), /changed/);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, { ...old, number: pullNumber + 1 }), /changed/);
+  assert.deepEqual(await f.reviewsPosted(), []);
+});
+
+test("Queue approval permits a new confirmation after HTTP rejection and later dismissal", async (t) => {
+  const f = await approvalFixture(t);
+  const original = await f.confirmation();
+  await f.setGitHub({ rejection: true });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, original), (error: Error) =>
+    error.message === "GitHub rejected the approval. Refresh Queue before confirming again.");
+  assert.deepEqual((await f.calls()).slice(-2).map((args) => args[4]), ["POST", "GET"]);
+  const retry = await f.confirmation();
+  await f.setGitHub();
+  assert.deepEqual(await f.rpc(boardMergeApproveRpc, retry), { reviewId: 501 });
+  await f.setGitHub({ reviews: [[f.review]] });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await f.setGitHub({ reviews: [[{ ...f.review, state: "DISMISSED" }]] });
+  assert.deepEqual(await f.rpc(boardMergeApproveRpc, await f.confirmation()), { reviewId: 501 });
+  assert.equal((await f.reviewsPosted()).length, 3);
+});
+
+test("validated 201 reserves the head until Queue observes the exact returned review", async (t) => {
+  const f = await approvalFixture(t);
+  const original = await f.confirmation();
+  assert.deepEqual(await f.rpc(boardMergeApproveRpc, original), { reviewId: 501 });
+
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, original), /already submitted/);
+  await f.setGitHub({ reviews: [[{ ...f.review, id: 500, state: "DISMISSED" }]] });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, original), /already submitted/);
+  assert.equal((await f.reviewsPosted()).length, 1);
+
+  await f.setGitHub({ reviews: [[{ ...f.review, state: "DISMISSED" }]], review: { ...f.review, id: 502 } });
+  assert.deepEqual(await f.rpc(boardMergeApproveRpc, await f.confirmation()), { reviewId: 502 });
+  assert.equal((await f.reviewsPosted()).length, 2);
+});
+
+test("ambiguous POST acknowledgements stay guarded until Queue observes the exact approval", async (t) => {
+  const f = await approvalFixture(t);
+  const old = await f.confirmation();
+  await f.setGitHub({ review: { ...f.review, commit_id: newHead } });
+  await assert.rejects(f.rpc(boardMergeApproveRpc, old), /GitHub did not confirm the approval/);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, old), /already submitted/);
+  assert.equal((await f.reviewsPosted()).length, 1);
+
+  const pull = { ...samplePull, head: { ...samplePull.head, sha: newHead } };
+  await f.setGitHub({ pull, postError: true });
+  const current = await f.confirmation();
+  await assert.rejects(f.rpc(boardMergeApproveRpc, current),
+    (error: Error) => error.message === "GitHub did not confirm the approval. Check the PR’s reviews before taking any further action.");
+  await assert.rejects(f.rpc(boardMergeApproveRpc, current), /already submitted/);
+  assert.equal((await f.reviewsPosted()).length, 2);
+  await f.setGitHub({ pull, reviews: [[f.review]] });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await assert.rejects(f.rpc(boardMergeApproveRpc, current), /already submitted/);
+  const approved = { ...f.review, commit_id: newHead };
+  await f.setGitHub({ pull, reviews: [[approved]] });
+  assert.deepEqual((await f.listApprovals()).approvals, []);
+  await f.setGitHub({ pull, reviews: [[{ ...approved, state: "DISMISSED" }]], review: approved });
+  assert.deepEqual(await f.rpc(boardMergeApproveRpc, await f.confirmation()), { reviewId: 501 });
+  assert.equal((await f.reviewsPosted()).length, 3);
+});
 
 test("Queue ranks questions before standalone waits across projects and Skip is reversible", async (t) => {
   const f = await fixture(t);

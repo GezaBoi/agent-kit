@@ -40,3 +40,23 @@ heavy_classes = ["xcode", "browser-e2e", "container", "next-build", "unit-test",
 # changes_dir = "openspec/changes"
 # archive_dir = "openspec/changes/archive"
 # tasks_file = "tasks.md"
+
+# Opt in to the hosted merge train after installing its pinned caller workflow.
+# The oldest eligible PR's age is measured from its creation time.
+# [merge_train]
+# enabled = true
+# branch_prefixes = ["queue/"]
+# authors = []
+# approvers = ["release-reviewer"]
+# required_checks = { "unit tests" = { app_id = 123, workflow = "ci.yml" } }
+# test_image = "example/verification@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# test_command = ["./scripts/test"]
+# min_batch = 6
+# max_wait_hours = 24
+# batch_cap = 16
+# bisect_runs = 4
+# single_lane_paths = ["db/migrations/**"]
+# urgent_label = "merge-train:urgent"
+# single_lane_label = "merge-train:single-lane"
+# approval_hook = ["./scripts/train-approval"]
+# pre_merge_hook = ["./scripts/train-hold"]

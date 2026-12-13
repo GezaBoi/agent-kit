@@ -1,0 +1,101 @@
+name: Merge train (reusable)
+
+on:
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: agent-kit-merge-train-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: ${{ github.event.repository.default_branch != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      proposal: ${{ steps.scan.outputs.proposal }}
+    steps:
+      - name: Verify reusable workflow identity
+        env:
+          KIT_REPOSITORY: ${{ job.workflow_repository }}
+          KIT_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$KIT_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "$KIT_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Fetch pinned workflow tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: merge-train-kit
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Evaluate gate and test a pinned batch
+        id: scan
+        working-directory: merge-train-kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.merge_train_actions scan
+      - name: Record gate status
+        if: ${{ !cancelled() && steps.scan.outputs.status == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: merge-train-status
+          path: ${{ runner.temp }}/merge-train-status.json
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: scan
+    if: ${{ needs.scan.outputs.proposal != '' && github.event.repository.default_branch != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify reusable workflow identity
+        env:
+          KIT_REPOSITORY: ${{ job.workflow_repository }}
+          KIT_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$KIT_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "$KIT_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Fetch pinned workflow tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: merge-train-kit
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Revalidate and publish the exact tested prefix
+        id: publish
+        working-directory: merge-train-kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TRAIN_PROPOSAL: ${{ needs.scan.outputs.proposal }}
+        run: python3 -m tools.merge_train_actions publish
+      - name: Attest the revalidated culprit
+        if: ${{ steps.publish.outputs.report == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: merge-train-culprit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/merge-train-culprit.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Revalidate and report the attested culprit
+        if: ${{ steps.publish.outputs.report == 'true' }}
+        working-directory: merge-train-kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TRAIN_PROPOSAL: ${{ needs.scan.outputs.proposal }}
+        run: python3 -m tools.merge_train_actions report

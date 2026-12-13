@@ -1,4 +1,5 @@
-import type { BoardItem } from "../shared/board";
+import type { RpcOutput } from "@getpaseo/plugin";
+import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
 import type { Repository } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveCard } from "./live-questions";
@@ -10,6 +11,8 @@ type ItemRow = { repo: Repository; item: BoardItem; key: string };
 export type QueueCard = ItemRow & (
   { kind: "question"; question: Question } | { kind: "wait"; wait: OwnerWait }
 );
+type Approval = RpcOutput<typeof boardMergeApprovalsRpc>["approvals"][number];
+export type MergeApprovalCard = ItemRow & { kind: "merge-approval"; approval: Approval; wait: OwnerWait };
 type AnswerRow = ItemRow & { question: Question & { answer: NonNullable<Question["answer"]> } };
 export type QueueAnswer = AnswerRow & { delivery: string; tone: "success" | "warning"; shipped: boolean };
 
@@ -65,12 +68,21 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
   return { cards: [...questions, ...waits], later, answers };
 }
 
-export function mergeQueue(cards: readonly QueueCard[], live: readonly LiveCard[]) {
+export function mergeQueue(cards: readonly QueueCard[], live: readonly LiveCard[], approvals: readonly Approval[] = []) {
+  const approvalByWait = new Map(approvals.map((approval) => [
+    `${approval.repositoryKey}/${approval.deliverable}`, approval,
+  ]));
+  const waits: (QueueCard | MergeApprovalCard)[] = cards.flatMap((card): (QueueCard | MergeApprovalCard)[] => {
+    if (card.kind !== "wait") return [];
+    const approval = approvalByWait.get(`${card.item.repository_key}/${card.item.deliverable}`);
+    if (!approval || approval.number !== card.wait.pr_number || approval.revision !== card.item.updated_at) return [card];
+    return [{ ...card, kind: "merge-approval", approval, key: `approve/${mergeApprovalKey(approval)}` }];
+  });
   return [
     ...cards.filter(({ kind }) => kind === "question"),
     ...live.filter(({ requestKind }) => requestKind === "question"),
     ...live.filter(({ requestKind }) => requestKind !== "question"),
-    ...cards.filter(({ kind }) => kind === "wait"),
+    ...waits,
   ];
 }
 

@@ -62,6 +62,185 @@
         }
       }
     },
+    "merge_train": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "branch_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "approvers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "single_lane_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "approval_hook": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "pre_merge_hook": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "test_command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required_checks": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "app_id",
+                  "workflow"
+                ],
+                "properties": {
+                  "app_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "workflow": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.ya?ml$"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "min_batch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 6
+        },
+        "batch_cap": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 16
+        },
+        "max_wait_hours": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8760,
+          "default": 24
+        },
+        "bisect_runs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 4
+        },
+        "urgent_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "single_lane_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "test_image": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$"
+        }
+      },
+      "if": {
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "approvers",
+          "required_checks",
+          "test_command",
+          "test_image"
+        ],
+        "properties": {
+          "approvers": {
+            "minItems": 1
+          },
+          "test_command": {
+            "minItems": 1
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "branch_prefixes"
+            ],
+            "properties": {
+              "branch_prefixes": {
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "authors"
+            ],
+            "properties": {
+              "authors": {
+                "minItems": 1
+              }
+            }
+          }
+        ]
+      }
+    },
     "project": {
       "type": "string",
       "minLength": 1

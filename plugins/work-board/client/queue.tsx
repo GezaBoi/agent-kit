@@ -1,9 +1,9 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
-import { boardNotBefore, boardQueueActionRpc } from "../shared/board";
+import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { Surface } from "./board";
 import { linkedDesignReview, openDesignReview } from "./design-review";
@@ -15,9 +15,11 @@ import { observeLiveQuestions } from "./live-question-directory";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueItemSummary, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
 import { QueueChoices, QueueLayout } from "./queue-layout";
-import { goalScreenId, screenId } from "./scope";
+import { boardRefreshMs, goalScreenId, screenId } from "./scope";
 import { age, Button, Card, Copy, Input, styles } from "./ui";
 import { scopedTarget } from "./views";
+import { ApproveMergeCard } from "./merge-approval-card";
+import type { MergeApprovalCard } from "./queue-data";
 
 const globalScope = { kind: "global" } as const;
 const liveVerificationDelayMs = 4_000;
@@ -41,6 +43,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const [historyLimit, setHistoryLimit] = useState(10);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
+  const [approved, setApproved] = useState<MergeApprovalCard["approval"]>();
   const busy = useRef(false);
   const [live, setLive] = useState<LiveDirectory>();
   const [liveRefresh, setLiveRefresh] = useState(0);
@@ -50,6 +53,12 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const submitted = useRef(new Set<string>());
   const [liveStatuses, setLiveStatuses] = useState<ReadonlyMap<string, "waiting" | "unconfirmed">>(new Map());
   const [changed, setChanged] = useState<ReadonlyMap<string, string>>(new Map());
+  const listApprovals = useRpc(boardMergeApprovalsRpc);
+  const approveMerge = useRpc(boardMergeApproveRpc);
+  const approvalsKey = [...boardKey(host.id), "merge-approvals"];
+  const approvals = useQuery({
+    queryKey: approvalsKey, queryFn: () => listApprovals({}), refetchInterval: boardRefreshMs, retry: false,
+  });
 
   useEffect(() => {
     mounted.current = true;
@@ -74,7 +83,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
 
   const liveCards = live?.cards.filter(({ key, form }) => !form || changed.get(key) !== form.signature) ?? [];
   const boardCards = live?.complete || live?.error ? projection.cards : projection.cards.filter(({ kind }) => kind === "question");
-  const { card, skippedCount } = queueTurn(mergeQueue(boardCards, liveCards), skipped);
+  const { card, skippedCount } = queueTurn(mergeQueue(boardCards, liveCards,
+    approvals.isSuccess ? approvals.data.approvals : []), skipped);
   const currentGoal = card && card.kind !== "live" && goalLabels.get(`${card.repo.repository_key}/${card.item.deliverable}`);
   const lastAnswer = projection.answers.find(({ key }) => key === lastAnswerKey);
   const today = board.data?.ownerTimezone
@@ -99,6 +109,20 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
     if (busy.current) return;
     setError(undefined);
     setSkipped((current) => new Set([...current, key]));
+  }
+
+  function approve(card: MergeApprovalCard) {
+    void act(async () => {
+      try {
+        await approveMerge({ ...card.approval, confirmed: true });
+        setApproved(card.approval);
+        cache.setQueryData<typeof approvals.data>(approvalsKey, (data) => data && {
+          ...data, approvals: data.approvals.filter((row) => mergeApprovalKey(row) !== mergeApprovalKey(card.approval)),
+        });
+      } finally {
+        void approvals.refetch();
+      }
+    });
   }
 
   function answerLive(target: LiveCard, answers: readonly LiveAnswer[]) {
@@ -145,8 +169,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       <View style={styles.row}>
         <Button label="Projects" press={() => openScreen({ screenId })} />
         <Button label="Goals" press={() => openScreen({ screenId: goalScreenId })} />
-        <Button label={board.isFetching ? "Refreshing…" : "Refresh"}
-          disabled={board.isFetching || pending} press={() => {
+        <Button label={board.isFetching || approvals.isFetching ? "Refreshing…" : "Refresh"}
+          disabled={board.isFetching || approvals.isFetching || pending} press={() => {
             setError(undefined);
             void board.refetch();
             void goals.refetch();
@@ -155,16 +179,23 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
             setLive(undefined);
             setChanged(new Map());
             setLiveRefresh((current) => current + 1);
+            void approvals.refetch();
           }} />
       </View>
     </View>
     {board.isError && <Copy tone="warning">{errorText(board.error)}</Copy>}
     {live?.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
+    {(approvals.isError || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
+    {approved && <View accessibilityLiveRegion="polite">
+      <Copy tone="success">Approved {approved.repository} #{approved.number} at {approved.head}</Copy>
+    </View>}
     {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
     {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
     {currentGoal && <Copy tone="muted">{currentGoal.title} · {currentGoal.status}</Copy>}
     {lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
-    {card?.kind === "live" ? <LiveQuestionCard key={card.key} card={card} busy={pending}
+    {card?.kind === "merge-approval" ? <ApproveMergeCard key={`${card.key}/${card.approval.revision}/${card.approval.approver}`}
+      card={card} busy={pending} approve={() => approve(card)} skip={() => skip(card.key)} />
+      : card?.kind === "live" ? <LiveQuestionCard key={card.key} card={card} busy={pending}
       status={liveStatuses.get(card.key) ?? (submitted.current.has(card.key) ? "unconfirmed" : undefined)}
       answer={(answers) => answerLive(card, answers)}
       skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />

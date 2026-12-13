@@ -20,6 +20,7 @@ type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
 const configResult = z.object({
   send: z.boolean().optional(), agent_kit: z.string().optional(), error: z.string().optional(), owner_timezone: z.unknown().optional(),
+  merge_train_approver: z.unknown().optional(),
 });
 
 // Bootstrap before discovering agent-kit. Use the runner's Python TOML parser and
@@ -49,12 +50,69 @@ try:
         result = {'error': ${JSON.stringify(invalidExecutable)}}
     else:
         result = {key: settings[key] for key in ('send', 'agent_kit') if key in settings}
+        approver = settings.get('merge_train_approver')
+        result['merge_train_approver'] = approver if isinstance(approver, str) else None
         zone = settings.get('owner_timezone', 'Europe/Berlin')
         result['owner_timezone'] = zone.strip() if isinstance(zone, str) else None
 except (OSError, RuntimeError, ValueError):
     result = {'error': 'Could not read machine.toml. Check its permissions and TOML syntax.'}
 print(json.dumps(result))
 `;
+
+// Approval policy comes only from the canonical checkout's regular overlay file.
+// Read literal local origin config. Git URL rewrites and linked checkout overrides
+// must not select a different GitHub repository for an owner review.
+const readMergeTrainCheckout = String.raw`
+import hashlib, json, os, stat, subprocess, sys
+from pathlib import Path
+if sys.version_info < (3, 11):
+    sys.exit(78)
+import tomllib
+
+def git(cwd, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+    return subprocess.check_output(['git', '--no-optional-locks', *args], cwd=cwd,
+                                   env=env, stderr=subprocess.DEVNULL, timeout=2)
+
+def common_dir(cwd):
+    return Path(os.fsdecode(git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir').removesuffix(b'\n'))).resolve()
+
+def checkout():
+    selected = os.getcwd()
+    common = common_dir(selected)
+    first = git(selected, 'worktree', 'list', '--porcelain', '-z').partition(b'\0')[0]
+    if not first.startswith(b'worktree '):
+        return None
+    cwd = Path(os.fsdecode(first.removeprefix(b'worktree '))).resolve()
+    if common_dir(cwd) != common:
+        return None
+    root = os.fsdecode(git(cwd, 'rev-parse', '--show-toplevel').removesuffix(b'\n'))
+    if Path(root).resolve() != cwd:
+        return None
+    with os.fdopen(os.open(cwd/'agent-kit.toml', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        data = stream.read(262145)
+    if len(data) > 262144:
+        return None
+    settings = tomllib.loads(data.decode('utf-8')).get('merge_train')
+    if not isinstance(settings, dict) or settings.get('enabled') is not True:
+        return None
+    origin = git(cwd, 'config', '--local', '--no-includes', '--null', '--get-all', 'remote.origin.url')
+    return {'cwd': str(cwd), 'repositoryKey': hashlib.sha256(os.fsencode(common)).hexdigest(),
+            'origin': origin.removesuffix(b'\0').decode('utf-8'),
+            'settings': {key: settings.get(key, []) for key in ('branch_prefixes', 'authors', 'approvers')}}
+
+try:
+    print(json.dumps(checkout()))
+except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+    print('null')
+`;
+
+const checkoutResult = z.object({
+  cwd: z.string(), repositoryKey, origin: z.string(), settings: z.unknown(),
+}).nullable();
 
 const maxQueued = 32;
 const queueTimeout = 5_000;
@@ -100,7 +158,9 @@ export const runBoardProcess = processGate(4);
 const gitConcurrency = 12;
 const runGitProcess = processGate(gitConcurrency);
 
-function machineConfig(directories: string[]) {
+function readHostToml<Schema extends z.ZodType>(
+  directories: string[], script: string, schema: Schema, failure: string, cwd?: string,
+) {
   const candidates = new Set([
     process.env.AGENT_KIT_PYTHON ?? "",
     ...directories.map((directory) => join(directory, "python3")),
@@ -109,14 +169,15 @@ function machineConfig(directories: string[]) {
   return runBoardProcess(async () => {
     for (const python of candidates) {
       try {
-        const { stdout } = await exec(python, ["-I", "-B", "-c", readMachineConfig], {
-          shell: false, timeout: 3_000, killSignal: "SIGKILL", maxBuffer: 512 * 1024,
+        const { stdout } = await exec(python, ["-I", "-B", "-c", script], {
+          cwd, env: { ...process.env, PATH: directories.join(delimiter) },
+          shell: false, timeout: cwd ? 8_000 : 3_000, killSignal: "SIGKILL", maxBuffer: 512 * 1024,
         });
-        return configResult.parse(JSON.parse(stdout));
+        return schema.parse(JSON.parse(stdout)) as z.output<Schema>;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code as string | number | undefined;
         if (code === "ENOENT" || code === "EACCES" || code === "ENOTDIR" || code === 78) continue;
-        throw new Error("Could not read work board settings from machine.toml.");
+        throw new Error(failure);
       }
     }
     throw new Error("Work board settings require Python 3.11+ on the daemon host.");
@@ -157,12 +218,17 @@ async function gitForCheckoutReads(env: NodeJS.ProcessEnv, path: string) {
 }
 
 export class BoardCli {
-  constructor(private readonly executable: string, private readonly path: string, readonly ownerTimezone: string | null = null) {}
+  constructor(
+    private readonly executable: string,
+    readonly path: string,
+    readonly ownerTimezone: string | null = null,
+    readonly mergeTrainApprover: unknown = null,
+  ) {}
 
   static async forRequest(legacySend?: boolean) {
     // Resolve before changing directories. Ignore relative PATH entries, even for nested CLI tools.
     const directories = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
-    const config = await machineConfig(directories);
+    const config = await readHostToml(directories, readMachineConfig, configResult, "Could not read work board settings from machine.toml.");
     if (config.error) throw new Error(config.error);
     const path = directories.join(delimiter);
     if (config.agent_kit !== undefined && !await executableFile(config.agent_kit)) {
@@ -180,10 +246,10 @@ export class BoardCli {
         // Keep the board readable if the daily tally cannot use the configured zone.
       }
     }
-    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path, ownerTimezone);
+    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path, ownerTimezone, config.merge_train_approver);
     for (const directory of directories) {
       const executable = join(directory, "agent-kit");
-      if (await executableFile(executable)) return new BoardCli(executable, path, ownerTimezone);
+      if (await executableFile(executable)) return new BoardCli(executable, path, ownerTimezone, config.merge_train_approver);
     }
     throw new Error("Set machine.toml work_board.agent_kit or make agent-kit available on the Paseo daemon's PATH.");
   }
@@ -246,6 +312,11 @@ export class BoardCli {
 
   show(cwd: string, deliverable: string) {
     return this.run(cwd, ["show", deliverable], itemResult, "Could not read this deliverable.");
+  }
+
+  mergeTrainCheckout(cwd: string) {
+    return readHostToml(this.path.split(delimiter).filter(isAbsolute), readMergeTrainCheckout, checkoutResult,
+      "Could not read merge train policy from the canonical checkout.", cwd);
   }
 
   async identities(paths: string[], { requireCheckoutRoot = false } = {}) {

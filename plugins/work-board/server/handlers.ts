@@ -7,6 +7,8 @@ import {
   boardGoalLeadRpc,
   boardGoalListRpc,
   boardListRpc,
+  boardMergeApprovalsRpc,
+  boardMergeApproveRpc,
   boardPreviewRpc,
   boardQueueActionRpc,
   boardShowRpc,
@@ -14,6 +16,9 @@ import {
   type BoardItem,
 } from "../shared/board";
 import { BoardCli } from "./cli";
+import {
+  approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
+} from "./merge-approval";
 import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
 import { resolveScope, verifiedLocations, verifiedWorkspaceRepositories, type Daemon } from "./scope";
 
@@ -41,11 +46,15 @@ async function readTarget(paseo: Daemon, cli: BoardCli, target: Target) {
   const location = target.scope.kind === "global"
     ? await globalLocation(paseo, cli, target.repositoryKey)
     : await resolveScope(paseo, target.scope);
-  const { item } = await cli.show(location.cwd, target.deliverable);
+  return { location, item: await readTargetItem(cli, location.cwd, target) };
+}
+
+async function readTargetItem(cli: BoardCli, cwd: string, target: Target) {
+  const { item } = await cli.show(cwd, target.deliverable);
   if (item.repository_key !== target.repositoryKey || item.deliverable !== target.deliverable) {
     throw new Error("The selected deliverable does not belong to this board repository.");
   }
-  return { location, item };
+  return item;
 }
 
 async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
@@ -115,6 +124,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   // The pinned SDK supplies no RPC caller principal. Capture the host's decision at registration.
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const pending = new Set<string>();
+  const reviewAttempts: ReviewAttempts = new Map();
 
   async function mutate<T>(input: Target, run: () => Promise<T>) {
     const key = `${input.repositoryKey}/${input.deliverable}`;
@@ -214,6 +224,76 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { routes } = await prepare(paseo, await BoardCli.forRequest(legacySend), input);
     return { recipients: routes.map(({ handle: _handle, ...recipient }) => recipient) };
   });
+
+  server.handle(boardMergeApprovalsRpc, async (_input, { paseo }) => {
+    const cli = await BoardCli.forRequest();
+    const approver = configuredApprover(cli);
+    const approvals: RpcOutput<typeof boardMergeApprovalsRpc>["approvals"] = [];
+    if (!approver) return { approvals, unavailable: false };
+
+    const { repositories } = await cli.listAll();
+    const requested = repositories.filter(({ items }) => items.some(approvalNumber));
+    const locations = await verifiedLocations(paseo, cli, new Set(requested.map(({ repository_key }) => repository_key)));
+    let unavailable = false;
+    let github: MergeApprovalGitHub | undefined;
+    const defaultBranches = new Map<string, string>();
+    for (const { repository_key: repositoryKey, items } of requested) {
+      const matches = locations.get(repositoryKey);
+      if (matches?.size !== 1) continue;
+      const { cwd } = [...matches.values()][0];
+      const checkout = await mergeApprovalCheckout(cli, cwd, repositoryKey, approver);
+      if (!checkout) continue;
+      if (!github) {
+        try {
+          github = await MergeApprovalGitHub.connect(cli, approver, reviewAttempts);
+        } catch {
+          return { approvals, unavailable: true };
+        }
+      }
+      const { repository, policy } = checkout;
+      let base = defaultBranches.get(repository);
+      if (!base) {
+        try {
+          base = await github.defaultBranch(repository);
+          defaultBranches.set(repository, base);
+        } catch {
+          unavailable = true;
+          continue;
+        }
+      }
+      const seen = new Set<number>();
+      for (const item of items) {
+        const number = approvalNumber(item);
+        if (!number || seen.has(number)) continue;
+        seen.add(number);
+        try {
+          const offer = await github.offer({ repository, number }, policy, base);
+          if (offer) {
+            approvals.push({ ...offer, repositoryKey, deliverable: item.deliverable,
+              scope: { kind: "global" }, revision: item.updated_at });
+          }
+        } catch {
+          unavailable = true;
+        }
+      }
+    }
+    return { approvals, unavailable };
+  });
+
+  server.handle(boardMergeApproveRpc, (input, { paseo }) => mutate(input, async () => {
+    const cli = await BoardCli.forRequest();
+    const approver = configuredApprover(cli);
+    if (!approver || input.approver !== approver) throw new Error(changedApproval);
+    const { cwd } = await globalLocation(paseo, cli, input.repositoryKey);
+    const checkout = await mergeApprovalCheckout(cli, cwd, input.repositoryKey, approver);
+    if (!checkout || checkout.repository !== input.repository) throw new Error(changedApproval);
+    const item = await readTargetItem(cli, checkout.cwd, input);
+    if (item.updated_at !== input.revision || approvalNumber(item) !== input.number) throw new Error(changedApproval);
+
+    const github = await MergeApprovalGitHub.connect(cli, approver, reviewAttempts);
+    const base = await github.defaultBranch(checkout.repository);
+    return github.approve(input, checkout.policy, base);
+  }));
 
   server.handle(boardQueueActionRpc, (input, { paseo }) => mutate(input, async () => {
     const cli = await BoardCli.forRequest(legacySend);
