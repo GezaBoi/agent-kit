@@ -13,6 +13,14 @@ Before ending a turn to wait on a dependency, record it on the deliverable. Use 
 
 At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through `agent-kit friction add`, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
 
+## Instruction management
+
+Use this workflow only in projects opted in with `.agent-kit-instructions.toml`. Read the root routing table, focused applicable sheet, and any nearer nested sheet; nearer guidance takes precedence. Explicit owner chat guidance takes precedence over conflicting project files; tell the owner that the file needs updating. Propose any script-checkable requirement as a check, not only as prose. Put area- and role-specific guidance in focused sheets and root guidance only when it applies to every agent and task. Split large sheets and mark large indexes search-only.
+
+When an owner board decision, resolved friction, or repeated correction establishes recurring guidance, propose it from the source deliverable with `agent-kit instructions propose DELIVERABLE --source SOURCE --source-ref REF --plan FILE --root WORKTREE` (`SOURCE` is board, friction, or correction). Prefer an owner register entry plus a one-line Markdown link in the applicable sheet; use the root only for universal guidance. If a register entry is not appropriate, propose one sentence stating what to do, why, and the path to focused detail. Include exact replacement text, provenance, and superseded wording to archive by date after approval. The register entry and sheet line are part of the reviewed proposal. Do not edit either directly before approval.
+
+Route worker instruction proposals to the Orchestrator through the source deliverable; keep them pending and never apply them yourself.
+
 ## Attribution labels
 
 Every agent you create must carry `role=<exact Paseo profile name>`; `create_agent` has no profile parameter, so this label records the selected profile.
