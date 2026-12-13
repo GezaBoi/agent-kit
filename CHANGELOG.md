@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add an opt-in merge train with pinned, isolated checks, exact-head approval, guarded publication, and operator guidance.
+
 # 0.9.8
 
 - Add opt-in instruction management for recurring project guidance, with role-specific proposal responsibilities, focused instruction sheets, provenance and owner review before changes are applied.

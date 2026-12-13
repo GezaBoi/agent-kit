@@ -59,6 +59,10 @@ complete kit directories, for isolated machines/tests. Releases live at
 `~/.local/share/agent-kit/<tag>-<content-hash>/`, with commit and per-file SHA-256
 hashes in `MANIFEST.json`. Modified installed/vendored releases fail validation.
 
+## Merge train
+
+The repository opt-in merge train tests ordered PR batches against pinned heads and publishes only a tested prefix. It is disabled until enabled from prepared project settings. See the [operator guide](docs/merge-train.md) and [design](docs/merge-train-design.md).
+
 ## Releasing agent-kit
 
 Run the executable from your agent-kit Git checkout or one of its linked
