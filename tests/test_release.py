@@ -410,8 +410,6 @@ exec {real_git} "$@"
         # The checkout hook records the newest worktree as the registry
         # destination, so rollout writes it before the original checkout.
         repo, older = older, repo
-        guide = older/'.agent-kit-guide.md'
-        guide.write_text('Owner notes in an inline project\n')
         local = older/'CLAUDE.local.md'
         original = local.read_bytes()
         local.write_bytes(original + b'\nlocal amendment\n')
@@ -441,8 +439,10 @@ exec {real_git} "$@"
         result = self.release('--apply', '--yes')
         self.assertIn('Doctor', result.stdout)
         self.assertIn('fixture override', result.stdout)
-        self.assertNotEqual(local.read_bytes(), original)
-        self.assertEqual(guide.read_text(), 'Owner notes in an inline project\n')
+        states = list((older/'.git/agent-kit-state').glob('*.json'))
+        self.assertEqual(len(states), 2)
+        self.assertEqual({json.loads(path.read_text())['version'] for path in states}, {TAG})
+        self.assertEqual(local.read_bytes(), original)
         local.write_text('doctor must catch this edit')
         self.assertIn('Doctor', self.release('--apply', '--yes', code=2).stderr)
         self.assertEqual(self.seen(), ['gate', 'paseo plugin reload work-board'])
@@ -461,6 +461,16 @@ exec {real_git} "$@"
         self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
         self.assertFalse(pending.exists())
         self.assertEqual(self.seen(), ['gate'])
+
+    def test_s4_preserves_an_unmanaged_guide_in_inline_mode(self):
+        repo = self.register('private', 'private')
+        guide = repo/'.agent-kit-guide.md'
+        owner_notes = b'Owner notes in an inline project\n'
+        guide.write_bytes(owner_notes)
+
+        self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
+        self.assertEqual(self.pins(), [TAG])
+        self.assertEqual(guide.read_bytes(), owner_notes)
 
     def test_s4_retries_private_compact_guide_removal(self):
         repo = self.register('private', 'private')
