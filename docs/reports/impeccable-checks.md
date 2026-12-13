@@ -20,9 +20,17 @@ The browser contract supports `navigation.openBrowser({ url, workspaceId, server
 
 The reviewed upstream registrations are Codex `PostToolUse` for `Edit|Write|apply_patch` (5-second timeout) and `Stop` (30 seconds), and Claude Code `SessionStart` (5 seconds), `PostToolUse` for `Edit|Write` (5 seconds), and `Stop` (30 seconds). Neither provider registration uses `PermissionRequest`. These are provider hooks, not Paseo plugin lifecycle hooks.
 
-The live Paseo inspection recorded 0 hook executions and 0 hook trust approvals. For Codex, a trusted project and explicit approval of the exact non-managed hook definition through `/hooks` are distinct requirements; ordinary tool approval does not grant hook trust. No Paseo-facing Codex hook trust control was confirmed. Claude Code loads user, project, and local settings, while its tool permission mode remains independent of hooks. See the [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks) and [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+The initial live Paseo inspection, before the isolated rehearsal below, recorded 0 hook executions and 0 hook trust approvals. For Codex, a trusted project and explicit approval of the exact non-managed hook definition through `/hooks` are distinct requirements; ordinary tool approval does not grant hook trust. No Paseo-facing Codex hook trust control was confirmed. Claude Code loads user, project, and local settings, while its tool permission mode remains independent of hooks. See the [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks) and [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
 
-Until hook trust and runtime behavior are explicitly confirmed for the current provider, use the documented manual detector fallback. Never assume that hooks executed because tool permissions are available.
+### Isolated provider rehearsal
+
+A scratch Paseo daemon started one Claude Code agent and one Codex agent for successful edit probes against local mock model streams. The mocks requested the edits through real provider tools. Both providers ran the pinned Impeccable hook (`4.13.11`, engine `0.1.46`) through a scratch launcher. Across the two successful edits, each `PostToolUse` invocation returned two findings (`gradient-text` and `low-contrast`). Each agent's next model request contained its exact hook output. Both `Stop` invocations completed quietly. The rehearsal exercised provider dispatch and model-context delivery. Managed setup and launcher validation have their own gate.
+
+Codex accepted project trust first. App-server `hooks/list` then showed the exact non-managed `PostToolUse` and `Stop` definitions as untrusted. After explicit approval through the normal `/hooks` interface, the same definition hashes showed as trusted. A fresh Paseo-started agent in auto mode then used `apply_patch` and received the findings.
+
+Claude's isolated terminal onboarding stopped at its connectivity check before folder trust. The Paseo-started agent received one normal permission approval for `Write`, independent of hook execution, and the findings reached its next model request. To verify unattended edits, complete normal Claude Code onboarding, accept folder trust in the same project and configuration, and repeat the edit in a fresh Paseo-started agent.
+
+Use the explicit detector by default whenever the current setup cannot show hook output from a real edit. Resume the explicit detector gate if a provider or hook configuration changes and hook delivery is unverified.
 
 ## Limits
 
