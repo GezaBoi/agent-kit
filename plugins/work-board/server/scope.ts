@@ -24,21 +24,36 @@ export async function workspace(paseo: Daemon, id: string) {
   }
 }
 
+async function gitWorkspaceCheckouts(paseo: Daemon) {
+  const workspaces = await collectPages((cursor) => paseo.workspaces.list({ page: { limit: 100, cursor } }));
+  return workspaces.flatMap((row) => row.projectKind === "git" && !row.archivingAt && row.workspaceDirectory
+    ? [{ workspaceId: row.id, projectId: row.projectId, cwd: row.workspaceDirectory }]
+    : []);
+}
+
+export async function verifiedWorkspaceRepositories(paseo: Daemon, cli: BoardCli) {
+  const workspaces = await gitWorkspaceCheckouts(paseo);
+  const paths = [...new Set(workspaces.map(({ cwd }) => cwd))];
+  const checked = await cli.identities(paths, { requireCheckoutRoot: true });
+  return workspaces.flatMap(({ workspaceId, cwd }) => {
+    const repositoryKey = checked.get(cwd);
+    return repositoryKey ? [{ workspaceId, repositoryKey }] : [];
+  });
+}
+
 export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<string>) {
   const locations = new Map<string, Map<string, Location>>();
   if (!keys.size) return locations;
   const [directory, workspaces] = await Promise.all([
     projects(paseo),
-    collectPages((cursor) => paseo.workspaces.list({ page: { limit: 100, cursor } })),
+    gitWorkspaceCheckouts(paseo),
   ]);
   const candidates = new Map<string, Set<string>>();
   for (const project of directory) {
     candidates.set(project.projectId, new Set([project.projectRootPath]));
   }
-  for (const row of workspaces) {
-    if (row.projectKind === "git" && !row.archivingAt && row.workspaceDirectory) {
-      candidates.get(row.projectId)?.add(row.workspaceDirectory);
-    }
+  for (const { projectId, cwd } of workspaces) {
+    candidates.get(projectId)?.add(cwd);
   }
   const checkouts = new Set<string>();
   for (const paths of candidates.values()) {

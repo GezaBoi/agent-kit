@@ -14,7 +14,7 @@ import {
 } from "../shared/board";
 import { BoardCli } from "./cli";
 import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
-import { resolveScope, verifiedLocations, type Daemon } from "./scope";
+import { resolveScope, verifiedLocations, verifiedWorkspaceRepositories, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
@@ -135,13 +135,20 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   server.handle(boardAttentionRpc, async (_input, { paseo }) => {
     const cli = await BoardCli.forRequest();
     const { repositories } = await cli.attentionCounts();
-    const hasCounts = repositories.some(({ count }) => count > 0);
-    if (!hasCounts && !repositories.some(({ next_activation }) => next_activation)) return { projects: [] };
-    const routed = await routedRepositories(paseo, cli, repositories);
-    const projects = hasCounts ? routed.flatMap(({ projectId, count }) => projectId ? [{ projectId, count }] : []) : [];
-    const nextActivation = routed.flatMap(({ projectId, next_activation }) =>
-      projectId && next_activation ? [next_activation] : []).sort()[0];
-    return { projects, ...(nextActivation ? { next_activation: nextActivation } : {}) };
+    const attention = new Map(repositories.filter(({ count, next_activation }) => count || next_activation)
+      .map((row) => [row.repository_key, row]));
+    if (!attention.size) return { workspaces: [] };
+
+    const verified = await verifiedWorkspaceRepositories(paseo, cli);
+    const workspaces = verified.flatMap(({ workspaceId, repositoryKey }) => {
+      const count = attention.get(repositoryKey)?.count;
+      return count ? [{ workspaceId, count }] : [];
+    });
+    const nextActivation = verified.flatMap(({ repositoryKey }) => {
+      const activation = attention.get(repositoryKey)?.next_activation;
+      return activation ? [activation] : [];
+    }).sort()[0];
+    return { workspaces, ...(nextActivation ? { next_activation: nextActivation } : {}) };
   });
 
   server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar }, { paseo }) => {

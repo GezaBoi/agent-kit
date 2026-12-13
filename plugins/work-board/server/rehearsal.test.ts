@@ -434,10 +434,18 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   const { repository_key: repositoryKey } = boardRepository.parse(cli(repo, "list"));
   const target = { scope: { kind: "workspace", workspaceId: "linked" } as const, repositoryKey, deliverable: "work" };
 
-  const workspaces = new Map([
-    ["linked", { id: "linked", projectId: "project", workspaceDirectory: linked, projectKind: "git" }],
-    ["main", { id: "main", projectId: "project", workspaceDirectory: repo, projectKind: "git" }],
-    ["foreign", { id: "foreign", projectId: "foreign", workspaceDirectory: foreign, projectKind: "git" }],
+  type WorkspaceRecord = {
+    id: string;
+    projectId: string;
+    projectKind: "git" | "directory";
+    workspaceDirectory: string;
+    workspaceKind?: "worktree" | "local_checkout" | "directory";
+    archivingAt?: string | null;
+  };
+  const workspaces = new Map<string, WorkspaceRecord>([
+    ["linked", { id: "linked", projectId: "project", workspaceDirectory: linked, projectKind: "git", workspaceKind: "worktree" }],
+    ["main", { id: "main", projectId: "project", workspaceDirectory: repo, projectKind: "git", workspaceKind: "local_checkout" }],
+    ["foreign", { id: "foreign", projectId: "foreign", workspaceDirectory: foreign, projectKind: "git", workspaceKind: "local_checkout" }],
   ]);
   const agents = new Map<string, Agent>([
     ["lead", {
@@ -822,7 +830,7 @@ test("Later preserves independent active asks in Goals and All Deliverables", as
   assert.deepEqual(questionThreads(mixed.questions).map(([row]) => row.id), ["q-rate"]);
   assert.equal(laterRows(deferred)[0].label, "from Wed 16 Dec at 08:30");
   const badge = await f.rpc(boardAttentionRpc, {});
-  assert.deepEqual(badge.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 2 });
+  assert.deepEqual(badge.workspaces.find(({ workspaceId }) => workspaceId === "linked"), { workspaceId: "linked", count: 2 });
 
   // Exercise the configured activation after the CLI projection marks the question active.
   const scheduled = mixed.questions.find(({ id }) => id === "q-later")!;
@@ -852,7 +860,7 @@ test("scheduled-only goals skip the stale label and explicit next work stays vis
   assert.equal(hasCurrentWork(goal.deliverables[0]), false);
   assert.equal(goalStage(goal, [], afterFiveDays), "paused");
   const badge = await f.rpc(boardAttentionRpc, {});
-  assert.deepEqual(badge, { projects: [], next_activation: "2099-12-15T23:00:00.000000Z" });
+  assert.deepEqual(badge, { workspaces: [], next_activation: "2099-12-15T23:00:00.000000Z" });
   f.cli(f.repo, "start", "work", "--next", "Implement validation");
   f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", date, "--question", "q-rate");
   goal = await current();
@@ -890,20 +898,46 @@ test("a successful response crossing activation schedules one bounded retry per 
   assert.equal(boardRefreshDelay(query, activation + 1_000, activation + 1_050), 60_000);
 });
 
-test("sidebar attention sends only counts through verified Git placements", async (t) => {
+test("sidebar attention verifies linked worktrees even when SDK project placement varies", async (t) => {
   const f = await fixture(t);
-  f.directory[0].projectRootPath = f.foreign;
-  f.cli(f.linked, "waiting", "work", "--for", "Casey", "--reason", "Verify result");
-  let result = await f.rpc(boardAttentionRpc, {});
-  assert.deepEqual(result.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 1 });
-  f.cli(f.linked, "with-owner", "work", "q-rate");
-  result = await f.rpc(boardAttentionRpc, {});
-  assert.deepEqual(result.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 2 });
-  assert.deepEqual(f.messages, []);
+  f.cli(f.linked, "waiting", "work", "--reason", "Verify result");
+  f.paseo.workspaces.ref = () => assert.fail("Badge routing refreshed a workspace by ID");
+  let workspacePages = 0;
+  f.hooks.onWorkspaceList = () => { workspacePages++; };
+  const expected = (count: number) => [
+    { workspaceId: "linked", count }, { workspaceId: "main", count },
+  ];
+  assert.deepEqual((await f.rpc(boardAttentionRpc, {})).workspaces, expected(1));
+  assert.equal(workspacePages, 2);
 
-  f.directory.push({ projectId: "duplicate", projectRootPath: f.linked, projectKind: "git" });
-  result = await f.rpc(boardAttentionRpc, {});
-  assert.ok(result.projects.every(({ projectId }) => projectId !== "project" && projectId !== "duplicate"));
+  f.cli(f.linked, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "add", "Later work", "--deliverable", "later");
+  f.cli(f.repo, "waiting", "later", "--reason", "Review later", "--not-before", "2099-12-16T08:30");
+  const linked = f.workspaces.get("linked")!;
+  const alias = "worktree-project";
+  f.directory.push({ projectId: alias, projectRootPath: f.linked, projectKind: "git" });
+  const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  assert.equal(repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)?.projectId, null);
+
+  // The actual checkout owns its count even if another row shares its project ID.
+  f.workspaces.get("foreign")!.projectId = "project";
+  f.cli(f.foreign, "waiting", "work", "--reason", "Review unrelated work");
+  const staleDirectory = join(f.foreign, "stale-worktree");
+  await mkdir(staleDirectory);
+  f.workspaces.set("stale", { ...linked, id: "stale", workspaceDirectory: staleDirectory });
+  f.workspaces.set("archiving", { ...linked, id: "archiving", archivingAt: "2026-01-01T00:00:00Z" });
+  f.workspaces.set("directory", { ...linked, id: "directory", projectKind: "directory", workspaceKind: "directory" });
+  const result = await f.rpc(boardAttentionRpc, {});
+  assert.deepEqual(result, {
+    workspaces: [...expected(2), { workspaceId: "foreign", count: 1 }],
+    next_activation: "2099-12-16T07:30:00.000000Z",
+  });
+
+  linked.projectId = alias;
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  f.directory.pop();
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  assert.deepEqual(f.messages, []);
 });
 
 test("an archive between preview and confirm requires a new confirmation", async (t) => {

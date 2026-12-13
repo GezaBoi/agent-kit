@@ -1,6 +1,7 @@
 # Unreleased
 
 - Schedule owner waits and questions with `board waiting` or `board ask --not-before`. Work Board shows them in a collapsed Later section until activation, when they enter the usual owner queues and reminder timing begins. Board lint flags distant activations and scheduled work on done deliverables.
+- Match the Work Board’s sidebar waiting count to each workspace’s Git repository so linked worktrees show the same count as the main checkout.
 
 - Release rollout skips shared repositories for owner-managed adoption, resolves legacy registry checkout paths through Git's primary worktree, and keeps registration roots stable across linked-worktree materialization.
 

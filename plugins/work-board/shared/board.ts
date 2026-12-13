@@ -226,7 +226,7 @@ export const boardAttentionRpc = defineRpc({
   name: "board.attention",
   input: z.strictObject({}),
   output: z.object({
-    projects: z.array(z.object({ projectId: id, count: boardAttentionCount.shape.count })),
+    workspaces: z.array(z.object({ workspaceId: id, count: boardAttentionCount.shape.count })),
     next_activation: timestamp.optional(),
   }),
 });

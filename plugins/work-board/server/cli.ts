@@ -232,7 +232,10 @@ export class BoardCli {
     return this.run(cwd, ["show", deliverable], itemResult, "Could not read this deliverable.");
   }
 
-  async identities(paths: string[]) {
+  async identities(paths: string[], { requireCheckoutRoot = false } = {}) {
+    const args = ["rev-parse", "--is-inside-work-tree", "--path-format=absolute"];
+    if (requireCheckoutRoot) args.push("--show-cdup", "--show-toplevel");
+    args.push("--git-common-dir");
     const checked = new Map<string, string | null>();
     const pending = paths.filter(isAbsolute).values();
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: this.path };
@@ -245,15 +248,23 @@ export class BoardCli {
       for (const cwd of pending) {
         const key = await runGitProcess(async () => {
           try {
-            const { stdout } = await exec(git, [
-              "rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--git-common-dir",
-            ], { cwd, env, encoding: "buffer", timeout: 3_000, killSignal: "SIGKILL" });
+            const { stdout } = await exec(git, args, { cwd, env, encoding: "buffer", timeout: 3_000, killSignal: "SIGKILL" });
             const separator = stdout.indexOf(10);
             if (separator < 0 || stdout.subarray(0, separator).toString() !== "true") return null;
+            let start = separator + 1;
+            if (requireCheckoutRoot) {
+              // Git prints an empty cdup line only at the root, followed by its canonical top-level path.
+              if (stdout[start] !== 10) return null;
+              const canonical = await realpath(cwd, { encoding: "buffer" });
+              start++;
+              const rootEnd = start + canonical.length;
+              if (stdout[rootEnd] !== 10 || !stdout.subarray(start, rootEnd).equals(canonical)) return null;
+              start = rootEnd + 1;
+            }
             // Keep path bytes intact to match board_store.repository_key, including embedded newlines.
             let end = stdout.length;
-            while (end > separator && stdout[end - 1] === 10) end--;
-            const common = await realpath(stdout.subarray(separator + 1, end), { encoding: "buffer" });
+            while (end > start && stdout[end - 1] === 10) end--;
+            const common = await realpath(stdout.subarray(start, end), { encoding: "buffer" });
             return createHash("sha256").update(common).digest("hex");
           } catch {
             return null;
