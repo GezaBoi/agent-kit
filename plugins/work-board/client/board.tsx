@@ -15,7 +15,7 @@ import { DeliverableView, Overview, ProjectView } from "./views";
 
 type SurfaceProps = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation">;
 
-function Surface({ theme, host, layout, navigation, children }: SurfaceProps & { children: ReactNode }) {
+export function Surface({ theme, host, layout, navigation, children }: SurfaceProps & { children: ReactNode }) {
   return <BoardAppearance.Provider value={{ theme, layout }}>
     <BoardActions.Provider value={{ host, navigation }}>
       <Page>{children}</Page>

@@ -19,7 +19,7 @@ const maxChainLength = 16;
 
 export function openQuestion(item: BoardItem, questionId: string) {
   const question = item.questions.find(({ id }) => id === questionId);
-  if (!question || question.answer) throw new Error("The question is no longer open.");
+  if (!question || question.answer || question.state === "resolved") throw new Error("The question is no longer open.");
   return question;
 }
 
@@ -158,6 +158,10 @@ export async function resolveBoardChat(
   destination: RpcInput<typeof boardChatRpc>["destination"],
 ) {
   const resolveAgent = agentResolver(paseo, cli, location, item.repository_key);
+  if (destination.kind === "asker") {
+    const question = item.questions.find(({ id }) => id === destination.questionId);
+    return (await resolveAgent(question?.asked_by ?? null)).route;
+  }
   if (destination.kind === "owner" && item.owner) {
     return (await ownerRoute(resolveAgent, item.owner, true)).primary;
   }

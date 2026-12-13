@@ -2,7 +2,9 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { createContext, useContext, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
-type Appearance = Pick<PluginScreenProps, "theme" | "layout" >;
+type Appearance = Pick<PluginScreenProps, "layout"> & {
+  theme: PluginScreenProps["theme"] & { fontSize?: { sm?: number; base?: number; lg?: number; xl?: number } };
+};
 export const BoardAppearance = createContext<Appearance | null>(null);
 
 export function useAppearance() {
@@ -33,18 +35,20 @@ export function Page({ children }: { children: ReactNode }) {
   >{children}</ScrollView>;
 }
 
-export function Copy({ children, tone = "normal", heading }: {
+export function Copy({ children, tone = "normal", heading, lines }: {
   children: ReactNode;
+  lines?: number;
   tone?: "normal" | "muted" | "warning" | "danger" | "success";
   heading?: "page" | "section" | "item";
 }) {
-  const colors = useColors();
+  const { colors, fontSize } = useAppearance().theme;
   const color = {
     normal: colors.foreground, muted: colors.foregroundMuted, warning: colors.statusWarning,
     danger: colors.statusDanger, success: colors.statusSuccess,
   }[tone];
-  const size = heading ? { page: 24, section: 17, item: 15 }[heading] : tone === "muted" ? 13 : 14;
-  return <Text accessibilityRole={heading ? "header" : undefined}
+  const size = heading ? { page: fontSize?.xl ?? 24, section: fontSize?.lg ?? 17, item: fontSize?.base ?? 15 }[heading]
+    : tone === "muted" ? fontSize?.sm ?? 13 : fontSize?.base ?? 14;
+  return <Text accessibilityRole={heading ? "header" : undefined} numberOfLines={lines}
     style={{ color, fontSize: size, lineHeight: size + 5, fontWeight: heading ? "700" : "400", flexShrink: 1 }}>
     {children}
   </Text>;
@@ -58,7 +62,7 @@ export function Button({ label, press, disabled, selected, primary, radio }: {
   primary?: boolean;
   radio?: boolean;
 }) {
-  const colors = useColors();
+  const { colors, fontSize } = useAppearance().theme;
   return <Pressable
     accessibilityRole={radio ? "radio" : "button"}
     accessibilityState={radio ? { checked: selected, disabled } : { disabled, selected }}
@@ -71,28 +75,34 @@ export function Button({ label, press, disabled, selected, primary, radio }: {
       borderColor: primary || selected ? colors.accent : colors.border,
     })}
   >
-    <Text style={{ color: primary ? colors.accentForeground : colors.foreground, fontWeight: "600", fontSize: 13 }}>
+    <Text style={{ color: primary ? colors.accentForeground : colors.foreground, fontWeight: "600", fontSize: fontSize?.base ?? 13 }}>
       {label}
     </Text>
   </Pressable>;
 }
 
-export function Input({ label, value, change, disabled }: {
+export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine }: {
   label: string; value: string; change: (value: string) => void; disabled?: boolean;
+  placeholder?: string; focus?: (focused: boolean) => void; singleLine?: boolean;
 }) {
-  const colors = useColors();
+  const { colors, fontSize } = useAppearance().theme;
   return <TextInput
     accessibilityLabel={label}
-    placeholder={label}
+    placeholder={placeholder}
     placeholderTextColor={colors.foregroundMuted}
     value={value}
     onChangeText={change}
     editable={!disabled}
-    maxLength={4000}
-    multiline
+    onFocus={focus ? () => focus(true) : undefined}
+    onBlur={focus ? () => focus(false) : undefined}
+    maxLength={singleLine ? 16 : 4000}
+    autoCapitalize={singleLine ? "none" : undefined}
+    autoCorrect={singleLine ? false : undefined}
+    multiline={!singleLine}
     style={{
       color: colors.foreground, backgroundColor: colors.surface0, borderColor: colors.border,
-      borderWidth: 1, borderRadius: 8, padding: 10, fontSize: 14, minHeight: 56, textAlignVertical: "top",
+      borderWidth: 1, borderRadius: 8, padding: 10, fontSize: fontSize?.base ?? 14, minHeight: singleLine ? 44 : 56,
+      textAlignVertical: singleLine ? "center" : "top",
     }}
   />;
 }

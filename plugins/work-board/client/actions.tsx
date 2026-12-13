@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
-import { attentionKey, boardKey, errorText, goalKey, recipientName, updateBoardItem, type Target } from "./data";
+import { boardKey, errorText, goalKey, recipientName, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
@@ -17,10 +17,11 @@ export function useBoardActions() {
   return actions;
 }
 
-export function ChatButton({ target, destination, label = "Open chat" }: {
+export function ChatButton({ target, destination, label = "Open chat", disabled }: {
   target: Target | null;
   destination: RpcInput<typeof boardChatRpc>["destination"];
   label?: string;
+  disabled?: boolean;
 }) {
   const { host, navigation } = useBoardActions();
   const chat = useRpc(boardChatRpc);
@@ -31,7 +32,7 @@ export function ChatButton({ target, destination, label = "Open chat" }: {
   });
   if (!target || !navigation) return null;
   return <View style={styles.stack}>
-    <Button label={lookup.isPending ? "Finding chat…" : label} disabled={lookup.isPending}
+    <Button label={lookup.isPending ? "Finding chat…" : label} disabled={disabled || lookup.isPending}
       press={() => lookup.mutate({ ...target, destination })} />
     {lookup.isError && <Copy tone="warning">{errorText(lookup.error)}</Copy>}
   </View>;
@@ -40,7 +41,7 @@ export function ChatButton({ target, destination, label = "Open chat" }: {
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
-function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey?: string) {
+export function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey?: string) {
   const { host } = useBoardActions();
   const call = useRpc(boardActionRpc);
   const cache = useQueryClient();
@@ -60,9 +61,7 @@ function useDelivery(preview: ReturnType<typeof usePreview>, overviewQuestionKey
       void preview.refetch();
     },
     onSettled: () => {
-      void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "list"] });
-      void cache.invalidateQueries({ queryKey: attentionKey(host.id) });
-      void cache.invalidateQueries({ queryKey: goalKey });
+      refreshBoardLists(cache, host.id);
     },
   });
   return mutation;
@@ -87,7 +86,7 @@ export function DeliveryStatus({ item, questionId, showAccepted = true }: {
   </View>;
 }
 
-function usePreview(input: Preview | null) {
+export function usePreview(input: Preview | null) {
   const { host } = useBoardActions();
   const preview = useRpc(boardPreviewRpc);
   return useQuery({
@@ -101,7 +100,7 @@ function usePreview(input: Preview | null) {
   });
 }
 
-function confirmation(preview: ReturnType<typeof usePreview>) {
+export function confirmation(preview: ReturnType<typeof usePreview>) {
   if (!preview.isSuccess || preview.isFetching || !preview.data?.recipients.length) return null;
   return preview.data.recipients.map(({ kind, agentId }) => ({ kind, agentId }));
 }

@@ -7,7 +7,10 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { boardAttentionCount, boardItem, boardRepository, goalRepository, repositoryKey, slug, type boardActionRpc, type boardPreviewRpc } from "../shared/board";
+import {
+  boardAttentionCount, boardItem, boardRepository, goalRepository, repositoryKey, slug,
+  type boardActionRpc, type boardPreviewRpc, type boardQueueActionRpc,
+} from "../shared/board";
 
 const exec = promisify(execFile);
 const itemResult = z.object({ item: boardItem });
@@ -15,10 +18,12 @@ const plannedResult = itemResult.extend({ receipt_id: slug });
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
-const configResult = z.object({ send: z.boolean().optional(), agent_kit: z.string().optional(), error: z.string().optional() });
+const configResult = z.object({
+  send: z.boolean().optional(), agent_kit: z.string().optional(), error: z.string().optional(), owner_timezone: z.unknown().optional(),
+});
 
 // Bootstrap before discovering agent-kit. Use the runner's Python TOML parser and
-// mirror config_dir() in tools/machine.py. Return only the two runtime settings.
+// mirror config_dir() in tools/machine.py. Return only Work Board runtime settings.
 const readMachineConfig = String.raw`
 import json, os, sys
 from pathlib import Path
@@ -44,6 +49,8 @@ try:
         result = {'error': ${JSON.stringify(invalidExecutable)}}
     else:
         result = {key: settings[key] for key in ('send', 'agent_kit') if key in settings}
+        zone = settings.get('owner_timezone', 'Europe/Berlin')
+        result['owner_timezone'] = zone.strip() if isinstance(zone, str) else None
 except (OSError, RuntimeError, ValueError):
     result = {'error': 'Could not read machine.toml. Check its permissions and TOML syntax.'}
 print(json.dumps(result))
@@ -150,7 +157,7 @@ async function gitForCheckoutReads(env: NodeJS.ProcessEnv, path: string) {
 }
 
 export class BoardCli {
-  constructor(private readonly executable: string, private readonly path: string) {}
+  constructor(private readonly executable: string, private readonly path: string, readonly ownerTimezone: string | null = null) {}
 
   static async forRequest(legacySend?: boolean) {
     // Resolve before changing directories. Ignore relative PATH entries, even for nested CLI tools.
@@ -164,10 +171,19 @@ export class BoardCli {
     if (legacySend !== undefined && !(config.send ?? legacySend)) {
       throw new Error("Work board sending is disabled by the host operator.");
     }
-    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path);
+    let ownerTimezone: string | null = null;
+    if (typeof config.owner_timezone === "string" && config.owner_timezone) {
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: config.owner_timezone });
+        ownerTimezone = config.owner_timezone;
+      } catch {
+        // Keep the board readable if the daily tally cannot use the configured zone.
+      }
+    }
+    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path, ownerTimezone);
     for (const directory of directories) {
       const executable = join(directory, "agent-kit");
-      if (await executableFile(executable)) return new BoardCli(executable, path);
+      if (await executableFile(executable)) return new BoardCli(executable, path, ownerTimezone);
     }
     throw new Error("Set machine.toml work_board.agent_kit or make agent-kit available on the Paseo daemon's PATH.");
   }
@@ -304,6 +320,16 @@ export class BoardCli {
     }
     const args = [kind, action.deliverable, ...guard];
     return this.run(cwd, args, plannedResult, failure, { note: action.note, by: ownerName, delivery_plan: plan });
+  }
+
+  queueAction(cwd: string, action: RpcInput<typeof boardQueueActionRpc>) {
+    const guard = ["--repository-key", action.repositoryKey, "--if-updated-at", action.revision];
+    const target = action.kind === "defer-question" ? ["--question", action.questionId]
+      : ["--if-owner-wait-since", action.waitSince];
+    const args = action.kind === "done" ? ["done"] : ["defer", "--not-before", action.notBefore];
+    return this.run(cwd, [...args, action.deliverable, ...guard, ...target], itemResult, action.kind === "done"
+      ? "Could not mark the wait done. Refresh Queue and check the card."
+      : "Could not schedule this card. Check that the time is valid and in the future in the project’s owner time zone, then refresh Queue.");
   }
 
   recordDelivery(cwd: string, action: RpcInput<typeof boardActionRpc>, receipt: string, agentId: string,

@@ -17,6 +17,8 @@ import {
 } from "../client/view-data";
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
+import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
+import { liveCards } from "../client/live-questions";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
@@ -28,6 +30,7 @@ import {
   boardListRpc,
   boardPreviewRpc,
   boardQuestion,
+  boardQueueActionRpc,
   boardRepository,
   boardShowRpc,
   type GoalRepository,
@@ -555,6 +558,171 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo };
 }
+
+test("Queue ranks questions before standalone waits across projects and Skip is reversible", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the rollout");
+  f.cli(f.foreign, "waiting", "work", "--reason", "Verify the handoff");
+  f.cli(f.foreign, "ask", "work", "Proceed with staging?", "--id", "q-stage", "--by", "foreign");
+  f.cli(f.foreign, "with-owner", "work", "q-stage");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "ask", "work", "Schedule this?", "--id", "q-later", "--by", "reviewer", "--not-before", "2099-01-02");
+  f.cli(f.repo, "with-owner", "work", "q-later");
+  f.cli(f.foreign, "add", "Deferred work", "--deliverable", "deferred");
+  f.cli(f.foreign, "waiting", "deferred", "--reason", "In the future", "--not-before", "2099-01-01");
+  f.cli(f.repo, "claim", "work");
+  const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const { cards, later } = projectQueue(repositories);
+  assert.deepEqual(cards.map((card) => card.kind === "question" ? card.question.id : card.wait.reason),
+    ["q-stage", "q-rate", "Verify the handoff", "Confirm the rollout"]);
+  assert.deepEqual(later.map(({ text }) => text), ["In the future", "Schedule this?"]);
+  const live = ["claude", "codex"].flatMap((provider) => {
+    const questions = [{ ...(provider === "codex" ? { id: "decision" } : {}), header: "Decision",
+      question: "Proceed?", options: [{ label: "Proceed" }] }];
+    return liveCards("fixture-host", { agent: {
+      id: provider, provider, title: null, labels: { role: "Orchestrator" },
+      pendingPermissions: [{
+        provider, id: "approval", name: "Review plan", kind: "plan",
+      }, {
+        provider, id: "question", name: provider === "claude" ? "AskUserQuestion" : "request_user_input", kind: "question",
+        input: { questions }, ...(provider === "codex" ? { metadata: { questions } } : {}),
+      }],
+    } });
+  });
+  const mixed = mergeQueue(cards, live);
+  assert.deepEqual(live.filter(({ form }) => form).map(({ form }) => form?.provider), ["claude", "codex"]);
+  assert.deepEqual(mixed.map((card) => card.kind === "live" ? card.requestKind : card.kind),
+    ["question", "question", "question", "question", "plan", "plan", "wait", "wait"]);
+  assert.equal(queueTurn(mixed.slice(2), new Set([live[1].key])).card, live[3]);
+  const before = await readFile(f.argvLog, "utf8");
+  const skipped = new Set([cards[0].key]);
+  assert.deepEqual(queueTurn(cards, skipped), { card: cards[1], skippedCount: 1 });
+  assert.deepEqual(queueTurn(cards, new Set()), { card: cards[0], skippedCount: 0 });
+  const unavailable = { ...cards[2], repo: { ...cards[2].repo, projectId: null } };
+  const remaining = [unavailable, cards[3]];
+  assert.equal(queueTurn(remaining, new Set()).card, unavailable);
+  assert.equal(queueTurn(remaining, new Set([unavailable.key])).card, cards[3]);
+  assert.equal(queueTurn(remaining, new Set()).card, unavailable);
+  assert.equal(await readFile(f.argvLog, "utf8"), before);
+  const wait = cards[3];
+  assert.equal(wait.kind, "wait");
+  await assert.rejects(f.rpc(boardQueueActionRpc, {
+    ...f.target, revision: wait.item.updated_at, kind: "done", waitSince: wait.wait.since,
+  }), /mark the wait done/);
+  f.cli(f.repo, "done", "work");
+  assert.equal((await f.rpc(boardShowRpc, f.target)).item.status, "done");
+});
+
+test("Queue answers a choice through the asking agent and derives Shipped on reload", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  const scope = { kind: "global" } as const;
+  const global = () => f.rpc(boardListRpc, { scope });
+  const { cards: [card] } = projectQueue((await global()).repositories);
+  assert.equal(card.kind, "question");
+  const target = { scope, repositoryKey: card.repo.repository_key, deliverable: card.item.deliverable };
+  assert.equal((await f.rpc(boardChatRpc, { ...target,
+    destination: { kind: "asker", questionId: card.question.id } })).agentId, "reviewer");
+  const request = { ...target, revision: card.item.updated_at, kind: "answer", questionId: card.question.id } as const;
+  const confirmedRecipients = await f.confirmation(request);
+  const result = await f.rpc(boardActionRpc, { ...request, confirmedRecipients, text: card.question.choices[1] });
+  assert.equal(result.item.questions[0].answer?.text, "Per-account");
+  assert.equal(f.messages.length, 1);
+  const answered = projectQueue((await global()).repositories);
+  assert.deepEqual(answered.cards, []);
+  assert.equal(answered.answers[0].delivery, `Answered, sent to ${f.agents.get("reviewer")?.title}`);
+  assert.equal(answered.answers[0].shipped, false);
+  f.cli(f.repo, "done", "work");
+  const shipped = projectQueue((await global()).repositories);
+  assert.equal(shipped.answers[0].shipped, true);
+  assert.equal(shipped.answers[0].delivery, answered.answers[0].delivery);
+});
+
+test("Queue saves allowed free text and distinguishes uncertain delivery from absent receipts", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "ask", "work", "What should we verify?", "--by", "reviewer", "--id", "q-check",
+    "--choice", "Smoke test", "--free-text");
+  f.cli(f.repo, "with-owner", "work", "q-check");
+  f.sendFailures.add("reviewer");
+  const request = { ...await f.actionTarget(), kind: "answer", questionId: "q-check" } as const;
+  const text = "Smoke test\nThen verify the logs.";
+  await f.rpc(boardActionRpc, { ...request, text, confirmedRecipients: await f.confirmation(request) });
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  const list = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const { answers } = projectQueue(list.repositories);
+  const custom = answers.find(({ question }) => question.id === "q-check");
+  const external = answers.find(({ question }) => question.id === "q-rate");
+  assert.equal(custom?.question.answer.text, text);
+  assert.equal(custom?.delivery, "Answered · Delivery unconfirmed");
+  assert.equal(external?.delivery, "Answered · No delivery receipt");
+  assert.equal(f.messages.length, 1);
+  assert.ok(f.messages[0][1].includes(JSON.stringify(text)));
+});
+
+test("Queue schedules existing cards in the project owner zone and guards Done and Later", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.machine, "[work_board]\nsend = true\nowner_timezone = \"America/Los_Angeles\"\n");
+  const overlay = join(f.repo, "agent-kit.toml");
+  await writeFile(overlay, (await readFile(overlay, "utf8")) + '\n[work_board]\nowner_timezone = "Asia/Tokyo"\n');
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "waiting", "work", "--reason", "Review independently", "--pr", "42");
+  const request = { ...await f.actionTarget(), scope: { kind: "global" }, kind: "defer-question", questionId: "q-rate",
+    notBefore: "2099-01-02T09:00" } as const;
+  const { item: deferred } = await f.rpc(boardQueueActionRpc, request);
+  assert.equal(deferred.questions[0].not_before?.slice(0, 19), "2099-01-02T00:00:00");
+  assert.equal(deferred.questions[0].state, "with_owner");
+  assert.equal(deferred.questions[0].asked_by, "reviewer");
+  assert.deepEqual(deferred.questions[0].choices, ["Per-IP", "Per-account"]);
+  await assert.rejects(f.rpc(boardQueueActionRpc, request), /deliverable changed/i);
+  const waitSince = deferred.owner_wait!.since;
+  const done = { ...f.target, revision: deferred.updated_at, kind: "done", waitSince } as const;
+  const { item: wait } = await f.rpc(boardQueueActionRpc, { ...done, kind: "defer-wait", notBefore: "2099-01-03" });
+  assert.equal(wait.owner_wait?.since, waitSince);
+  assert.equal(wait.owner_wait?.derived?.scheduled, true);
+  const raw = f.cli(f.repo, "show", "work") as { item: { owner_wait: { pr_number: number } } };
+  assert.equal(raw.item.owner_wait.pr_number, 42);
+  const projected = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  assert.equal(projected.ownerTimezone, "America/Los_Angeles");
+  assert.deepEqual(projectQueue(projected.repositories).cards, []);
+  assert.deepEqual(projectQueue(projected.repositories).later.map(({ text }) => text), [question, "Review independently"]);
+  await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: wait.updated_at }), /mark the wait done/);
+  f.cli(f.repo, "waiting", "work", "--reason", "Review independently");
+  const current = await f.rpc(boardShowRpc, f.target);
+  await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: current.item.updated_at }), /mark the wait done/);
+  await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: current.item.updated_at,
+    waitSince: current.item.owner_wait!.since }), /mark the wait done/);
+  assert.equal((await f.rpc(boardShowRpc, f.target)).item.updated_at, current.item.updated_at);
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  f.cli(f.repo, "ask", "work", "Review the checklist?", "--by", "reviewer", "--id", "q-scheduled",
+    "--not-before", "2099-01-03");
+  for (const state of ["open", "seen"] as const) {
+    if (state === "seen") f.cli(f.repo, "seen", "work", "q-scheduled");
+    const { item } = await f.rpc(boardShowRpc, f.target);
+    const scheduled = item.questions.find(({ id }) => id === "q-scheduled");
+    assert.equal(scheduled?.state, state);
+    assert.equal(scheduled?.derived?.scheduled, true);
+    await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: item.updated_at,
+      waitSince: item.owner_wait!.since }), /mark the wait done/);
+    assert.equal((await f.rpc(boardShowRpc, f.target)).item.updated_at, item.updated_at);
+  }
+  f.cli(f.repo, "answer", "work", "q-scheduled", "--text", "Approved");
+  const afterAnswer = await f.rpc(boardShowRpc, f.target);
+  const result = await f.rpc(boardQueueActionRpc, { ...done, revision: afterAnswer.item.updated_at,
+    waitSince: afterAnswer.item.owner_wait!.since });
+  assert.equal(result.item.status, "done");
+  assert.equal(result.item.owner_wait, null);
+  assert.deepEqual(f.messages, []);
+});
+
+test("Queue today compares board timestamps to the machine owner's local day", () => {
+  const stamp = "2026-03-08T07:59:59Z";
+  const answer = { text: "Approved", by: "Owner", at: stamp };
+  const repositories = [{ items: [{ status: "done" as const, done_at: stamp, questions: [{ answer }] }] }];
+  const now = Date.parse("2026-03-08T08:00:00Z");
+  assert.deepEqual(queueToday(repositories, now - 1, "America/Los_Angeles"), { answered: 1, shipped: 1 });
+  assert.deepEqual(queueToday(repositories, now, "America/Los_Angeles"), { answered: 0, shipped: 0 });
+  assert.deepEqual(queueToday(repositories, now, "Asia/Tokyo"), { answered: 1, shipped: 1 });
+});
 
 test("scoped reads and exact answer, claim and resume sends", async (t) => {
   const f = await fixture(t);

@@ -532,6 +532,16 @@ opens the scoped goal list. The first open step supplies the phase chip. The
 chip counts distinct labels in step order, including completed steps. An
 unlabeled first open step shows its ordinal out of all retained steps.
 
+Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
+`request_user_input` forms visible in the selected host's agent directory.
+Complete every question before submitting. Queue checks the exact request
+again before dispatch and rechecks once if Paseo has yet to remove it. If the
+response remains unconfirmed, use **Open chat** to check it. Use chat for
+approvals, other providers, duplicate answer keys, form previews, secret Codex
+fields, and multi-select options or custom answers with commas. Codex also
+requires matching form data in the request and its metadata. Asynchronous Codex
+questions that only surface in chat are handled there.
+
 On a project's goals or deliverables view, select **Walk me through open
 items** to send `/o` and open the project orchestrator's chat. If the
 orchestrator is busy, Paseo queues the prompt. When several active

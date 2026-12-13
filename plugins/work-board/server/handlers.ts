@@ -8,6 +8,7 @@ import {
   boardGoalListRpc,
   boardListRpc,
   boardPreviewRpc,
+  boardQueueActionRpc,
   boardShowRpc,
   type BoardGoal,
   type BoardItem,
@@ -115,6 +116,17 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const pending = new Set<string>();
 
+  async function mutate<T>(input: Target, run: () => Promise<T>) {
+    const key = `${input.repositoryKey}/${input.deliverable}`;
+    if (pending.has(key)) throw new Error("A board action is already in progress for this deliverable.");
+    pending.add(key);
+    try {
+      return await run();
+    } finally {
+      pending.delete(key);
+    }
+  }
+
   server.handle(boardListRpc, async ({ scope, deliverable }, { paseo }) => {
     const cli = await BoardCli.forRequest();
     if (scope.kind !== "global") {
@@ -122,7 +134,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
     }
     const { repositories } = await cli.listAll(deliverable);
-    return { repositories: await routedRepositories(paseo, cli, repositories) };
+    return { repositories: await routedRepositories(paseo, cli, repositories), ownerTimezone: cli.ownerTimezone };
   });
 
   server.handle(boardAttentionRpc, async (_input, { paseo }) => {
@@ -202,41 +214,49 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     return { recipients: routes.map(({ handle: _handle, ...recipient }) => recipient) };
   });
 
-  server.handle(boardActionRpc, async (input, { paseo }) => {
+  server.handle(boardQueueActionRpc, (input, { paseo }) => mutate(input, async () => {
     const cli = await BoardCli.forRequest(legacySend);
-    const key = `${input.repositoryKey}/${input.deliverable}`;
-    if (pending.has(key)) throw new Error("A board action is already in progress for this deliverable.");
-    pending.add(key);
-    try {
-      const { location, item, routes, ownerTitle } = await prepare(paseo, cli, input);
-      const confirmed = input.confirmedRecipients;
-      if (routes.length !== confirmed.length || routes.some(({ kind, agentId }, i) =>
-        kind !== confirmed[i].kind || agentId !== confirmed[i].agentId)) {
-        throw new Error("The recipients changed. Review the refreshed recipients before confirming again.");
-      }
-      const ownerName = (await cli.list(location.cwd, input.deliverable)).project_owner;
-      const text = messages(item, input, ownerName, ownerTitle);
-      const plan = routes.map(({ handle: _handle, ...recipient }) => {
-        const message = text[recipient.kind];
-        if (!message) throw new Error("A message for the board action was unavailable.");
-        return { ...recipient, message };
-      });
-      const result = await cli.mutate(location.cwd, input, plan, ownerName);
-      let updated = result.item;
-      const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
-      for (const [index, { handle, ...recipient }] of routes.entries()) {
-        let status: "accepted" | "unconfirmed" = "accepted";
-        try {
-          await handle.send(plan[index].message);
-        } catch {
-          status = "unconfirmed";
-        }
-        ({ item: updated } = await cli.recordDelivery(location.cwd, input, result.receipt_id, recipient.agentId, status));
-        deliveries.push({ ...recipient, status });
-      }
-      return { item: updated, deliveries };
-    } finally {
-      pending.delete(key);
+    const { location, item } = await readTarget(paseo, cli, input);
+    if (item.updated_at !== input.revision) {
+      throw new Error("The deliverable changed. Refresh Queue before acting.");
     }
-  });
+    if (input.kind === "defer-question") {
+      const question = openQuestion(item, input.questionId);
+      if (item.status === "done" || question.state !== "with_owner" || question.derived?.scheduled) {
+        throw new Error("This question is no longer waiting in Queue.");
+      }
+    }
+    return cli.queueAction(location.cwd, input);
+  }));
+
+  server.handle(boardActionRpc, (input, { paseo }) => mutate(input, async () => {
+    const cli = await BoardCli.forRequest(legacySend);
+    const { location, item, routes, ownerTitle } = await prepare(paseo, cli, input);
+    const confirmed = input.confirmedRecipients;
+    if (routes.length !== confirmed.length || routes.some(({ kind, agentId }, i) =>
+      kind !== confirmed[i].kind || agentId !== confirmed[i].agentId)) {
+      throw new Error("The recipients changed. Review the refreshed recipients before confirming again.");
+    }
+    const ownerName = (await cli.list(location.cwd, input.deliverable)).project_owner;
+    const text = messages(item, input, ownerName, ownerTitle);
+    const plan = routes.map(({ handle: _handle, ...recipient }) => {
+      const message = text[recipient.kind];
+      if (!message) throw new Error("A message for the board action was unavailable.");
+      return { ...recipient, message };
+    });
+    const result = await cli.mutate(location.cwd, input, plan, ownerName);
+    let updated = result.item;
+    const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
+    for (const [index, { handle, ...recipient }] of routes.entries()) {
+      let status: "accepted" | "unconfirmed" = "accepted";
+      try {
+        await handle.send(plan[index].message);
+      } catch {
+        status = "unconfirmed";
+      }
+      ({ item: updated } = await cli.recordDelivery(location.cwd, input, result.receipt_id, recipient.agentId, status));
+      deliveries.push({ ...recipient, status });
+    }
+    return { item: updated, deliveries };
+  }));
 }

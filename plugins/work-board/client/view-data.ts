@@ -41,6 +41,19 @@ export function ownerQuestionSince(question: Question) {
   return activeSince(question.with_owner_at ?? question.asked_at, question.derived?.activation_at);
 }
 
+export function ownerQuestionOrder(a: Question, b: Question) {
+  return Date.parse(ownerQuestionSince(a)) - Date.parse(ownerQuestionSince(b));
+}
+
+export function urgentItemOrder(a: BoardItem, b: BoardItem) {
+  const urgency = (item: BoardItem) => {
+    const wait = visibleOwnerWait(item);
+    return wait ? activeSince(wait.since, wait.derived?.activation_at) : item.blockers[0]?.since ?? item.updated_at;
+  };
+  return Number(a.derived.attention_suppressed) - Number(b.derived.attention_suppressed)
+    || Date.parse(urgency(a)) - Date.parse(urgency(b));
+}
+
 function fromLabel(input: string) {
   // Format the original wall date in UTC so the viewer's time zone cannot change it.
   const day = new Intl.DateTimeFormat("en-GB", {

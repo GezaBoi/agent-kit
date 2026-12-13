@@ -200,6 +200,7 @@ export const boardChatRpc = defineRpc({
       z.strictObject({ kind: z.literal("owner") }),
       z.strictObject({ kind: z.literal("designer") }),
       z.strictObject({ kind: z.literal("checklist"), checkId: slug }),
+      z.strictObject({ kind: z.literal("asker"), questionId: slug }),
     ]),
   }),
   output: z.object({ agentId: id, title: z.string() }),
@@ -213,6 +214,7 @@ export const boardListRpc = defineRpc({
   }),
   output: z.object({
     repositories: z.array(boardRepository.extend({ projectId: id.nullable() })),
+    ownerTimezone: z.string().nullable().optional(),
   }),
 });
 
@@ -258,6 +260,17 @@ export const boardActionRpc = defineRpc({
     item: boardItem,
     deliveries: z.array(delivery),
   }),
+});
+
+export const boardNotBefore = z.string().regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/);
+export const boardQueueActionRpc = defineRpc({
+  name: "board.queue-action",
+  input: z.discriminatedUnion("kind", [
+    z.strictObject({ ...actionTarget, kind: z.literal("defer-question"), questionId: slug, notBefore: boardNotBefore }),
+    z.strictObject({ ...actionTarget, kind: z.literal("defer-wait"), waitSince: timestamp, notBefore: boardNotBefore }),
+    z.strictObject({ ...actionTarget, kind: z.literal("done"), waitSince: timestamp }),
+  ]),
+  output: z.object({ item: boardItem }),
 });
 
 export type BoardScope = z.infer<typeof boardScope>;
