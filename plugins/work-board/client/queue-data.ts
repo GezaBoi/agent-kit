@@ -1,5 +1,6 @@
 import type { BoardItem } from "../shared/board";
 import type { Repository } from "./data";
+import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveCard } from "./live-questions";
 import { laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder, visibleOwnerWait } from "./view-data";
 
@@ -26,7 +27,12 @@ function recordedAnswer(row: AnswerRow): QueueAnswer {
   };
 }
 
-export function projectQueue(repositories: readonly Repository[]) {
+export function queueItemSummary(repo: Repository, item: BoardItem, labels?: ReturnType<typeof goalLabelsByDeliverable>) {
+  return [repo.project, item.title, labels?.get(`${repo.repository_key}/${item.deliverable}`)?.status]
+    .filter(Boolean).join(" · ");
+}
+
+export function projectQueue(repositories: readonly Repository[], goalLabels?: ReturnType<typeof goalLabelsByDeliverable>) {
   const questions: (QueueCard & { kind: "question" })[] = [];
   const waits: (QueueCard & { kind: "wait" })[] = [];
   const later: (ReturnType<typeof laterRows>[number] & { title: string })[] = [];
@@ -48,7 +54,7 @@ export function projectQueue(repositories: readonly Repository[]) {
         waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
       }
       for (const row of laterRows(item)) {
-        later.push({ ...row, title: `${repo.project} · ${item.title}` });
+        later.push({ ...row, title: queueItemSummary(repo, item, goalLabels) });
       }
     }
   }

@@ -126,7 +126,7 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn('after every compaction', instructions)
             self.assertIn('board goal create', instructions)
             self.assertIn('after each dispatch', instructions.lower())
-            self.assertIn('board check stale', instructions)
+            self.assertIn('board check --stale', instructions)
 
     def test_kit_problem_routing_matches_the_audience(self):
         technical = self.run_kit().stdout

@@ -20,7 +20,7 @@ Do this quietly. Don't ask the owner anything yet.
    - `agent-kit board goal list --json`;
    - `agent-kit board list --json` (keep the resolved `viewer` for recording any owner to-dos);
    - `agent-kit board lint`;
-   - `agent-kit board check stale`.
+   - `agent-kit board check --stale`.
 2. Check each open goal, deliverable, unresolved question and "waiting" marker (`owner_wait`) against live evidence before trusting it:
    - the assigned agents (`paseo` status and last activity);
    - the PR and branch state (`gh pr view`, whether the branch is merged);
@@ -32,16 +32,16 @@ Do this quietly. Don't ask the owner anything yet.
    Check independent active work on the same deliverable as usual.
 
    With more than about eight items, send the evidence gathering to a Scout subagent. Keep only its per-item verdicts.
-3. Reconcile lint findings and record each fix on the board. Verify low-confidence owner to-dos before recording them.
+3. Verify and reconcile stale-check and lint findings, then record each fix on the board. Verify low-confidence owner to-dos before recording them.
    - record progress that actually happened;
-   - mark a deliverable done when its PR merged;
+   - once the promised outcome is complete, run `agent-kit board done DELIVERABLE` before archiving its agent. The board updates linked goal steps automatically. If the promise includes shipment, keep the deliverable and its owner active with release as the next action until the release ships.
    - clear a "waiting" marker whose reason no longer holds, for example a PR it waits on has merged. Use `board start`, `board done` or `board block` with the true state;
    - acknowledge `open` questions with `board seen DELIVERABLE QUESTION_ID`. Triage those and existing `seen` questions with `board answer ... --text` within authority or `board with-owner DELIVERABLE QUESTION_ID` for owner decisions;
    - resolve handled answers with `board resolve ... --note`. Follow up on unanswered questions that still need a decision. For an obsolete unanswered question, answer with the reason if free text is allowed, then resolve. If no recorded choice applies, log why and leave it unanswered;
    - restart or re-dispatch stalled work that is within your authority.
 
    Record and route any new deliverable question that needs the owner on its source deliverable.
-4. Refresh `board goal list --json` and `board check stale`. Use the stale check's
+4. Refresh `board goal list --json` and run `board check --stale` before asking owner questions. Use the stale check's
    results for the stale-goal slots. Exclude schedule-only goals from those slots.
    Build the agenda in this order:
    1. question rows in each goal’s `owner_waits` (rows with a `question_id`), oldest `since` first;

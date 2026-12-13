@@ -440,25 +440,39 @@ agent-kit board goal create "Make onboarding easier" --id onboarding --step "Rev
 agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding
 agent-kit board goal attach onboarding existing-deliverable
 agent-kit board goal step add onboarding "Get feedback" --phase "Review"
+agent-kit board goal step add onboarding "Publish the guide" --deliverable guide
+agent-kit board goal step link onboarding STEP_ID guide
+agent-kit board goal step unlink onboarding STEP_ID
 agent-kit board goal step complete onboarding STEP_ID
 agent-kit board goal step remove onboarding STEP_ID
 agent-kit board goal list --json
 agent-kit board goal list --all --json
-agent-kit board check stale --days 2
+agent-kit board check --stale --days 2 --idle-hours 24
 agent-kit board goal park onboarding --reason "Waiting for the next release"
 agent-kit board goal done onboarding --as-owner
 agent-kit board goal done onboarding --owner-approval "Owner's approval in project chat, message 123"
 agent-kit board goal reopen onboarding
 ```
 
-Goals are active while any child is in progress or in review, waiting on the
-owner when no child is running and a child awaits the owner, and paused otherwise.
-Only explicit closure marks a goal done. Closure requires no running children.
-Reopen a closed goal before starting or moving its children, attaching more
-children, or editing its steps. Reopening retains earlier closure records.
-Attaching moves the deliverable to the selected goal and leaves its previous goal
-open. `board add --goal "legacy text"` still sets the deliverable's goal text and
-can be combined with `--goal-id`.
+A linked step follows the completion time of a deliverable in the same goal.
+Starting that deliverable again reopens the step. Unlinking restores its manual
+completion state. Unlink or remove any referencing steps before moving a
+deliverable to another goal. `board add --goal "legacy text"` still sets the
+deliverable's goal text and can be combined with `--goal-id`.
+
+A goal shows **Done** once all attached deliverables and steps are complete and
+there is at least one deliverable or step. Adding or reopening work can change
+that projected status. Explicit closure takes precedence and requires no
+running deliverables. Reopen an explicitly closed goal before editing its steps,
+starting or moving its deliverables, or adding work to it. Reopening retains
+earlier closure records.
+
+Open goals show **Active** when an open deliverable's owner was last known to be
+running or initializing, then **Waiting on owner** for an actionable owner wait.
+When all remaining work is scheduled, the goal shows **Scheduled** and the
+earliest activation. Otherwise, blockers take precedence over **Idle**. Idle
+hours use the latest known goal, deliverable, or open deliverable owner's
+activity. Deliberately parked goals retain their reason.
 
 The owner uses `--as-owner` directly. An orchestrator uses `--owner-approval`
 with a reference to explicit approval and attribution from `PASEO_AGENT_ID` or
@@ -468,10 +482,11 @@ files and on callers following the owner approval rules.
 
 The first local goal read or successful board write upgrades an existing
 board from version 1 to 2 in the same file under the repository lock with an
-atomic replacement. Each legacy deliverable gets its own implicit goal, even
-when legacy goal text is shared or the deliverable is already done. Its fields
-and timestamps are preserved, and a completed deliverable's goal starts paused.
-A standalone `board add` also creates an implicit goal. Global reads project old
+atomic replacement. Each legacy deliverable gets a saved implicit goal with its
+original fields and timestamps. A standalone `board add` also creates a saved
+implicit goal. Goal lists group implicit goals with the exact same title within
+each repository. The oldest member supplies the group ID and other saved IDs
+remain usable. Explicit goals have their own rows. Global reads project old
 boards in memory with the same IDs. Listing a repository with no board creates
 no state.
 
@@ -480,25 +495,53 @@ Local goal JSON has `repository_key`, `project`, `project_owner`, `cwd`,
 `repositories` and omits `workspace_root`. Identify a goal by the repository
 key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
-`closure`, `prior_closures`, and the last `parked` note. Step records have
-`id`, `text`, `created_at`, nullable `completed_at` and an optional single-line
-`phase` label. Each goal nests its board items in `deliverables`. `owner_waits`
+`closure`, `prior_closures`, and the last `parked` note. Grouped goals include
+`aliases`. Scheduled goals report `activation_at`, and idle goals report
+`idle_hours`. Step records have `id`, `text`, `created_at`, nullable
+`completed_at`, an optional single-line `phase` label and an optional linked
+`deliverable` slug. Each goal nests its board items in `deliverables`. `owner_waits`
 contains waiting deliverable slugs, recipients (`for`), reasons and `since`
 timestamps, even when a sibling is running. A question with the owner
 includes its `question_id` and uses its routing time or activation time, whichever is later. A standalone owner wait or
 checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
-with `in_progress` taking precedence over `in_review`.
+with `in_progress` taking precedence over `in_review`. `live_running_status`
+applies that precedence only to deliverables with current live agent evidence.
 
-`board check stale [--days N] [--all]` emits JSON with a `lint_command` pointer and
-open goals that have reached the threshold or are paused with remaining
-steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
+`board check --stale [--days N] [--idle-hours N] [--all]` emits JSON with a
+`lint_command` pointer. `board check stale` accepts the same flags and returns
+the same JSON. The check is read-only, including on legacy boards. With
+`--all`, results include a row per known repository and can be requested from
+outside a Git checkout. The `goals` list includes open goals that have reached
+the day threshold (default 2), or have remaining steps and no active work. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
 two, `orchestrator` from day two, `owner` from day five), and `action`
 (`restart_or_park` or `escalate_to_owner`). The goal's `updated_at` tracks
 movement from saved goal or deliverable changes. Reads, checkpoint projections,
 delivery receipts and parking notes leave that timestamp as stored, so a day-two
 parking note still allows day-five escalation.
+
+The `findings` list for each repository includes these checks:
+
+- `owner_archived`, `owner_stopped`, and `owner_idle` report the exact saved
+  owner of a planned or in-progress deliverable using last-known Paseo
+  records. Idle and closed owners require a known last activity older than
+  `--idle-hours` (default 24).
+- `next_already_merged` covers actions such as `Merge commit abc1234 into main`
+  when local Git proves integration through the local `origin/HEAD` target or
+  `origin/main`. PR-only actions and subject suffixes such as `(#PR_NUMBER)` do
+  not prove a merge; squash merges need explicit commit evidence.
+- `next_already_released` covers actions such as `Release v1.2.3`,
+  `Ship commit abc1234`, or `Merged commit abc1234, release in next version`.
+  Both commit forms require a locally recorded release tag containing that
+  commit. A bare pending-release phrase is unverified. Git checks have a time
+  budget and use local evidence without fetching.
+- `goal_step_deliverable_mismatch` reports a goal with both steps and
+  deliverables when one group is complete and the other has work remaining.
+
+`agent-kit agents archive` warns on stderr about open deliverables that the
+target owns across saved boards. A forced cascade also checks the descendants
+listed by the archive guard. Warnings leave the archive exit status unchanged.
 
 `board lint [--json] [--all]` reports board inconsistencies with suggested fix
 commands. It reads legacy boards without migrating files or taking write locks.
@@ -509,7 +552,7 @@ Goal reads project orphaned items under implicit goals. Use
 Owner to-dos inferred from step text are low confidence. For exact links, use
 `board waiting DELIVERABLE --reason "..." --question q-N` for an unanswered
 question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
-Legacy reasons can reference a GitHub PR URL, `PR #123` or standalone `#123`.
+Legacy reasons can reference a GitHub PR URL, `PR PR_NUMBER` or standalone `#PR_NUMBER`.
 Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
 

@@ -13,8 +13,9 @@ import sys
 import time
 from uuid import uuid4
 
-from . import board_lint
+from . import board_lint, board_stale
 from . import board_store as store
+from .agent_liveness import read_agent_activity
 from .cli import ArgumentParser
 
 KINDS = ('acceptance', 'slice', 'finding')
@@ -526,7 +527,9 @@ def parser():
     activity.add_argument('note', type=nonempty, nargs='?')
     activity.add_argument('--text', '--note', type=nonempty)
 
-    checks = verbs.add_parser('check', allow_abbrev=False).add_subparsers(dest='check', required=True)
+    check = verbs.add_parser('check', allow_abbrev=False,
+                             epilog='Use check --stale as an alias for check stale.')
+    checks = check.add_subparsers(dest='check', required=True)
     new_check = mutation('add', check_add, checks)
     new_check.add_argument('text', type=nonempty)
     new_check.add_argument('--id', type=slug)
@@ -541,6 +544,8 @@ def parser():
     flag.add_argument('--note', type=nonempty, required=True)
     stale = command('stale', checks)
     stale.add_argument('--days', type=positive_int, default=2)
+    stale.add_argument('--idle-hours', type=positive_int, default=24,
+                       help='flag owners with known activity older than this many hours (default: 24)')
     stale.add_argument('--all', action='store_true', help='check all known repositories')
     stale.set_defaults(json=True)
 
@@ -561,6 +566,11 @@ def parser():
     step_add = goal_command('add', steps)
     step_add.add_argument('text', type=one_line)
     step_add.add_argument('--phase', type=one_line, help='optional phase label')
+    step_add.add_argument('--deliverable', type=slug, help='derive completion from a deliverable in this goal')
+    step_link = goal_command('link', steps)
+    step_link.add_argument('step_id', type=slug)
+    step_link.add_argument('deliverable', type=slug)
+    goal_command('unlink', steps).add_argument('step_id', type=slug)
     goal_command('complete', steps).add_argument('step_id', type=slug)
     goal_command('remove', steps).add_argument('step_id', type=slug)
     goal_command('attach').add_argument('deliverable', type=slug)
@@ -654,12 +664,22 @@ def attention_count(data, viewer, timestamp, repository_matches):
 def locate_goal(data, identifier):
     if identifier not in data['goals']:
         raise ValueError('unknown goal: '+identifier)
-    return data['goals'][identifier]
+    return next((members, items) for members, items in store.goal_groups(data, synthesize=False)
+                if any(goal['id'] == identifier for goal in members))
 
 
 def require_open_goal(goal):
     if goal['closure']:
         raise ValueError('goal is done; use board goal reopen first')
+
+
+def open_goal_member(members, preferred, items=()):
+    aggregate = store.combined_goal(members, items)
+    if aggregate['closure']:
+        require_open_goal(aggregate)
+    goal = preferred if not preferred['closure'] else next((row for row in members if not row['closure']), preferred)
+    require_open_goal(goal)
+    return goal
 
 
 def goal_step(description, stamp, phase=None):
@@ -682,6 +702,12 @@ def closure(args, repo, stamp):
             'approved_by': repo['project_owner'], 'approval': args.owner_approval}
 
 
+def link_step(step, deliverable, items):
+    if not any(item['deliverable'] == deliverable for item in items):
+        raise ValueError('deliverable must belong to this goal: '+deliverable)
+    step['deliverable'] = deliverable
+
+
 def change_goal(data, args, repo, stamp):
     if args.goal == 'create':
         identifier = args.id or 'goal-'+uuid4().hex
@@ -692,69 +718,90 @@ def change_goal(data, args, repo, stamp):
         goal = store.new_goal(identifier, args.title, stamp, stamp)
         goal['steps'] = [goal_step(description, stamp) for description in args.step]
         data['goals'][identifier] = goal
-        return goal
+        return identifier
 
-    goal = locate_goal(data, args.goal_id)
+    identifier = args.goal_id
+    members, items = locate_goal(data, identifier)
+    goal = data['goals'][identifier]
     if args.goal == 'reopen':
-        if goal['closure']:
-            goal['prior_closures'].append(goal['closure'])
-            goal.update(closure=None, updated_at=stamp)
-        if goal.get('parked'):
-            goal.update(parked=None, updated_at=stamp)
-        return goal
-    require_open_goal(goal)
+        for member in members:
+            if member['closure']:
+                member['prior_closures'].append(member['closure'])
+                member.update(closure=None, updated_at=stamp)
+            if member['parked']:
+                member.update(parked=None, updated_at=stamp)
+        return identifier
+    goal = open_goal_member(members, goal, items)
 
     if args.goal == 'attach':
         item = locate(data['items'], args.deliverable)
         previous = data['goals'].get(store.goal_id(item))
-        if previous is goal:
-            return goal
+        if previous in members:
+            return identifier
         if previous is not None:
+            previous_members, previous_items = locate_goal(data, previous['id'])
             require_open_goal(previous)
+            require_open_goal(store.combined_goal(previous_members, previous_items))
+            if any(step.get('deliverable') == args.deliverable
+                   for member in previous_members for step in member['steps']):
+                raise ValueError('deliverable is linked to a goal step; unlink it first')
             previous['updated_at'] = stamp
         item['_goal_id'] = goal['id']
     elif args.goal == 'done':
-        if any(item['status'] in store.RUNNING for item in store.goal_items(data, goal['id'])):
+        if any(item['status'] in store.RUNNING for item in items):
             raise ValueError('goal still has running deliverables')
-        goal['closure'] = closure(args, repo, stamp)
+        decision = closure(args, repo, stamp)
+        for member in members:
+            if not member['closure']:
+                member.update(closure=decision, updated_at=stamp)
     elif args.goal == 'park':
         if not goal['parked'] or goal['parked']['reason'] != args.reason:
             goal['parked'] = {'reason': args.reason, 'at': stamp}
-        return goal
+        return identifier
     elif args.step == 'add':
-        goal['steps'].append(goal_step(args.text, stamp, args.phase))
+        step = goal_step(args.text, stamp, args.phase)
+        if args.deliverable:
+            link_step(step, args.deliverable, items)
+        goal['steps'].append(step)
     else:
-        step = find(goal['steps'], args.step_id, 'step')
+        step = find([step for member in members for step in member['steps']], args.step_id, 'step')
+        goal = next(member for member in members if step in member['steps'])
+        require_open_goal(goal)
         if args.step == 'remove':
             goal['steps'].remove(step)
+        elif args.step == 'link':
+            if step.get('deliverable') == args.deliverable:
+                return identifier
+            link_step(step, args.deliverable, items)
+        elif args.step == 'unlink':
+            if 'deliverable' not in step:
+                return identifier
+            del step['deliverable']
+        elif 'deliverable' in step:
+            raise ValueError('linked step completion follows the deliverable; unlink it to complete it manually')
         elif step['completed_at'] is None:
             step['completed_at'] = stamp
         else:
-            return goal
+            return identifier
     goal['updated_at'] = stamp
-    return goal
+    return identifier
 
 
 def mutate_goal(args, directory, root, common, repo):
     with store.transaction(directory, repo, root, common) as data:
         timestamp = store.now()
-        goal = change_goal(data, args, repo, store.iso(timestamp))
-    items = list(store.goal_items(data, goal['id']))
-    return {'goal': store.project_goal(goal, items, repo, timestamp, args.viewer)}
+        identifier = change_goal(data, args, repo, store.iso(timestamp))
+    members, items = locate_goal(data, identifier)
+    activities = read_agent_activity(item.get('owner') for item in items)
+    return {'goal': store.project_goal(store.combined_goal(members, items), items, repo, timestamp, args.viewer, activities)}
 
 
-def goal_listing(data, repo, args, timestamp):
-    saved_goals = data['goals'].copy()
-    grouped = {}
-    for item in data['items'].values():
-        if store.goal_id(item) not in saved_goals:
-            item = item.copy()
-            store.implicit_goal(saved_goals, item)
-        grouped.setdefault(store.goal_id(item), []).append(item)
+def goal_listing(data, repo, args, timestamp, activities, repository_matches=None):
     goals = []
     viewer = args.viewer or repo['project_owner']
-    for identifier, goal in sorted(saved_goals.items()):
-        projected = store.project_goal(goal, grouped.get(identifier, []), repo, timestamp, viewer)
+    for members, items in store.goal_groups(data):
+        projected = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, viewer, activities,
+                                       repository_matches=repository_matches)
         if args.verb == 'check':
             stale = store.stale_goal(projected, timestamp, args.days)
             if stale is None:
@@ -762,6 +809,33 @@ def goal_listing(data, repo, args, timestamp):
             projected['stale'] = stale
         goals.append(projected)
     return {**repo, 'goals': goals}
+
+
+def stale_report(directory, args, timestamp, configured_owner):
+    if args.all:
+        boards = list(store.discovery(directory, configured_owner=configured_owner))
+    else:
+        root, _, repo = store.context(Path.cwd(), configured_owner=configured_owner)
+        data = store.read_board(directory, repo['repository_key'])
+        boards = [{**(data or {'version': 2, 'items': {}, 'goals': {}}), 'repository': repo}]
+
+    activity = board_stale.owner_activity(boards)
+    deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
+    repository_matches = cache(lambda path, key: board_stale.LocalGit(
+        path, key, deadline).matches_repository())
+    repositories = []
+    for data in boards:
+        data = store.migrate(data)
+        repo = data['repository']
+        cwd = repo['cwd'] if args.all else root
+        findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours, deadline)
+        result = goal_listing(data, repo, args, timestamp, activity, repository_matches)
+        result['findings'] = findings
+        repositories.append(result)
+
+    if args.all:
+        return {'repositories': repositories, 'lint_command': 'agent-kit board lint --all'}
+    return {**repositories[0], 'workspace_root': str(root), 'lint_command': 'agent-kit board lint'}
 
 
 def movement_fields(item):
@@ -810,8 +884,8 @@ def mutate(args, directory, root, common, repo):
             note, extras = 'Added deliverable', {}
             item['updated_at'] = stamp
             if args.goal_id:
-                goal = locate_goal(data, args.goal_id)
-                require_open_goal(goal)
+                members, goal_items = locate_goal(data, args.goal_id)
+                goal = open_goal_member(members, data['goals'][args.goal_id], goal_items)
                 item['_goal_id'] = goal['id']
                 goal['updated_at'] = stamp
             else:
@@ -893,7 +967,14 @@ def emit(result, as_json, *, show_history=False):
             emit({'goal': goal}, False)
     elif 'goal' in result:
         goal = result['goal']
-        print(f"{goal['id']}\t{goal['status']}\t{goal['title']}")
+        status = goal['status']
+        if status == 'scheduled':
+            status += f" ({goal['activation_at']})"
+        elif status == 'idle':
+            status += f" ({goal['idle_hours']}h)"
+            if goal['parked']:
+                status += f" · {goal['parked']['reason']}"
+        print(f"{goal['id']}\t{status}\t{goal['title']}")
         for step in goal['remaining_steps']:
             print(f"  {step['id']}\t{step['text']}")
     elif 'item' in result:
@@ -915,6 +996,9 @@ def emit(result, as_json, *, show_history=False):
 
 
 def parse_cli(argv):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:2] == ['check', '--stale']:
+        argv[1] = 'stale'
     cli = parser()
     args, extra = cli.parse_known_args(argv)
     if extra:
@@ -948,11 +1032,15 @@ def main(argv=None):
             return 0
         configured_owner = cache(store.configured_owner_name)
         args.viewer = getattr(args, 'viewer', None) or configured_owner()
-        reading_goals = ((args.verb == 'goal' and args.goal == 'list')
-                         or (args.verb == 'check' and args.check == 'stale'))
-        if reading_goals and args.all:
-            result = {'repositories': [goal_listing(store.migrate(data), data['repository'], args, timestamp)
-                                       for data in store.discovery(directory, configured_owner=configured_owner)]}
+        reading_goals = args.verb == 'goal' and args.goal == 'list'
+        checking_stale = args.verb == 'check' and args.check == 'stale'
+        if checking_stale:
+            result = stale_report(directory, args, timestamp, configured_owner)
+        elif reading_goals and args.all:
+            boards = [store.migrate(data) for data in store.discovery(directory, configured_owner=configured_owner)]
+            activities = read_agent_activity(item.get('owner') for data in boards for item in data['items'].values())
+            result = {'repositories': [goal_listing(data, data['repository'], args, timestamp, activities)
+                                       for data in boards]}
         elif args.verb == 'list' and args.all:
             boards = store.discovery(directory, configured_owner=configured_owner)
             if args.attention_counts:
@@ -968,7 +1056,8 @@ def main(argv=None):
             args.viewer = args.viewer or repo['project_owner']
             if reading_goals:
                 data = store.local_goals(directory, repo, root, common)
-                result = goal_listing(data, repo, args, timestamp)
+                activities = read_agent_activity(item.get('owner') for item in data['items'].values())
+                result = goal_listing(data, repo, args, timestamp, activities)
                 result['workspace_root'] = str(root)
             elif args.verb == 'goal':
                 result = mutate_goal(args, directory, root, common, repo)
@@ -992,8 +1081,6 @@ def main(argv=None):
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
             else:
                 result = mutate(args, directory, root, common, repo)
-        if args.verb == 'check' and args.check == 'stale':
-            result['lint_command'] = 'agent-kit board lint' + (' --all' if args.all else '')
         emit(result, args.json, show_history=args.verb == 'show')
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:

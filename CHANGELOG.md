@@ -1,6 +1,9 @@
 # Unreleased
 
 - Add opt-in instruction management for recurring project guidance, with role-specific proposal responsibilities, focused instruction sheets, provenance and owner review before changes are applied.
+- Show projected goal states and group same-title implicit goals by repository in the CLI and Work Board. Queue summaries use the same goal states.
+- Link goal steps to deliverables and reflect their completion or reopening automatically. Goals finish when all recorded work is complete, with explicit owner closure retaining precedence.
+- Extend the read-only Work Board stale check with exact owner activity, locally verified merge and release follow-ups, and goal step completion mismatches. Add `board check --stale [--idle-hours N] [--all]` and warn before archiving agents with open deliverables.
 
 # 0.9.7
 

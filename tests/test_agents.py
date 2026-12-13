@@ -40,7 +40,9 @@ elif args[:2] == ['agent', 'archive']:
 else: raise SystemExit(2)
 ''')
         stub.chmod(0o755)
+        self.state = self.base/'state'
         self.env = {**os.environ, 'PASEO_HOME': str(self.home),
+                    'XDG_STATE_HOME': str(self.state), 'AGENT_KIT_CONFIG_HOME': str(self.base/'config'),
                     'PATH': str(self.bin)+os.pathsep+os.environ['PATH'],
                     'AGENT_TEST_CALLS': str(self.calls)}
         self.record('old')
@@ -51,8 +53,11 @@ else: raise SystemExit(2)
         self.record('archived', 'old', archivedAt='2026-11-01')
         self.record('archived-bool', 'old', archived=True)
 
-    def record(self, identifier, parent=None, workspace='one', **extra):
-        path = self.home/'agents'/workspace/(identifier+'.json')
+    def record(self, identifier, parent=None, workspace='one', *, provider=None, **extra):
+        directory = self.home/'agents'
+        if provider:
+            directory /= provider
+        path = directory/workspace/(identifier+'.json')
         path.parent.mkdir(parents=True, exist_ok=True)
         row = {'id': identifier, 'title': identifier+' title',
                'labels': {PARENT: parent, 'role': 'Implementer'}, **extra}
@@ -127,6 +132,56 @@ else: raise SystemExit(2)
         self.assertIn('grandchild', result.stdout)
         self.assertEqual(self.invocations(), [['agent', 'archive', 'old']])
         self.assertNotEqual(self.cli('archive', 'old', '--force-cascade', AGENT_TEST_ARCHIVE_EXIT='9').returncode, 0)
+
+    def write_board(self, key, version=2, **owners):
+        directory = self.state/'agent-kit'/'board'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory/(key * 64 + '.json')
+        data = {'version': version, 'repository': {'repository_key': key * 64, 'project': key},
+                'items': {slug: {'owner': owner, 'status': 'done' if slug == 'finished' else 'planned'}
+                          for slug, owner in owners.items()}}
+        if version == 2:
+            data['goals'] = {}
+        path.write_text(json.dumps(data))
+        path.chmod(0o600)
+        return path
+
+    def test_archive_warns_for_exact_target_and_cascade_owners_in_persisted_boards(self):
+        for parent_provider, child_provider in (('claude', 'claude'), ('codex', 'codex'), ('claude', 'codex')):
+            with self.subTest(parent=parent_provider, child=child_provider):
+                self.calls.unlink(missing_ok=True)
+                parent = self.record('target', provider=parent_provider)
+                child = self.record('dependent', 'target', provider=child_provider)
+                archived = self.record('previous', 'target', provider=child_provider, archived=True)
+                legacy = self.write_board('a', version=1, assigned='target', finished='target',
+                                          unrelated='target-other')
+                current = self.write_board('b', followup='dependent', formerly='previous')
+                before = [path.read_bytes() for path in (legacy, current)]
+                refused = self.cli('archive', 'target')
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertNotIn('Warning', refused.stderr)
+                result = self.cli('archive', 'target', '--force-cascade')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('target owns open deliverable "assigned"', result.stderr)
+                self.assertIn('dependent owns open deliverable "followup"', result.stderr)
+                for absent in ('finished', 'unrelated', 'formerly'):
+                    self.assertNotIn(absent, result.stderr)
+                self.assertEqual(self.invocations(), [['agent', 'archive', 'target']])
+                self.assertEqual(list(sorted(legacy.parent.iterdir())), [legacy, current])
+                self.assertEqual([path.read_bytes() for path in (legacy, current)], before)
+                for path in (parent, child, archived):
+                    path.unlink()
+
+    def test_archive_warns_for_target_and_continues_past_unreadable_board(self):
+        bad = self.write_board('a', broken='new')
+        bad.write_text('broken board payload')
+        self.write_board('b', pending='new')
+        result = self.cli('archive', 'new')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('could not check all work boards', result.stderr)
+        self.assertIn('new owns open deliverable "pending"', result.stderr)
+        self.assertNotIn('broken board payload', result.stderr)
+        self.assertEqual(self.invocations(), [['agent', 'archive', 'new']])
 
     def test_invalid_records_fail_closed_and_ids_cannot_inject_options(self):
         path = self.home/'agents/one/bad.json'
