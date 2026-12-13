@@ -329,6 +329,11 @@ def require_scope(proposal, scope):
         raise ValueError('proposal is bound to another checkout or branch')
 
 
+def question_id(batch_digest, previous=None):
+    issued = digest(json_bytes([batch_digest, previous])) if previous else batch_digest
+    return 'q-ins-' + issued[:16]
+
+
 def lookup(data, identifier):
     if identifier not in data.get(QUEUE, {}):
         raise ValueError(f'unknown instruction proposal: {identifier}')
@@ -337,7 +342,7 @@ def lookup(data, identifier):
     if not isinstance(payload, dict):
         raise ValueError('invalid instruction proposal payload')
     expected = digest(json_bytes(payload))
-    if (proposal.get('digest') != expected or identifier != 'q-ins-' + expected[:16]
+    if (proposal.get('digest') != expected or identifier != question_id(expected, proposal.get('reissued_from'))
             or proposal.get('id') != identifier):
         raise ValueError('instruction proposal digest does not match the stored batch')
     return proposal
@@ -386,10 +391,11 @@ def summary(proposal):
     payload = proposal['payload']
     return ({key: proposal[key] for key in ('id', 'digest', 'status', 'captured_at')}
             | {key: payload[key] for key in ('scope', 'deliverable', 'source', 'source_ref')}
-            | {'files': [edit['path'] for edit in payload['edits']]})
+            | {'files': [edit['path'] for edit in payload['edits']]}
+            | {key: proposal[key] for key in ('reissued_from', 'abandonment') if key in proposal})
 
 
-def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(), checker=None):
+def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(), checker=None, reissue=False):
     """Store a complete, worktree-bound edit batch without asking or applying it."""
     if (source not in SOURCES or not isinstance(source_ref, str) or not source_ref.strip()
             or len(source_ref) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in source_ref)):
@@ -419,15 +425,21 @@ def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(),
                                             'after_hash': text_hash(edit.after)} for edit in edits]}
         preflight(root, payload, edits)
         batch_digest = digest(json_bytes(payload))
-        identifier = 'q-ins-' + batch_digest[:16]
+        identifier = question_id(batch_digest)
         queue = data.setdefault(QUEUE, {})
-        if identifier in queue:
+        previous = None
+        while identifier in queue:
             old = lookup(data, identifier)
-            if old['digest'] != batch_digest:
+            if old['digest'] != batch_digest or old.get('reissued_from') != previous:
                 raise ValueError('instruction proposal ID collision')
-            return summary(old)
+            next_id = question_id(batch_digest, identifier)
+            if next_id not in queue and (not reissue or old['status'] not in ('discarded', 'invalidated')):
+                return summary(old)
+            previous, identifier = identifier, next_id
         queue[identifier] = {'id': identifier, 'digest': batch_digest, 'status': 'pending',
                              'captured_at': store.iso(store.now()), 'captured_by': by, 'payload': payload}
+        if previous is not None:
+            queue[identifier]['reissued_from'] = previous
         return summary(queue[identifier])
 
 
@@ -439,6 +451,9 @@ def review(proposal, edits):
                 f'SHA-256: {proposal["digest"]}\n'
                 f'Exact diff: agent-kit instructions proposal-show {proposal["id"]} --root {root_arg}\n'
                 'Recommendation: Yes.')
+    if 'issued_owner' in proposal:
+        owner = json.dumps(proposal['issued_owner'], ensure_ascii=False) if proposal['issued_owner'] else 'unconfigured'
+        question += f'\nConfigured owner at issuance: {owner}.'
     patch = render_diff(edits)
     if patch and len(patch) <= 2000:
         question += '\n\n' + patch
@@ -458,17 +473,18 @@ def board_question(data, proposal, edits):
     return item, question
 
 
-def owner_names(root, common):
-    explicit = (store.overlay_owner_name(store.project_overlay(identity=(root, common)))
-                or store.configured_owner_name())
-    return {explicit, OWNER_PROVENANCE} - {''}
+def configured_owner(root, common):
+    return (store.overlay_owner_name(store.project_overlay(identity=(root, common)))
+            or store.configured_owner_name())
 
 
-def owner_choice(question, owners):
+def owner_choice(question, proposal, current_owner):
     answer = question.get('answer')
-    if (isinstance(answer, dict) and isinstance(answer.get('by'), str) and answer['by'] in owners
-            and answer.get('text') in ('Yes', 'No') and isinstance(answer.get('at'), str)
-            and answer['at'] >= question['asked_at']):
+    if (not isinstance(answer, dict) or answer.get('text') not in ('Yes', 'No')
+            or not isinstance(answer.get('at'), str) or answer['at'] < question['asked_at']):
+        return None
+    recorded_by = answer.get('by')
+    if recorded_by == OWNER_PROVENANCE or (current_owner and recorded_by == current_owner == proposal.get('issued_owner')):
         return answer['text']
     return None
 
@@ -480,13 +496,15 @@ def activity(data, item, stamp, by, note):
         goal['updated_at'] = stamp
 
 
-def finish(data, proposal, item, question, status):
+def finish(data, proposal, item, question, status, *, note_suffix=None, actor=None):
     stamp = store.iso(store.now())
     note = f'Instruction proposal {proposal["id"]} {status}'
-    if question.get('resolution') is None:
+    if note_suffix:
+        note += ' ' + note_suffix
+    if question is not None and question.get('resolution') is None:
         question['resolution'] = {'note': note, 'at': stamp}
     proposal['status'] = status
-    activity(data, item, stamp, None, note)
+    activity(data, item, stamp, actor, note)
 
 
 def proposal_next(root, *, by=None):
@@ -500,7 +518,7 @@ def proposal_next(root, *, by=None):
             checked = lookup(data, identifier)
             item, question = board_question(data, checked, exact_edits(checked['payload']))
             review_root = Path(checked['payload']['scope']['worktree'])
-            if checked['status'] == 'asked' and owner_choice(question, owner_names(review_root, common)) == 'No':
+            if checked['status'] == 'asked' and owner_choice(question, checked, configured_owner(review_root, common)) == 'No':
                 finish(data, checked, item, question, 'declined')
             else:
                 raise ValueError(f'active instruction proposal: {identifier}')
@@ -516,6 +534,7 @@ def proposal_next(root, *, by=None):
                 continue
             item = board.locate(data['items'], payload['deliverable'])
             stamp = store.iso(store.now())
+            checked['issued_owner'] = configured_owner(root, common)
             args = argparse.Namespace(verb='ask', deliverable=payload['deliverable'], by=by, id=identifier,
                                       text=review(checked, edits), choice=['Yes', 'No'], free_text=False,
                                       schedule={}, follow_up=None)
@@ -578,7 +597,13 @@ def proposal_apply(root, identifier):
                 raise ValueError(f'instruction proposal is {status}')
             edits = exact_edits(payload)
             item, question = board_question(data, proposal, edits)
-            choice = owner_choice(question, owner_names(root, common))
+            if status == 'applying':
+                if (question['answer'] != proposal.get('journal_answer')
+                        or owner_choice(question, proposal, proposal.get('issued_owner')) != 'Yes'):
+                    raise ValueError('recorded owner answer changed after application began')
+                choice = 'Yes'
+            else:
+                choice = owner_choice(question, proposal, configured_owner(root, common))
             if choice == 'No' and status == 'asked':
                 finish(data, proposal, item, question, 'declined')
                 declined = True
@@ -594,28 +619,65 @@ def proposal_apply(root, identifier):
                             raise StaleProposal(f'{edit.path} changed during application')
                     finish(data, proposal, item, question, 'applied')
                     return summary(proposal)
-                proposal['status'] = 'applying'
+                proposal.update(status='applying', journal_answer=question['answer'])
         if declined:
             raise ValueError('instruction proposal was declined')
 
 
-def proposal_discard(root, identifier):
+def check_abandoned(root, scope, repo):
+    if scope['repository_key'] != repo['repository_key']:
+        raise ValueError('abandoned proposal belongs to another repository')
+    worktree = Path(scope['worktree'])
+    try:
+        worktree.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError('the original proposal checkout still exists')
+    try:
+        registered = git_output(root, 'worktree', 'list', '--porcelain', '-z')
+    except subprocess.CalledProcessError as exc:
+        raise ValueError('cannot verify that the abandoned checkout was removed') from exc
+    if any(field.startswith(b'worktree ') and Path(os.fsdecode(field[9:])).resolve() == worktree
+           for field in registered.split(b'\0')):
+        raise ValueError('the original proposal checkout is still registered in Git')
+
+
+def proposal_discard(root, identifier, *, abandoned=False, reason=None, by=None):
+    if not abandoned and (reason is not None or by is not None):
+        raise ValueError('--reason and --by require --abandoned')
+    actor = None
+    if abandoned:
+        actor = board.agent_id(by or os.environ.get('PASEO_AGENT_ID', ''))
+        if (not actor or not reason or not reason.strip() or len(reason) > 512
+                or len(reason.splitlines()) != 1):
+            raise ValueError('abandoned discard requires an agent ID and a single-line reason')
     root, common, repo = store.context(Path(root))
     with store.transaction(store.board_directory(), repo, root, common, preserve_repository=True) as data:
         proposal = lookup(data, identifier)
-        require_scope(proposal['payload'], scope_for(root, repo))
+        payload = proposal['payload']
         status = proposal['status']
-        if status == 'asked':
-            edits = exact_edits(proposal['payload'])
-            item, question = board_question(data, proposal, edits)
-            if question['answer'] is None:
-                raise ValueError('an open proposal requires a board answer before discard')
-            final = 'declined' if owner_choice(question, owner_names(root, common)) == 'No' else 'discarded'
-            finish(data, proposal, item, question, final)
-        elif status == 'pending':
-            proposal['status'] = 'discarded'
-        else:
+        if status == 'applying':
+            raise ValueError('an application journal is active and requires recovery')
+        if status not in ('pending', 'asked'):
             raise ValueError(f'cannot discard an instruction proposal that is {status}')
+        if abandoned:
+            check_abandoned(root, payload['scope'], repo)
+            item = board.locate(data['items'], payload['deliverable'])
+            question = board_question(data, proposal, exact_edits(payload))[1] if status == 'asked' else None
+            note = f'after checkout removal by {actor}. Reason: {reason.strip()}'
+            finish(data, proposal, item, question, 'discarded', note_suffix=note, actor=actor)
+            proposal['abandonment'] = {'at': item['updated_at'], 'by': actor, 'reason': reason.strip()}
+        else:
+            require_scope(payload, scope_for(root, repo))
+            if status == 'asked':
+                item, question = board_question(data, proposal, exact_edits(payload))
+                if question['answer'] is None:
+                    raise ValueError('an open proposal requires a board answer before discard')
+                choice = owner_choice(question, proposal, configured_owner(root, common))
+                finish(data, proposal, item, question, 'declined' if choice == 'No' else 'discarded')
+            else:
+                proposal['status'] = 'discarded'
         return summary(proposal)
 
 
@@ -645,13 +707,14 @@ def run_command(args):
             plan = read_plan(args.plan)
             result = submit(args.root, deliverable=args.deliverable, source=args.source, source_ref=args.source_ref,
                             edits=decode_edits(plan.get('edits')), by=args.by,
-                            archive=plan.get('archive', ()), checker=plan.get('checker'))
+                            archive=plan.get('archive', ()), checker=plan.get('checker'), reissue=args.reissue)
         elif args.proposal_command == 'proposal-next':
             result = proposal_next(args.root, by=args.by)
         elif args.proposal_command == 'proposal-apply':
             result = proposal_apply(args.root, args.id)
         elif args.proposal_command == 'proposal-discard':
-            result = proposal_discard(args.root, args.id)
+            result = proposal_discard(args.root, args.id, abandoned=args.abandoned,
+                                      reason=args.reason, by=args.by)
         else:
             root, repo, data = read_queue(args.root)
             if args.proposal_command == 'proposal-show':
@@ -681,13 +744,17 @@ def register(subparsers):
         cmd = subparsers.add_parser(name, help=help_text)
         cmd.add_argument('--root', type=Path, default=Path.cwd(), help='Git checkout or a directory within it')
         cmd.set_defaults(func=run_command, proposal_command=name)
-        if name in ('propose', 'proposal-next'):
+        if name in ('propose', 'proposal-next', 'proposal-discard'):
             cmd.add_argument('--by', help='agent ID')
         if name == 'propose':
             cmd.add_argument('deliverable')
             cmd.add_argument('--source', choices=SOURCES, required=True)
             cmd.add_argument('--source-ref', required=True)
             cmd.add_argument('--plan', required=True, help='JSON input path, or - for stdin')
+            cmd.add_argument('--reissue', action='store_true', help='recapture an identical discarded batch for a new question')
+        if name == 'proposal-discard':
+            cmd.add_argument('--abandoned', action='store_true', help='discard a proposal for a removed checkout')
+            cmd.add_argument('--reason', help='record why an abandoned proposal was discarded')
         if name in ('proposal-show', 'proposal-apply', 'proposal-discard'):
             cmd.add_argument('id', help='proposal and board question ID')
 

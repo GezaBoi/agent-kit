@@ -59,14 +59,27 @@ The explicit `--by "PROJECT OWNER"` convention also records an owner decision
 when the project has no configured display name. Local board state relies on
 trusted owner attribution and stays private to the machine account.
 
+For a configured-name answer, the name at review must still match when
+application starts. If the owner changes before application, discard the
+answered batch and submit it again using `propose --reissue` with the same
+plan. The new proposal keeps the same digest and gets a new question ID.
+Repeated capture of a live proposal returns its existing ID.
+
 Application rechecks the affected files and preserves generated blocks. If a
 file changed before application, restore the reviewed preimage or discard the
 answered batch and submit a fresh one. Use `proposal-discard PROPOSAL_ID` for
 a queued batch or an answered batch whose application has not started. If the
 process stops after applying part of the batch, rerun `proposal-apply` for the
 same ID. Recovery checks every file against the reviewed preimage and result
-before continuing, so a third version must be reconciled first. Keep other
-editors clear of the affected files during application.
+before continuing, so a third version must be reconciled first. A started
+application can resume under its recorded approval if the board answer is
+still the same. Keep other editors clear of the affected files during application.
+
+If an outstanding checkout was removed from Git and its directory is gone,
+use `proposal-discard PROPOSAL_ID --abandoned --reason "Checkout removed"`
+from another checkout of the same repository. The command records the agent
+and reason on the board. It reads the agent ID from Paseo or `--by AGENT_ID`.
+An application that already started keeps its journal for recovery.
 
 For a shared checkout, inspect the applied diff and follow the project's commit
 and review rules. For a private checkout, keep the edits local. When a private

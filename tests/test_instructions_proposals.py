@@ -50,11 +50,11 @@ class InstructionsProposalsTest(unittest.TestCase):
     def proposal(self, *args, **kwargs):
         return self.command(sys.executable, '-m', 'tools.instructions_proposals', *args, **kwargs)
 
-    def capture(self, *edits, source='board', ref='q-source', ok=True, cwd=None, **plan):
+    def capture(self, *edits, source='board', ref='q-source', ok=True, cwd=None, reissue=False, **plan):
         data = {'edits': [{'path': path, 'before': before, 'after': after}
                           for path, before, after in edits], **plan}
         result = self.proposal('propose', 'review', '--source', source, '--source-ref', ref, '--plan', '-',
-                               input=json.dumps(data), ok=ok, cwd=cwd)
+                               *(['--reissue'] if reissue else []), input=json.dumps(data), ok=ok, cwd=cwd)
         return json.loads(result)['id'] if ok else result
 
     def next(self, **kwargs):
@@ -106,6 +106,56 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.reply(identifier, author='PROJECT OWNER')
         self.proposal('proposal-apply', identifier)
         self.assertEqual((self.root/'AGENTS.md').read_text(), 'Explicit\n')
+
+    def test_owner_rotation_cannot_promote_an_existing_worker_answer(self):
+        identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
+        self.next()
+        self.reply(identifier, author='worker')
+        (self.root/'agent-kit.toml').write_text('[orchestrator]\nowner = "worker"\n')
+        error = self.proposal('proposal-apply', identifier, ok=False)
+        self.assertIn('owner', error)
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Original\n')
+
+    def test_owner_rotation_requires_reissue_for_an_old_owner_answer(self):
+        edits = (('AGENTS.md', 'Original\n', 'Updated\n'),)
+        first = self.capture(*edits)
+        self.next()
+        self.reply(first)
+        (self.root/'agent-kit.toml').write_text('[orchestrator]\nowner = "Replacement Owner"\n')
+        self.assertIn('owner', self.proposal('proposal-apply', first, ok=False))
+        self.proposal('proposal-discard', first)
+        second = self.capture(*edits, reissue=True)
+        self.next()
+        self.reply(second, author='Replacement Owner')
+        self.proposal('proposal-apply', second)
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Updated\n')
+
+    def test_explicit_owner_relay_survives_owner_rotation(self):
+        identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
+        self.next()
+        self.reply(identifier, author='PROJECT OWNER')
+        (self.root/'agent-kit.toml').write_text('[orchestrator]\nowner = "Replacement Owner"\n')
+        self.proposal('proposal-apply', identifier)
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Updated\n')
+
+    def test_reissue_keeps_digest_and_discards_inherited_answer(self):
+        edits = (('AGENTS.md', 'Original\n', 'Updated\n'),)
+        first = self.capture(*edits)
+        self.assertEqual(self.capture(*edits, reissue=True), first)
+        self.next()
+        self.reply(first, author='worker')
+        self.proposal('proposal-discard', first)
+        self.assertEqual(self.capture(*edits), first)
+        second = self.capture(*edits, reissue=True)
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.capture(*edits, reissue=True), second)
+        original, replacement = json.loads(self.proposal('proposal-list'))
+        self.assertEqual(original['digest'], replacement['digest'])
+        self.next()
+        old_question, new_question = self.board('list')['items'][0]['questions']
+        self.assertEqual(old_question['answer']['text'], 'Yes')
+        self.assertIsNone(new_question['answer'])
+        self.assertIn('owner', self.proposal('proposal-apply', second, ok=False))
 
     def test_tampering_with_board_question_invalidates_approval(self):
         identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
@@ -164,15 +214,31 @@ class InstructionsProposalsTest(unittest.TestCase):
         identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'),
                                   ('docs/rules/new.md', None, 'Routed\n'))
         self.next()
-        self.reply(identifier)
+        answer = self.reply(identifier)['question']['answer']
         # Reproduce the durable state after the first atomic write and a process exit.
-        self.change_state(lambda data: data['instruction_proposals'][identifier].update(status='applying'))
+        self.change_state(lambda data: data['instruction_proposals'][identifier].update(
+            status='applying', journal_answer=answer))
+        (self.root/'agent-kit.toml').write_text('[orchestrator]\nowner = "Replacement Owner"\n')
         root_file = self.root/'AGENTS.md'
         root_file.write_text('Updated\n')
         inode = root_file.stat().st_ino
         self.proposal('proposal-apply', identifier)
         self.assertEqual(root_file.stat().st_ino, inode)
         self.assertEqual((self.root/'docs/rules/new.md').read_text(), 'Routed\n')
+
+    def test_recovery_rejects_a_replaced_board_answer(self):
+        identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
+        self.next()
+        answer = self.reply(identifier)['question']['answer']
+
+        def replace_answer(data):
+            data['instruction_proposals'][identifier].update(status='applying', journal_answer=answer)
+            data['items']['review']['questions'][0]['answer']['by'] = 'PROJECT OWNER'
+
+        self.change_state(replace_answer)
+        error = self.proposal('proposal-apply', identifier, ok=False)
+        self.assertIn('answer changed', error)
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Original\n')
 
     def test_scope_is_checkout_and_branch_and_allows_unrelated_commits(self):
         identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
@@ -200,6 +266,37 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.assertIn('active', self.next(cwd=linked, ok=False))
         self.reply(first, 'No')
         self.assertEqual(json.loads(self.next(cwd=linked))['id'], second)
+
+    def test_abandoned_checkout_can_release_an_answered_slot(self):
+        linked = self.base/'linked tree'
+        self.git('worktree', 'add', '-qb', 'other', str(linked))
+        first = self.capture(('AGENTS.md', 'Original\n', 'Linked update\n'), cwd=linked)
+        second = self.capture(('AGENTS.md', 'Original\n', 'Main update\n'))
+        self.next(cwd=linked)
+        self.reply(first)
+        discard = ('proposal-discard', first, '--abandoned', '--reason', 'Checkout removed', '--by', 'lead')
+        self.assertIn('exists', self.proposal(*discard, ok=False))
+        self.git('worktree', 'remove', str(linked))
+        self.assertIn('active', self.next(ok=False))
+        self.proposal(*discard)
+        self.assertEqual(json.loads(self.next())['id'], second)
+        old_question = self.board('list')['items'][0]['questions'][0]
+        self.assertIn('Checkout removed', old_question['resolution']['note'])
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Original\n')
+
+    def test_abandoned_discard_preserves_applying_journal(self):
+        linked = self.base/'linked tree'
+        self.git('worktree', 'add', '-qb', 'other', str(linked))
+        queued = self.capture(('AGENTS.md', 'Original\n', 'Linked update\n'), cwd=linked)
+        self.next(cwd=linked)
+        answer = self.reply(queued)['question']['answer']
+        self.change_state(lambda data: data['instruction_proposals'][queued].update(
+            status='applying', journal_answer=answer))
+        self.git('worktree', 'remove', str(linked))
+        error = self.proposal('proposal-discard', queued, '--abandoned',
+                              '--reason', 'Checkout removed', '--by', 'lead', ok=False)
+        self.assertIn('application journal', error)
+        self.assertIn('applying', self.proposal('proposal-list'))
 
     def test_diff_and_application_preserve_crlf_and_missing_final_newline(self):
         (self.root/'AGENTS.md').write_bytes(b'Original\r\nLast')
