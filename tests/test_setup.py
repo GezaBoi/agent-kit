@@ -49,8 +49,8 @@ if args == ['--version']:
 if args == ['status']:
     result = {'daemonVersion': state['daemon'], 'localDaemon': 'running',
               'connectedDaemon': 'reachable', 'private': 'SECRET_DAEMON'}
-elif args[:1] == ['inspect']:
-    result = {'id': state.get('inspect_id'), 'private': 'SECRET_AGENT'}
+elif args[:2] == ['agent', 'inspect']:
+    result = {'Id': state.get('inspect_id'), 'Private': 'SECRET_AGENT'}
 elif args == ['provider', 'ls']:
     result = [{'provider': provider, 'status': 'available',
                'enabled': 'Enabled', 'modes': ['auto', 'full-access']}
@@ -193,8 +193,8 @@ class SetupTests(unittest.TestCase):
             'PYTHONDONTWRITEBYTECODE': '1',
         }
 
-    def cli(self, *args, answers=(), status=0):
-        response = ('\n'.join(answers) + '\n') if answers else ''
+    def cli(self, *args, answers=(), interview=None, status=0):
+        response = json.dumps(interview) if interview is not None else ('\n'.join(answers) + '\n') if answers else ''
         result = subprocess.run(
             ['./agent-kit', *args], input=response, env=self.env, cwd=self.source,
             capture_output=True, text=True, timeout=30,
@@ -216,7 +216,7 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
         del self.env['PASEO_HOST']
         self.cli('setup', 'preflight', '--json', status=2)
-        self.assertEqual(self.commands(), [['--version'], ['status'], ['inspect', AGENT_ID]])
+        self.assertEqual(self.commands(), [['--version'], ['status'], ['agent', 'inspect', AGENT_ID]])
 
         self.data['inspect_id'] = AGENT_ID
         self.state_path.write_text(json.dumps(self.data))
@@ -227,6 +227,56 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn(AGENT_ID, result.stdout)
         self.assertNotIn('SECRET_', result.stdout)
         self.assertFalse(self.paseo.exists())
+
+    def agent_interview(self, **overrides):
+        self.env['PASEO_AGENT_ID'] = AGENT_ID
+        self.data['inspect_id'] = AGENT_ID
+        self.state_path.write_text(json.dumps(self.data))
+        return {'technical_level': 'technical', 'owner_name': 'Fixture Owner',
+                'providers': ['claude'], 'projects': [], **overrides}
+
+    def test_agent_apply_binds_approval_to_inputs_target_and_current_step(self):
+        extension = self.source / 'tools/setup_efficiency.py'
+        extension.write_text("""
+from tools.setup_agent import Step
+
+def steps(session):
+    def plan():
+        path = session.guide.managed_path('extension-fixture')
+        before = path.read_text() if path.exists() else ''
+
+        def run():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('applied')
+            return {'changed': True}
+
+        if before == 'applied':
+            return Step('Fixture operation', 'complete', {})
+        return Step('Fixture operation', 'ready', {}, [str(path), before], run)
+
+    return {'efficiency': plan, 'efficiency/1': plan}
+""")
+        self.addCleanup(extension.unlink)
+        interview = self.agent_interview()
+        plan = self.cli('setup', 'plan', '--json', interview=interview)
+        self.assertNotIn(interview['owner_name'], plan.stdout)
+        steps = {step['id']: step for step in json.loads(plan.stdout)['steps']}
+        receipt = steps['efficiency']['approval']
+        self.assertNotEqual(receipt, steps['efficiency/1']['approval'])
+        self.assertFalse(self.config.exists())
+        self.cli('setup', 'apply', 'efficiency/1', '--approve', receipt, interview=interview, status=2)
+        self.cli('setup', 'apply', 'efficiency', '--approve', receipt,
+                 interview={**interview, 'technical_level': 'non-technical'}, status=2)
+        self.config.mkdir()
+        path = self.config / 'extension-fixture'
+        path.write_text('changed')
+        self.cli('setup', 'apply', 'efficiency', '--approve', receipt, interview=interview, status=2)
+        self.assertEqual(path.read_text(), 'changed')
+        path.unlink()
+        result = self.cli('setup', 'apply', 'efficiency', '--approve', receipt, interview=interview)
+        self.assertTrue(json.loads(result.stdout)['changed'])
+        self.assertEqual(path.read_text(), 'applied')
+        self.cli('setup', 'apply', 'efficiency', '--approve', receipt, interview=interview, status=2)
 
     def test_preview_is_read_only_and_redacts_existing_configuration(self):
         self.paseo.mkdir()
