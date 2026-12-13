@@ -4,6 +4,8 @@
 - Show a **Waiting on you** count on Paseo sidebar workspace rows when the project has unanswered board questions or deliverables waiting on the board viewer.
 - Add `agent-kit release` to preview and approve ordered fast-forwards, test and atomically publish a version, and update registered repositories with managed-file checks and doctor. Plugin releases require candidate-bound visual smoke evidence or an explicit override. Interrupted releases can resume from verified local progress.
 - Reconcile exact-head Codex reviews and conversation markers with explicit findings flags, identify missing evidence when the review window expires, and follow replacement CI runs when GitHub cancels superseded runs.
+- Add read-only `agent-kit board lint [--json] [--all]` with repair commands for inconsistent goal links, stalled owner waits, old questions and goals without work. Link waits to an item question with `board waiting --question q-N` or a repository PR with `--pr N`. Stale-check JSON points to lint.
+- For opted-in PR size budgets, require a Lead's `## Size` reason before full review of an over-budget PR. `agent-kit pr-size --pr N` measures the exact GitHub head commit and checks for reason text without printing the body. Strict mode still fails at `split`.
 
 # 0.9.4
 

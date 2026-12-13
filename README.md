@@ -418,7 +418,7 @@ come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
 
 `agent-kit board` records project deliverables, status, next action, blockers,
 checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
-`start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `ask`, `answer`,
+`start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `lint`, `ask`, `answer`,
 `resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
 The plugin also uses `identity` for Git verification and `delivery` to record
 recipient outcomes.
@@ -488,8 +488,8 @@ checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`.
 
-`board check stale [--days N] [--all]` always emits JSON in the same shape with
-only open goals that have reached the threshold or are paused with remaining
+`board check stale [--days N] [--all]` emits JSON with a `lint_command` pointer and
+open goals that have reached the threshold or are paused with remaining
 steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
 two, `orchestrator` from day two, `owner` from day five), and `action`
@@ -497,6 +497,19 @@ two, `orchestrator` from day two, `owner` from day five), and `action`
 movement from saved goal or deliverable changes. Reads, checkpoint projections,
 delivery receipts and parking notes leave that timestamp as stored, so a day-two
 parking note still allows day-five escalation.
+
+`board lint [--json] [--all]` reports board inconsistencies with suggested fix
+commands. It reads legacy boards without migrating files or taking write locks.
+JSON includes `findings` and `unavailable_pr_checks` per repository. Findings
+leave the exit status at 0. Deliberately parked goals skip the no-work check.
+Goal reads project orphaned items under implicit goals. Use
+`board goal attach OPEN_GOAL_ID DELIVERABLE` to repair the saved link.
+Owner to-dos inferred from step text are low confidence. For exact links, use
+`board waiting DELIVERABLE --reason "..." --question q-N` for an unanswered
+question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
+Legacy reasons can reference a GitHub PR URL, `PR #123` or standalone `#123`.
+Explicit URLs can be checked across known boards even if a checkout has moved.
+When `gh` cannot verify a PR, lint still performs the local checks.
 
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board
@@ -829,24 +842,31 @@ or symlink names. Symlinks move as links and are never followed. Overlay `never_
 ### PR size budgets (0.5.0)
 
 Opt in by adding `[pr_size]` to the overlay (see the commented template).
-`target = 400` is the soft goal; `split_above = 1000` requires splitting or a
-`## Size` justification. Both count additions plus deletions in committed changes.
-Keep mechanical changes in separate PRs and plan large work as reviewable slices.
+`target = 400` is the soft goal. Above `split_above = 1000`, the Lead splits
+the PR or records a concrete reason directly under `## Size` before requesting
+review. The reviewer defers full review until the split or a valid reason.
+Both thresholds count committed additions plus deletions. Keep mechanical
+changes in their own PRs and identify them in `## Size` if they reach `split`.
 
 Run `agent-kit pr-size` before opening or updating a PR. `--base REF` overrides
 `--pr N`'s `origin/<baseRefName>`, then overlay `base`, then `origin/HEAD`.
-With `--pr`, locally available PR head refs are used; no refs are fetched.
+With `--pr`, the CLI reads the PR body and compares the exact GitHub head commit.
+The commit must be available locally. PR checks read attributes from its tree.
+The CLI fetches no refs and prints no body text.
 `--json` reports counts, exclusions by reason, file counts and the five largest
 counted files. Status is `ok` at or below target, `large` through split_above,
-`split` above it, or `exempt` when the head matches `exempt_branches`.
-Exit is warn-only (0), with `--strict` returning 1 for `split`; errors return 2.
-Without the table the command uses defaults and notes the project has not opted in;
-no size rules are added to project instructions.
+`split` above it, or `exempt` for a configured head or base match. For `split`,
+`size_justification` is `present` or `missing` with `--pr`, and `unknown`
+without it. Other statuses report `not_required`. The CLI checks for reason
+text and the reviewer judges it. Exit is warn-only (0). With `--strict`, every
+`split` returns 1, even with a reason. Errors return 2.
+Without the table the command uses defaults for reporting. Size rules are
+added to project instructions only on opt-in.
 
 `exclude` accepts repository-relative globs. Built-in exclusions always cover common
 lockfiles, `**/__snapshots__/**`, `*.snap`, `*.min.js`, `*.min.css`, and paths
-marked `linguist-generated` in `.gitattributes`; binaries count zero.
-`exempt_branches = ["release/*", "sync/*", "integration/*"]` exempts integration work.
+marked `linguist-generated` in `.gitattributes`. Binaries count zero.
+`exempt_branches = ["release/*", "sync/*", "integration/*"]` exempts those branches.
 Thresholds must be nonnegative integers and split_above must be at least target.
 
 `separate = ["docs/**", "openspec/changes/**"]` reports a subtotal of counted

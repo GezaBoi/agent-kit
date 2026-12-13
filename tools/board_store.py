@@ -134,8 +134,9 @@ def implicit_goal(goals, item):
     # projections use the same ID as the eventual on-disk migration.
     digest = hashlib.sha256(item['deliverable'].encode('utf-8')).hexdigest()
     identifier = 'implicit-'+digest
-    goals[identifier] = new_goal(identifier, item['goal'] or item['title'],
-                                 item['created_at'], item['updated_at'], implicit=True)
+    if identifier not in goals:
+        goals[identifier] = new_goal(identifier, item['goal'] or item['title'],
+                                     item['created_at'], item['updated_at'], implicit=True)
     item['_goal_id'] = identifier
 
 
@@ -380,8 +381,13 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     return item
 
 
+def goal_id(item):
+    identifier = item.get('_goal_id')
+    return identifier if isinstance(identifier, str) and identifier else None
+
+
 def goal_items(data, identifier):
-    return (item for item in data['items'].values() if item['_goal_id'] == identifier)
+    return (item for item in data['items'].values() if goal_id(item) == identifier)
 
 
 def goal_waits(item, owner, *, synthesized):
@@ -394,16 +400,21 @@ def goal_waits(item, owner, *, synthesized):
              for question in questions if question['answer'] is None and question.get('resolution') is None]
     wait = item['owner_wait']
     if item['status'] == 'waiting_on_owner' and wait:
-        # A saved wait is independent. A checkpoint wait can mirror a
-        # unique board question, but a checkpoint renewed after the answer
-        # may be asking again.
+        # A linked question already appears in the queue while unanswered.
+        # Standalone waits keep their legacy shape, including stale links.
+        reference = wait.get('question_id')
+        if (reference and wait['for'].casefold() == owner.casefold()
+                and any(question['question_id'] == reference for question in waits)):
+            return waits
+        # A checkpoint can mirror a question or renew it after the answer.
         if synthesized and wait['for'].casefold() == owner.casefold():
             matches = [question for question in questions if question['text'] == wait['reason']]
             if len(matches) == 1:
                 answer = matches[0]['answer']
                 if answer is None or datetime.fromisoformat(wait['since']) <= datetime.fromisoformat(answer['at']):
                     return waits
-        waits.append({'deliverable': deliverable, **wait})
+        waits.append({'deliverable': deliverable, **{key: value for key, value in wait.items()
+                                                     if key != 'question_id'}})
     return waits
 
 

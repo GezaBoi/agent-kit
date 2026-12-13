@@ -13,6 +13,7 @@ import sys
 import time
 from uuid import uuid4
 
+from . import board_lint
 from . import board_store as store
 from .cli import ArgumentParser
 
@@ -35,11 +36,11 @@ def one_line(value):
     return clean
 
 
-def positive_days(value):
-    days = int(value)
-    if days < 1:
-        raise argparse.ArgumentTypeError('days must be positive')
-    return days
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return number
 
 
 def slug(value):
@@ -171,9 +172,17 @@ def block(item, args, stamp, by):
 
 def waiting(item, args, stamp, by):
     require_active(item)
+    if args.question:
+        question = find(item['questions'], args.question, 'question')
+        if question['answer'] is not None or question.get('resolution') is not None:
+            raise ValueError('waiting requires an unanswered question')
     transition(item, 'waiting_on_owner', stamp)
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
                           'since': stamp}
+    if args.question:
+        item['owner_wait']['question_id'] = args.question
+    if args.pr:
+        item['owner_wait']['pr_number'] = args.pr
     return 'Waiting on '+item['owner_wait']['for']+': '+args.reason, {}
 
 
@@ -441,6 +450,8 @@ def parser():
     listing.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
     command('identity')
+    lint = command('lint')
+    lint.add_argument('--all', action='store_true', help='lint all known repositories, from any directory')
 
     create = command('add')
     create.add_argument('title', type=nonempty, help='deliverable title')
@@ -467,6 +478,9 @@ def parser():
     wait = mutation('waiting', waiting)
     wait.add_argument('--for', dest='recipient', type=nonempty)
     wait.add_argument('--reason', type=nonempty, required=True)
+    reference = wait.add_mutually_exclusive_group()
+    reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
+    reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
     mutation('done', done)
     activity = mutation('log', log)
     activity.add_argument('note', type=nonempty, nargs='?')
@@ -486,7 +500,7 @@ def parser():
     flag.add_argument('--by', type=nonempty)
     flag.add_argument('--note', type=nonempty, required=True)
     stale = command('stale', checks)
-    stale.add_argument('--days', type=positive_days, default=2)
+    stale.add_argument('--days', type=positive_int, default=2)
     stale.add_argument('--all', action='store_true', help='check all known repositories')
     stale.set_defaults(json=True)
 
@@ -639,12 +653,13 @@ def change_goal(data, args, repo, stamp):
 
     if args.goal == 'attach':
         item = locate(data['items'], args.deliverable)
-        previous = locate_goal(data, item['_goal_id'])
+        previous = data['goals'].get(store.goal_id(item))
         if previous is goal:
             return goal
-        require_open_goal(previous)
+        if previous is not None:
+            require_open_goal(previous)
+            previous['updated_at'] = stamp
         item['_goal_id'] = goal['id']
-        previous['updated_at'] = stamp
     elif args.goal == 'done':
         if any(item['status'] in store.RUNNING for item in store.goal_items(data, goal['id'])):
             raise ValueError('goal still has running deliverables')
@@ -676,12 +691,16 @@ def mutate_goal(args, directory, root, common, repo):
 
 
 def goal_listing(data, repo, args, timestamp):
-    grouped = {identifier: [] for identifier in data['goals']}
+    saved_goals = data['goals'].copy()
+    grouped = {}
     for item in data['items'].values():
-        grouped[item['_goal_id']].append(item)
+        if store.goal_id(item) not in saved_goals:
+            item = item.copy()
+            store.implicit_goal(saved_goals, item)
+        grouped.setdefault(store.goal_id(item), []).append(item)
     goals = []
-    for identifier, goal in sorted(data['goals'].items()):
-        projected = store.project_goal(goal, grouped[identifier], repo, timestamp,
+    for identifier, goal in sorted(saved_goals.items()):
+        projected = store.project_goal(goal, grouped.get(identifier, []), repo, timestamp,
                                        getattr(args, 'viewer', 'Casey'))
         if args.verb == 'check':
             stale = store.stale_goal(projected, timestamp, args.days)
@@ -747,9 +766,11 @@ def mutate(args, directory, root, common, repo):
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
+            goal = data['goals'].get(store.goal_id(item))
+            if goal is None:
+                raise ValueError('deliverable has no saved goal; use board goal attach first')
             before = deepcopy(item)
             note, extras = args.handler(item, args, stamp, by)
-            goal = locate_goal(data, item['_goal_id'])
             if item['status'] in store.RUNNING:
                 require_open_goal(goal)
             if deliverable_moved(before, item, note, by, args.verb):
@@ -830,6 +851,9 @@ def main(argv=None):
             return 0
         directory = store.board_directory()
         timestamp = store.now()
+        if args.verb == 'lint':
+            board_lint.emit(board_lint.report(directory, args.all, timestamp), args.json)
+            return 0
         reading_goals = ((args.verb == 'goal' and args.goal == 'list')
                          or (args.verb == 'check' and args.check == 'stale'))
         if reading_goals and args.all:
@@ -871,6 +895,8 @@ def main(argv=None):
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
             else:
                 result = mutate(args, directory, root, common, repo)
+        if args.verb == 'check' and args.check == 'stale':
+            result['lint_command'] = 'agent-kit board lint' + (' --all' if args.all else '')
         emit(result, args.json)
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:

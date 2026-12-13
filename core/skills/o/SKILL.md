@@ -18,6 +18,7 @@ Do this quietly. Don't ask the owner anything yet.
 1. Read the board from this project:
    - `agent-kit board goal list --json`;
    - `agent-kit board list --json`;
+   - `agent-kit board lint`;
    - `agent-kit board check stale`.
 2. Check each open goal, deliverable, owner question and "waiting" marker (`owner_wait`) against live evidence before trusting it:
    - the assigned agents (`paseo` status and last activity);
@@ -26,11 +27,11 @@ Do this quietly. Don't ask the owner anything yet.
    - what was already said in this chat.
 
    With more than about eight items, send the evidence gathering to a Scout subagent. Keep only its per-item verdicts.
-3. Fix what you can settle yourself, and record each fix on the board:
+3. Reconcile lint findings and record each fix on the board. Verify low-confidence owner to-dos before recording them.
    - record progress that actually happened;
    - mark a deliverable done when its PR merged;
    - clear a "waiting" marker whose reason no longer holds, for example a PR it waits on has merged. Use `board start`, `board done` or `board block` with the true state;
-   - resolve a question that was already answered or no longer applies, with `board resolve ... --note`;
+   - resolve answered questions with `board resolve ... --note` once the answer is handled. Follow up on unanswered questions that still need a decision;
    - restart or re-dispatch stalled work that is within your authority.
 
    Anything that needs the owner goes on the agenda instead. Examples: closing a goal, a real decision, an approval gate, something you can't judge.
@@ -72,7 +73,7 @@ Write the brief as normal text **immediately** before the question tool call, wi
 3. Once the owner decides, act right away:
    - record the decision on the board: `board resolve` (or `board ask --follow-up` if a new question remains), `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
-   - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
+   - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
    - save any draft the owner has to send or use (a message, a query) to a file under `agent-kit evidence path <deliverable> --create`, then reference that path in the reason. Never leave a draft only in the chat;
    - confirm in one line;
    - move to the next item.

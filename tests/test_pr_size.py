@@ -1,4 +1,4 @@
-import unittest, json, sys
+import unittest, json, os, shutil, sys
 from test_kit import KitTests as _Fixture, run, ROOT, generate
 from tools import machine
 
@@ -26,6 +26,7 @@ class PrSizeTests(unittest.TestCase):
         self.assertEqual(result['counted_files'],3)
         self.assertEqual(result['excluded_files'],3)
         self.assertEqual(result['status'],'split')
+        self.assertEqual(result['size_justification'],'unknown')
         self.assertEqual(self.size('--strict',ok=False).returncode,1)
         self.assertEqual(self.size().returncode,0)
     def test_thresholds_and_exempt(self):
@@ -56,17 +57,96 @@ class PrSizeTests(unittest.TestCase):
         import os, subprocess
         old=os.getcwd(); self.addCleanup(os.chdir,old); os.chdir(self.repo)
         real=subprocess.run
+        head = run('git','rev-parse','HEAD',cwd=self.repo).stdout.strip()
         def gh(args,**kwargs):
             if args[0]=='gh':
-                return subprocess.CompletedProcess(args,0,json.dumps({'baseRefName':'main','headRefName':'main'}),'')
+                return subprocess.CompletedProcess(args,0,json.dumps(
+                    {'baseRefName':'main','headRefName':'main','headRefOid':head}),'')
             return real(args,**kwargs)
         with patch('tools.pr_size.subprocess.run',side_effect=gh):
             self.assertEqual(report(pr=1)['base'],'origin/main')
             self.assertEqual(report(base='HEAD',pr=1)['base'],'HEAD')
-        run('git','branch','-m','feature',cwd=self.repo)
-        run('git','update-ref','-d','refs/remotes/origin/main',cwd=self.repo)
+        head = 'f' * 40
         with patch('tools.pr_size.subprocess.run',side_effect=gh):
             with self.assertRaisesRegex(ValueError,'not local'): report(pr=1)
+
+    def test_pr_body_reports_justification_without_printing_it(self):
+        (self.repo/'work.py').write_text('line\n'*4)
+        (self.repo/'generated.py').write_text('generated\n'*10)
+        (self.repo/'.gitattributes').write_text('generated.py linguist-generated\n')
+        run('git','branch','feature',cwd=self.repo)
+        run('git','checkout','-b','pr-commit',cwd=self.repo)
+        self.commit()
+        head = run('git','rev-parse','HEAD',cwd=self.repo).stdout.strip()
+        run('git','checkout','feature',cwd=self.repo)
+        (self.repo/'.gitattributes').write_text('work.py linguist-generated\n')
+        (self.repo/'agent-kit.toml').write_text('[pr_size]\ntarget=2\nsplit_above=3\n')
+        bin_dir = self.base/'bin'
+        bin_dir.mkdir()
+        gh = bin_dir/'gh'
+        gh.write_text('#!/bin/sh\n[ "$4" = --json ] && [ "$5" = baseRefName,headRefName,headRefOid,body ] || exit 99\n'
+                      'printf "%s" "$TEST_PR_METADATA"\n')
+        gh.chmod(0o700)
+        self.env['PATH'] = str(bin_dir) + os.pathsep + os.environ['PATH']
+        self.assertEqual(json.loads(self.size('--json').stdout)['counted_lines'], 0)
+        metadata = {'baseRefName':'main', 'headRefName':'feature', 'headRefOid':head}
+        cases = {
+            '## Summary\nPrivate reason text': 'missing',
+            '## Size\n\n## Testing\nPrivate testing text': 'missing',
+            '## Size\n\nTesting\n-------\nPrivate testing text': 'missing',
+            '## Size\n\nIntegration\nTesting\n-------\nTests passed.': 'missing',
+            '## Size\n\nIntegration\n    Testing\n-------\nTests passed.': 'missing',
+            '## Size\n\n    Private indented code example': 'missing',
+            '## Size\n<!-- Private template text -->\n- **TBD**': 'missing',
+            '~~~markdown\n## Size\nPrivate example text\n~~~': 'missing',
+            '## Size\n> Private quoted text\n```\nPrivate sample\n```': 'missing',
+            '## Size ##\n- Private reason requires an atomic compatibility change.': 'present',
+        }
+        for body, expected in cases.items():
+            with self.subTest(expected=expected):
+                self.env['TEST_PR_METADATA'] = json.dumps(dict(metadata, body=body))
+                result = self.size('--pr','12','--json','--strict',ok=False)
+                self.assertEqual(result.returncode, 1)
+                report = json.loads(result.stdout)
+                self.assertEqual((report['status'],report['size_justification']), ('split',expected))
+                self.assertEqual(report['counted_lines'], 5)
+                self.assertEqual(report['excluded_lines']['generated'], 10)
+                self.assertNotIn('Private',result.stdout + result.stderr)
+        self.env['TEST_PR_METADATA'] = json.dumps(
+            dict(metadata, body='## Size\n<!-- Private template text -->'))
+        human = self.size('--pr','12')
+        self.assertIn('Missing justification',human.stdout)
+        self.assertNotIn('Private',human.stdout + human.stderr)
+        (self.repo/'agent-kit.toml').write_text('[pr_size]\nexempt_branches=["feature"]\n')
+        exempt = json.loads(self.size('--pr','12','--json','--strict').stdout)
+        self.assertEqual((exempt['status'], exempt['size_justification']), ('exempt','not_required'))
+
+        git = bin_dir/'git'
+        git.write_text("""#!/bin/sh
+case "$1:$2" in
+    check-attr:--source=*) printf '%s\n' 'error: unknown option' >&2; exit 129 ;;
+esac
+exec "$TEST_REAL_GIT" "$@"
+""")
+        git.chmod(0o700)
+        self.env['TEST_REAL_GIT'] = shutil.which('git')
+        older_git = json.loads(self.size('--pr','12','--json').stdout)
+        self.assertEqual(older_git['counted_lines'], 5)
+        self.assertEqual(older_git['excluded_lines']['generated'], 10)
+
+    def test_rename_keeps_existing_counts_and_configured_exclusions(self):
+        (self.repo/'old.txt').write_text('same\n'*20)
+        self.commit()
+        run('git','update-ref','refs/remotes/origin/main','HEAD',cwd=self.repo)
+        run('git','mv','old.txt','renamed.txt',cwd=self.repo)
+        (self.repo/'pnpm-lock.yaml').write_text('lock\n'*10)
+        (self.repo/'translations').mkdir()
+        (self.repo/'translations'/'en').write_text('translation\n'*20)
+        self.commit()
+        (self.repo/'agent-kit.toml').write_text('[pr_size]\ntarget=1\nsplit_above=3\nexclude=["translations/**"]\n')
+        result = json.loads(self.size('--base','origin/main','--json').stdout)
+        self.assertEqual((result['status'], result['counted_lines']), ('split', 40))
+        self.assertEqual(result['excluded_lines'], {'default':10,'overlay':20,'generated':0})
 
     def test_names_subdirectories_and_default_patterns(self):
         for name in ('nested/__snapshots__/a','test.snap','app.min.js','app.min.css','nested/Cargo.lock','line\nname.py'):
@@ -120,10 +200,12 @@ class PrSizeTests(unittest.TestCase):
         old=os.getcwd(); self.addCleanup(os.chdir,old); os.chdir(self.repo)
         (self.repo/'agent-kit.toml').write_text('[pr_size]\nexempt_bases=["main"]\n')
         run('git','branch','pr-head',cwd=self.repo)
+        head = run('git','rev-parse','pr-head',cwd=self.repo).stdout.strip()
         real=subprocess.run
         def gh(args,**kwargs):
             if args[0]=='gh':
-                return subprocess.CompletedProcess(args,0,json.dumps({'baseRefName':'main','headRefName':'pr-head'}),'')
+                return subprocess.CompletedProcess(args,0,json.dumps(
+                    {'baseRefName':'main','headRefName':'pr-head','headRefOid':head}),'')
             return real(args,**kwargs)
         with patch('tools.pr_size.subprocess.run',side_effect=gh):
             self.assertEqual(report(base='HEAD',pr=1)['status'],'exempt')

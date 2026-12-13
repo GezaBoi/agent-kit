@@ -76,6 +76,176 @@ esac
         key = self.board('list')['repository_key']
         return self.state/'agent-kit'/'board'/(key+'.json')
 
+    def test_lint_is_read_only_for_empty_and_legacy_boards(self):
+        self.assertEqual(self.board('lint')['findings'], [])
+        self.assertFalse(self.state.exists())
+        self.board('add', 'Legacy work')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        data['version'] = 1
+        del data['goals'], data['items']['work']['_goal_id']
+        path.write_text(json.dumps(data))
+        path.with_suffix('.lock').unlink()
+        original = path.read_bytes(), path.stat().st_ino
+        local = self.board('lint')
+        self.assertEqual(local['repository_key'], data['repository']['repository_key'])
+        self.assertEqual(local['findings'][0]['code'], 'goal_without_work')
+        self.assertEqual(self.board('lint', '--all', cwd=self.base)['repositories'][0], local)
+        self.assertEqual((path.read_bytes(), path.stat().st_ino), original)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        human = self.run_cmd(CLI, 'board', 'lint').stdout
+        self.assertIn(local['repository_key'], human)
+        self.assertIn('agent-kit board goal step add', human)
+
+    def test_lint_goal_and_question_findings_use_actionable_commands(self):
+        self.board('goal', 'create', 'Owner gate', '--id', 'approval', '--step', 'Alex to approve the plan')
+        self.board('goal', 'park', 'approval', '--reason', 'Waiting for Alex to approve')
+        self.board('goal', 'create', 'Deliberate hold', '--id', 'hold')
+        self.board('goal', 'park', 'hold', '--reason', 'Waiting for the owner-approved release train')
+        self.board('goal', 'create', 'Empty', '--id', 'empty')
+        self.board('add', 'Review plan', '--goal-id', 'approval')
+        self.board('add', 'Running', '--deliverable', 'running')
+        self.board('start', 'running', '--next', 'Keep working')
+        self.board('ask', 'work', 'Can you approve?')
+        self.board('ask', 'work', 'Can we start?')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        older = datetime.now(timezone.utc) - timedelta(days=3, hours=1)
+        data['items']['work']['questions'][0]['asked_at'] = older.isoformat()
+        path.write_text(json.dumps(data))
+        findings = {row['code']: row for row in self.board('lint')['findings']}
+        self.assertEqual(set(findings), {'old_unanswered_question', 'parked_for_owner',
+                                        'owner_todo_without_wait', 'goal_without_work'})
+        self.assertEqual(findings['goal_without_work']['goal_id'], 'empty')
+        self.assertEqual(findings['owner_todo_without_wait']['confidence'], 'low')
+        self.assertIn('agent-kit board waiting work', findings['owner_todo_without_wait']['fixes'][0])
+        self.assertIn('agent-kit board goal reopen approval', findings['parked_for_owner']['fixes'])
+        self.assertIn('agent-kit board ask', findings['parked_for_owner']['fixes'][-1])
+        self.assertEqual(findings['old_unanswered_question']['question_id'], 'q-1')
+        self.assertEqual(findings['old_unanswered_question']['fixes'][0], 'agent-kit board show work --json')
+        self.board('waiting', 'work', '--reason', 'Approve the plan', '--question', 'q-1')
+        self.assertNotIn('owner_todo_without_wait', {row['code'] for row in self.board('lint')['findings']})
+
+    def test_lint_and_attach_recover_missing_and_dangling_v2_links(self):
+        self.board('goal', 'create', 'Destination', '--id', 'destination', '--step', 'Repair links')
+        for deliverable in ('work', 'dangling', 'linked'):
+            self.board('add', deliverable, '--deliverable', deliverable)
+        self.board('start', 'work', '--next', 'Keep working')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        del data['items']['work']['_goal_id']
+        data['items']['dangling']['_goal_id'] = 'missing-source'
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        findings = {row.get('deliverable'): row for row in self.board('lint')['findings']}
+        self.assertEqual(findings['work']['code'], 'unlinked_deliverable')
+        self.assertEqual(findings['dangling']['code'], 'dangling_deliverable')
+        self.assertEqual(findings['dangling']['goal_id'], 'missing-source')
+        self.assertNotIn('linked', findings)
+        listed = self.board('goal', 'list')['goals']
+        self.assertEqual({item['deliverable'] for goal in listed for item in goal['deliverables']},
+                         {'work', 'dangling', 'linked'})
+        self.assertEqual(self.board('check', 'stale')['lint_command'], 'agent-kit board lint')
+        self.assertEqual(self.board('check', 'stale', '--all')['lint_command'], 'agent-kit board lint --all')
+        self.assertEqual(path.read_bytes(), before)
+        for deliverable in ('work', 'dangling'):
+            self.board('goal', 'attach', 'destination', deliverable)
+        self.assertFalse(any(row.get('deliverable') in ('work', 'dangling')
+                             for row in self.board('lint')['findings']))
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved['items']['work']['status'], 'in_progress')
+        self.assertEqual(saved['items']['work']['_goal_id'], 'destination')
+
+    def test_wait_question_is_item_scoped_and_lint_reconciles_exactly(self):
+        self.board('add', 'Work')
+        self.board('add', 'Other', '--deliverable', 'other')
+        self.board('ask', 'other', 'Owner decision?')
+        self.assertIn('unknown question', self.rejected('waiting', 'work', '--reason', 'Check', '--question', 'q-1'))
+        self.assertIn('positive', self.rejected('waiting', 'work', '--reason', 'Check', '--pr', '0'))
+        first = self.board('ask', 'work', 'First decision?')['question']['id']
+        second = self.board('ask', 'work', 'Second decision?')['question']['id']
+        wait = self.board('waiting', 'work', '--reason', 'Ignore PR #123 in this reason',
+                          '--question', second)['item']['owner_wait']
+        self.assertEqual(wait['question_id'], second)
+        goals = self.board('goal', 'list')['goals']
+        waits = next(goal['owner_waits'] for goal in goals if goal['title'] == 'Work')
+        self.assertEqual([wait['question_id'] for wait in waits], [first, second])
+        self.board('answer', 'work', first, '--text', 'Yes')
+        self.assertFalse(any(row['code'] == 'stale_question_wait' for row in self.board('lint')['findings']))
+        self.board('answer', 'work', second, '--text', 'Yes')
+        self.assertIn('unanswered question',
+                      self.rejected('waiting', 'work', '--reason', 'Check', '--question', second))
+        def verify_stale_wait():
+            lint = self.board('lint')
+            self.assertEqual(lint['unavailable_pr_checks'], 0)
+            self.assertEqual(next(row['question_id'] for row in lint['findings']
+                                  if row['code'] == 'stale_question_wait'), second)
+        verify_stale_wait()
+        self.board('resolve', 'work', second, '--note', 'Handled')
+        verify_stale_wait()
+        self.board('start', 'work', '--next', 'Act on the answer')
+        self.assertFalse(any(row['code'] == 'stale_question_wait' for row in self.board('lint')['findings']))
+
+    def test_pr_wait_uses_explicit_repository_and_local_board_cwd(self):
+        other = self.make_repo('other')
+        self.run_cmd('git', 'remote', 'add', 'origin', 'git@github.com:Owner/first.git')
+        self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/owner/second.git', cwd=other)
+        self.board('add', 'Work')
+        self.board('waiting', 'work', '--reason', 'Ignore PR #72', '--pr', '7')
+        self.board('add', 'Legacy', '--deliverable', 'legacy')
+        self.board('waiting', 'legacy', '--reason', 'Wait for https://github.com/Upstream/Project/pull/42/files')
+        self.board('add', 'Other work', cwd=other)
+        self.board('waiting', 'work', '--reason', 'Wait for PR #7, pull request 8 and #10997. See other/repo#11.',
+                   cwd=other)
+        gh = self.bin/'gh'
+        gh.write_text("""#!/bin/sh
+[ "$1 $2 $6 $7" = 'pr view --json state' ] && [ "$4" = --repo ] || exit 99
+case "${PWD##*/}:$5:$3" in
+    repo:github.com/owner/first:7) printf '%s' '{"state":"MERGED"}' ;;
+    repo:github.com/upstream/project:42) printf '%s' '{"state":"CLOSED"}' ;;
+    other:github.com/owner/second:7) printf '%s' '{"state":"OPEN"}' ;;
+    other:github.com/owner/second:8) printf '%s' 'private gh failure' >&2; exit 1 ;;
+    other:github.com/owner/second:10997) printf '%s' '{"state":"MERGED"}' ;;
+    :github.com/upstream/project:42) [ "$PWD" = / ] || exit 99; printf '%s' '{"state":"CLOSED"}' ;;
+    *) exit 99 ;;
+esac
+""")
+        gh.chmod(0o700)
+        result = self.run_cmd(CLI, 'board', 'lint', '--all', '--json', cwd=self.base)
+        self.assertEqual(result.stderr, '')
+        self.assertNotIn('private gh failure', result.stdout)
+        repos = {Path(row['cwd']).name: row for row in json.loads(result.stdout)['repositories']}
+        terminal = [row for row in repos['repo']['findings'] if row['code'] == 'terminal_pr_wait']
+        self.assertEqual({(row['pr_repository'], row['pr_number'], row['pr_state']) for row in terminal},
+                         {('github.com/owner/first', 7, 'MERGED'), ('github.com/upstream/project', 42, 'CLOSED')})
+        self.assertEqual(repos['repo']['unavailable_pr_checks'], 0)
+        self.assertEqual(repos['other']['unavailable_pr_checks'], 1)
+        terminal = [row for row in repos['other']['findings'] if row['code'] == 'terminal_pr_wait']
+        self.assertEqual([row['pr_number'] for row in terminal], [10997])
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        for saved_cwd in (other, self.base/'missing'):
+            with self.subTest(saved_cwd=saved_cwd):
+                data['repository']['cwd'] = str(saved_cwd)
+                path.write_text(json.dumps(data))
+                repos = self.board('lint', '--all', cwd=self.base)['repositories']
+                report = next(row for row in repos if row['repository_key'] == data['repository']['repository_key'])
+                self.assertEqual(report['unavailable_pr_checks'], 1)
+                self.assertEqual([row['pr_number'] for row in report['findings'] if row['code'] == 'terminal_pr_wait'], [42])
+
+    def test_pr_lookup_timeout_preserves_local_findings(self):
+        self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/owner/project.git')
+        self.board('add', 'Work')
+        self.board('waiting', 'work', '--reason', 'Check the PR', '--pr', '4')
+        gh = self.bin/'gh'
+        gh.write_text("#!/bin/sh\nprintf '%s' 'private gh failure' >&2\nexec sleep 30\n")
+        gh.chmod(0o700)
+        result = self.run_cmd(CLI, 'board', 'lint', '--json', timeout=10)
+        self.assertEqual(result.stderr, '')
+        lint = json.loads(result.stdout)
+        self.assertEqual(lint['unavailable_pr_checks'], 1)
+        self.assertEqual([row['code'] for row in lint['findings']], ['goal_without_work'])
+
     def test_goal_migration_preserves_legacy_history_and_projects_globally(self):
         self.assertEqual(self.board('goal', 'list')['goals'], [])
         self.assertEqual(self.board('check', 'stale')['goals'], [])
