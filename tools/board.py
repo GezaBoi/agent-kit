@@ -2,6 +2,7 @@
 import argparse
 from copy import deepcopy
 from datetime import datetime
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -437,6 +438,7 @@ def parser():
     listing = command('list', viewer=True)
     listing.add_argument('--all', action='store_true', help='discover all known repositories, from any directory')
     listing.add_argument('--deliverable', type=slug, help='return only this deliverable')
+    listing.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
     command('identity')
 
@@ -568,6 +570,18 @@ def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
     return {**repo, 'items': [store.project_item(item, repo, timestamp, args.viewer, discover_design=args.all)
                                for item in sorted(matches, key=lambda row: row['deliverable'])]}
+
+def attention_count(data, viewer, timestamp, repository_matches):
+    repo = data['repository']
+    count = 0
+    for saved in data['items'].values():
+        if saved['status'] == 'done':
+            continue
+        item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
+        count += item['derived']['waiting_on_you']
+        count += sum(question['answer'] is None and not question.get('resolution')
+                     for question in item['questions'])
+    return {'repository_key': repo['repository_key'], 'count': count}
 
 
 def locate_goal(data, identifier):
@@ -757,7 +771,8 @@ def emit(result, as_json):
         return
     if 'repositories' in result:
         for repository in result['repositories']:
-            print(repository['project'])
+            if 'project' in repository:
+                print(repository['project'])
             emit(repository, False)
     elif 'items' in result:
         for item in result['items']:
@@ -780,6 +795,8 @@ def emit(result, as_json):
             print('Question: '+question['id'])
             if question.get('resolution') is not None:
                 print('Resolution: '+question['resolution']['note'])
+    elif 'count' in result:
+        print(f"{result['repository_key']}\t{result['count']}")
     else:
         print(result['repository_key'])
 
@@ -793,6 +810,8 @@ def parse_cli(argv):
         cli.error('unrecognized arguments: '+' '.join(extra))
     if args.verb == 'answer' and args.text is None and not getattr(args, 'payload_stdin', False):
         args._answer_parser.error('answer requires --text')
+    if args.verb == 'list' and args.attention_counts and (not args.all or args.deliverable):
+        cli.error('--attention-counts requires --all and cannot be combined with --deliverable')
     return args
 
 
@@ -817,8 +836,14 @@ def main(argv=None):
             result = {'repositories': [goal_listing(store.migrate(data), data['repository'], args, timestamp)
                                        for data in store.discovery(directory)]}
         elif args.verb == 'list' and args.all:
-            result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
-                                       for data in store.discovery(directory)]}
+            boards = store.discovery(directory)
+            if args.attention_counts:
+                repository_matches = cache(store.same_repository)
+                result = {'repositories': [attention_count(data, args.viewer, timestamp, repository_matches)
+                                           for data in boards]}
+            else:
+                result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
+                                           for data in boards]}
         else:
             root, common, repo = store.context(Path.cwd())
             if reading_goals:

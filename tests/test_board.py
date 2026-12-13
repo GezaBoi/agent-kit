@@ -210,6 +210,28 @@ esac
             self.rejected('goal', 'step', 'add', 'phases', 'Invalid phase', '--phase', bad)
         self.assertEqual(self.board('goal', 'list')['goals'][0]['steps'], completed['steps'])
 
+    def test_attention_counts_include_only_unanswered_questions_and_viewer_waits(self):
+        self.board('add', 'Open item', '--deliverable', 'open')
+        self.board('ask', 'open', 'First question?')
+        self.board('ask', 'open', 'Second question?')
+        self.board('answer', 'open', 'q-2', '--text', 'Answered', '--by', 'Alex')
+        self.board('waiting', 'open', '--for', 'Alex', '--reason', 'Verify result')
+        self.board('add', 'Waiting on vendor', '--deliverable', 'vendor')
+        self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability')
+        self.board('add', 'Done', '--deliverable', 'finished')
+        self.board('ask', 'finished', 'Obsolete question')
+        self.board('done', 'finished')
+        key = self.board('identity')['repository_key']
+        path = self.state_file()
+        before = path.read_bytes()
+
+        def counts(viewer):
+            return self.board('list', '--all', '--attention-counts', '--viewer', viewer, cwd=self.base)
+
+        self.assertEqual(counts('alex'), {'repositories': [{'repository_key': key, 'count': 2}]})
+        self.assertEqual(counts('Casey'), {'repositories': [{'repository_key': key, 'count': 1}]})
+        self.assertEqual(path.read_bytes(), before)
+
     def test_goal_questions_wait_until_answered_even_on_planned_and_blocked_items(self):
         self.board('goal', 'create', 'Coordinate release', '--id', 'release')
         self.board('add', 'Planned', '--goal-id', 'release')
@@ -606,6 +628,8 @@ esac
         self.assertEqual(row['blockers'][0]['text'], 'Await lock fix')
         self.assertEqual(row['status'], 'waiting_on_owner')
         self.assertEqual(row['owner_wait']['for'], 'Alex')
+        counts = self.board('list', '--all', '--attention-counts', '--viewer', 'Alex', cwd=self.base)
+        self.assertEqual(counts['repositories'], [{'repository_key': row['repository_key'], 'count': 1}])
         self.assertEqual(row['design'], {'slug': 'mockups', 'artboards': ['Project board'],
                                          'source': 'detected'})
         projected = self.board('goal', 'list')['goals'][0]

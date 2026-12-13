@@ -432,6 +432,11 @@ the button is disabled and the board shows why. The connected Paseo host must
 support queueing prompts from plugins, as supplied by the Work Board's Paseo
 0.20.0 minimum.
 
+The **Waiting on you** badge on a Paseo sidebar workspace row counts that
+project's unanswered board questions and deliverables waiting on the board
+viewer. Zero counts are hidden. Toggle the badge under the sidebar's **Show**
+menu. The badge requires the agent-kit launcher from this release.
+
 Leads and Orchestrators create and maintain items. Workers check only their own
 assigned checklist items and report outcomes to the Lead. Record owner questions
 with `agent-kit board ask` and report them through the normal owner channel.

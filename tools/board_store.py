@@ -292,7 +292,7 @@ def refresh_local_designs(directory, repository, root, common, items, matches):
     return current
 
 
-def checkpoint(item, repository):
+def checkpoint(item, repository, repository_matches=same_repository):
     owner = item.get('owner')
     if not owner or not AGENT_ID.fullmatch(owner) or (item.get('role') or '').casefold() not in ('lead', ''):
         return {}, None
@@ -302,7 +302,7 @@ def checkpoint(item, repository):
         return {}, None
     repo_path = repo_path.resolve()
     if repo_path.exists():
-        if not same_repository(repo_path, repository['repository_key']):
+        if not repository_matches(repo_path, repository['repository_key']):
             return {}, None
     elif str(repo_path) not in (item['worktree'], repository['cwd']):
         return {}, None
@@ -319,8 +319,8 @@ def entry_text(entry):
     return text(entry.get('text')) if isinstance(entry, dict) else text(entry)
 
 
-def checkpoint_projection(item, saved, repository):
-    data, stamp = checkpoint(saved, repository)
+def checkpoint_projection(item, saved, repository, repository_matches=same_repository):
+    data, stamp = checkpoint(saved, repository, repository_matches)
     if not stamp:
         return
     if not saved.get('_explicit_goal'):
@@ -349,14 +349,15 @@ def checkpoint_projection(item, saved, repository):
                               'since': stamp}
 
 
-def project_item(saved, repository, timestamp, viewer, *, discover_design=False):
+def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
+                 repository_matches=same_repository):
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
     item.setdefault('delivery_receipts', [])
     item['repository_key'] = repository['repository_key']
     item['project'] = repository['project']
     if discover_design:
         refresh_design(item, repository)
-    checkpoint_projection(item, saved, repository)
+    checkpoint_projection(item, saved, repository, repository_matches)
     for check in item['checklist']:
         if check['status'] == 'flagged' and item['status'] != 'done':
             item['blockers'].append({'text': check['note'], 'severity': 'normal', 'since': check['since']})

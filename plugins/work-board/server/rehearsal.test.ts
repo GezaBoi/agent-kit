@@ -21,6 +21,7 @@ import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
   boardActionRpc,
+  boardAttentionRpc,
   boardChatRpc,
   boardGoalListRpc,
   boardItem,
@@ -757,6 +758,19 @@ test("global actions use a verified linked workspace when roots disagree and rej
   const action = { ...preview, scope: f.target.scope, confirmedRecipients };
   await f.rpc(boardActionRpc, action);
   assert.deepEqual(f.messages.map(([id]) => id), ["lead", "parent"]);
+});
+
+test("sidebar attention sends only counts through verified Git placements", async (t) => {
+  const f = await fixture(t);
+  f.directory[0].projectRootPath = f.foreign;
+  f.cli(f.linked, "waiting", "work", "--for", "Casey", "--reason", "Verify result");
+  let result = await f.rpc(boardAttentionRpc, {});
+  assert.deepEqual(result.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 2 });
+  assert.deepEqual(f.messages, []);
+
+  f.directory.push({ projectId: "duplicate", projectRootPath: f.linked, projectKind: "git" });
+  result = await f.rpc(boardAttentionRpc, {});
+  assert.ok(result.projects.every(({ projectId }) => projectId !== "project" && projectId !== "duplicate"));
 });
 
 test("an archive between preview and confirm requires a new confirmation", async (t) => {

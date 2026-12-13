@@ -191,6 +191,17 @@ export const boardListRpc = defineRpc({
   }),
 });
 
+export const boardAttentionCount = z.object({
+  repository_key: repositoryKey,
+  count: z.number().int().nonnegative(),
+});
+
+export const boardAttentionRpc = defineRpc({
+  name: "board.attention",
+  input: z.strictObject({}),
+  output: z.object({ projects: z.array(z.object({ projectId: id, count: boardAttentionCount.shape.count })) }),
+});
+
 export const boardShowRpc = defineRpc({
   name: "board.show",
   input: z.strictObject(target),
