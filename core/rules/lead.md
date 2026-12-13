@@ -28,7 +28,7 @@ Leave no uncommitted work at handoff: commit it on the deliverable branch so it 
 
 Archiving cascades to children and can kill their running work; messaging children does not protect them.
 Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
-Mark the deliverable done on the board before archiving its agent once the promised outcome is complete.
+Once the promised outcome is complete, run `agent-kit board done DELIVERABLE` before archiving its agent. The board updates linked goal steps automatically.
 If shipping is part of the promise and release work remains, keep the deliverable and its owner active until shipment. Record the release as the next action.
 Always archive via `agent-kit agents archive <agent-id>`.
 

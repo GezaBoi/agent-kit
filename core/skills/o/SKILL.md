@@ -34,7 +34,7 @@ Do this quietly. Don't ask the owner anything yet.
    With more than about eight items, send the evidence gathering to a Scout subagent. Keep only its per-item verdicts.
 3. Verify and reconcile stale-check and lint findings, then record each fix on the board. Verify low-confidence owner to-dos before recording them.
    - record progress that actually happened;
-   - mark a deliverable done once its promised outcome is complete and before archiving its agent. If the promise includes shipment, keep the deliverable and its owner active with release as the next action until the release ships;
+   - once the promised outcome is complete, run `agent-kit board done DELIVERABLE` before archiving its agent. The board updates linked goal steps automatically. If the promise includes shipment, keep the deliverable and its owner active with release as the next action until the release ships.
    - clear a "waiting" marker whose reason no longer holds, for example a PR it waits on has merged. Use `board start`, `board done` or `board block` with the true state;
    - acknowledge `open` questions with `board seen DELIVERABLE QUESTION_ID`. Triage those and existing `seen` questions with `board answer ... --text` within authority or `board with-owner DELIVERABLE QUESTION_ID` for owner decisions;
    - resolve handled answers with `board resolve ... --note`. Follow up on unanswered questions that still need a decision. For an obsolete unanswered question, answer with the reason if free text is allowed, then resolve. If no recorded choice applies, log why and leave it unanswered;
