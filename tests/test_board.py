@@ -667,6 +667,150 @@ esac
         self.assertEqual([wait for wait in release()['owner_waits'] if 'question_id' not in wait],
                          [{'deliverable': 'work', **vendor}])
 
+    def test_stale_alias_and_legacy_checks_never_write(self):
+        empty = json.loads(self.run_cmd(CLI, 'board', 'check', '--stale').stdout)
+        self.assertEqual((empty['goals'], empty['findings']), ([], []))
+        self.assertFalse(self.state.exists())
+        self.board('add', 'Legacy work')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        data['version'] = 1
+        del data['goals'], data['items']['work']['_goal_id']
+        path.write_text(json.dumps(data))
+        path.with_suffix('.lock').unlink()
+        original = path.read_bytes(), path.stat().st_ino
+        local = self.board('check', '--stale')
+        self.assertEqual(local, self.board('check', 'stale'))
+        global_report = self.board('check', '--stale', '--all', cwd=self.base)
+        self.assertEqual(global_report['lint_command'], 'agent-kit board lint --all')
+        self.assertEqual(global_report['repositories'][0]['findings'], local['findings'])
+        self.assertEqual((path.read_bytes(), path.stat().st_ino), original)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertIn('positive', self.rejected('check', '--stale', '--idle-hours', '0'))
+        self.assertIn('required', self.rejected('check', '--stal'))
+
+    def test_stale_owner_findings_use_exact_persisted_status_and_activity(self):
+        self.board('add', 'Owner fixture')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        fixture = data['items']['work']
+        saved_at = datetime.now(timezone.utc)
+        before = (saved_at - timedelta(hours=26)).isoformat()
+        recent = saved_at.isoformat()
+        rows = {
+            'archived': ({'status': 'stopped', 'archivedAt': before}, 'planned'),
+            'stopped': ({'lastStatus': 'stopped'}, 'in_progress'),
+            'idle': ({'status': 'idle', 'lastActivityAt': before, 'updatedAt': recent}, 'planned'),
+            'closed': ({'status': 'closed', 'lastActivityAt': before}, 'in_progress'),
+            'active': ({'status': 'running', 'lastActivityAt': before}, 'planned'),
+            'initializing': ({'status': 'initializing', 'lastActivityAt': before}, 'planned'),
+            'error': ({'status': 'error', 'lastActivityAt': before}, 'planned'),
+            'unknown': ({'status': 'unexpected', 'lastActivityAt': before}, 'planned'),
+            'missing-time': ({'status': 'idle'}, 'planned'),
+            'lookalike': ({'status': 'stopped'}, 'planned'),
+            'done': ({'status': 'stopped'}, 'done'),
+            'waiting': ({'status': 'stopped'}, 'waiting_on_owner'),
+        }
+        data['items'] = {slug: {**fixture, 'deliverable': slug, 'title': slug,
+                               'owner': 'lookalike-exact' if slug == 'lookalike' else slug,
+                               'status': status, 'done_at': recent if status == 'done' else None}
+                         for slug, (_, status) in rows.items()}
+        path.write_text(json.dumps(data))
+        paseo = self.bin/'paseo'
+        marker = self.base/'unexpected-paseo'
+        paseo.write_text('#!/bin/sh\ntouch "$STALE_TEST_MARKER"\nexit 99\n')
+        self.env['STALE_TEST_MARKER'] = str(marker)
+        for providers in (('claude',), ('codex',), ('claude', 'codex')):
+            with self.subTest(providers=providers):
+                files = []
+                for index, (slug, (evidence, _)) in enumerate(rows.items()):
+                    provider = providers[index % len(providers)]
+                    record = self.base/'paseo'/'agents'/provider/'fixture'/(slug+'.json')
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    record.write_text(json.dumps({'id': slug, 'provider': provider, **evidence}))
+                    files.append(record)
+                result = self.board('check', '--stale')
+                findings = {row['deliverable']: row for row in result['findings']}
+                self.assertEqual({slug: row['code'] for slug, row in findings.items()},
+                                 {'archived': 'owner_archived', 'stopped': 'owner_stopped',
+                                  'idle': 'owner_idle', 'closed': 'owner_idle'})
+                self.assertEqual(findings['idle']['idle_hours'], 24)
+                self.assertEqual(datetime.fromisoformat(findings['idle']['last_activity_at']),
+                                 datetime.fromisoformat(before))
+                custom = self.board('check', 'stale', '--all', '--idle-hours', '48', cwd=self.base)
+                self.assertEqual({row['deliverable'] for row in custom['repositories'][0]['findings']},
+                                 {'archived', 'stopped'})
+                for record in files:
+                    record.unlink()
+        self.assertFalse(marker.exists())
+
+    def test_stale_next_checks_only_exact_integrated_or_released_evidence(self):
+        original = self.run_cmd('git', 'rev-parse', 'HEAD').stdout.strip()
+        self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/example/example.git')
+        linked = self.linked()
+        self.run_cmd('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                     'commit', '--allow-empty', '-qm', 'Integrate fixture (#42)')
+        integrated = self.run_cmd('git', 'rev-parse', 'HEAD').stdout.strip()
+        self.run_cmd('git', 'tag', 'v1.2.3', original)
+        self.run_cmd('git', 'tag', 'refs/remotes/origin/main', integrated)
+        actions = {'merge': f'Merge commit {integrated[:12]} into main',
+                   'untrusted': f'Merge {integrated} into feature',
+                   'branch-only': 'Merge feature', 'release': 'Merged, release in next version',
+                   'release-other': 'Release in the next version', 'version': 'Release v1.2.4',
+                   'version-other': 'Release v1.2.40',
+                   'commit-release': f'Ship commit {integrated}',
+                   'ambiguous': f'Merge {integrated} or {original}', 'pr-merge': 'Merge PR #42'}
+        for slug, action in actions.items():
+            self.board('add', slug, '--deliverable', slug, '--next', action, cwd=linked)
+        for slug in ('release', 'release-other', 'pr-merge'):
+            repo = 'other' if slug == 'release-other' else 'example'
+            pr = json.dumps({'number': 42, 'url': f'https://github.com/example/{repo}/pull/42',
+                             'ci': None, 'review': None})
+            self.board('link', slug, '--pr', pr)
+        self.assertEqual(self.board('check', '--stale', cwd=linked)['findings'], [])
+        self.run_cmd('git', 'update-ref', 'refs/remotes/origin/main', integrated)
+        self.run_cmd('git', 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+        before_release = {row['deliverable']: row for row in self.board('check', '--stale', cwd=linked)['findings']}
+        self.assertEqual(set(before_release), {'merge', 'pr-merge'})
+        self.assertEqual(before_release['merge']['commit'], integrated)
+        self.assertEqual(before_release['merge']['integration_ref'], 'refs/remotes/origin/main')
+        self.run_cmd('git', 'tag', 'v1.2.4', integrated)
+        shipped = {row['deliverable']: row for row in self.board('check', '--stale', cwd=linked)['findings']}
+        self.assertEqual(set(shipped), {'merge', 'pr-merge', 'release', 'version', 'commit-release'})
+        self.assertEqual(shipped['release']['pr_number'], 42)
+        self.assertEqual(shipped['release']['tag'], 'v1.2.4')
+        self.assertEqual(shipped['release']['tag_commit'], integrated)
+        self.assertEqual(shipped['version']['version'], '1.2.4')
+        self.run_cmd('git', 'tag', '1.2.4', original)
+        ambiguous_version = {row['deliverable'] for row in self.board('check', '--stale')['findings']}
+        self.assertNotIn('version', ambiguous_version)
+
+        other = self.make_repo('unrelated')
+        self.run_cmd('git', 'tag', 'v1.2.4', cwd=other)
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        saved['repository']['cwd'] = str(other)
+        path.write_text(json.dumps(saved))
+        self.assertEqual(self.board('check', '--stale', '--all', cwd=self.base)['repositories'][0]['findings'], [])
+
+    def test_stale_goal_mismatch_requires_both_steps_and_deliverables(self):
+        for goal in ('open-steps', 'open-deliverables', 'no-deliverables'):
+            self.board('goal', 'create', goal, '--id', goal, '--step', 'Verify outcome')
+        self.board('goal', 'create', 'No steps', '--id', 'no-steps')
+        self.board('add', 'Finished', '--deliverable', 'finished', '--goal-id', 'open-steps')
+        self.board('done', 'finished')
+        self.board('add', 'Unfinished', '--deliverable', 'unfinished', '--goal-id', 'open-deliverables')
+        self.board('add', 'Step-free', '--deliverable', 'step-free', '--goal-id', 'no-steps')
+        goals = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
+        step = goals['open-deliverables']['steps'][0]['id']
+        self.board('goal', 'step', 'complete', 'open-deliverables', step)
+        findings = {row['goal_id']: row for row in self.board('check', '--stale')['findings']}
+        self.assertEqual(set(findings), {'open-steps', 'open-deliverables'})
+        self.assertEqual(findings['open-steps']['open_deliverables'], [])
+        self.assertEqual(findings['open-steps']['remaining_step_ids'], [goals['open-steps']['steps'][0]['id']])
+        self.assertEqual(findings['open-deliverables']['open_deliverables'], ['unfinished'])
+        self.assertEqual(findings['open-deliverables']['remaining_step_ids'], [])
+
     def test_goal_stale_thresholds_and_movement(self):
         ages = {'day-one': 47, 'day-two': 48, 'day-five': 120, 'closed': 120}
         for identifier in ages:

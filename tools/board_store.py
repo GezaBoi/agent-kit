@@ -256,14 +256,20 @@ def local_goals(directory, repository, root, common):
     return data or {'items': {}, 'goals': {}}
 
 
-def discovery(directory, *, configured_owner=None):
+def discovery(directory, *, configured_owner=None, on_error=None):
     if not directory.exists():
         return
     ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
     deadline = monotonic() + OWNER_REFRESH_SECONDS if configured_owner is not None else None
     for path in sorted(directory.glob('*.json')):
         if REPO_KEY.fullmatch(path.stem):
-            data = read_board(directory, path.stem)
+            try:
+                data = read_board(directory, path.stem)
+            except (OSError, ValueError, RecursionError):
+                if on_error is None:
+                    raise
+                on_error()
+                continue
             if data is not None:
                 if deadline is not None:
                     repository = data['repository']

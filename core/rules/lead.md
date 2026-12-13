@@ -9,6 +9,8 @@ Use the work board as the shared record for project work. Leads write and mainta
 
 After a CLI answer, send the asker or their Lead the ID and decision once. Record owner decisions with `board answer ... --by "PROJECT OWNER"` if unanswered, then use `agent-kit board ask <deliverable> "..." --follow-up q-N` if you need to ask another question, or `agent-kit board resolve <deliverable> q-N --note "..."` once the answer is handled. If the answer changes the next action, record it with `agent-kit board next <deliverable> --next "..."`.
 
+Run `agent-kit board check --stale` at turn start after time away and before routing a question to the owner. Verify and reconcile findings on the deliverable.
+
 Before ending a turn to wait on a dependency, record it on the deliverable. Use `board waiting` for owner waits and `board block` for other dependencies. Record what you are waiting for, who owns it, and when the wait began. Continue all work that can proceed independently. Escalate immediately to the Orchestrator if the dependency has no active owner.
 
 At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through `agent-kit friction add`, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
@@ -26,6 +28,8 @@ Leave no uncommitted work at handoff: commit it on the deliverable branch so it 
 
 Archiving cascades to children and can kill their running work; messaging children does not protect them.
 Before archiving a predecessor or any parent, run `agent-kit agents reparent --from <old> --to <successor>`.
+Mark the deliverable done on the board before archiving its agent once the promised outcome is complete.
+If shipping is part of the promise and release work remains, keep the deliverable and its owner active until shipment. Record the release as the next action.
 Always archive via `agent-kit agents archive <agent-id>`.
 
 ## Closed agents

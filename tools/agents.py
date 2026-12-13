@@ -8,6 +8,8 @@ import shlex
 import subprocess
 import sys
 
+from . import board_stale
+
 PARENT = 'paseo.parent-agent-id'
 
 
@@ -127,6 +129,7 @@ def main(argv=None):
             return 1
         print('Force cascade: these unarchived descendants may be closed or detached by Paseo:')
         display(found)
+    board_stale.warn_open_items({args.agent_id, *(row['id'] for row in found)})
     sys.stdout.flush()
     paseo('archive', args.agent_id)
     print(args.agent_id+': archived')

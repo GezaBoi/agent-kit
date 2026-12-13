@@ -446,7 +446,7 @@ agent-kit board goal step complete onboarding STEP_ID
 agent-kit board goal step remove onboarding STEP_ID
 agent-kit board goal list --json
 agent-kit board goal list --all --json
-agent-kit board check stale --days 2
+agent-kit board check --stale --days 2 --idle-hours 24
 agent-kit board goal park onboarding --reason "Waiting for the next release"
 agent-kit board goal done onboarding --as-owner
 agent-kit board goal done onboarding --owner-approval "Owner's approval in project chat, message 123"
@@ -506,15 +506,41 @@ checkpoint question can contribute a separate wait. `wait_since` is the
 earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`.
 
-`board check stale [--days N] [--all]` emits JSON with a `lint_command` pointer and
-open goals that have reached the threshold or are paused with remaining
-steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
+`board check --stale [--days N] [--idle-hours N] [--all]` emits JSON with a
+`lint_command` pointer. `board check stale` accepts the same flags and returns
+the same JSON. The check is read-only, including on legacy boards. With
+`--all`, results include a row per known repository and can be requested from
+outside a Git checkout. The `goals` list includes open goals that have reached
+the day threshold (default 2) or are paused with remaining steps. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
 two, `orchestrator` from day two, `owner` from day five), and `action`
 (`restart_or_park` or `escalate_to_owner`). The goal's `updated_at` tracks
 movement from saved goal or deliverable changes. Reads, checkpoint projections,
 delivery receipts and parking notes leave that timestamp as stored, so a day-two
 parking note still allows day-five escalation.
+
+The `findings` list for each repository includes these checks:
+
+- `owner_archived`, `owner_stopped`, and `owner_idle` report the exact saved
+  owner of a planned or in-progress deliverable using last-known Paseo
+  records. Idle and closed owners require a known last activity older than
+  `--idle-hours` (default 24).
+- `next_already_merged` covers actions such as `Merge commit abc1234 into main`
+  or `Merge PR #42` when local Git proves integration. The check uses the local
+  `origin/HEAD` target or `origin/main`. PR matching requires a linked GitHub PR
+  for origin and a unique merge or squash subject in the first 128 commits
+  of that integration ref's first-parent history.
+- `next_already_released` covers actions such as `Release v1.2.3`,
+  `Ship commit abc1234`, or `Merged, release in next version`. The latter
+  requires the linked PR proof and a locally recorded release tag containing
+  the resulting commit. Git checks have a time budget and use local evidence
+  without fetching. Unverified actions produce no finding.
+- `goal_step_deliverable_mismatch` reports a goal with both steps and
+  deliverables when one group is complete and the other has work remaining.
+
+`agent-kit agents archive` warns on stderr about open deliverables that the
+target owns across saved boards. A forced cascade also checks the descendants
+listed by the archive guard. Warnings leave the archive exit status unchanged.
 
 `board lint [--json] [--all]` reports board inconsistencies with suggested fix
 commands. It reads legacy boards without migrating files or taking write locks.

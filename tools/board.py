@@ -13,7 +13,7 @@ import sys
 import time
 from uuid import uuid4
 
-from . import board_lint
+from . import board_lint, board_stale
 from . import board_store as store
 from .agent_liveness import read_agent_activity
 from .cli import ArgumentParser
@@ -527,7 +527,9 @@ def parser():
     activity.add_argument('note', type=nonempty, nargs='?')
     activity.add_argument('--text', '--note', type=nonempty)
 
-    checks = verbs.add_parser('check', allow_abbrev=False).add_subparsers(dest='check', required=True)
+    check = verbs.add_parser('check', allow_abbrev=False,
+                             epilog='Use check --stale as an alias for check stale.')
+    checks = check.add_subparsers(dest='check', required=True)
     new_check = mutation('add', check_add, checks)
     new_check.add_argument('text', type=nonempty)
     new_check.add_argument('--id', type=slug)
@@ -542,6 +544,8 @@ def parser():
     flag.add_argument('--note', type=nonempty, required=True)
     stale = command('stale', checks)
     stale.add_argument('--days', type=positive_int, default=2)
+    stale.add_argument('--idle-hours', type=positive_int, default=24,
+                       help='flag owners with known activity older than this many hours (default: 24)')
     stale.add_argument('--all', action='store_true', help='check all known repositories')
     stale.set_defaults(json=True)
 
@@ -802,6 +806,31 @@ def goal_listing(data, repo, args, timestamp, activities):
     return {**repo, 'goals': goals}
 
 
+def stale_report(directory, args, timestamp, configured_owner):
+    if args.all:
+        boards = list(store.discovery(directory, configured_owner=configured_owner))
+    else:
+        root, _, repo = store.context(Path.cwd(), configured_owner=configured_owner)
+        data = store.read_board(directory, repo['repository_key'])
+        boards = [{**(data or {'version': 2, 'items': {}, 'goals': {}}), 'repository': repo}]
+
+    activity = board_stale.owner_activity(boards)
+    deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
+    repositories = []
+    for data in boards:
+        data = store.migrate(data)
+        repo = data['repository']
+        cwd = repo['cwd'] if args.all else root
+        findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours, deadline)
+        result = goal_listing(data, repo, args, timestamp, activity)
+        result['findings'] = findings
+        repositories.append(result)
+
+    if args.all:
+        return {'repositories': repositories, 'lint_command': 'agent-kit board lint --all'}
+    return {**repositories[0], 'workspace_root': str(root), 'lint_command': 'agent-kit board lint'}
+
+
 def movement_fields(item):
     fields = {key: value for key, value in item.items() if key not in ('_next_at', '_status_at')}
     if fields['owner_wait']:
@@ -960,6 +989,9 @@ def emit(result, as_json, *, show_history=False):
 
 
 def parse_cli(argv):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:2] == ['check', '--stale']:
+        argv[1] = 'stale'
     cli = parser()
     args, extra = cli.parse_known_args(argv)
     if extra:
@@ -993,9 +1025,11 @@ def main(argv=None):
             return 0
         configured_owner = cache(store.configured_owner_name)
         args.viewer = getattr(args, 'viewer', None) or configured_owner()
-        reading_goals = ((args.verb == 'goal' and args.goal == 'list')
-                         or (args.verb == 'check' and args.check == 'stale'))
-        if reading_goals and args.all:
+        reading_goals = args.verb == 'goal' and args.goal == 'list'
+        checking_stale = args.verb == 'check' and args.check == 'stale'
+        if checking_stale:
+            result = stale_report(directory, args, timestamp, configured_owner)
+        elif reading_goals and args.all:
             boards = [store.migrate(data) for data in store.discovery(directory, configured_owner=configured_owner)]
             activities = read_agent_activity(item.get('owner') for data in boards for item in data['items'].values())
             result = {'repositories': [goal_listing(data, data['repository'], args, timestamp, activities)
@@ -1040,8 +1074,6 @@ def main(argv=None):
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
             else:
                 result = mutate(args, directory, root, common, repo)
-        if args.verb == 'check' and args.check == 'stale':
-            result['lint_command'] = 'agent-kit board lint' + (' --all' if args.all else '')
         emit(result, args.json, show_history=args.verb == 'show')
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:

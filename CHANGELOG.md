@@ -9,6 +9,7 @@
 - Require Leads to record dependencies before waiting and Orchestrators to verify that open dependencies have active owners when a Lead finishes.
 - Open Work Board to Queue, with one owner question or wait at a time across projects. Answer with numbered choices or allowed free text, schedule items for Later, and see answer delivery and shipment alongside daily totals.
 - Answer pending Claude AskUserQuestion and synchronous Codex request_user_input forms from Queue. Open chat for approvals and questions that need provider-specific controls.
+- Extend the read-only Work Board stale check with exact owner activity, locally verified merge and release follow-ups, and goal step completion mismatches. Add `board check --stale [--idle-hours N] [--all]` and warn before archiving agents with open deliverables.
 
 # 0.9.6
 
