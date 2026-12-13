@@ -45,41 +45,47 @@ def command_json(command, label, *, env, timeout=15):
         raise ValueError(f'{label} returned invalid JSON') from None
 
 
-def board_config(path):
+def board_config(path, *, setting='agent_kit', desired=None):
     before = machine_setup.snapshot(path)
     text = (before.data or b'').decode()
     data = tomllib.loads(text)
     board = data.get('work_board', {})
     if not isinstance(board, dict) or type(board.get('send', False)) is not bool:
         raise ValueError('Check the work_board table and send setting in machine.toml.')
-    current = board.get('agent_kit')
-    if isinstance(current, str) and Path(current).is_absolute() and shutil.which(current):
+    current = board.get(setting)
+    if desired is None:
+        if isinstance(current, str) and Path(current).is_absolute() and shutil.which(current):
+            return None
+        desired = str(ROOT / 'agent-kit')
+        if not shutil.which(desired):
+            raise ValueError('Make the agent-kit runner executable.')
+    if current == desired:
         return None
-    if not shutil.which(str(ROOT / 'agent-kit')):
-        raise ValueError('Make the agent-kit runner executable.')
-    value = json.dumps(str(ROOT / 'agent-kit'), ensure_ascii=False)
-    expected = {**data, 'work_board': {**board, 'agent_kit': str(ROOT / 'agent-kit')}}
+    value = json.dumps(desired, ensure_ascii=False)
+    expected = {**data, 'work_board': {**board, setting: desired}}
     # Try small edits and verify the full parsed document. Never reserialize
     # unrelated settings, and leave layouts we cannot edit safely to the owner.
     table = r'''(?:work_board|"work_board"|'work_board')'''
-    key = r'''(?:agent_kit|"agent_kit"|'agent_kit')'''
+    key = rf'''(?:{setting}|"{setting}"|'{setting}')'''
     newline = '\r\n' if '\r\n' in text else '\n'
     candidates = []
-    if 'agent_kit' in board:
+    if setting in board:
         string = r'''(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')'''
         for match in re.finditer(rf'(?m)^([ \t]*(?:{table}[ \t]*\.[ \t]*)?{key}[ \t]*=[ \t]*)'
                                  rf'({string})(?=[ \t]*(?:#|\r?$))', text):
             candidates.append(text[:match.start(2)] + value + text[match.end(2):])
+        for match in re.finditer(rf'(?<=[{{,])[ \t]*{key}[ \t]*=[ \t]*({string})(?=[ \t]*[,}}])', text):
+            candidates.append(text[:match.start(1)] + value + text[match.end(1):])
     else:
         for match in re.finditer(rf'(?m)^[ \t]*\[[ \t]*{table}[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?(?:\n|$)', text):
             ending = '' if match[0].endswith('\n') else newline
-            candidates.append(text[:match.end()] + ending + f'agent_kit = {value}' + newline + text[match.end():])
+            candidates.append(text[:match.end()] + ending + f'{setting} = {value}' + newline + text[match.end():])
         for match in re.finditer(rf'(?m)^[ \t]*{table}[ \t]*=[ \t]*\{{', text):
             separator = '' if re.match(r'[ \t]*\}', text[match.end():]) else ', '
-            candidates.append(text[:match.end()] + f' agent_kit = {value}' + separator + text[match.end():])
+            candidates.append(text[:match.end()] + f' {setting} = {value}' + separator + text[match.end():])
         candidates.append(text + (newline if text else '') + '[work_board]' + newline
-                          + f'agent_kit = {value}' + newline)
-        candidates.append(f'work_board.agent_kit = {value}' + newline + text)
+                          + f'{setting} = {value}' + newline)
+        candidates.append(f'work_board.{setting} = {value}' + newline + text)
     for candidate in candidates:
         try:
             if tomllib.loads(candidate) == expected:
@@ -87,7 +93,7 @@ def board_config(path):
                 return machine_setup.Change(path, before, machine_setup.Snapshot(candidate.encode(), mode))
         except tomllib.TOMLDecodeError:
             continue
-    raise ValueError('Set work_board.agent_kit to the absolute agent-kit runner in machine.toml.')
+    raise ValueError(f'Update work_board.{setting} in machine.toml, preserving the existing settings.')
 
 
 class Guide:
@@ -502,7 +508,8 @@ class Guide:
                 if not os.path.lexists(path):
                     machine_setup.atomic_write(path, machine_setup.Snapshot(b'1\n', 0o600), machine_setup.ABSENT)
 
-    def local_workspace(self):
+    def local_workspace(self, repo=None):
+        repo = self.repo if repo is None else repo
         found = []
         for row in self.rows('workspace', 'ls'):
             if row.get('isolation') != 'local':
@@ -510,7 +517,7 @@ class Guide:
             cwd, workspace = row.get('cwd'), row.get('workspaceId')
             if not isinstance(cwd, str) or not isinstance(workspace, str) or not workspace:
                 raise ValueError('Paseo returned an invalid local workspace.')
-            if Path(cwd).resolve() == self.repo:
+            if Path(cwd).resolve() == repo:
                 found.append(workspace)
         if len(found) > 1:
             raise ValueError('Several local workspaces match this folder. Choose one in Paseo.')

@@ -52,7 +52,7 @@ if args == ['status']:
 elif args[:2] == ['agent', 'inspect']:
     result = {'Id': state.get('inspect_id'), 'Private': 'SECRET_AGENT'}
 elif args == ['provider', 'ls']:
-    result = [{'provider': provider, 'status': 'available',
+    result = [{'provider': provider, 'status': state.get('provider_status', {}).get(provider, 'available'),
                'enabled': 'Enabled', 'modes': ['auto', 'full-access']}
               for provider in state['providers']]
 elif args[:2] == ['provider', 'models']:
@@ -77,8 +77,9 @@ elif args[:2] == ['plugin', 'install']:
     assert state['active_gate'], 'plugin gate was not reloaded'
     assert not state['plugins'], 'duplicate work-board installation'
     assert Path(args[2]).is_absolute() and Path(args[2]).name == 'work-board'
-    state['plugins'] = [{'id': 'work-board', 'enabled': True, 'status': 'starting'}]
-    write_config('plugins', [{'id': 'work-board', 'path': args[2], 'enabled': True}])
+    state['plugins'] = [{'id': 'work-board', 'source': 'directory', 'path': args[2],
+                         'enabled': True, 'status': 'starting'}]
+    write_config('plugins', {'work-board': {'source': 'directory', 'path': args[2], 'enabled': True}})
     mutated = True
 elif args == ['plugin', 'reload', 'work-board']:
     assert state['active_gate']
@@ -194,7 +195,9 @@ class SetupTests(unittest.TestCase):
         }
 
     def cli(self, *args, answers=(), interview=None, status=0):
-        response = json.dumps(interview) if interview is not None else ('\n'.join(answers) + '\n') if answers else ''
+        response = ('\n'.join(answers) + '\n') if answers else ''
+        if interview is not None:
+            response = json.dumps(interview)
         result = subprocess.run(
             ['./agent-kit', *args], input=response, env=self.env, cwd=self.source,
             capture_output=True, text=True, timeout=30,
@@ -235,8 +238,233 @@ class SetupTests(unittest.TestCase):
         return {'technical_level': 'technical', 'owner_name': 'Fixture Owner',
                 'providers': ['claude'], 'projects': [], **overrides}
 
+    def agent_plan(self, interview):
+        result = self.cli('setup', 'plan', '--json', interview=interview)
+        self.assertNotIn(interview['owner_name'], result.stdout)
+        redacted = json.loads(result.stdout)
+        for step in redacted['steps']:
+            if step['id'] == 'machine-profiles':
+                step['review'].pop('changed_files', None)
+            if step['id'].startswith(('project-register/', 'project-workspace/')):
+                step['review'].pop('path', None)
+            if step['id'] in ('owner-config', 'work-board-runner', 'rules-claude', 'rules-codex',
+                              'setup-complete', 'setup-file-rollback'):
+                step['review'].pop('destination', None)
+            if step['id'] in ('work-board-install', 'work-board-activate', 'paseo-reload'):
+                step['review'].pop('source', None)
+            if step['id'] == 'orchestrator-scaffold' and step['state'] in ('ready', 'complete'):
+                control = interview.get('extensions', {}).get('orchestrator', {}).get('control_dir')
+                expected = Path(control) if control else Path(self.env['XDG_DATA_HOME']) / 'agent-kit/control'
+                self.assertEqual(step['review'].pop('control_dir'), str(expected))
+        self.assertNotIn(str(self.base), json.dumps(redacted))
+        self.assertNotIn('SECRET_EXISTING_CONFIG', result.stdout)
+        return {step['id']: step for step in json.loads(result.stdout)['steps']}
+
+    def agent_apply(self, step, interview, *, status=0, plan=None):
+        plan = self.agent_plan(interview) if plan is None else plan
+        result = self.cli('setup', 'apply', step, '--approve', plan[step]['approval'],
+                          interview=interview, status=status)
+        return json.loads(result.stdout)
+
+    def test_agent_preflight_waits_for_provider_discovery(self):
+        self.data['provider_status'] = {'claude': 'loading', 'codex': 'pending'}
+        self.agent_interview()
+        report = json.loads(self.cli('setup', 'preflight', '--json', status=2).stdout)
+        self.assertTrue(all(row['pending'] and not row['available'] for row in report['providers']))
+        self.assertIn('Wait for discovery', report['stop'])
+        self.data['provider_status']['codex'] = 'available'
+        interview = self.agent_interview(providers=['codex'])
+        self.assertIn('skills-codex', self.agent_plan(interview))
+        invalid = {**interview, 'providers': ['claude']}
+        self.cli('setup', 'plan', '--json', interview=invalid, status=2)
+
+    def test_agent_codex_machine_profiles_backup_and_recover_pending_reload(self):
+        self.data['providers'] = ['codex']
+        self.data['reload_fail'] = True
+        interview = self.agent_interview(providers=['codex'])
+        self.paseo.mkdir()
+        paseo_config = self.paseo / 'config.json'
+        original = {'daemon': {'agentProfiles': [{'name': 'Fixture custom profile'}]},
+                    'existing_setting': 'SECRET_EXISTING_CONFIG'}
+        paseo_config.write_text(json.dumps(original))
+        plan = self.agent_plan(interview)
+        native = json.loads(self.cli('machine-setup', '--dry-run', '--preset', 'codex', '--json').stdout)
+        review = plan['machine-profiles']['review']
+        self.assertEqual(review['model_choice_reasons'], native.get('model_choice_reasons', {}))
+        self.assertEqual(review['unknown_profiles'], native.get('unknown_profiles', []))
+        self.assertEqual(review['changed_files'], native['changed_files'])
+        self.assertNotIn('skills-claude', plan)
+        self.assertNotIn('rules-claude', plan)
+        self.assertEqual(plan['paseo-reload']['state'], 'complete')
+        machine = self.agent_apply('machine-profiles', interview, plan=plan)
+        self.assertEqual(machine['changed_files'], review['changed_files'])
+        self.assertFalse(self.claude.exists())
+        self.assertTrue(machine['backup_stamp'])
+        self.assertTrue(machine['reload_pending'])
+        self.assertNotIn(['reload'], self.commands())
+        config = Path(self.env['CODEX_HOME']) / 'config.toml'
+        self.assertTrue(config.is_file())
+        self.assertEqual(self.agent_plan(interview)['machine-profiles']['state'], 'blocked')
+        failed = self.agent_apply('paseo-reload', interview, status=2)
+        self.assertIn('Check the daemon', failed['stop'])
+        self.data['reload_fail'] = False
+        self.state_path.write_text(json.dumps(self.data))
+        self.assertFalse(self.agent_apply('paseo-reload', interview)['reload_pending'])
+        applied = self.agent_plan(interview)['machine-profiles']
+        self.assertEqual(applied['state'], 'complete')
+        self.assertEqual(applied['review']['unknown_profiles'], review['unknown_profiles'])
+        self.assertEqual(applied['review']['changed_files'], [])
+        self.cli('machine-setup', '--rollback', machine['backup_stamp'], '--json')
+        self.assertFalse(config.exists())
+        self.assertEqual(json.loads(paseo_config.read_text()), original)
+
+    def test_agent_mixed_skills_rules_and_private_registration(self):
+        project_subdir = self.project / 'nested'
+        project_subdir.mkdir()
+        interview = self.agent_interview(providers=['codex', 'claude'],
+                                         projects=[{'path': str(project_subdir)}])
+        self.config.mkdir()
+        machine = self.config / 'machine.toml'
+        machine.write_text('# Keep this comment\nwork_board = { owner_name = "Previous Owner", send = false }\n')
+        plan = self.agent_plan(interview)
+        self.assertEqual(plan['project-workspace/1']['state'], 'blocked')
+        for step in ('project-register/1', 'project-workspace/1'):
+            self.assertEqual(plan[step]['review']['path'], str(self.project))
+        self.agent_apply('owner-config', interview, plan=plan)
+        self.assertIn('# Keep this comment', machine.read_text())
+        self.assertEqual(tomllib.loads(machine.read_text())['work_board']['owner_name'], interview['owner_name'])
+        self.agent_apply('project-register/1', interview, plan=plan)
+        self.assertFalse((self.project / 'agent-kit.toml').exists())
+        self.assertTrue((self.project / 'CLAUDE.local.md').is_file())
+        self.assertTrue((self.project / 'AGENTS.override.md').is_file())
+        self.assertFalse(json.loads(self.state_path.read_text())['workspaces'])
+        self.agent_apply('project-workspace/1', interview)
+        plan = self.agent_plan(interview)
+        self.assertEqual(plan['project-workspace/1']['state'], 'complete')
+        self.assertEqual(plan['project-register/1']['state'], 'complete')
+        codex_home = Path(self.env['CODEX_HOME'])
+        codex_home.mkdir()
+        (codex_home / 'AGENTS.md').write_text('Existing user rules\n')
+        plan = self.agent_plan(interview)
+        for step in ('rules-codex', 'rules-claude', 'skills-claude', 'skills-codex'):
+            self.agent_apply(step, interview, plan=plan)
+        self.agent_apply('machine-profiles', interview, plan=plan)
+        self.assertTrue((codex_home / 'config.toml').is_file())
+        self.assertTrue((self.claude / 'settings.json').is_file())
+        self.assertTrue((self.home / '.agents/skills/tour').is_symlink())
+        self.assertTrue((self.claude / 'skills/tour').is_symlink())
+        self.assertIn('Context hygiene', (self.claude / 'CLAUDE.md').read_text())
+        self.assertIn('Existing user rules', (codex_home / 'AGENTS.md').read_text())
+
+    def test_agent_private_registration_checks_all_worktrees_after_partial_sync(self):
+        linked = self.base / 'Linked Project'
+        self.git(self.project, 'worktree', 'add', '--detach', str(linked), 'HEAD')
+        conflict = linked / '.agents/skills/agent-kit-lead/SKILL.md'
+        conflict.parent.mkdir(parents=True)
+        conflict.write_text('Existing unmanaged instructions\n')
+        interview = self.agent_interview(projects=[{'path': str(self.project)}])
+        self.agent_apply('project-register/1', interview, status=2)
+        self.assertTrue((self.config / 'repos.toml').exists())
+        self.assertEqual(conflict.read_text(), 'Existing unmanaged instructions\n')
+        repair_plan = self.agent_plan(interview)
+        self.assertEqual(repair_plan['project-register/1']['state'], 'blocked')
+        self.assertEqual(repair_plan['project-workspace/1']['state'], 'blocked')
+        conflict.unlink()
+        self.cli('sync', str(self.project))
+        repaired = self.agent_plan(interview)
+        self.assertEqual(repaired['project-register/1']['state'], 'complete')
+        self.assertEqual(repaired['project-workspace/1']['state'], 'ready')
+
+    def test_agent_owner_and_rules_rollback_restores_previous_bytes(self):
+        interview = self.agent_interview()
+        self.config.mkdir()
+        machine = self.config / 'machine.toml'
+        original_machine = '[work_board]\nowner_name = "Previous Owner"\nsend = false\n'
+        machine.write_text(original_machine)
+        self.claude.mkdir()
+        rules = self.claude / 'CLAUDE.md'
+        original_rules = 'Existing private instructions.\n'
+        rules.write_text(original_rules)
+        plan = self.agent_plan(interview)
+        for name, path in (('owner-config', machine), ('rules-claude', rules)):
+            self.assertEqual(plan[name]['review']['destination'], str(path))
+            self.assertEqual(plan[name]['review']['operation'], 'replace')
+            self.assertTrue(plan[name]['review']['saves_private_backup'])
+        owner = self.agent_apply('owner-config', interview, plan=plan)
+        user_rules = self.agent_apply('rules-claude', interview, plan=plan)
+        rollback_input = {**interview, **user_rules['rollback']['input']}
+        rollback = self.agent_plan(rollback_input)
+        self.assertEqual(rollback['setup-file-rollback']['review']['destination'], str(rules))
+        applied_rules = rules.read_text()
+        rules.write_text(applied_rules + 'A newer edit.\n')
+        self.agent_apply('setup-file-rollback', rollback_input, plan=rollback, status=2)
+        self.assertIn('A newer edit.', rules.read_text())
+        self.assertEqual(self.agent_plan(rollback_input)['setup-file-rollback']['state'], 'blocked')
+        rules.write_text(applied_rules)
+        self.agent_apply('setup-file-rollback', rollback_input)
+        self.agent_apply('setup-file-rollback', {**interview, **owner['rollback']['input']})
+        self.assertEqual(rules.read_text(), original_rules)
+        self.assertEqual(machine.read_text(), original_machine)
+
+    def test_agent_work_board_steps_require_separate_approvals(self):
+        self.data['providers'] = ['claude']
+        interview = self.agent_interview()
+        plan = self.agent_plan(interview)
+        self.assertIn('skills-claude', plan)
+        self.assertNotIn('skills-codex', plan)
+        self.assertEqual(plan['work-board-install']['state'], 'blocked')
+        self.agent_apply('paseo-plugins-enable', interview, plan=plan)
+        self.assertNotIn(['reload'], self.commands())
+        self.agent_apply('paseo-reload', interview)
+        plugin = self.source / 'plugins/work-board'
+        executable = plugin / 'index.server.ts'
+        dependency = plugin / 'node_modules/fixture/index.js'
+        alternate = dependency.with_name('alternate.js')
+        intermediate = plugin.parent / 'fixture-dependency-target'
+        alias = plugin / 'dependency.js'
+        dependency.parent.mkdir(parents=True)
+        self.addCleanup((plugin / 'node_modules').rmdir)
+        self.addCleanup(dependency.parent.rmdir)
+        self.addCleanup(dependency.unlink)
+        self.addCleanup(alternate.unlink)
+        self.addCleanup(intermediate.unlink)
+        self.addCleanup(alias.unlink)
+        self.addCleanup(executable.unlink)
+        executable.write_text('export const fixture = 1;\n')
+        dependency.write_text('export const dependency = 1;\n')
+        alternate.write_text('export const dependency = 9;\n')
+        intermediate.symlink_to(dependency)
+        alias.symlink_to('../' + intermediate.name)
+        install_plan = self.agent_plan(interview)
+        executable.write_text('export const fixture = 2;\n')
+        self.agent_apply('work-board-install', interview, plan=install_plan, status=2)
+        self.assertFalse(any(args[:2] == ['plugin', 'install'] for args in self.commands()))
+        self.agent_apply('work-board-install', interview)
+        activation_plan = self.agent_plan(interview)
+        dependency.write_text('export const dependency = 2;\n')
+        self.agent_apply('work-board-activate', interview, plan=activation_plan, status=2)
+        activation_plan = self.agent_plan(interview)
+        intermediate.unlink()
+        intermediate.symlink_to(alternate)
+        self.agent_apply('work-board-activate', interview, plan=activation_plan, status=2)
+        self.assertNotIn(['plugin', 'reload', 'work-board'], self.commands())
+        self.agent_apply('work-board-activate', interview)
+        self.assertEqual(self.agent_plan(interview)['work-board-activate']['state'], 'complete')
+        self.agent_apply('machine-profiles', interview)
+        self.assertTrue((self.claude / 'settings.json').is_file())
+        self.assertFalse(Path(self.env['CODEX_HOME']).exists())
+        reload_plan = self.agent_plan(interview)
+        dependency.write_text('export const dependency = 3;\n')
+        self.agent_apply('paseo-reload', interview, plan=reload_plan, status=2)
+        self.assertEqual(self.commands().count(['reload']), 1)
+
     def test_agent_apply_binds_approval_to_inputs_target_and_current_step(self):
         extension = self.source / 'tools/setup_efficiency.py'
+        if extension.exists():
+            contents = extension.read_bytes()
+            self.addCleanup(extension.write_bytes, contents)
+        else:
+            self.addCleanup(extension.unlink)
         extension.write_text("""
 from tools.setup_agent import Step
 
@@ -256,7 +484,6 @@ def steps(session):
 
     return {'efficiency': plan, 'efficiency/1': plan}
 """)
-        self.addCleanup(extension.unlink)
         interview = self.agent_interview()
         plan = self.cli('setup', 'plan', '--json', interview=interview)
         self.assertNotIn(interview['owner_name'], plan.stdout)
@@ -374,7 +601,8 @@ def steps(session):
         expected = {
             'version': 1,
             'pluginsEnabled': True,
-            'plugins': [{'id': 'work-board', 'path': str(self.source / 'plugins/work-board'), 'enabled': True}],
+            'plugins': {'work-board': {'source': 'directory', 'path': str(self.source / 'plugins/work-board'),
+                                       'enabled': True}},
         }
         rollback, = [line.split('Rollback with ', 1)[1] for line in setup.stdout.splitlines()
                      if 'Rollback with ' in line]
