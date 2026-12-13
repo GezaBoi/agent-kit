@@ -48,8 +48,8 @@ lowercase letters, digits, hyphens, or underscores.
 
 For a project with an instruction layout, sync uses the existing compact kit
 section when the overlay omits `agents_md.mode`. An explicit overlay mode
-continues to apply.
-
+continues to apply. To review a change before applying it, use the
+[instruction proposal queue](instruction-proposals.md).
 
 ## Check the layout
 
