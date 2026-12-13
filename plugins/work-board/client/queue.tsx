@@ -6,6 +6,7 @@ import { View } from "react-native";
 import { boardNotBefore, boardQueueActionRpc } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { Surface } from "./board";
+import { linkedDesignReview, openDesignReview } from "./design-review";
 import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList } from "./data";
 import { Later } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
@@ -161,7 +162,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       answer={(answers) => answerLive(card, answers)}
       skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />
       : card ? <CurrentCard key={card.key} card={card} hostId={host.id} desktop={layout.platform === "web"}
-        busy={pending} act={act} skip={() => skip(card.key)} answering={() => setLastAnswerKey(card.key)} />
+        navigation={navigation} busy={pending} act={act} skip={() => skip(card.key)}
+        answering={() => setLastAnswerKey(card.key)} />
       : board.data && live?.complete && !board.isError && !live.error ? <Card><Copy heading="section">
         {skippedCount ? "You’ve reached the end of Queue" : "Nothing needs you"}
       </Copy></Card> : (board.isFetching || (!live?.complete && !live?.error)) && <Copy tone="muted">Loading Queue…</Copy>}
@@ -203,10 +205,11 @@ function AskingAgent({ agentId, fallbackRole, title }: { agentId: string; fallba
   return <Copy tone="muted" lines={1}>{title || name || agentId}{(role || fallbackRole) && ` · ${role || fallbackRole}`}</Copy>;
 }
 
-function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
+function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answering }: {
   card: QueueCard;
   hostId: string;
   desktop: boolean;
+  navigation: PluginScreenProps["navigation"];
   busy: boolean;
   act: (run: () => Promise<unknown>) => Promise<void>;
   skip: () => void;
@@ -214,6 +217,7 @@ function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
 }) {
   const { item } = card;
   const question = card.kind === "question" ? card.question : null;
+  const designReview = linkedDesignReview(question?.id ?? null, item.owner_wait);
   const target = scopedTarget(card.repo, item);
   const actionTarget = target && { ...target, revision: item.updated_at };
   const [draft, setDraft] = useState("");
@@ -269,6 +273,11 @@ function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
     void act(() => action.mutateAsync({ ...actionTarget, kind: "done", waitSince: card.wait.since }));
   }
 
+  function reviewDesign() {
+    if (!designReview || busy || !navigation?.openBrowser) return;
+    void act(async () => openDesignReview(navigation, designReview, hostId));
+  }
+
   return <Card>
     <Copy tone="muted">{card.repo.project}</Copy>
     <Copy heading="section">{item.title}</Copy>
@@ -276,6 +285,8 @@ function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
       fallbackRole={agentId === item.owner ? item.role : null} /> : item.role && <Copy tone="muted">{item.role}</Copy>}
     <Copy heading="item">{card.kind === "question" ? card.question.text : card.wait.reason}</Copy>
     <Copy tone="muted" lines={1}>{context}</Copy>
+    {designReview && !navigation?.openBrowser &&
+      <Copy tone="warning">Workspace browser is unavailable on this platform.</Copy>}
     {!target && <Copy tone="warning">Open this project in its Paseo workspace to act on this card.</Copy>}
     {doneBlocked && <Copy tone="muted">This deliverable has unanswered owner or scheduled questions. Skip this wait to keep working through Queue.</Copy>}
     {question && !scheduling && <>
@@ -302,6 +313,7 @@ function CurrentCard({ card, hostId, desktop, busy, act, skip, answering }: {
     </View> : <View style={styles.row}>
       {card.kind === "wait" && <Button label="Done" primary disabled={busy || !target || doneBlocked} press={markDone} />}
       <Button label="Later" disabled={busy || !target} press={() => setScheduling(true)} />
+      {designReview && <Button label="Review design" disabled={busy || !navigation?.openBrowser} press={reviewDesign} />}
       <ChatButton target={agentId ? target : null} disabled={busy}
         destination={question ? { kind: "asker", questionId: question.id } : { kind: "owner" }} />
       <Button label="Skip" disabled={busy} press={skip} />

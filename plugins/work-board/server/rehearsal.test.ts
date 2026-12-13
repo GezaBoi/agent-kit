@@ -18,6 +18,7 @@ import {
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
 import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
+import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
@@ -611,6 +612,45 @@ test("Queue ranks questions before standalone waits across projects and Skip is 
   }), /mark the wait done/);
   f.cli(f.repo, "done", "work");
   assert.equal((await f.rpc(boardShowRpc, f.target)).item.status, "done");
+});
+
+test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
+    "--design-url", "http://127.0.0.1:8400/mockup/index.html?mode=review#board",
+    "--design-workspace", "workspace-local");
+
+  const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const { cards } = projectQueue(repositories);
+  assert.equal(cards.length, 1);
+  const card = cards[0];
+  assert.equal(card.kind, "question");
+  assert.equal(card.question.id, "q-rate");
+  assert.equal(card.item.derived.owner_wait_suppressed, true);
+  assert.equal(visibleOwnerWait(card.item), null);
+  const ownerWait = card.item.owner_wait;
+  assert.ok(ownerWait);
+  assert.equal(ownerWait.question_id, card.question.id);
+  assert.equal(ownerWait.design_url, "http://127.0.0.1:8400/mockup/index.html?mode=review#board");
+  assert.equal(ownerWait.design_workspace, "workspace-local");
+  const review = linkedDesignReview(card.question.id, ownerWait);
+  assert.deepEqual(review, { url: ownerWait.design_url, workspaceId: "workspace-local" });
+  assert.equal(linkedDesignReview("q-other", ownerWait), null);
+
+  const calls: unknown[] = [];
+  assert.ok(review);
+  openDesignReview({ openBrowser: (input) => { calls.push(input); } } as never, review, "selected-host");
+  assert.deepEqual(calls, [{ url: review.url, workspaceId: review.workspaceId, serverId: "selected-host" }]);
+  assert.throws(() => openDesignReview(undefined, review, "selected-host"), /workspace browser is unavailable/i);
+  assert.throws(() => openDesignReview({ openBrowser: () => { throw new Error("Workspace is unavailable on the requested host."); } } as never,
+    review, "selected-host"), /workspace is unavailable/i);
+
+  const legacy = { ...card.item, owner_wait: { for: "Owner", reason: "Review", since: ownerWait.since } };
+  assert.equal(boardItem.parse(legacy).owner_wait?.design_url, undefined);
+  assert.equal(boardItem.parse(legacy).owner_wait?.design_workspace, undefined);
+  assert.throws(() => boardItem.parse({ ...card.item, owner_wait: { ...ownerWait,
+    design_url: "http://example.test:8400/mockup" } }));
 });
 
 test("Queue answers a choice through the asking agent and derives Shipped on reload", async (t) => {
