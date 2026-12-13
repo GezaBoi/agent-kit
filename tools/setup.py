@@ -662,6 +662,10 @@ class Guide:
 
 
 def main(argv, sync_runner):
+    if argv[:1] == ['preflight']:
+        from tools.setup_agent import main as agent_main
+
+        return agent_main(argv, Guide(sync_runner))
     parser = argparse.ArgumentParser(prog='agent-kit setup', description=__doc__, allow_abbrev=False)
     parser.add_argument('--dry-run', action='store_true', help='show the local plan without prompting or writing')
     parser.add_argument('--json', action='store_true', help='show the read-only local plan as JSON')

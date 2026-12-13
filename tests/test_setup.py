@@ -49,6 +49,8 @@ if args == ['--version']:
 if args == ['status']:
     result = {'daemonVersion': state['daemon'], 'localDaemon': 'running',
               'connectedDaemon': 'reachable', 'private': 'SECRET_DAEMON'}
+elif args[:1] == ['inspect']:
+    result = {'id': state.get('inspect_id'), 'private': 'SECRET_AGENT'}
 elif args == ['provider', 'ls']:
     result = [{'provider': provider, 'status': 'available',
                'enabled': 'Enabled', 'modes': ['auto', 'full-access']}
@@ -202,6 +204,29 @@ class SetupTests(unittest.TestCase):
 
     def commands(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_agent_preflight_requires_matching_local_identity_before_provider_probe(self):
+        result = self.cli('setup', 'preflight', '--json', status=2)
+        self.assertIn('Open an agent chat', json.loads(result.stdout)['stop'])
+        self.assertFalse(self.log.exists())
+
+        self.env['PASEO_AGENT_ID'] = AGENT_ID
+        self.env['PASEO_HOST'] = 'example.invalid'
+        self.cli('setup', 'preflight', '--json', status=2)
+        self.assertFalse(self.log.exists())
+        del self.env['PASEO_HOST']
+        self.cli('setup', 'preflight', '--json', status=2)
+        self.assertEqual(self.commands(), [['--version'], ['status'], ['inspect', AGENT_ID]])
+
+        self.data['inspect_id'] = AGENT_ID
+        self.state_path.write_text(json.dumps(self.data))
+        result = self.cli('setup', 'preflight', '--json')
+        report = json.loads(result.stdout)
+        self.assertTrue(report['ok'])
+        self.assertEqual({row['id'] for row in report['providers'] if row['available']}, {'claude', 'codex'})
+        self.assertNotIn(AGENT_ID, result.stdout)
+        self.assertNotIn('SECRET_', result.stdout)
+        self.assertFalse(self.paseo.exists())
 
     def test_preview_is_read_only_and_redacts_existing_configuration(self):
         self.paseo.mkdir()
