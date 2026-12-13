@@ -1,0 +1,61 @@
+# Release-shipped fallback routing. Machine-local [routing.profiles] values may
+# replace individual role entries without changing the shipped defaults.
+[profiles.Orchestrator]
+claude = "opus"
+codex = "gpt-6.2-astra"
+mixed = "claude"
+thinking = "high"
+
+[profiles.Lead]
+claude = "sonnet"
+codex = "gpt-6.2-sol"
+mixed = "codex"
+thinking = "medium"
+
+[profiles.Implementer]
+claude = "sonnet"
+codex = "gpt-6.2-sol"
+mixed = "codex"
+thinking = "high"
+
+[profiles."Code Reviewer"]
+claude = "sonnet"
+codex = "gpt-6.2-sol"
+mixed = "codex"
+thinking = "medium"
+
+[profiles."Risk Reviewer"]
+claude = "opus"
+codex = "gpt-6.2-astra"
+mixed = "codex"
+thinking = "high"
+
+[profiles.Scout]
+claude = "sonnet"
+codex = "gpt-6.2-sol"
+mixed = "codex"
+thinking = "medium"
+
+[profiles.Watcher]
+claude = "haiku"
+codex = "gpt-6-luna"
+mixed = "codex"
+thinking = "medium"
+
+[profiles."Focused Worker"]
+claude = "haiku"
+codex = "gpt-6-luna"
+mixed = "codex"
+thinking = "medium"
+
+[fallbacks.claude]
+opus = ["sonnet", "haiku"]
+sonnet = ["opus", "haiku"]
+haiku = ["sonnet", "opus"]
+
+[fallbacks.codex]
+chain = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.4"]
+
+[legacy_catalog_fallbacks]
+claude = ["opus", "sonnet"]
+codex = ["gpt-6.1-sol"]

@@ -1,0 +1,15 @@
+{
+  "snapshot": {
+    "since": "2030-01-07",
+    "until": "2030-01-13",
+    "totalCost": 6.25,
+    "deliverables": [
+      {"project": "Example Studio", "name": "Export", "agents": 2, "totalCost": 5.5, "costByRole": {"Lead": 3.5, "Implementer": 2}}
+    ]
+  },
+  "facts": [
+    {"day": "2030-01-07", "project": "Example Studio", "deliverable": "example-export", "deliverableName": "Export", "role": "Lead", "provider": "codex", "model": "example-v1", "calls": 2, "tokens": 1200, "cost": 3.5},
+    {"day": "2030-01-10", "project": "Example Studio", "deliverable": "example-export", "deliverableName": "Export", "role": "Implementer", "provider": "claude", "model": "example-v2", "calls": 1, "tokens": 800, "cost": 2},
+    {"day": "2030-01-13", "project": "Example Workshop", "deliverable": null, "deliverableName": null, "role": "unknown", "provider": "opencode", "model": "example-v3", "calls": 1, "tokens": 250, "cost": 0.75}
+  ]
+}

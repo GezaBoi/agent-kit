@@ -19,17 +19,7 @@ import time
 import tomllib
 
 PROVIDERS = ('claude', 'codex')
-ROLES = {
-    # Claude family, Codex preference, requested thinking effort.
-    'Orchestrator': ('opus', 'gpt-6.2-astra', 'high'),
-    'Lead': ('sonnet', 'gpt-6.2-sol', 'medium'),
-    'Implementer': ('sonnet', 'gpt-6.2-sol', 'high'),
-    'Code Reviewer': ('sonnet', 'gpt-6.2-sol', 'medium'),
-    'Risk Reviewer': ('opus', 'gpt-6.2-astra', 'high'),
-    'Scout': ('sonnet', 'gpt-6.2-sol', 'medium'),
-    'Watcher': ('haiku', 'gpt-6-luna', 'medium'),
-    'Focused Worker': ('haiku', 'gpt-6-luna', 'medium'),
-}
+ROUTING_FILE = Path(__file__).resolve().parents[1] / 'core/routing.toml'
 SETTINGS = {'claude': 'autoCompactWindow', 'codex': 'model_auto_compact_token_limit'}
 CLAUDE_READ_LIMIT = 'CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS'
 CLAUDE_COMPACT_WINDOW = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
@@ -159,7 +149,7 @@ def paseo_rows(home, *args, key):
     return rows if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else None
 
 
-def discover(home, requested):
+def discover(home, requested, requested_providers=None):
     rows = paseo_rows(home, 'ls', key='providers')
     if rows is None:
         providers = {name: {} for name in PROVIDERS if shutil.which(name)}
@@ -170,7 +160,13 @@ def discover(home, requested):
             if row.get('provider', row.get('id')) == name and advertised(row)
         }
         source = 'Paseo provider availability'
-    if requested == 'auto':
+    if requested_providers is not None:
+        selected = tuple(part.strip() for part in requested_providers)
+        if not selected or len(set(selected)) != len(selected) or any(p not in PROVIDERS for p in selected):
+            raise SetupError('--providers must be a comma-separated list of claude and/or codex')
+        preset = 'mixed' if len(selected) == 2 else selected[0]
+        reason = f'explicit providers {", ".join(selected)} using {source}'
+    elif requested == 'auto':
         if not providers:
             raise SetupError('no available Claude or Codex provider detected')
         preset = 'mixed' if len(providers) == 2 else next(iter(providers))
@@ -178,18 +174,18 @@ def discover(home, requested):
     else:
         preset = requested
         reason = f'explicit {preset} preset using {source}'
-    selected = PROVIDERS if preset == 'mixed' else (preset,)
+    if requested_providers is None:
+        selected = PROVIDERS if preset == 'mixed' else (preset,)
     if any(provider not in providers for provider in selected):
         raise SetupError(f'{preset} preset requires available providers: {", ".join(selected)}')
     return preset, reason, {name: providers[name] for name in selected}
 
 
-def models_for(home, provider):
+def models_for(home, provider, legacy_fallbacks):
     rows = paseo_rows(home, 'models', provider, key='models')
     if rows is None:
-        # Claude aliases are resolved by Claude Code. Haiku needs positive discovery.
-        aliases = ('opus', 'sonnet') if provider == 'claude' else ('gpt-6.1-sol',)
-        return {model: {} for model in aliases}
+        # The release's documented fallback aliases are resolved by provider CLIs.
+        return {model: {} for model in legacy_fallbacks[provider]}, False
     models = {}
     for row in rows:
         model = row.get('id', row.get('model'))
@@ -197,23 +193,24 @@ def models_for(home, provider):
             models[model] = row
     if not models:
         raise SetupError(f'Paseo reported no selectable {provider} models')
-    return models
+    return models, True
 
 
-def claude_model(models, family):
-    fallback = {'opus': ('sonnet', 'haiku'), 'sonnet': ('opus', 'haiku'), 'haiku': ('sonnet', 'opus')}
-    for choice in (family, *fallback[family]):
+def claude_model(models, family, fallbacks):
+    for choice in (family, *fallbacks[family]):
         for model in models:
             if re.match(rf'^(?:claude-)?{choice}(?:$|[-\[])', model):
-                return model
-    return next(iter(models))
+                return model, choice
+    raise SetupError(f'no available Claude model matches {family} or its configured fallback chain; '
+                     'check Paseo model availability or update routing preferences')
 
 
-def codex_model(models, preferred):
-    for model in (preferred, 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.4'):
+def codex_model(models, preferred, fallbacks):
+    for model in (preferred, *fallbacks):
         if model in models:
-            return model
-    return next(iter(models))
+            return model, model
+    raise SetupError(f'no available Codex model matches {preferred} or its configured fallback chain; '
+                     'check Paseo model availability or update routing preferences')
 
 
 def thinking_options(row):
@@ -269,17 +266,78 @@ def compact_limit(provider, window):
     return max(1, min(cap, window * percentage // 100))
 
 
-def routing(home, preset, providers):
-    models = {provider: models_for(home, provider) for provider in providers}
+def routing(home, preset, providers, *, require_catalog=False):
+    try:
+        defaults = tomllib.loads(ROUTING_FILE.read_text())
+        machine_file = Path(os.environ.get('AGENT_KIT_CONFIG_HOME') or
+                            Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'agent-kit')/'machine.toml'
+        machine = tomllib.loads(machine_file.read_text()) if machine_file.exists() else {}
+    except (OSError, ValueError):
+        raise SetupError('could not read routing configuration safely') from None
+    roles = defaults.get('profiles')
+    fallbacks = defaults.get('fallbacks')
+    routing_config = machine.get('routing', {})
+    override = routing_config.get('profiles', {}) if isinstance(routing_config, dict) else None
+    if not isinstance(roles, dict) or not isinstance(override, dict) or not isinstance(fallbacks, dict):
+        raise SetupError('routing profiles must be TOML tables')
+    claude_fallbacks = fallbacks.get('claude')
+    codex_fallbacks = fallbacks.get('codex')
+    legacy_fallbacks = defaults.get('legacy_catalog_fallbacks')
+    if (not isinstance(claude_fallbacks, dict)
+            or any(not isinstance(claude_fallbacks.get(family), list)
+                   or any(item not in ('opus', 'sonnet', 'haiku') for item in claude_fallbacks[family])
+                   for family in ('opus', 'sonnet', 'haiku'))
+            or not isinstance(codex_fallbacks, dict)
+            or not isinstance(codex_fallbacks.get('chain'), list)
+            or any(not is_id(item) for item in codex_fallbacks['chain'])
+            or not isinstance(legacy_fallbacks, dict)
+            or any(not isinstance(legacy_fallbacks.get(provider), list)
+                   or not legacy_fallbacks[provider]
+                   or any(not is_id(item) for item in legacy_fallbacks[provider])
+                   for provider in PROVIDERS)):
+        raise SetupError('routing fallback chains and legacy aliases are invalid')
+    roles = {**roles, **override}
+    discovered = {provider: models_for(home, provider, legacy_fallbacks) for provider in providers}
+    if require_catalog:
+        for provider, (_, catalog_available) in discovered.items():
+            if not catalog_available:
+                raise SetupError(
+                    f'Paseo model catalog is unavailable for explicitly selected provider {provider}. '
+                    'Refresh the local Paseo provider/model catalog and retry. In manual setup, '
+                    f'--preset {preset} offers legacy aliases that you can check yourself.'
+                )
+    models = {provider: value[0] for provider, value in discovered.items()}
     profiles = []
     unknown_thinking = set()
     windows = {}
-    for role, (family, codex_preference, effort) in ROLES.items():
+    reasons = {}
+    for role, spec in roles.items():
+        if not isinstance(spec, dict):
+            raise SetupError(f'invalid routing profile: {role}')
+        family, codex_preference, effort = spec.get('claude'), spec.get('codex'), spec.get('thinking', 'medium')
+        if effort not in THINKING:
+            raise SetupError(f'invalid thinking preference for {role}')
         provider = preset
         if preset == 'mixed':
-            provider = 'claude' if role == 'Orchestrator' else 'codex'
-        model = (claude_model(models[provider], family) if provider == 'claude'
-                 else codex_model(models[provider], codex_preference))
+            provider = spec.get('mixed')
+            if provider not in providers:
+                raise SetupError(f'invalid mixed provider preference for {role}; select an available Claude or Codex provider')
+        if provider == 'claude' and family not in ('opus', 'sonnet', 'haiku'):
+            raise SetupError(f'invalid Claude routing preference for {role}')
+        if provider == 'codex' and not is_id(codex_preference):
+            raise SetupError(f'invalid Codex routing preference for {role}')
+        model, matched = (claude_model(models[provider], family, claude_fallbacks) if provider == 'claude'
+                          else codex_model(models[provider], codex_preference, codex_fallbacks['chain']))
+        preference = family if provider == 'claude' else codex_preference
+        if discovered[provider][1]:
+            if matched == preference:
+                reasons[role] = f'{provider}: selected advertised model {model} because it matches the configured preference {preference}'
+            else:
+                reasons[role] = (f'{provider}: configured preference {preference} was unavailable; selected advertised '
+                                 f'fallback model {model} matching {matched}')
+        else:
+            reasons[role] = (f'{provider}: selected legacy fallback {model} for preference {preference} because '
+                             'Paseo model catalog discovery was unavailable; verify model and subscription access')
         row = models[provider][model]
         profile = {'name': role, 'provider': provider, 'model': model}
         if thinking_options(row) is None:
@@ -291,12 +349,12 @@ def routing(home, preset, providers):
         if thinking:
             profile['thinkingOptionId'] = thinking
         profiles.append(profile)
-        if role == 'Orchestrator' or (role == 'Lead' and provider not in windows):
+        if provider not in windows:
             windows[provider] = model_window(provider, model, row)
-    # Size each provider's setting for its primary role. The runtime clamps it
+    # Size each provider's setting from its first assigned role. The runtime clamps it
     # to the selected model's context limit when a worker has a smaller window.
     settings = {provider: compact_limit(provider, window) for provider, window in windows.items()}
-    return profiles, settings, unknown_thinking
+    return profiles, settings, unknown_thinking, reasons
 
 
 def sync_fd(fd):
@@ -477,12 +535,13 @@ def update_toml(data, key, value):
     raise SetupError(f'cannot safely edit the root Codex {key} assignment')
 
 
-def plan(paths, preset):
+def plan(paths, preset, requested_providers=None):
     home = paths['paseo'].parent
     with named_root('PASEO_HOME'):
         check_parents(paths['paseo'])
-    preset, reason, providers = discover(home, preset)
-    profiles, settings, unknown_thinking = routing(home, preset, providers)
+    preset, reason, providers = discover(home, preset, requested_providers)
+    profiles, settings, unknown_thinking, reasons = routing(
+        home, preset, providers, require_catalog=requested_providers is not None)
     proposed = {'paseo': {'daemon.agentProfiles': profiles}}
     selected = ['paseo', *providers]
     roots = {'paseo': 'PASEO_HOME', 'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
@@ -492,6 +551,17 @@ def plan(paths, preset):
             originals[name] = snapshot(paths[name])
 
     data = originals['paseo'].data
+    existing_config = json_object(data, 'Paseo config') if data else {}
+    existing_daemon = existing_config.get('daemon', {})
+    if not isinstance(existing_daemon, dict):
+        raise SetupError('Paseo daemon config must be an object')
+    existing_profiles = existing_daemon.get('agentProfiles', [])
+    if not isinstance(existing_profiles, list) or not all(isinstance(row, dict) for row in existing_profiles):
+        raise SetupError('Paseo daemon.agentProfiles must be a list of objects')
+    known_roles = {row['name'] for row in profiles}
+    unknown_profiles = sorted(row['name'] for row in existing_profiles
+                              if isinstance(row, dict) and isinstance(row.get('name'), str)
+                              and row['name'] not in known_roles)
     replacements = {'paseo': update_json(data, paseo_config(data, profiles, unknown_thinking), 'Paseo config')}
     for provider, limit in settings.items():
         key = SETTINGS[provider]
@@ -519,7 +589,7 @@ def plan(paths, preset):
         name: Change(paths[name], originals[name], Snapshot(replacements[name], 0o600))
         for name in selected if originals[name].data != replacements[name]
     }
-    return preset, reason, proposed, changes, originals
+    return preset, reason, proposed, changes, originals, reasons, unknown_profiles
 
 
 @contextmanager
@@ -832,6 +902,10 @@ def report(result, changes, as_json):
                         print(f'+ {key} {json.dumps(profile)}')
                 else:
                     print(f'+ {key} = {json.dumps(value)}')
+        for role, reason in result.get('model_choice_reasons', {}).items():
+            print(f'Model choice {role}: {reason}')
+        if result.get('unknown_profiles'):
+            print('Unknown Paseo profiles preserved: ' + ', '.join(result['unknown_profiles']))
     else:
         for path in result['changed_files']:
             print(path)
@@ -849,7 +923,9 @@ def main(argv=None):
         epilog=(DISCOVERY_LIMITS + ' Avoid other config writers during apply or rollback. '
                 'An independent writer can still race the final check and atomic replacement.'),
     )
-    parser.add_argument('--preset', choices=('auto', 'claude', 'codex', 'mixed'), default='auto')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--preset', choices=('auto', 'claude', 'codex', 'mixed'), default='auto')
+    selection.add_argument('--providers', help='select available providers explicitly (claude,codex)')
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--dry-run', action='store_true', help='preview managed changes (default)')
     operation.add_argument('--apply', action='store_true', help='write settings and create a private backup')
@@ -870,7 +946,7 @@ def main(argv=None):
         if action == 'rollback':
             if not STAMP.fullmatch(args.rollback):
                 raise SetupError('invalid backup stamp')
-            if args.preset != 'auto':
+            if args.preset != 'auto' or args.providers is not None:
                 raise SetupError('rollback uses the original backup preset')
             result['backup_stamp'] = args.rollback
             check_private_directory(root)
@@ -878,9 +954,12 @@ def main(argv=None):
                 rollback(root, paths, args.rollback, result)
         else:
             result['discovery_limits'] = DISCOVERY_LIMITS
-            preset, reason, proposed, changes, originals = plan(paths, args.preset)
+            requested_providers = args.providers.split(',') if args.providers is not None else None
+            preset, reason, proposed, changes, originals, reasons, unknown_profiles = plan(
+                paths, args.preset, requested_providers)
             identifier = plan_id(paths, root, args.preset, preset, proposed, originals)
-            result.update(preset=preset, reason=reason, proposed_values=proposed, plan_id=identifier)
+            result.update(preset=preset, reason=reason, proposed_values=proposed, plan_id=identifier,
+                          model_choice_reasons=reasons, unknown_profiles=unknown_profiles)
             if args.apply:
                 check_pending(root, paths, originals, result)
             if args.expect_plan is not None and args.expect_plan != identifier:
@@ -889,7 +968,7 @@ def main(argv=None):
                 with machine_lock():
                     check_pending(root, paths, originals, result)
                     if args.expect_plan is not None:
-                        locked = plan(paths, args.preset)
+                        locked = plan(paths, args.preset, requested_providers)
                         locked_id = plan_id(paths, root, args.preset, locked[0], locked[2], locked[4])
                         if locked_id != identifier:
                             raise SetupError('approved plan no longer matches; run a new preview')

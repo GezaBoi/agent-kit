@@ -1,0 +1,8 @@
+{
+  "id": "dev-insights",
+  "name": "Dev insights",
+  "description": "Project status, delivery cost and attribution diagnostics for registered Paseo projects.",
+  "requirements": {
+    "paseo": ">=0.15.3"
+  }
+}

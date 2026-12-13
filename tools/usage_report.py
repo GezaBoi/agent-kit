@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""Read-only AI token usage report from Paseo, Codex, Claude Code and OpenCode."""
+import argparse
+import datetime as dt
+import functools
+import glob
+import json
+import os
+import re
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
+from tools import codex_usage
+from tools.machine_setup import Snapshot, atomic_write
+from tools.orchestrator import local_paseo_home
+from tools.usage_paths import provider_directories
+from tools.quota_log import history_path
+
+
+def load(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def epoch(value):
+    try:
+        if isinstance(value, (int, float)):
+            return value / 1000 if value > 10**11 else value
+        return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+
+
+def iso_day(value):
+    try:
+        timestamp = epoch(value)
+        return dt.datetime.fromtimestamp(timestamp).date() if timestamp is not None else None
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def tokens(row):
+    b = row.get("breakdown", row.get("usage", row))
+    uncached = int(b.get("uncachedInputTokens", b.get("input_tokens", b.get("inputTokens", 0))) or 0)
+    cached = int(b.get("cachedInputTokens", b.get("cache_read_input_tokens", b.get("cacheReadInputTokens", 0))) or 0)
+    cache_create = int(b.get("cacheCreationTokens", b.get("cache_creation_input_tokens", 0)) or 0)
+    cache_long = int(b.get("cacheCreationLongTtlTokens", 0) or 0)
+    output = int(b.get("outputTokens", b.get("output_tokens", 0)) or 0)
+    return uncached, cached, cache_create + cache_long, output
+
+
+def provider_family(provider):
+    value = str(provider or "unknown").casefold()
+    if value.startswith("claude") or value.startswith("anthropic"):
+        return "claude"
+    if value.startswith("codex") or value.startswith("openai"):
+        return "codex"
+    if value.startswith("opencode") or value.startswith("minimax"):
+        return "opencode"
+    return value
+
+
+def model_key(provider, model):
+    value = str(model or "").casefold()
+    # OpenCode prefixes the model with its backend provider in configured profile IDs.
+    return value.rsplit("/", 1)[-1] if provider_family(provider) == "opencode" else value
+
+
+def normalize_role(value, candidates=()):
+    compact = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+    candidates = set(candidates)
+    direct = {
+        "main orchestrator": "Main Orchestrator", "orchestrator": "Orchestrator", "project orchestrator": "Orchestrator",
+        "lead": "Lead", "implementer": "Implementer", "focused worker": "Focused Worker", "scout": "Scout", "watcher": "Watcher",
+        "advisor": "Advisor", "ui design copy": "UI / Design / Copy", "ui": "UI / Design / Copy",
+        "minimax implementer": "MiniMax Implementer", "claude code user": "Claude Code User",
+        "claude code subagent unlinked": "Claude Code Subagent (unlinked)",
+        "risk reviewer": "Risk Reviewer",
+    }
+    if compact in direct:
+        return direct[compact]
+    if "review" in compact or "reviewer" in compact:
+        # Astra's configured profile is semantically distinct; the model column keeps
+        # Sol and Astra reviews visible independently even when a generic label says Reviewer.
+        if "Risk Reviewer" in candidates and "Code Reviewer" not in candidates:
+            return "Risk Reviewer"
+        return "Code Reviewer"
+    return "unknown"
+
+
+def profile_maps(config):
+    by_id, by_name, by_pair, by_triple, definitions = {}, {}, defaultdict(list), defaultdict(list), []
+    for p in config.get("daemon", {}).get("agentProfiles", []):
+        name = p.get("name")
+        if not name:
+            continue
+        name = normalize_role(name) if normalize_role(name) != "unknown" else name
+        by_name[name.casefold()] = name
+        if p.get("id"):
+            by_id[p["id"]] = name
+        if p.get("provider") and p.get("model"):
+            provider = provider_family(p["provider"])
+            model_name = model_key(provider, p["model"])
+            definitions.append((name, provider, model_name))
+            by_pair[(provider, model_name)].append(name)
+            thinking = p.get("thinkingOptionId")
+            if thinking:
+                by_triple[(provider, model_name, str(thinking).casefold())].append(name)
+    return by_id, by_name, by_pair, by_triple, definitions
+
+
+def role(agent, profiles):
+    """Attribute from role/profile metadata or provider/model; title is last resort."""
+    if not agent:
+        return "unknown"
+    by_id, by_name, by_pair, by_triple, definitions = profiles
+    labels = agent.get("labels") or {}
+    cfg, runtime = agent.get("config") or {}, agent.get("runtimeInfo") or {}
+    provider = provider_family(runtime.get("provider") or agent.get("provider") or cfg.get("provider"))
+    model = model_key(provider, runtime.get("model") or cfg.get("model") or agent.get("model"))
+    candidates = [name for name, p, m in definitions if p == provider and m == model] if model else []
+    label_role = labels.get("role")
+    if label_role:
+        normalized = normalize_role(label_role, candidates)
+        # Labels can cover legacy model IDs absent from today's profile list. In that
+        allowed = {name for name, p, _ in definitions if p == provider}
+        if normalized in allowed:
+            return normalized
+    for value in (labels.get("profile"), labels.get("profileId"), agent.get("profileId"), agent.get("profileName"), agent.get("profile"), cfg.get("profileId"), cfg.get("profileName"), runtime.get("profileId"), runtime.get("profileName")):
+        if value:
+            name = by_id.get(str(value), by_name.get(str(value).casefold()))
+            if name and name in candidates:
+                return name
+    thinking = runtime.get("thinkingOptionId") or cfg.get("thinkingOptionId")
+    if thinking and model:
+        matches = [n for n in by_triple.get((provider, model, str(thinking).casefold()), []) if n in candidates]
+        if len(matches) == 1:
+            return matches[0]
+    matches = [n for n in by_pair.get((provider, model), []) if n in candidates]
+    if len(matches) == 1:
+        return matches[0]
+    return title_role(agent, candidates, provider, model, definitions)
+
+
+def title_role(agent, candidates=(), provider=None, model="", definitions=()):
+    """Use established agent-title conventions only after profile metadata fails."""
+    title = str(agent.get("title", "")).strip()
+    lower = title.casefold()
+    labels = agent.get("labels") or {}
+    for key in ("phase", "kind", "task-kind", "review-kind"):
+        if "review" in str(labels.get(key, "")).casefold():
+            inferred = normalize_role(labels[key], candidates)
+            return inferred if inferred in candidates else "unknown"
+    inferred = "unknown"
+    m = re.match(r"(Main Orchestrator|Project Orchestrator|Orchestrator|Lead|Implementer|Code Reviewer|Focused Worker|Scout|Watcher|Advisor|UI)\b", title, re.I)
+    if m:
+        inferred = normalize_role(m.group(1), candidates)
+    elif re.match(r"(?:(?:final|section)[ -]review(?:er)?\b|re[- ]?review|review(?:er)?\b|code review\b|review pr\b)", lower):
+        inferred = normalize_role("Reviewer", candidates)
+    elif re.match(r"(?:you are to become the )?orchestrator\b", lower):
+        inferred = "Orchestrator"
+    elif re.match(r"(?:mockup|design\b|ui\b|visual|book design|brand\b)", lower) or "ui and motion" in lower:
+        inferred = "UI / Design / Copy"
+    elif provider_family(agent.get("provider")) == "claude" and re.match(r"(?:i would like to|i want to use this directory)", lower):
+        inferred = "Claude Code User"
+    elif re.match(r"(?:please analyze|analyze\b|estimate\b|plan\b|advisor\b)", lower):
+        inferred = "Advisor"
+    elif re.match(r"(?:agent v\d+\b|release\b|build\b|fix(?:[: -]|$)|tuc\d+\b|codex[: -]|implement(?:er|ation)?\b|add\b|create\b|port\b|refactor\b|update\b)", lower) or re.search(r"\blane\s+[a-z0-9]+\b", lower):
+        inferred = "Implementer"
+    allowed = {name for name, p, _ in definitions if p == provider}
+    if inferred == "Code Reviewer" and ("Risk Reviewer" in candidates or ("Risk Reviewer" in allowed and "astra" in str(model).casefold())):
+        inferred = "Risk Reviewer"
+    if inferred == "Claude Code User":
+        return inferred if provider == "claude" else "unknown"
+    if candidates:
+        return inferred if inferred in candidates else "unknown"
+    return inferred if inferred in allowed else "unknown"
+
+
+def effort(agent):
+    for source in (agent or {}, (agent or {}).get("runtimeInfo", {}), (agent or {}).get("config", {})):
+        for k in ("effort", "thinking", "thinkingOptionId"):
+            v = source.get(k)
+            if isinstance(v, (str, int, float)) and v:
+                return str(v)
+    return "unknown"
+
+
+def parent_id(agent):
+    labels = agent.get("labels") or {}
+    return (labels.get("paseo.parent-agent-id") or labels.get("parent") or
+            agent.get("parentAgentId") or agent.get("ParentAgentId"))
+
+
+def deliverable_roots(agent_ids, profiles):
+    """Map every agent ID to its deliverable lead, or None for orchestrators."""
+    def is_orchestrator(agent):
+        labels = agent.get("labels") or {}
+        label = str(labels.get("role", "")).casefold()
+        return label in ("orchestrator", "main orchestrator") or role(agent, profiles) in ("Orchestrator", "Main Orchestrator")
+
+    result = {}
+    for aid, agent in agent_ids.items():
+        if is_orchestrator(agent):
+            result[aid] = None
+            continue
+        chain, seen = [agent], {aid}
+        current = agent
+        while parent_id(current):
+            parent = agent_ids.get(str(parent_id(current)))
+            if not parent or str(parent.get("id")) in seen:
+                break
+            if is_orchestrator(parent):
+                break
+            seen.add(str(parent.get("id")))
+            chain.append(parent)
+            current = parent
+        result[aid] = chain[-1]
+    return result
+
+
+def explicit_deliverable(agent):
+    return str((agent.get("labels") or {}).get("deliverable") or "").strip()
+
+
+def deliverable_key(project, lead, agent, lead_map):
+    root_id = str(lead.get("id") or agent.get("id") or "unknown")
+    label = explicit_deliverable(lead) or explicit_deliverable(agent)
+    predecessor = str((lead.get("labels") or {}).get("predecessor") or "")
+    predecessor_lead = lead_map.get(predecessor) if predecessor else None
+    if predecessor_lead:
+        predecessor_label = explicit_deliverable(predecessor_lead)
+        label = predecessor_label or label
+        if not label:
+            root_id = min(root_id, str(predecessor_lead.get("id") or root_id))
+    return (project, "label:" + label if label else "root:" + root_id), label
+
+
+def deliverable_coverage(stats):
+    multi = [x for x in stats if len(x["agents"]) > 1]
+    single = [x for x in stats if len(x["agents"]) <= 1]
+    total_cost = sum(x["cost"] for x in stats)
+    labeled_cost = sum(x["cost"] for x in stats if x.get("rootLabeled"))
+    return {
+        "multiAgentDeliverables": {"count": len(multi), "cost": round(sum(x["cost"] for x in multi), 6)},
+        "singleAgentDeliverables": {"count": len(single), "cost": round(sum(x["cost"] for x in single), 6)},
+        "explicitRootLabelCostPercent": round(100*labeled_cost/total_cost, 3) if total_cost else 0,
+    }
+
+
+def is_subscription(provider, model):
+    model = str(model).casefold()
+    provider = str(provider).casefold()
+    return "opencode_go" in provider or "token-plan" in model or "token_plan" in model or model in ("minimax-m3", "minimax-m3.1-flash")
+
+
+def minimax_cost(model, tok, rates):
+    """List-price comparison rates per token; M3 doubles above a 200k input context."""
+    u, c, cc, o = tok
+    rate = rates.get(model)
+    if not rate:
+        return None
+    multiplier = 2 if model == "MiniMax-M3" and u + c > 200_000 else 1
+    return multiplier * (u * rate["inputPerToken"] + c * rate["cacheReadPerToken"] + cc * rate["cacheWritePerToken"] + o * rate["outputPerToken"])
+
+
+def benchmark_roots(benchmark_dir, temp_root=None):
+    temp_root = temp_root or Path(tempfile.gettempdir())
+    roots = {}
+    if not benchmark_dir.is_dir():
+        return roots
+    for benchmark in benchmark_dir.iterdir():
+        if not benchmark.is_dir():
+            continue
+        roots[os.path.realpath(benchmark)] = benchmark.name
+        for mirror in temp_root.glob(benchmark.name + "-*"):
+            if mirror.is_dir():
+                roots[os.path.realpath(mirror)] = benchmark.name
+    return roots
+
+
+def role_for_usage(agent, row, profiles):
+    if agent:
+        return role(agent, profiles)
+    if str(row.get("provider", "")).startswith("claude-code"):
+        return "Claude Code Subagent (unlinked)" if row.get("subagent") else "Claude Code User"
+    provider = "opencode" if row.get("provider", "").startswith("opencode/") else row.get("provider", "").split("/")[-1]
+    mapped = role({"provider": provider, "config": {"model": row.get("model")}}, profiles)
+    if mapped != "unknown":
+        return mapped
+    if row.get("model") == "codex-auto-review":
+        return "Code Reviewer"
+    return "unknown"
+
+
+def profile_project_maps(home, paseo, benchmark_dir=None):
+    config = load(paseo / "config.json", {}) or {}
+    profiles = profile_maps(config)
+    projects, project_names = {}, {}
+    project_paths, primary_names = {}, defaultdict(set)
+    managed_worktrees = Path(os.path.realpath(paseo / "worktrees"))
+    pitems = load(paseo / "projects/projects.json", []) or []
+    for item in pitems if isinstance(pitems, list) else []:
+        name = item.get("customName") or item.get("displayName") or item.get("name")
+        if not name:
+            continue
+        name = str(name).split("/")[-1]
+        if item.get("projectId"):
+            project_names[item["projectId"]] = name
+        if item.get("rootPath"):
+            root = os.path.realpath(os.path.expanduser(item["rootPath"]))
+            key = item.get("projectKey")
+            projects[root] = name
+            project_paths[item.get("projectId")] = root
+            if key and not Path(root).is_relative_to(managed_worktrees):
+                primary_names[key].add(name)
+    # Some duplicate Paseo registrations outlive the worktree and its workspace record.
+    for item in pitems if isinstance(pitems, list) else []:
+        root = project_paths.get(item.get("projectId"))
+        names = primary_names.get(item.get("projectKey"), ())
+        if root and len(names) == 1 and Path(root).is_relative_to(managed_worktrees) and not os.path.isdir(root):
+            name = next(iter(names))
+            projects[root] = name
+            project_names[item["projectId"]] = name
+    git_roots = dict.fromkeys(projects)
+    wdoc = load(paseo / "projects/workspaces.json", []) or []
+    witems = wdoc.get("workspaces", []) if isinstance(wdoc, dict) else wdoc
+    if isinstance(witems, dict):
+        witems = list(witems.values())
+    for item in witems if isinstance(witems, list) else []:
+        if not isinstance(item, dict):
+            continue
+        main = item.get("mainRepoRoot")
+        main = os.path.realpath(os.path.expanduser(main)) if main else None
+        # A worktree may have been registered independently under its own slug.
+        project_id = item.get("projectId")
+        known_name = project_names.get(project_id)
+        if main and project_paths.get(project_id) not in (None, main):
+            known_name = Path(main).name
+        name = (projects.get(main) or known_name or item.get("projectName") or
+                item.get("displayName") or item.get("name"))
+        if not name:
+            continue
+        name = str(name).split("/")[-1]
+        if main:
+            projects.setdefault(main, name)
+            git_roots[main] = None
+        for root in (item.get("worktreeRoot"), item.get("cwd")):
+            if root:
+                root = os.path.realpath(os.path.expanduser(root))
+                if main:
+                    projects[root] = name
+                else:
+                    projects.setdefault(root, name)
+    git_projects = {}
+    for root in git_roots:
+        identity = git_identity(root)
+        if not identity:
+            continue
+        common, checkout, top = identity
+        if top != root:
+            continue
+        if common == checkout:
+            git_projects[common] = projects[root]
+        elif Path(common).name != ".git":
+            git_projects.setdefault(common, projects[root])
+    # Optional benchmark workspaces can exist outside the Paseo project index.
+    benchmarks = benchmark_roots(benchmark_dir) if benchmark_dir else {}
+    projects.update(benchmarks)
+    agents, by_id, by_session = {}, {}, {}
+    for p in glob.glob(str(paseo / "agents/**/*.json"), recursive=True):
+        a = load(p)
+        if not isinstance(a, dict):
+            continue
+        sid = (a.get("runtimeInfo") or {}).get("sessionId")
+        if sid:
+            agents[str(sid)] = a
+            by_session[str(sid)] = a
+        if a.get("id"):
+            by_id[str(a["id"])] = a
+    return profiles, projects, agents, by_id, by_session, git_projects, benchmarks
+
+
+def git_identity(cwd):
+    if not os.path.isdir(cwd):
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+             "--git-common-dir", "--absolute-git-dir", "--show-toplevel"],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+        common, checkout, top = result.stdout.splitlines()
+        return tuple(os.path.realpath(path) for path in (common, checkout, top))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def closest_project(cwd, roots):
+    matches = ((root, name) for root, name in roots.items() if cwd == root or cwd.startswith(root + os.sep))
+    return max(matches, key=lambda match: len(match[0]), default=(None, None))
+
+
+def project_for_cwd(cwd, roots, git_projects=None, benchmarks=None):
+    if not cwd:
+        return "unknown"
+    real = os.path.realpath(os.path.expanduser(str(cwd)))
+    _, benchmark = closest_project(real, benchmarks or {})
+    if benchmark:
+        return benchmark
+    root, project = closest_project(real, roots)
+    identity = git_identity(real)
+    if identity:
+        common, _, top = identity
+        if root and root.startswith(top + os.sep):
+            return project
+        name = (git_projects or {}).get(common)
+        if not name and Path(common).name == ".git":
+            main = Path(common).parent
+            name = roots.get(str(main)) or main.name
+        if name:
+            return name
+    return project or "unknown"
+
+
+def read_opencode(path, start, end, missing):
+    rows = []
+    if not path.exists():
+        return rows
+    try:
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        sessions = {r["id"]: dict(r) for r in con.execute("SELECT id,directory,parent_id,agent FROM session")}
+        for msg in con.execute("SELECT id,session_id,time_created,data FROM message"):
+            try:
+                data = json.loads(msg["data"])
+            except (TypeError, ValueError):
+                continue
+            if data.get("role") != "assistant":
+                continue
+            day = iso_day(data.get("time", {}).get("created", msg["time_created"]))
+            if not day or not start <= day <= end:
+                continue
+            usage = data.get("tokens") or {}
+            if not any(usage.get(k, 0) for k in ("input", "output", "reasoning")):
+                continue
+            cache = usage.get("cache") or {}
+            model = data.get("modelID") or "unknown"
+            provider = data.get("providerID") or "opencode"
+            session = sessions.get(msg["session_id"], {})
+            rows.append(dict(provider=f"opencode/{provider}", model=model, day=day, source="opencode", sid=msg["session_id"],
+                             ts=data.get("time", {}).get("created", msg["time_created"]), tok=(int(usage.get("input", 0) or 0), int(cache.get("read", 0) or 0), int(cache.get("write", 0) or 0), int(usage.get("output", 0) or 0)),
+                             cwd=session.get("directory", ""), opencode_agent=session.get("agent")))
+        con.close()
+    except (OSError, sqlite3.Error) as e:
+        missing.append(f"{path} ({type(e).__name__})")
+    return rows
+
+
+def read_quota_history(path, start, end):
+    readings = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                day = iso_day(item.get("logged_at", item.get("timestamp")))
+                if day and start <= day <= end and item.get("percent") is not None:
+                    readings.append(item)
+    except OSError:
+        pass
+    return readings
+
+
+def read_codex(root, start, end, missing):
+    return codex_usage.read_codex(root, start, end, iso_day, epoch, missing)
+
+
+def quota_lines(readings, codex_weekly):
+    lines = []
+    weekly_seen = False
+    for provider, data in (readings or {}).get("providers", {}).items():
+        for item in data.get("readings", []):
+            if item.get("kind") != "quota":
+                continue
+            label, percent = item.get("label") or item.get("id"), item.get("percent")
+            if provider == "codex" and (item.get("id") == "weekly" or str(label).lower() == "weekly"):
+                weekly_seen = True
+                if percent is None:
+                    lines.append(codex_weekly_line(codex_weekly, "Paseo supplied no percentage"))
+                    continue
+            if (provider == "codex" and (item.get("id") == "session" or str(label).lower() == "session")
+                    and codex_weekly and codex_weekly["primaryOnly"]):
+                session_reset = epoch((item.get("window") or {}).get("resetsAt"))
+                if session_reset is not None and session_reset == epoch(codex_weekly.get("resetsAt")):
+                    lines.append(f"- codex {label}: unavailable (Paseo labeled the weekly reading as Session)")
+                    continue
+            value = f"{percent}%" if percent is not None else "unavailable (Paseo supplied no percentage)"
+            lines.append(f"- {provider} {label}: {value}")
+    if not weekly_seen:
+        reason = "Paseo quota cache unavailable" if readings is None else "Paseo supplied no Codex weekly reading"
+        lines.append(codex_weekly_line(codex_weekly, reason))
+    return lines
+
+
+def codex_weekly_line(reading, reason):
+    if reading is not None:
+        return f"- codex Weekly: {reading['percent']:g}% (Codex session log, {reading['timestamp']})"
+    return f"- codex Weekly: unavailable ({reason} and no Codex weekly reading was captured in this report window)"
+
+
+def build(args):
+    home = Path(args.home).expanduser() if args.home is not None else None
+    claude, codex, opencode = provider_directories(home)
+    paseo = Path(getattr(args, "paseo_home", None) or (home / ".paseo" if home else local_paseo_home())).expanduser()
+    opencode_db = opencode / "opencode.db"
+    missing = []
+    cache_path = paseo / "usage-limits/scan-cache.json"
+    cache = load(cache_path)
+    if cache is None:
+        missing.append(str(cache_path))
+    rates_doc = load(paseo / "usage-limits/model-rates.json", {}) or {}
+    rates = dict(rates_doc.get("rates", {}))
+    # Comparison estimates for model entries absent from the local Paseo rates table.
+    rates.setdefault("gpt-6.2-sol", {"inputPerToken": 2e-6, "cacheReadPerToken": .1e-6, "cacheWritePerToken": 2.5e-6, "outputPerToken": 10e-6})
+    rates.setdefault("gpt-6.2-astra", {"inputPerToken": 8e-6, "cacheReadPerToken": .8e-6, "cacheWritePerToken": 10e-6, "outputPerToken": 40e-6})
+    # MiniMax trial reports use the configured list rates as subscription comparison costs.
+    rates["MiniMax-M3.1-Flash"] = {"inputPerToken": .15e-6, "cacheReadPerToken": .015e-6, "cacheWritePerToken": .15e-6, "outputPerToken": .60e-6}
+    rates["MiniMax-M3"] = {"inputPerToken": .30e-6, "cacheReadPerToken": .06e-6, "cacheWritePerToken": .30e-6, "outputPerToken": 1.20e-6}
+    readings = load(paseo / "usage-limits/last-readings.json")
+    if readings is None:
+        missing.append(str(paseo / "usage-limits/last-readings.json"))
+    profiles, project_roots, agents, agent_ids, agent_sessions, git_projects, benchmarks = profile_project_maps(home or Path.home(), paseo, getattr(args, "benchmarks", None))
+
+    @functools.cache
+    def resolve_cwd(cwd):
+        return project_for_cwd(cwd, project_roots, git_projects, benchmarks)
+
+    deliverable_leads = deliverable_roots(agent_ids, profiles)
+    profile_config = load(paseo / "config.json", {}) or {}
+    reviewer_model = next((p.get("model") for p in profile_config.get("daemon", {}).get("agentProfiles", []) if p.get("name", "").casefold() == "code reviewer" and p.get("model")), None)
+    start = dt.date.fromisoformat(args.since)
+    end = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now().date()
+    rows, codex_coverage = read_codex(codex, start, end, missing)
+    seen = set()
+    direct_codex_sessions = {r["sid"] for r in rows} | set(codex_coverage.get("sessionIds", ()))
+    for source, entry in ((cache or {}).get("files", {}) or {}).items():
+        sidmatch = re.search(r"([0-9a-f]{8}-[0-9a-f-]{27,})", os.path.basename(source), re.I)
+        sid = sidmatch.group(1) if sidmatch else None
+        for r in entry.get("rows", []):
+            if provider_family(r.get("providerId", "")) == "codex" and (sid in direct_codex_sessions or (source not in missing and Path(source).exists())):
+                continue
+            day = iso_day(r.get("timestampMs", r.get("timestamp")))
+            if not day or not start <= day <= end:
+                continue
+            key = (r.get("providerId"), r.get("dedupKey"))
+            if key[1] and key in seen:
+                continue
+            seen.add(key)
+            rows.append(dict(provider=r.get("providerId", "unknown"), model=r.get("model", "unknown"), day=day, source=source, sid=sid, ts=r.get("timestampMs", r.get("timestamp")), tok=tokens(r)))
+
+    claude_files = glob.glob(str(claude / "projects/**/*.jsonl"), recursive=True)
+    claude_log_rows = 0
+    claude_scanned, claude_disk_days = set(), set()
+    cached_claude = defaultdict(list)
+    for row in rows:
+        if str(row["provider"]).startswith("claude"):
+            timestamp = epoch(row["ts"])
+            if timestamp is not None:
+                cached_claude[(Path(row["source"]).stem, row["tok"], row["model"])].append(timestamp)
+    native_messages = set()
+    for source in claude_files:
+        path = Path(source)
+        is_subagent = "subagents" in path.parts
+        sid = path.stem
+        parent_sid = path.parent.parent.name if is_subagent else sid
+        try:
+            if dt.datetime.fromtimestamp(os.stat(source).st_mtime).date() < start:
+                continue
+            with open(source, encoding="utf-8") as f:
+                claude_scanned.add(source)
+                for line in f:
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    file_day = iso_day(item.get("timestamp"))
+                    if file_day and start <= file_day <= end:
+                        claude_disk_days.add(file_day)
+                    msg = item.get("message")
+                    if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+                        continue
+                    usage = msg["usage"]
+                    day = iso_day(item.get("timestamp"))
+                    if not day or not start <= day <= end:
+                        continue
+                    tup = (int(usage.get("input_tokens", 0) or 0), int(usage.get("cache_read_input_tokens", 0) or 0), int(usage.get("cache_creation_input_tokens", 0) or 0), int(usage.get("output_tokens", 0) or 0))
+                    model = msg.get("model", "unknown")
+                    message_id = msg.get("id")
+                    if isinstance(message_id, str) and message_id:
+                        marker = (sid, message_id)
+                        if marker in native_messages:
+                            continue
+                        native_messages.add(marker)
+                    msg_time = epoch(item.get("timestamp"))
+                    if not is_subagent and msg_time is not None:
+                        candidates = cached_claude.get((sid, tup, model), [])
+                        closest = min(candidates, key=lambda stamp: abs(stamp - msg_time), default=None)
+                        if closest is not None and abs(closest - msg_time) <= 300:
+                            candidates.remove(closest)
+                            continue
+                    rows.append(dict(provider="claude-code", model=model, day=day, source=source, sid=parent_sid, ts=item.get("timestamp"), tok=tup,
+                                     cwd=item.get("cwd") or "", subagent=is_subagent))
+                    claude_log_rows += 1
+        except OSError:
+            missing.append(source)
+    rows.extend(read_opencode(opencode_db, start, end, missing))
+
+    # Rows without usable cwd metadata can inherit project attribution from their agent chain.
+    def resolve_project(agent, row):
+        project = resolve_cwd(row.get("cwd"))
+        seen_agents = set()
+        while project == "unknown" and agent and agent.get("id") not in seen_agents:
+            project = resolve_cwd(agent.get("cwd"))
+            if project != "unknown":
+                break
+            seen_agents.add(agent.get("id"))
+            agent = agent_ids.get(str(parent_id(agent) or ""))
+        return project
+
+    def resolve_role(agent, row):
+        return role_for_usage(agent, row, profiles)
+
+    totals = defaultdict(lambda: [0, 0, 0, 0, 0.0, 0])
+    role_totals = defaultdict(lambda: [0, 0, 0, 0.0])
+    provider_role_costs = defaultdict(float)
+    model_role_costs = defaultdict(float)
+    project_totals = defaultdict(lambda: [0, 0, 0, 0.0])
+    model_totals = defaultdict(lambda: [0, 0, 0, 0.0, 0])
+    daily = defaultdict(lambda: [0, 0, 0, 0.0])
+    agent_stats = defaultdict(lambda: {"tok": [0, 0, 0, 0], "cost": 0., "calls": 0, "peak": 0, "inputs": [], "outputs": [], "contexts": [], "times": [], "waste": 0})
+    unattributed, unpriced = Counter(), Counter()
+    all_call_rows = []
+    deliverable_stats = {}
+    fact_stats = defaultdict(lambda: {"calls": 0, "tokens": 0, "cost": 0.0})
+    orchestrator_cost = 0.0
+    unattributed_cost = 0.0
+    for r in rows:
+        a = agents.get(r["sid"])
+        if r.get("subagent"):
+            a = agent_sessions.get(r["sid"], a)
+        elif not a:
+            a = agent_sessions.get(r["sid"])
+        # Project context may flow from a parent, but a parent's role must never be
+        # assigned to a child session. Claude Code subagents have no Paseo role record.
+        role_agent = None if r.get("subagent") else a
+        ro, pr = resolve_role(role_agent, r), resolve_project(a, r)
+        model = r["model"]
+        provider = r["provider"]
+        u, c, cc, o = r["tok"]
+        rate = rates.get(model)
+        estimated = False
+        if model == "codex-auto-review":
+            review_rate = rates.get(reviewer_model) if reviewer_model else None
+            review_rate = review_rate or (rates.get("gpt-6.1-sol") if not reviewer_model else None) or rates.get("azure_ai/gpt-6.1-sol")
+            if review_rate:
+                rate, estimated = review_rate, True
+            else:
+                # Documented fallback: list price of configured routine Code Reviewer model.
+                rate = {"inputPerToken": .000002, "cacheReadPerToken": .0000001, "cacheWritePerToken": .0000025, "outputPerToken": .00001}
+                estimated = True
+        if not rate and model != "unknown":
+            # Common OpenCode provider/model ids are often provider-prefixed in the rate file.
+            rate = rates.get(f"{provider.split('/')[-1]}/{model}") or rates.get(f"opencode/{model}")
+        if model in ("MiniMax-M3", "MiniMax-M3.1-Flash"):
+            cost = minimax_cost(model, r["tok"], rates)
+        elif not rate:
+            unpriced[model] += 1
+            cost = 0.
+        else:
+            cost = u * (rate.get("inputPerToken") or 0) + c * (rate.get("cacheReadPerToken") or 0) + cc * (rate.get("cacheWritePerToken") or rate.get("inputPerToken") or 0) + o * (rate.get("outputPerToken") or 0)
+        subscription = is_subscription(provider, model)
+        key = (provider, model)
+        t = totals[key]; t[0] += u; t[1] += c; t[2] += cc; t[3] += o; t[4] += cost; t[5] += 1
+        mt = model_totals[model]; mt[0] += u + c + cc; mt[1] += cost; mt[2] += 1; mt[3] += cost; mt[4] += cost
+        if not a:
+            unattributed[provider] += 1
+        for agg, k in ((role_totals, ro), (project_totals, pr)):
+            agg[k][0] += u; agg[k][1] += c; agg[k][2] += o; agg[k][3] += cost
+        provider_role_costs[(provider, ro)] += cost
+        model_role_costs[(model, ro)] += cost
+        d = daily[r["day"]]; d[0] += u; d[1] += c; d[2] += o; d[3] += cost
+        lead = deliverable_leads.get(str((a or {}).get("id"))) if a else None
+        is_orchestrator = bool(a and (role(a, profiles) in ("Orchestrator", "Main Orchestrator") or lead is None))
+        deliverable_id, deliverable_name = None, None
+        if is_orchestrator:
+            orchestrator_cost += cost
+        elif not a:
+            unattributed_cost += cost
+        else:
+            project = pr
+            key, group_label = deliverable_key(project, lead, a, deliverable_leads)
+            deliverable_id = f"{key[0]}|{key[1]}"
+            deliverable_name = group_label or lead.get("title") or "(untitled)"
+            stat = deliverable_stats.setdefault(key, {"name": group_label or lead.get("title") or "(untitled)", "project": project, "agents": set(), "roles": Counter(), "cost": 0.0, "prs": set(), "times": [], "rootLabeled": bool(explicit_deliverable(lead) or (lead.get("labels") or {}).get("predecessor"))})
+            stat["agents"].add(str((a or {}).get("id") or r["sid"]))
+            stat["roles"][ro] += cost; stat["cost"] += cost
+            pr_label = (lead.get("labels") or {}).get("pr") or (a.get("labels") or {}).get("pr")
+            if pr_label: stat["prs"].add(str(pr_label).lstrip("#"))
+            stat["times"].append(r["day"].isoformat())
+        fact_key = (r["day"].isoformat(), pr, deliverable_id, deliverable_name, ro, provider, model)
+        fact = fact_stats[fact_key]
+        fact["calls"] += 1
+        fact["tokens"] += u + c + cc + o
+        fact["cost"] += cost
+        if a and not r.get("subagent"):
+            ast = agent_stats[str(a.get("id") or r["sid"])]
+            ast["tok"][0] += u; ast["tok"][1] += c; ast["tok"][2] += cc; ast["tok"][3] += o
+            ast["cost"] += cost; ast["calls"] += 1; ast["peak"] = max(ast["peak"], u+c+cc); ast["inputs"].append(u); ast["outputs"].append(o)
+            ast["contexts"].append(u+c+cc)
+            stamp = epoch(r.get("ts"))
+            ast["times"].append(stamp if stamp is not None else dt.datetime.combine(r["day"], dt.time()).timestamp())
+        all_call_rows.append({"provider": provider, "model": model, "role": ro, "project": pr, "input": u, "cached": c, "cacheCreate": cc, "output": o, "cost": cost, "estimated": estimated, "subscription": subscription, "day": r["day"].isoformat()})
+
+    total_cost = sum(t[4] for t in totals.values())
+    total_spend = sum(row["cost"] for row in all_call_rows)
+    unknown_role = sum(x["cost"] for x in all_call_rows if x["role"] == "unknown")
+    unknown_project = sum(x["cost"] for x in all_call_rows if x["project"] == "unknown")
+    out = [f"# AI usage report: {start} to {end}", "", "## Current quota readings", ""]
+    out.extend(quota_lines(readings, codex_coverage.get("weeklyQuota")))
+    out += ["", "## Provider and model", "", "| Provider | Model | Input | Cached | Cache create | Output | Cost | Spend share | Calls |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for (p, m), t in sorted(totals.items(), key=lambda x: -x[1][4]):
+        tags = (" (subscription (list-price comparison))" if any(x["model"] == m and x["subscription"] for x in all_call_rows) else "") + (" (estimate)" if m == "codex-auto-review" else "") + (" (unpriced)" if m in unpriced else "")
+        out.append(f"| {p} | {m}{tags} | {t[0]} | {t[1]} | {t[2]} | {t[3]} | ${t[4]:.2f} | {100*t[4]/total_cost if total_cost else 0:.1f}% | {t[5]} |")
+    out += ["", "## By role", "", "| Role | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
+    for k, v in sorted(role_totals.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
+    out += ["", "## By project", "", "| Project | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
+    for k, v in sorted(project_totals.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
+    out += ["", "## By day", "", "| Day | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
+    for k, v in sorted(daily.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
+    out += ["", "## Top 15 agents by own cost", "", "| Title | Project | Model | Effort | Calls | Duration | Peak input | Cost |", "|---|---|---|---|---:|---:|---:|---:|"]
+    for sid, ast in sorted(agent_stats.items(), key=lambda x: -x[1]["cost"])[:15]:
+        a = agent_ids.get(sid, {})
+        duration = (max(ast['times'])-min(ast['times']))/3600 if ast['times'] else 0
+        model = (a.get('config') or {}).get('model') or (a.get('runtimeInfo') or {}).get('model', 'unknown')
+        out.append(f"| {a.get('title','(untitled)')} | {resolve_cwd(a.get('cwd'))} | {model} | {effort(a)} | {ast['calls']} | {duration:.1f}h | {ast['peak']} | ${ast['cost']:.2f} |")
+    deliverable_json = []
+    for stat in sorted(deliverable_stats.values(), key=lambda x: -x["cost"]):
+        deliverable_json.append({"name": stat["name"], "project": stat["project"], "agents": len(stat["agents"]),
+                                 "costByRole": {k: round(v, 6) for k, v in sorted(stat["roles"].items())}, "totalCost": round(stat["cost"], 6),
+                                 "pr": ", ".join(sorted(stat["prs"])) or None, "firstActivity": min(stat["times"]), "lastActivity": max(stat["times"])})
+    out += ["", "## Deliverables (top 25 by cost)", "", "| Deliverable | Project | Agents | Cost by role | Total cost | PR | First activity | Last activity |", "|---|---|---:|---|---:|---|---|---|"]
+    for d in deliverable_json[:25]:
+        by_role = ", ".join(f"{k} ${v:.2f}" for k, v in d["costByRole"].items())
+        out.append(f"| {d['name']} | {d['project']} | {d['agents']} | {by_role} | ${d['totalCost']:.2f} | {d['pr'] or '—'} | {d['firstActivity']} | {d['lastActivity']} |")
+    out.append("")
+    out.append("Single-agent roots usually indicate a missing parent or predecessor link; this is common for agents started before agent-kit v0.2.2.")
+    waste_flags = []
+    for sid, ast in agent_stats.items():
+        a = agent_ids.get(sid, {})
+        title = a.get('title', '(untitled)')
+        flags = []
+        if ast['calls'] > 300: flags.append(f"{title}: {ast['calls']} calls")
+        if ast['peak'] > 300000: flags.append(f"{title}: peak context {ast['peak']} tokens")
+        if role(a, profiles) == "Code Reviewer" and ast['times'] and (max(ast['times'])-min(ast['times']))/3600 > 6: flags.append(f"Code Reviewer over 6 hours: {title}")
+        model = (a.get('config') or {}).get('model') or (a.get('runtimeInfo') or {}).get('model', '')
+        if role(a, profiles) in ("Lead", "Orchestrator") and ast['outputs'] and statistics.median(ast['outputs']) < 300 and any(x in str(model).lower() for x in ('opus', 'astra', 'gpt-6.1-sol')): flags.append(f"Polling-shaped output: {title} median output {statistics.median(ast['outputs']):.0f} tokens")
+        ast['waste'] = len(flags)
+        waste_flags.extend(flags)
+    out += ["", "## Waste flags", ""] + [f"- {x}" for x in waste_flags]
+    cheap = sum(x["cost"] for x in all_call_rows if any(y in x["model"].lower() for y in ('luna', 'sonnet', 'minimax')))
+    cheap_share = 100*cheap/total_cost if total_cost else 0
+    out.append(f"- Cheap-tier spend: ${cheap:.2f} ({cheap_share:.1f}%); expensive/other: ${total_cost-cheap:.2f}.")
+    # List-price rates are used for comparison even when OpenCode/Token Plan usage is subscription-covered.
+    subscriptions = sum(x["cost"] for x in all_call_rows if x["subscription"])
+    # Profile definitions are the authority for which provider families can own a role.
+    allowed_role_providers = defaultdict(set)
+    for name, p, _ in profiles[4]:
+        allowed_role_providers[name].add(p)
+    allowed_role_providers["Claude Code User"].add("claude")
+    allowed_role_providers["Claude Code Subagent (unlinked)"].add("claude")
+    allowed_role_providers["Code Reviewer"].add("codex")  # codex-auto-review sentinel
+    role_provider_totals = defaultdict(float)
+    for (p, r), cost in provider_role_costs.items():
+        role_provider_totals[(provider_family(p), r)] += cost
+    impossible = [(p, r, cost) for (p, r), cost in role_provider_totals.items()
+                  if r != "unknown" and p not in allowed_role_providers.get(r, set())]
+    model_costs_by_provider = defaultdict(float)
+    for (p, _), value in totals.items():
+        model_costs_by_provider[provider_family(p)] += value[4]
+    identified_cost = sum(d["totalCost"] for d in deliverable_json)
+    deliverable_split = deliverable_coverage(list(deliverable_stats.values()))
+    explicit_role_count = sum(bool((a.get("labels") or {}).get("role")) for a in agent_ids.values())
+    parent_count = sum(bool(parent_id(a)) for a in agent_ids.values())
+    multi = deliverable_split["multiAgentDeliverables"]
+    single = deliverable_split["singleAgentDeliverables"]
+    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after exact token/time/session dedupe): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Unpriced models by call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*unknown_role/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*unknown_project/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*identified_cost/total_spend if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
+    for p in sorted(set(model_costs_by_provider) | {p for p, _ in role_provider_totals}):
+        role_sum = sum(cost for (provider, _), cost in role_provider_totals.items() if provider == p)
+        model_sum = model_costs_by_provider[p]
+        delta = round(role_sum - model_sum, 6)
+        if delta == 0:
+            delta = 0.0
+        out.append(f"  - {p}: ${role_sum:.2f} / ${model_sum:.2f}; delta ${delta:+.6f}.")
+    out.append("- Impossible role/provider pairs: " + (", ".join(f"{r}/{p} ${cost:.2f}" for p, r, cost in impossible) if impossible else "none" ) + ".")
+    out.append(f"- Missing or unreadable source files: {missing or 'none'}.")
+    data_coverage = {}
+    for provider in sorted({provider_family(r['provider']) for r in rows} | {'codex', 'claude', 'opencode'}):
+        subset = [r for r in rows if provider_family(r['provider']) == provider]
+        days = {r['day'] for r in subset}
+        files = (codex_coverage['filesScanned'] if provider == 'codex' else len(claude_scanned) if provider == 'claude'
+                 else int(opencode_db.exists()))
+        disk_days = codex_coverage['diskDays'] if provider == 'codex' else claude_disk_days if provider == 'claude' else set()
+        gaps = sorted(str(d) for d in disk_days if d and start <= d <= end and d not in days)
+        data_coverage[provider] = dict(filesScanned=files, daysWithData=len(days), zeroRowDays=gaps)
+        out.append(f"- Data coverage — {provider}: {files} files scanned; {len(days)} days with data." + (f" **WARNING: session files but ZERO rows on {', '.join(gaps)}.**" if gaps else ''))
+    qhistory = read_quota_history(history_path(home, getattr(args, "state_dir", None)), start, end)
+    out += ["", "## Quota history (window)", ""]
+    if qhistory:
+        for provider in sorted({q['provider'] for q in qhistory}):
+            qs = [q for q in qhistory if q['provider'] == provider]
+            reset_count = sum(bool(q.get("resetsAt")) for q in qs)
+            out.append(f"- {provider}: max {max(float(q['percent']) for q in qs):.0f}%; ≥90% {sum(float(q['percent']) >= 90 for q in qs)} readings; resetsAt visible in {reset_count}/{len(qs)} readings.")
+    else: out.append("- No quota history in this window.")
+    used_projects = {x["project"] for x in all_call_rows if x["project"] != "unknown"}
+    merged = merged_pr_counts(project_roots, start, end, used_projects) if getattr(args, "github", False) else {}
+    out += ["", "## Outcome linkage (rough proxy)", "", "List-price cost per merged PR is a rough window-level proxy, not causal attribution.", "", "| Project | Merged PRs | List-price cost | Cost / merged PR |", "|---|---:|---:|---:|"]
+    for project in sorted(set(merged) | {x["project"] for x in all_call_rows if x["project"] != "unknown"}):
+        cost = sum(x["cost"] for x in all_call_rows if x["project"] == project)
+        count = merged.get(project)
+        out.append(f"| {project} | {count if count is not None else 'unavailable'} | ${cost:.2f} | {'$%.2f' % (cost/count) if count else 'n/a'} |")
+    snapshot = make_snapshot(start, end, totals, role_totals, project_totals, all_call_rows, waste_flags, cheap_share, qhistory, merged)
+    snapshot["deliverables"] = deliverable_json
+    snapshot["facts"] = [dict(day=k[0], project=k[1], deliverable=k[2], deliverableName=k[3], role=k[4], provider=k[5], model=k[6],
+                              calls=v["calls"], tokens=v["tokens"], cost=v["cost"])
+                          for k, v in sorted(fact_stats.items(), key=lambda item: tuple("" if x is None else x for x in item[0]))]
+    accounted_unattributed = round(total_spend, 6) - sum(d["totalCost"] for d in deliverable_json) - round(orchestrator_cost, 6)
+    snapshot["agents"] = [dict(id=sid, title=agent_ids.get(sid, {}).get('title', '(untitled)'),
+                               cost=round(ast['cost'], 6), calls=ast['calls'], peakContext=ast['peak'],
+                               firstActivity=dt.datetime.fromtimestamp(min(ast['times']), dt.timezone.utc).isoformat(),
+                               lastActivity=dt.datetime.fromtimestamp(max(ast['times']), dt.timezone.utc).isoformat())
+                          for sid, ast in sorted(agent_stats.items(), key=lambda item: -item[1]['cost']) if ast['times']]
+    snapshot["dataCoverage"] = data_coverage
+    snapshot["unpricedModelCalls"] = sum(unpriced.values())
+    snapshot["coverage"] = {"identifiedDeliverableCostPercent": round(100*identified_cost/total_spend, 3) if total_spend else 0,
+                            "explicitRoleAgentsPercent": round(100*explicit_role_count/len(agent_ids), 3) if agent_ids else 0,
+                            "parentLinkedAgentsPercent": round(100*parent_count/len(agent_ids), 3) if agent_ids else 0,
+                            "orchestratorCost": round(orchestrator_cost, 6), "unattributedCost": round(accounted_unattributed, 6), **deliverable_split}
+    if args.compare:
+        prev = load(args.compare)
+        if prev:
+            out += ["", "## Week over week", ""] + compare_snapshots(snapshot, prev)
+    data = {"agent_stats": agent_stats, "agent_ids": agent_ids, "profiles": profiles, "totals": totals, "rows": rows, "claude_log_rows": claude_log_rows, "snapshot": snapshot, "unknown_role_share": 100*unknown_role/total_spend if total_spend else 0,
+            "unknown_project_share": 100*unknown_project/total_spend if total_spend else 0,
+            "provider_role_costs": {f"{p}|{r}": round(cost, 6) for (p, r), cost in provider_role_costs.items()},
+            "model_role_costs": {f"{m}|{r}": round(cost, 6) for (m, r), cost in model_role_costs.items()}}
+    return "\n".join(out)+"\n", data
+
+
+def merged_pr_counts(roots, start, end, used_projects=None):
+    result = {}
+    try:
+        status = subprocess.run(["gh", "api", "rate_limit", "--jq", ".rate.remaining"], capture_output=True, text=True, timeout=3)
+        if status.returncode != 0:
+            return result
+    except (OSError, subprocess.SubprocessError):
+        return result
+    seen_repos = set()
+    for root, project in roots.items():
+        if used_projects is not None and project not in used_projects:
+            continue
+        if not (Path(root) / ".git").exists() and not (Path(root).parent / ".git").exists():
+            continue
+        try:
+            remote = subprocess.run(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5).stdout.strip()
+            m = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?", remote, re.ASCII)
+            if not m:
+                continue
+            repo = m.group(1).removesuffix(".git")
+            if repo.lower() in seen_repos:
+                continue
+            seen_repos.add(repo.lower())
+            res = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={start}", "--limit", "1000", "--json", "mergedAt"], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0:
+                vals = json.loads(res.stdout)
+                result[project] = sum(1 for x in vals if (iso_day(x.get("mergedAt")) or start) <= end)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return result
+
+
+def make_snapshot(start, end, totals, role_totals, project_totals, rows, waste, cheap_share, qhistory, merged):
+    def aggregate(values):
+        return {k: {"input": v[0], "cached": v[1], "output": v[2], "cost": round(v[3], 6)} for k, v in values.items()}
+    model = defaultdict(lambda: {"tokens": 0, "cost": 0., "calls": 0})
+    peaks = defaultdict(list)
+    for r in rows:
+        m = model[r["model"]]; m["tokens"] += r["input"] + r["cached"] + r["cacheCreate"]; m["cost"] += r["cost"]; m["calls"] += 1
+        peaks[r["role"]].append(r["input"])
+    return {"schemaVersion": 1, "since": start.isoformat(), "until": end.isoformat(), "models": {k: v for k, v in model.items()},
+            "roles": aggregate(role_totals), "projects": aggregate(project_totals), "totalCost": round(sum(r["cost"] for r in rows), 6),
+            "totalTokens": sum(r["input"]+r["cached"]+r["cacheCreate"]+r["output"] for r in rows), "cheapTierSharePercent": round(cheap_share, 3),
+            "wasteFlagCount": len(waste), "peakContextByRole": {k: {"p50": statistics.median(v), "p90": percentile(v, .9)} for k, v in peaks.items() if v},
+            "quota": quota_aggregates(qhistory), "mergedPrs": merged}
+
+
+def percentile(values, p):
+    values = sorted(values)
+    if not values: return 0
+    index = (len(values)-1)*p
+    lo = int(index); hi = min(lo+1, len(values)-1)
+    return values[lo] + (values[hi]-values[lo])*(index-lo)
+
+
+def quota_aggregates(rows):
+    result = {}
+    for provider in {x["provider"] for x in rows}:
+        values = [float(x["percent"]) for x in rows if x["provider"] == provider]
+        result[provider] = {"maxPercent": max(values), "over90Readings": sum(v >= 90 for v in values), "resetReadings": sum(bool(x.get("resetsAt")) for x in rows if x["provider"] == provider)}
+    return result
+
+
+def compare_snapshots(current, previous):
+    lines = [f"Compared with {previous.get('since')} to {previous.get('until')}:", "", f"- Cost: ${current['totalCost']:.2f} vs ${previous.get('totalCost', 0):.2f} ({current['totalCost']-previous.get('totalCost', 0):+.2f}).", f"- Cheap-tier share: {current['cheapTierSharePercent']:.1f}% vs {previous.get('cheapTierSharePercent', 0):.1f}%.", f"- Waste flags: {current['wasteFlagCount']} vs {previous.get('wasteFlagCount', 0)}.", "", "| Dimension | Name | Current share | Previous share | Cost change |", "|---|---|---:|---:|---:|"]
+    movers = []
+    for dimension in ("models", "roles", "projects"):
+        now, old = current.get(dimension, {}), previous.get(dimension, {})
+        for name in set(now) | set(old):
+            nc, oc = now.get(name, {}).get("cost", 0), old.get(name, {}).get("cost", 0)
+            ns, os = nc/current["totalCost"]*100 if current["totalCost"] else 0, oc/previous.get("totalCost", 0)*100 if previous.get("totalCost", 0) else 0
+            movers.append((abs(nc-oc), dimension, name, ns, os, nc-oc))
+    for _, dim, name, ns, os, change in sorted(movers, reverse=True)[:15]: lines.append(f"| {dim[:-1].title()} | {name} | {ns:.1f}% | {os:.1f}% | ${change:+.2f} |")
+    lines += ["", "Top movers are the largest absolute cost changes.", "", "| Role | Input tokens p50 / p90 | Previous p50 / p90 |", "|---|---:|---:|"]
+    pnow, pold = current.get("peakContextByRole", {}), previous.get("peakContextByRole", {})
+    for k in sorted(set(pnow) | set(pold)):
+        n, o = pnow.get(k, {}), pold.get(k, {})
+        lines.append(f"| {k} | {n.get('p50', 0):.0f} / {n.get('p90', 0):.0f} | {o.get('p50', 0):.0f} / {o.get('p90', 0):.0f} |")
+    lines += ["", f"Quota readings: {json.dumps(current.get('quota', {}), sort_keys=True)}", f"Previous quota readings: {json.dumps(previous.get('quota', {}), sort_keys=True)}"]
+    return lines
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="agent-kit usage report", description=__doc__, allow_abbrev=False)
+    p.add_argument('--since', default=(dt.date.today()-dt.timedelta(days=6)).isoformat())
+    p.add_argument('--until')
+    p.add_argument('--format', choices=('md', 'json'), default='md')
+    p.add_argument('--out')
+    p.add_argument('--save-snapshot', metavar='DIR')
+    p.add_argument('--compare')
+    p.add_argument('--home', type=Path, help='user data directory (default: current home)')
+    p.add_argument('--paseo-home', type=Path, help='local Paseo data directory')
+    p.add_argument('--state-dir', type=Path, help='agent-kit state directory')
+    p.add_argument('--benchmarks', type=Path, help='optional benchmark directory for project attribution')
+    p.add_argument('--github', action='store_true', help='query GitHub for merged PR counts')
+    a = p.parse_args(argv)
+    try:
+        if dt.date.fromisoformat(a.since) > dt.date.fromisoformat(a.until or dt.date.today().isoformat()):
+            p.error('--since must be on or before --until')
+    except ValueError:
+        p.error('dates must be in YYYY-MM-DD format')
+    report, data = build(a)
+    if a.save_snapshot:
+        dest = Path(a.save_snapshot).expanduser().absolute() / f"{data['snapshot']['until']}.json"
+        snapshot = json.dumps(data['snapshot'], indent=2, sort_keys=True) + '\n'
+        atomic_write(dest, Snapshot(snapshot.encode(), 0o600))
+    if a.format == 'json':
+        report = json.dumps({"markdown": report, "claudeLogRowsAdded": data['claude_log_rows'],
+                             "calls": len(data['rows']), "snapshot": data['snapshot'],
+                             "facts": data['snapshot']["facts"]}, indent=2) + '\n'
+    if a.out:
+        atomic_write(Path(a.out).expanduser().absolute(), Snapshot(report.encode(), 0o600))
+    else:
+        sys.stdout.write(report)

@@ -19,7 +19,7 @@ import tomllib
 
 if __name__ == '__main__':
     command_index = 2 if sys.argv[1:2] == ['_launch'] else 1
-    if sys.argv[command_index:command_index+1] in (['setup'], ['link']):
+    if sys.argv[command_index:command_index+1] in (['setup'], ['setup-orchestrator'], ['link']):
         sys.dont_write_bytecode = True
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
@@ -36,7 +36,7 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'sync', 'link', 'setup', 'release'}
+CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
 def git(repo, *args, check=True):
@@ -435,6 +435,8 @@ def command_parser():
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
     sub.add_parser('machine-setup',help='preview or configure machine-local agent profiles and settings')
     sub.add_parser('setup',help='guide the first machine and project setup')
+    sub.add_parser('setup-orchestrator',help='plan or apply Main Orchestrator setup')
+    sub.add_parser('usage',help='local usage reporting and optional efficiency tooling')
     link = sub.add_parser('link', help='preview, install, or check the stable PATH entry point')
     link.add_argument('--bin-dir', type=Path, help='directory for the link (default: ~/.local/bin)')
     operation = link.add_mutually_exclusive_group()
@@ -489,11 +491,17 @@ def main(argv=None):
     if args[:1] == ['setup']:
         from tools.setup import main as setup_main
         return setup_main(args[1:], sys.modules[__name__])
+    if args[:1] == ['setup-orchestrator']:
+        from tools.setup_orchestrator import main as setup_orchestrator_main
+        return setup_orchestrator_main(args[1:])
     if (from_runner and args[:1] not in (['_hook'], ['link']) and not json_output(args)
             and '--help' not in args and '-h' not in args):
         config = config_dir()
         if not any(os.path.lexists(config/name) for name in (SETUP_MARKER, 'repos.toml')):
             print('First time? Run `agent-kit setup`.', file=sys.stderr)
+    if args[:1] == ['usage']:
+        from tools.usage import main as usage_main
+        return usage_main(args[1:])
     if args[:1] == ['release']:
         from tools.release import main as release_main
         return release_main(args[1:])
