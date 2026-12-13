@@ -78,6 +78,84 @@ class KitTests(unittest.TestCase):
         self.assertEqual(skill.read_text(),'owner edit')
     def sync_failure(self,mode): return self.cli('sync',self.repo,'--mode',mode,'--source',self.source,ok=False)
 
+    def test_fresh_shared_worktree_upgrade(self):
+        source = self.base/'source'
+        run('git', 'clone', self.source, source)
+        rule = source/'core/rules/orchestrator.md'
+        rule.write_text(rule.read_text()+'\nUpgrade fixture rule.\n')
+        run('git', 'add', '.', cwd=source)
+        run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+            'commit', '-m', 'Update release fixture', cwd=source)
+        run('git', 'tag', 'v-next', cwd=source)
+        stable = self.base/'agent-kit'
+        stable.symlink_to(ROOT/'agent-kit')
+        template = (ROOT/'core/templates/agent-kit.toml').read_text()
+        skill_name = '.claude/skills/agent-kit-orchestrator/SKILL.md'
+        for provider in ('claude', 'codex', 'mixed'):
+            with self.subTest(provider=provider):
+                repo = self.base/provider
+                run('git', 'clone', self.origin, repo)
+                config = self.base/'compact.toml'
+                lead = 'codex' if provider == 'mixed' else provider
+                orchestrator = 'claude' if provider == 'mixed' else provider
+                profiles = f'lead = "{lead}-lead"\norchestrator = "{orchestrator}-orchestrator"'
+                config.write_text(template.replace('[profiles]', '[profiles]\n'+profiles)
+                                  +'\n[agents_md]\nmode = "compact"\n')
+                self.cli('sync', repo, '--mode', 'shared', '--version', TAG,
+                         '--source', source, '--overlay', config)
+                run('git', 'add', '.', cwd=repo)
+                run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                    'commit', '-m', 'Vendor shared instructions', cwd=repo)
+                tree = self.base/(provider+'-worktree')
+                run('git', 'worktree', 'add', '--detach', tree, cwd=repo)
+
+                doctor = run(stable, 'doctor', tree, cwd=repo, env=self.env, ok=False)
+                self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+                self.assertTrue(json.loads(doctor.stdout)['ok'])
+
+                stale_skill = tree/skill_name
+                original = stale_skill.read_bytes()
+                stale_skill.write_bytes(original+b'Owner edit.\n')
+                doctor = self.cli('doctor', tree, ok=False)
+                self.assertEqual(doctor.returncode, 1)
+                self.assertIn('missing or stale: '+skill_name, json.loads(doctor.stdout)['errors'])
+                stale_skill.write_bytes(original)
+
+                inline = self.base/'inline.toml'
+                inline.write_text(config.read_text().replace('mode = "compact"', 'mode = "inline"'))
+                # The requested overlay is independent of the committed ownership baseline.
+                (tree/'agent-kit.toml').write_text(template)
+                guide = tree/generate.GUIDE
+                skill = tree/skill_name
+                vendor_rule = tree/'.agent-kit/core/rules/orchestrator.md'
+                args = ('sync', tree, '--mode', 'shared', '--version', 'v-next',
+                        '--source', source, '--overlay', inline)
+                for path, error in (
+                    (skill, 'unmanaged or modified output: '+skill_name),
+                    (guide, 'unmanaged or modified output: '+generate.GUIDE),
+                    (vendor_rule, 'vendored files modified'),
+                ):
+                    with self.subTest(file=path.name):
+                        original = path.read_bytes()
+                        edited = original+b'Owner edit.\n'
+                        path.write_bytes(edited)
+                        failed = self.cli(*args, ok=False)
+                        self.assertEqual(failed.returncode, 2)
+                        self.assertIn(error, failed.stderr)
+                        self.assertEqual(path.read_bytes(), edited)
+                        path.write_bytes(original)
+
+                instructions = tree/'AGENTS.md'
+                instructions.write_text(instructions.read_text()+'\nAdditional project rules.\n')
+                self.cli(*args)
+                self.assertIn('Upgrade fixture rule.', skill.read_text())
+                self.assertIn(f'{orchestrator}-orchestrator', skill.read_text())
+                self.assertIn('Additional project rules.', instructions.read_text())
+                self.assertNotIn('Upgrade fixture rule.', (repo/skill_name).read_text())
+                self.assertFalse(guide.exists())
+                run(sys.executable, tree/'.agent-kit/generate.py', tree, '--check')
+                self.cli('doctor', tree)
+
     def test_opted_in_sync_defaults_to_compact_and_keeps_project_routing(self):
         for mode in ('shared', 'private'):
             with self.subTest(mode=mode):

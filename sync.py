@@ -133,7 +133,19 @@ def output_symlink(repo, name):
         path = path.parent
     return None
 
-def validate_write(repo, out, private, old_state):
+def committed_shared_outputs(repo, vendor, manifest):
+    # The incoming overlay may differ from the one that generated these files.
+    receipt = git(repo, 'show', 'HEAD:.agent-kit/MANIFEST.json', check=False)
+    config = git(repo, 'show', 'HEAD:agent-kit.toml', check=False)
+    if not receipt or json.loads(receipt) != manifest or not config:
+        return None
+    with tempfile.TemporaryDirectory(prefix='agent-kit-overlay-') as tmp:
+        overlay = Path(tmp)/'overlay.toml'
+        overlay.write_text(config)
+        return outputs(repo, vendor, overlay)
+
+
+def validate_write(repo, out, private, old_state, *, fresh_shared=False):
     if private and out:
         names = git(repo, '--literal-pathspecs', 'ls-files', '-z', '--', *out)
         if names:
@@ -142,17 +154,22 @@ def validate_write(repo, out, private, old_state):
         path = repo/name
         if symlink := output_symlink(repo, name):
             raise ValueError(f'refusing symlink: {symlink}')
-        if path.exists() and path.read_text() != value:
+        if not path.exists():
+            continue
+        differs = path.read_bytes() != value.encode() if fresh_shared else path.read_text() != value
+        if differs:
             old_hash = old_state.get('outputs',{}).get(name)
             # Marked native instruction sections preserve owner text; role adapters are wholly owned.
             marked = name in ('AGENTS.md','CLAUDE.md','CLAUDE.local.md')
-            if name == 'AGENTS.override.md': marked = False
+            if marked and fresh_shared and (repo/'.agent-kit').exists():
+                # The baseline also preserves owner text outside the managed section.
+                marked = not old_hash and BEGIN not in path.read_text()
             if not marked and old_hash != digest(path.read_bytes()):
                 raise ValueError(f'unmanaged or modified output: {name}')
             if name == 'CLAUDE.local.md' and path.read_text().count(BEGIN) not in (0,1):
                 raise ValueError('malformed local instructions')
 
-def obsolete_guide(repo, out, private, old_state):
+def obsolete_guide(repo, out, private, old_state, *, fresh_shared=False):
     guide = repo/GUIDE
     if GUIDE in out or not (guide.exists() or guide.is_symlink()):
         return None
@@ -160,7 +177,7 @@ def obsolete_guide(repo, out, private, old_state):
     old_hash = old_state.get('outputs', {}).get(GUIDE)
     if not owned and not old_hash:
         return None
-    if not owned or (old_hash and digest(guide.read_bytes()) != old_hash):
+    if not owned or ((old_hash or fresh_shared) and digest(guide.read_bytes()) != old_hash):
         raise ValueError(f'unmanaged or modified output: {GUIDE}')
     if private and tracked(repo, GUIDE):
         raise ValueError(f'private output is tracked: {GUIDE}')
@@ -248,18 +265,24 @@ def prepare_sync(repo, common, mode, kit, config, *, first_overlay=None):
 def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, register=True, keep_overlay=False,
                replace_file=None, replace_vendor=None, remove_file=None, registered_repo=None):
     overlay_path, config_text, out, state, old_state = prepared
-    validate_write(repo,out,mode == 'private',old_state)
-    remove_guide = obsolete_guide(repo,out,mode == 'private',old_state)
+    fresh_shared = mode == 'shared' and not state.exists()
+    vendor = repo/'.agent-kit'
+    if mode == 'shared' and vendor.exists():
+        if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
+        old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
+        if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
+        if fresh_shared:
+            previous = committed_shared_outputs(repo, vendor, old_manifest)
+            if previous is not None:
+                old_state = {'outputs': {name: digest(value.encode()) for name, value in previous.items()}}
+    validate_write(repo,out,mode == 'private',old_state,fresh_shared=fresh_shared)
+    remove_guide = obsolete_guide(repo,out,mode == 'private',old_state,fresh_shared=fresh_shared)
     if mode == 'private': check_hooks(repo,common)
     if mode == 'shared':
-        vendor = repo/'.agent-kit'
         if replace_vendor is not None:
             replace_vendor(kit, vendor)
         else:
             if vendor.exists():
-                if not (vendor/'MANIFEST.json').exists(): raise ValueError('unmanaged .agent-kit directory')
-                old_manifest = json.loads((vendor/'MANIFEST.json').read_text())
-                if hashes(vendor) != old_manifest['files']: raise ValueError('vendored files modified; preserve and reconcile them')
                 shutil.rmtree(vendor)
             shutil.copytree(kit,vendor,ignore=shutil.ignore_patterns('__pycache__'))
     else:
@@ -336,27 +359,36 @@ def doctor_report(path):
     errors=[]
     if not entry: errors.append('not registered; run sync --mode shared|private')
     else:
-        state = state_path(common,repo)
-        if not state.exists(): errors.append('worktree not materialized; run sync')
+        state = state_path(common,repo); mode=entry['mode']
+        materialized = state.exists()
+        if not materialized and mode != 'shared': errors.append('worktree not materialized; run sync')
         else:
-            data=json.loads(state.read_text()); mode=entry['mode']
+            data=json.loads(state.read_text()) if materialized else None
             kit=Path(entry['kit']) if mode=='private' else repo/'.agent-kit'
+            manifest = None
             if not (kit/'MANIFEST.json').exists(): errors.append('release missing')
             else:
                 manifest=json.loads((kit/'MANIFEST.json').read_text())
                 files = hashes(kit)
-                if (files != manifest['files'] or manifest['hash'] != data['hash'] or
-                    digest(json.dumps(files, sort_keys=True).encode()) != data['hash']):
+                if (files != manifest['files'] or (materialized and manifest['hash'] != data['hash']) or
+                    digest(json.dumps(files, sort_keys=True).encode()) != manifest['hash']):
                     errors.append('release drift')
             for tool in ('heavy','pr-watch','checkpoint'):
                 executable=kit/'tools'/tool
                 if not executable.is_file() or not os.access(executable,os.X_OK): errors.append('tool missing or not executable: '+tool)
             config=sync_overlay_path(repo, common, mode)
             try:
-                expected=outputs(repo,kit,config,mode=='private')
+                if materialized:
+                    expected=outputs(repo,kit,config,mode=='private')
+                else:
+                    expected = committed_shared_outputs(repo, kit, manifest) if manifest else None
+                    if expected is None:
+                        raise ValueError('committed shared release or overlay missing or modified')
                 for name,value in expected.items():
                     p=repo/name
-                    if output_symlink(repo, name) or not p.is_file() or p.read_text()!=value: errors.append('missing or stale: '+name)
+                    if (output_symlink(repo, name) or not p.is_file() or
+                            (p.read_text() != value if materialized else p.read_bytes() != value.encode())):
+                        errors.append('missing or stale: '+name)
                     if mode=='private':
                         if tracked(repo,name): errors.append('tracked private file: '+name)
                         if not git(repo,'check-ignore','--no-index','--',name,check=False): errors.append('not excluded: '+name)
@@ -452,6 +484,14 @@ def command_parser():
 def launch(args):
     """Select the kit for a call through the stable link in this worktree."""
     command = args[0] if args else None
+    if command == 'doctor' and len(args) == 2 and not args[1].startswith('-'):
+        try:
+            target, common = identity(args[1])
+        except subprocess.CalledProcessError:
+            return main(args)
+        if load_registry().get(str(common), {}).get('mode') == 'shared' and not state_path(common, target).exists():
+            # The vendored doctor may predate stateless shared-worktree checks.
+            return main(args)
     if command not in CURRENT_COMMANDS and command not in (None, '-h', '--help'):
         try:
             repo, common = identity(Path.cwd())
