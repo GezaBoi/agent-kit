@@ -793,6 +793,9 @@ test("sidebar attention sends only counts through verified Git placements", asyn
   f.directory[0].projectRootPath = f.foreign;
   f.cli(f.linked, "waiting", "work", "--for", "Casey", "--reason", "Verify result");
   let result = await f.rpc(boardAttentionRpc, {});
+  assert.deepEqual(result.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 1 });
+  f.cli(f.linked, "with-owner", "work", "q-rate");
+  result = await f.rpc(boardAttentionRpc, {});
   assert.deepEqual(result.projects.find(({ projectId }) => projectId === "project"), { projectId: "project", count: 2 });
   assert.deepEqual(f.messages, []);
 
