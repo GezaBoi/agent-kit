@@ -202,7 +202,7 @@ def adapter_text():
 
 
 def is_adapter(text):
-    return text.strip() in ('@AGENTS.md', f'{BEGIN}\n@AGENTS.md\n{END}')
+    return text.replace('\r\n', '\n').strip() in ('@AGENTS.md', f'{BEGIN}\n@AGENTS.md\n{END}')
 
 
 def scaffold(root, *, rules_path=None):

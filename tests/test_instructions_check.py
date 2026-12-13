@@ -30,6 +30,14 @@ class InstructionCheckTests(InstructionsFixture, unittest.TestCase):
         self.assertEqual(before, self.git('status', '--short'))
         self.assertFalse((self.base / 'config').exists())
 
+    def test_check_accepts_crlf_managed_adapter_without_rewriting_it(self):
+        self.init_layout()
+        adapter = self.repo / 'CLAUDE.md'
+        crlf = adapter.read_bytes().replace(b'\n', b'\r\n')
+        adapter.write_bytes(crlf)
+        self.assertEqual(self.check_layout()['diagnostics'], [])
+        self.assertEqual(adapter.read_bytes(), crlf)
+
     def test_empty_migrated_layout_does_not_require_a_rules_directory(self):
         self.put(CONFIG, '')
         self.put('AGENTS.md', '## Instruction routing\n\n| When | Read |\n| --- | --- |\n')
