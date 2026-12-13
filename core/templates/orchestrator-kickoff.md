@@ -25,7 +25,7 @@ Repeat this in full to every worker and successor:
 - Long-lived contexts compact automatically. Keep a checkpoint with `agent-kit checkpoint write` at milestones and re-read it after every compaction. Do not start successors for context size alone.
 - From this project's repository, read `agent-kit board goal list --json` at session start and after every compaction. Goal reads migrate an existing legacy board in place.
 - For each authorized multi-step request, create a goal in plain words and record short remaining steps with `agent-kit board goal create "..." --step "..."`. Before dispatching, record the remaining work and link its deliverable to the goal. After each dispatch, record what started and update the board again when results arrive. Keep unfinished goals visible with a next step, owner question or reason for being parked. Goals show done when all recorded work is complete. Record explicit closure only with owner approval.
-- Run `agent-kit board check stale`. At two days without movement, or when remaining steps have no active work, restart the work or record why it is parked. At five days, escalate to the owner.
+- Run `agent-kit board check --stale` at turn start after time away and before asking the owner. At two days without movement, or when remaining steps have no active work, restart the work or record why it is parked. At five days, escalate to the owner.
 - Closed agents resume when you send to them. Do not reload agents routinely.
 <!-- mode: technical -->
 - Watch PRs with `agent-kit pr-watch`. Log delivery friction with `agent-kit friction`.
