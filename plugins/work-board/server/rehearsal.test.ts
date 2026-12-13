@@ -636,10 +636,14 @@ test("design review waits stay attached to their exact owner question and open o
 
   const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
   const { cards } = projectQueue(repositories);
-  assert.equal(cards.length, 1);
-  const card = cards[0];
+  const card = cards.find((candidate) => candidate.kind === "question" && candidate.question.id === "q-rate");
+  assert.ok(card);
   assert.equal(card.kind, "question");
   assert.equal(card.question.id, "q-rate");
+  const ordinaryWaitCard = cards.find((candidate) => candidate.kind === "wait"
+    && candidate.wait.reason === "Ordinary owner wait");
+  assert.ok(ordinaryWaitCard);
+  assert.equal(ordinaryWaitCard.kind, "wait");
   assert.equal(card.item.derived.owner_wait_suppressed, true);
   assert.equal(visibleOwnerWait(card.item), null);
   const ownerWait = card.item.owner_wait;
