@@ -19,7 +19,7 @@ import tomllib
 
 if __name__ == '__main__':
     command_index = 2 if sys.argv[1:2] == ['_launch'] else 1
-    if sys.argv[command_index:command_index+1] in (['setup'], ['setup-orchestrator'], ['link']):
+    if sys.argv[command_index:command_index+1] in (['setup'], ['setup-orchestrator'], ['link'], ['instructions']):
         sys.dont_write_bytecode = True
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
@@ -428,6 +428,7 @@ def command_parser():
     sub.add_parser('spec-hygiene',help='report specification change hygiene; spec-hygiene --help for options')
     for name, description in TOOL_COMMANDS.items():
         sub.add_parser(name, help=description)
+    sub.add_parser('instructions',help='scaffold and check repository instructions')
     sub.add_parser('board',help='machine-local work board; board --help for commands')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
@@ -505,6 +506,9 @@ def main(argv=None):
     if args[:1] == ['release']:
         from tools.release import main as release_main
         return release_main(args[1:])
+    if args[:1] == ['instructions']:
+        from tools.instructions import main as instructions_main
+        return instructions_main(args[1:])
     if args[:1] == ['board']:
         from tools.board import main as board_main
         return board_main(args[1:])
