@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
-import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
+import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginScreenProps, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
@@ -655,13 +655,23 @@ test("design review waits stay attached to their exact owner question and open o
   assert.deepEqual(review, { url: ownerWait.design_url, workspaceId: "workspace-local" });
   assert.equal(linkedDesignReview("q-other", ownerWait), null);
 
-  const calls: unknown[] = [];
+  type WorkspaceBrowserInput = Parameters<NonNullable<NonNullable<PluginScreenProps["navigation"]>["openBrowser"]>>[0];
+  const calls: WorkspaceBrowserInput[] = [];
   assert.ok(review);
-  openDesignReview({ openBrowser: (input) => { calls.push(input); } } as never, review, "selected-host");
+  const navigation: NonNullable<PluginScreenProps["navigation"]> = {
+    openAgent: () => {},
+    openWorkspace: () => {},
+    openBrowser: (input) => { calls.push(input); },
+  };
+  openDesignReview(navigation, review, "selected-host");
   assert.deepEqual(calls, [{ url: review.url, workspaceId: review.workspaceId, serverId: "selected-host" }]);
   assert.throws(() => openDesignReview(undefined, review, "selected-host"), /workspace browser is unavailable/i);
-  assert.throws(() => openDesignReview({ openBrowser: () => { throw new Error("Workspace is unavailable on the requested host."); } } as never,
-    review, "selected-host"), /workspace is unavailable/i);
+  const unavailableWorkspace: NonNullable<PluginScreenProps["navigation"]> = {
+    openAgent: () => {},
+    openWorkspace: () => {},
+    openBrowser: () => { throw new Error("Workspace is unavailable on the requested host."); },
+  };
+  assert.throws(() => openDesignReview(unavailableWorkspace, review, "selected-host"), /workspace is unavailable/i);
 
   const legacy = { ...card.item, owner_wait: { for: "Owner", reason: "Review", since: ownerWait.since } };
   assert.equal(boardItem.parse(legacy).owner_wait?.design_url, undefined);
