@@ -315,17 +315,45 @@ def branch_at(root):
     return branch or f'detached:{head}'
 
 
+def directory_identity(path):
+    info = path.stat(follow_symlinks=False)
+    birthtime = getattr(info, 'st_birthtime_ns', getattr(info, 'st_birthtime', None))
+    return [info.st_dev, info.st_ino, birthtime]
+
+
+def checkout_identity(root):
+    git_dir = git_output(root, 'rev-parse', '--absolute-git-dir').removesuffix(b'\n')
+    metadata = Path(os.fsdecode(git_dir)).resolve(strict=True)
+    return {'git_dir': str(metadata), 'filesystem': directory_identity(metadata)}
+
+
 def scope_for(root, repo):
-    git_dir = store.git(root, 'rev-parse', '--absolute-git-dir')
-    if not git_dir:
-        raise ValueError('cannot identify the proposal checkout')
-    identity = Path(git_dir).stat()
+    try:
+        identity = checkout_identity(root)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError('cannot identify the proposal checkout') from exc
     return {'repository_key': repo['repository_key'], 'worktree': str(root), 'branch': branch_at(root),
-            'checkout_identity': [identity.st_dev, identity.st_ino]}
+            'checkout_identity': identity}
+
+
+def same_checkout(filesystem, original):
+    if isinstance(original, list):
+        # Earlier queue records stored only the device and inode.
+        return filesystem[:2] == original
+    return filesystem == original['filesystem']
+
+
+def matches_scope(recorded, current):
+    if recorded == current:
+        return True
+    identity = recorded['checkout_identity']
+    return (isinstance(identity, list)
+            and recorded == (current | {'checkout_identity': identity})
+            and same_checkout(current['checkout_identity']['filesystem'], identity))
 
 
 def require_scope(proposal, scope):
-    if proposal['scope'] != scope:
+    if not matches_scope(proposal['scope'], scope):
         raise ValueError('proposal is bound to another checkout or branch')
 
 
@@ -523,7 +551,7 @@ def proposal_next(root, *, by=None):
             else:
                 raise ValueError(f'active instruction proposal: {identifier}')
         for identifier, proposal in queue.items():
-            if proposal['status'] != 'pending' or proposal['payload']['scope'] != scope:
+            if proposal['status'] != 'pending' or not matches_scope(proposal['payload']['scope'], scope):
                 continue
             checked = lookup(data, identifier)
             payload = checked['payload']
@@ -628,19 +656,44 @@ def check_abandoned(root, scope, repo):
     if scope['repository_key'] != repo['repository_key']:
         raise ValueError('abandoned proposal belongs to another repository')
     worktree = Path(scope['worktree'])
+    original = scope['checkout_identity']
+    if isinstance(original, dict):
+        try:
+            filesystem = directory_identity(Path(original['git_dir']))
+        except FileNotFoundError:
+            pass
+        else:
+            if same_checkout(filesystem, original):
+                raise ValueError('the original proposal checkout still exists')
     try:
-        worktree.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise ValueError('the original proposal checkout still exists')
-    try:
-        registered = git_output(root, 'worktree', 'list', '--porcelain', '-z')
+        registrations = git_output(root, 'worktree', 'list', '--porcelain', '-z')
     except subprocess.CalledProcessError as exc:
         raise ValueError('cannot verify that the abandoned checkout was removed') from exc
-    if any(field.startswith(b'worktree ') and Path(os.fsdecode(field[9:])).resolve() == worktree
-           for field in registered.split(b'\0')):
-        raise ValueError('the original proposal checkout is still registered in Git')
+    replacement = False
+    for field in registrations.split(b'\0'):
+        if not field.startswith(b'worktree '):
+            continue
+        registered = Path(os.fsdecode(field[9:])).resolve()
+        try:
+            registered.stat()
+        except FileNotFoundError:
+            if registered == worktree:
+                raise ValueError('the original proposal checkout is still registered in Git')
+            continue
+        try:
+            current = checkout_identity(registered)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f'cannot verify registered checkout identity: {registered}') from exc
+        if same_checkout(current['filesystem'], original):
+            raise ValueError('the original proposal checkout still exists')
+        if registered == worktree:
+            replacement = True
+    try:
+        mode = worktree.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not replacement or not stat.S_ISDIR(mode):
+        raise ValueError('the original proposal path exists without a verified replacement checkout')
 
 
 def proposal_discard(root, identifier, *, abandoned=False, reason=None, by=None):

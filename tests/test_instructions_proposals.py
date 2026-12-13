@@ -284,6 +284,31 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.assertIn('Checkout removed', old_question['resolution']['note'])
         self.assertEqual((self.root/'AGENTS.md').read_text(), 'Original\n')
 
+    def test_abandoned_checkout_can_be_replaced_at_the_same_path(self):
+        linked = self.base/'linked tree'
+        self.git('worktree', 'add', '-qb', 'other', str(linked))
+        first = self.capture(('AGENTS.md', 'Original\n', 'Linked update\n'), cwd=linked)
+        second = self.capture(('AGENTS.md', 'Original\n', 'Main update\n'))
+        self.next(cwd=linked)
+        self.reply(first)
+        discard = ('proposal-discard', first, '--abandoned', '--reason', 'Checkout replaced', '--by', 'lead')
+        self.command('git', 'checkout', '-qb', 'switched', cwd=linked)
+        self.assertIn('exists', self.proposal(*discard, ok=False))
+        self.command('git', 'checkout', '-q', 'other', cwd=linked)
+        metadata = self.command('git', 'rev-parse', '--absolute-git-dir', cwd=linked).strip()
+        # Pin the removed inode so this fixture also works without birthtime support.
+        fd = os.open(metadata, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.git('worktree', 'remove', str(linked))
+            self.git('worktree', 'add', '-q', str(linked), 'other')
+        finally:
+            os.close(fd)
+        self.assertIn('checkout', self.proposal('proposal-apply', first, cwd=linked, ok=False))
+        self.assertIn('active', self.next(ok=False))
+        self.proposal(*discard)
+        self.assertEqual(json.loads(self.next())['id'], second)
+        self.assertEqual((linked/'AGENTS.md').read_text(), 'Original\n')
+
     def test_abandoned_discard_preserves_applying_journal(self):
         linked = self.base/'linked tree'
         self.git('worktree', 'add', '-qb', 'other', str(linked))

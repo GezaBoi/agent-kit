@@ -75,7 +75,8 @@ before continuing, so a third version must be reconciled first. A started
 application can resume under its recorded approval if the board answer is
 still the same. Keep other editors clear of the affected files during application.
 
-If an outstanding checkout was removed from Git and its directory is gone,
+If Git no longer registers the original checkout, and its directory is gone
+or belongs to a verified replacement checkout,
 use `proposal-discard PROPOSAL_ID --abandoned --reason "Checkout removed"`
 from another checkout of the same repository. The command records the agent
 and reason on the board. It reads the agent ID from Paseo or `--by AGENT_ID`.
