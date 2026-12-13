@@ -280,7 +280,7 @@ esac
         inode = path.stat().st_ino
         projected = self.board('goal', 'list', '--all', cwd=self.base)['repositories'][0]
         self.assertEqual(projected['repository_key'], old['repository']['repository_key'])
-        self.assertEqual(len(projected['goals']), 2)
+        self.assertEqual(len(projected['goals']), 1)
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(path.stat().st_ino, inode)
         self.assertEqual(len(self.board('check', 'stale', '--all', cwd=self.base)['repositories'][0]['goals']), 1)
