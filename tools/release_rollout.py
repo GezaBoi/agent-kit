@@ -7,7 +7,8 @@ import shutil
 import stat
 import tempfile
 
-from sync import (GUIDE, atomic, check_hooks, digest, existing_worktrees, hashes, identity,
+from generate import GUIDE, is_generated_guide
+from sync import (atomic, check_hooks, digest, existing_worktrees, hashes, identity,
                   load_registry, prepare_sync, registry_lock, snapshot, state_path,
                   sync_overlay_path, write_sync)
 from tools.release import git, ref
@@ -137,6 +138,8 @@ def write_checked(tree, common, mode, kit, manifest, registry, prepared, inputs,
     outputs = {tree/name for name in prepared[2]} | {tree/GUIDE}
 
     def replace_file(staged, path):
+        if path not in inputs:
+            raise DirtyManagedFiles(path.name)
         dependencies_to_check = dependencies if path in outputs else ()
         for other in (*dependencies_to_check, path):
             if other.is_relative_to(tree):
@@ -150,10 +153,14 @@ def write_checked(tree, common, mode, kit, manifest, registry, prepared, inputs,
                replace_vendor=lambda kit, path: replace_checked_vendor(kit, path, vendor),
                remove_file=lambda path: replace_file(None, path))
 
+def manages_guide(repo, out, prior):
+    return GUIDE in out or GUIDE in prior or is_generated_guide(repo/GUIDE)
+
+
 def rollout_check(repo, mode, out, old_state, pending, manifest):
     prior = old_state.get('outputs', {})
     names = set(out) | set(prior)
-    if os.path.lexists(repo/GUIDE):
+    if manages_guide(repo, out, prior):
         names.add(GUIDE)
     paths = sorted(names)
     guard = pending.get('hash') == manifest['hash']
@@ -250,7 +257,10 @@ def guarded_sync(path, source, tag, expected_common, mode, old_pin, commit):
                     inputs[common/'info/exclude'] = file_input(common/'info/exclude')
                 vendor = vendor_input(tree/'.agent-kit') if mode == 'shared' else None
                 prepared = prepare_sync(tree, common, mode, kit, None)
-                for name in set(prepared[2]) | {GUIDE}:
+                outputs = set(prepared[2])
+                if manages_guide(tree, prepared[2], old_state.get('outputs', {})):
+                    outputs.add(GUIDE)
+                for name in outputs:
                     path = safe_path(tree, name)
                     if path not in inputs:
                         inputs[path] = file_input(path)

@@ -108,6 +108,7 @@ esac
         self.board('start', 'running', '--next', 'Keep working')
         self.board('ask', 'work', 'Can you approve?')
         self.board('ask', 'work', 'Can we start?')
+        self.board('with-owner', 'work', 'q-2')
         path = self.state_file()
         data = json.loads(path.read_text())
         older = datetime.now(timezone.utc) - timedelta(days=3, hours=1)
@@ -406,7 +407,7 @@ esac
             return self.board('list', '--all', '--attention-counts', '--viewer', viewer, cwd=self.base)
 
         self.assertEqual(counts('alex'), {'repositories': [{'repository_key': key, 'count': 2}]})
-        self.assertEqual(counts('Casey'), {'repositories': [{'repository_key': key, 'count': 0}]})
+        self.assertEqual(counts('Casey'), {'repositories': [{'repository_key': key, 'count': 1}]})
         self.assertEqual(path.read_bytes(), before)
         self.board('waiting', 'open', '--reason', 'First question?', '--question', 'q-1')
         self.assertEqual(counts('Alex'), {'repositories': [{'repository_key': key, 'count': 1}]})

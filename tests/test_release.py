@@ -410,6 +410,8 @@ exec {real_git} "$@"
         # The checkout hook records the newest worktree as the registry
         # destination, so rollout writes it before the original checkout.
         repo, older = older, repo
+        guide = older/'.agent-kit-guide.md'
+        guide.write_text('Owner notes in an inline project\n')
         local = older/'CLAUDE.local.md'
         original = local.read_bytes()
         local.write_bytes(original + b'\nlocal amendment\n')
@@ -440,6 +442,7 @@ exec {real_git} "$@"
         self.assertIn('Doctor', result.stdout)
         self.assertIn('fixture override', result.stdout)
         self.assertNotEqual(local.read_bytes(), original)
+        self.assertEqual(guide.read_text(), 'Owner notes in an inline project\n')
         local.write_text('doctor must catch this edit')
         self.assertIn('Doctor', self.release('--apply', '--yes', code=2).stderr)
         self.assertEqual(self.seen(), ['gate', 'paseo plugin reload work-board'])
@@ -457,6 +460,45 @@ exec {real_git} "$@"
         (self.fake/'git').unlink()
         self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
         self.assertFalse(pending.exists())
+        self.assertEqual(self.seen(), ['gate'])
+
+    def test_s4_retries_private_compact_guide_removal(self):
+        repo = self.register('private', 'private')
+        overlay, = (self.config/'overlays').glob('*.toml')
+        inline = overlay.read_text()
+        overlay.write_text(inline + '\n[agents_md]\nmode = "compact"\n')
+        self.cli('sync', '--source', self.source, repo)
+        guide = repo/'.agent-kit-guide.md'
+        compact = guide.read_bytes()
+        overlay.write_text(inline)
+
+        guide.write_bytes(compact + b'Owner edit\n')
+        result = self.release('--apply', '--yes', code=2)
+        self.assertIn('skipped: dirty managed files', result.stdout)
+        self.assertEqual(guide.read_bytes(), compact + b'Owner edit\n')
+        guide.write_bytes(compact)
+
+        fault = self.base/'fault'
+        fault.mkdir()
+        (fault/'sitecustomize.py').write_text(
+            'import os\n'
+            'from pathlib import Path\n'
+            'replace = os.replace\n'
+            'def interrupt_state(source, destination, *args, **kwargs):\n'
+            '    path = Path(destination)\n'
+            '    if path.parent.name == "agent-kit-state" and path.suffixes == [".json"]:\n'
+            '        os._exit(37)\n'
+            '    return replace(source, destination, *args, **kwargs)\n'
+            'os.replace = interrupt_state\n')
+        self.env['PYTHONPATH'] = str(fault)
+        self.release('--apply', '--yes', code=2)
+        self.assertFalse(guide.exists())
+        self.assertEqual(self.pins(), [OLD])
+
+        del self.env['PYTHONPATH']
+        self.assertIn('Doctor', self.release('--apply', '--yes').stdout)
+        self.assertEqual(self.pins(), [TAG])
+        self.assertFalse(guide.exists())
         self.assertEqual(self.seen(), ['gate'])
 
     def test_s4_shared_pinned_sync_doctor_and_retry(self):

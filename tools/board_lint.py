@@ -150,9 +150,7 @@ def goal_findings(goal, items, owner):
         yield dict(code='goal_without_work', message='Open goal has no remaining steps or running deliverables.',
                    fixes=[f'agent-kit board goal step add {identifier} "<next step>"'])
 
-    if any((item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold())
-           or any(store.question_state(question) == 'with_owner' for question in item['questions'])
-           for item in active):
+    if any(item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold() for item in active):
         return
     for step in remaining:
         if re.match(owner_action, step['text'], re.I):

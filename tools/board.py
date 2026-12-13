@@ -611,8 +611,7 @@ def attention_count(data, viewer, timestamp, repository_matches):
             continue
         item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
         count += item['derived']['waiting_on_you']
-        if viewer.casefold() == repo['project_owner'].casefold():
-            count += sum(question['state'] == 'with_owner' for question in item['questions'])
+        count += sum(question['state'] == 'with_owner' for question in item['questions'])
     return {'repository_key': repo['repository_key'], 'count': count}
 
 

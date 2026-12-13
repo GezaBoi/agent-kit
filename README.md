@@ -69,7 +69,9 @@ worktrees. From a clean checkout of local `main` matching live `origin/main`,
 preview the release. Dry run is the default and also accepts `--dry-run`. Name local
 branches in fast-forward order. Omit `--branch` when main already contains the
 release changes. The candidate must start its changelog with `# Unreleased`,
-and the target tag must be new.
+and the target tag must be new. If the launcher on `PATH` still points to a
+checkout predating the release command, invoke the candidate worktree's
+`agent-kit` by absolute path while your working directory is the main checkout.
 
 ```sh
 agent-kit release v0.9.3 --branch feat/first --branch feat/second
