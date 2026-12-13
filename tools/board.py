@@ -193,6 +193,22 @@ def done(item, args, stamp, by):
     return 'Marked done', {}
 
 
+def defer(item, args, stamp, by):
+    require_active(item)
+    if datetime.fromisoformat(args.schedule['not_before']) <= datetime.fromisoformat(stamp):
+        raise ValueError('--not-before must be in the future')
+    if args.question:
+        question = find(item['questions'], args.question, 'question')
+        if store.question_state(question) not in store.OPEN_QUESTIONS:
+            raise ValueError('only unanswered questions can be deferred')
+        question.update(args.schedule)
+        return 'Deferred '+question['id'], {'question': question}
+    if item['owner_wait'] is None:
+        transition(item, 'waiting_on_owner', stamp)
+    item['owner_wait'] = {**args.current_wait, **args.schedule}
+    return 'Deferred owner wait', {}
+
+
 def log(item, args, stamp, by):
     note = args.text or args.note
     if not note:
@@ -499,7 +515,13 @@ def parser():
     reference = wait.add_mutually_exclusive_group()
     reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
-    mutation('done', done)
+    finish = mutation('done', done)
+    later = mutation('defer', defer)
+    defer_target = later.add_mutually_exclusive_group(required=True)
+    defer_target.add_argument('--question', type=slug, metavar='QUESTION_ID')
+    defer_target.add_argument('--if-owner-wait-since', help='defer this standalone owner wait')
+    later.add_argument('--not-before', required=True, help=schedule_help)
+    finish.add_argument('--if-owner-wait-since', help='fail if this standalone owner wait changed')
     activity = mutation('log', log)
     activity.add_argument('note', type=nonempty, nargs='?')
     activity.add_argument('--text', '--note', type=nonempty)
@@ -576,8 +598,9 @@ def parser():
     release = mutation('resume', resume)
     release.add_argument('--by', type=nonempty)
     release.add_argument('--note', type=nonempty)
-    for action in (reply, take, release):
+    for action in (reply, take, release, finish, later):
         action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
+    for action in (reply, take, release):
         action.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     delivery = command('delivery')
     delivery.add_argument('deliverable', type=slug)
@@ -798,6 +821,18 @@ def mutate(args, directory, root, common, repo):
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
+            wait_since = getattr(args, 'if_owner_wait_since', None)
+            if wait_since is not None:
+                projected = store.project_item(item, repo, datetime.fromisoformat(stamp), args.viewer)
+                wait = projected['owner_wait']
+                if (not wait or wait['since'] != wait_since or wait.get('question_id')
+                        or not projected['derived']['waiting_on_you']):
+                    raise ValueError('standalone owner wait changed; refresh the board before acting')
+                if args.verb == 'done' and any(question['state'] == 'with_owner' for question in projected['questions']):
+                    raise ValueError('answer the deliverable\'s owner questions before marking it done')
+                args.current_wait = item['owner_wait'] or {
+                    key: wait[key] for key in ('for', 'reason', 'since')
+                }
             goal = data['goals'].get(store.goal_id(item))
             if goal is None:
                 raise ValueError('deliverable has no saved goal; use board goal attach first')

@@ -2,5 +2,5 @@
   "id": "work-board",
   "name": "Work Board",
   "description": "Review project deliverables and answer agent questions.",
-  "requirements": { "paseo": ">=0.20.0" }
+  "requirements": { "paseo": ">=0.20.0", "app": ">=0.20.0" }
 }

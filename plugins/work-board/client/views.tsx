@@ -5,9 +5,9 @@ import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import {
-  activeSince, answerFeedback, hasCurrentWork, laterRows, ownerQuestions, ownerQuestionSince, overdueThreads,
+  activeSince, answerFeedback, hasCurrentWork, laterRows, ownerQuestions, ownerQuestionOrder, overdueThreads,
   overviewAnswerMutationKey, projectItems, questionKey, recentlyDone,
-  visibleOwnerWait,
+  urgentItemOrder, visibleOwnerWait,
 } from "./view-data";
 import type { Repository, Target } from "./data";
 import type { RefreshProject } from "./orchestrators";
@@ -236,7 +236,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
   const active = rows.filter(({ item }) => item.status !== "done");
   const recent = recentlyDone(rows);
   const toAnswer = active.flatMap(({ repo, item }) => ownerQuestions(item).map((question) => ({ repo, item, question })))
-    .sort((a, b) => Date.parse(ownerQuestionSince(a.question)) - Date.parse(ownerQuestionSince(b.question)));
+    .sort((a, b) => ownerQuestionOrder(a.question, b.question));
   const later = active.flatMap(({ repo, item }) => laterRows(item).map((row) => ({
     ...row, title: `${repo.project} · ${item.title}`, open: () => openProject(repo.repository_key),
   }))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
@@ -270,12 +270,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
   }
 
   function urgentFirst(a: typeof rows[number], b: typeof rows[number]) {
-    const urgency = (item: BoardItem) => {
-      const wait = visibleOwnerWait(item);
-      return wait ? activeSince(wait.since, wait.derived?.activation_at) : item.blockers[0]?.since ?? item.updated_at;
-    };
-    return Number(a.item.derived.attention_suppressed) - Number(b.item.derived.attention_suppressed)
-      || Date.parse(urgency(a.item)) - Date.parse(urgency(b.item));
+    return urgentItemOrder(a.item, b.item);
   }
 
   const latest = rows.reduce<BoardItem | null>((value, { item }) => !value || newest(item, value) < 0 ? item : value, null);

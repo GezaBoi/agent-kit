@@ -1,3 +1,7 @@
+# Unreleased
+
+- Open Work Board to Queue, with one owner question or wait at a time across projects. Answer with numbered choices or allowed free text, schedule items for Later, and see answer delivery and shipment alongside daily totals.
+
 # 0.9.6
 
 - Schedule owner waits and questions with `board waiting` or `board ask --not-before`. Work Board shows them in a collapsed Later section until activation, when they enter the usual owner queues and reminder timing begins. Board lint flags distant activations and scheduled work on done deliverables.

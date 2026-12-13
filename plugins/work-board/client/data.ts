@@ -14,6 +14,12 @@ export const attentionKey = (hostId: string) => [...boardKey(hostId), "attention
 // The SDK isolates the query cache per host installation, including sidebar views.
 export const goalKey = ["work-board-goals"] as const;
 
+export function refreshBoardLists(cache: QueryClient, hostId: string) {
+  void cache.invalidateQueries({ queryKey: [...boardKey(hostId), "list"] });
+  void cache.invalidateQueries({ queryKey: attentionKey(hostId) });
+  void cache.invalidateQueries({ queryKey: goalKey });
+}
+
 export function useGoalList(input: RpcInput<typeof boardGoalListRpc>) {
   const list = useRpc(boardGoalListRpc);
   return useQuery({
@@ -53,9 +59,10 @@ export function useBoardAttention(hostId: string) {
 export function updateBoardItem(cache: QueryClient, hostId: string, item: BoardItem) {
   cache.setQueriesData<output<typeof boardListRpc.output>>({ queryKey: [...boardKey(hostId), "list"] }, (data) => (
     data && {
+      ...data,
       repositories: data.repositories.map((repo) => repo.repository_key === item.repository_key ? {
         ...repo,
-        items: repo.items.map((row) => row.deliverable === item.deliverable ? item : row),
+        items: repo.items.map((row) => row.deliverable === item.deliverable && item.updated_at >= row.updated_at ? item : row),
       } : repo),
     }
   ));
