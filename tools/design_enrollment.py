@@ -7,6 +7,32 @@ PROMPT = 'Enable Impeccable design review for this project?'
 CHOICES = ('Yes', 'No')
 
 
+def routed_question(question):
+    return (question.get('text') == PROMPT and question.get('choices') == list(CHOICES)
+            and question.get('free_text_allowed') is False
+            and bool(board_store.text(question.get('with_owner_at'))))
+
+
+def has_primary_recipient(recipients, asker):
+    if not isinstance(recipients, list) or not isinstance(asker, str) or not board_store.AGENT_ID.fullmatch(asker):
+        return False
+    primary = [row for row in recipients if isinstance(row, dict) and row.get('kind') == 'primary']
+    return len(primary) == 1 and primary[0].get('agentId') == asker
+
+
+def has_answer_receipt(item, question):
+    # The guarded plugin transaction stores the immutable answer and its
+    # delivery plan together. Message delivery may be pending or unconfirmed.
+    receipts = item.get('delivery_receipts')
+    return isinstance(receipts, list) and any(
+        isinstance(receipt, dict) and receipt.get('kind') == 'answer'
+        and receipt.get('question_id') == QUESTION_ID
+        and board_store.text(receipt.get('id'))
+        and has_primary_recipient(receipt.get('recipients'), question.get('asked_by'))
+        for receipt in receipts
+    )
+
+
 def recorded_choice(common, overlay):
     """Return the owner's recorded choice, or None without matching evidence."""
     if not isinstance(overlay, dict):
@@ -26,9 +52,7 @@ def recorded_choice(common, overlay):
         if len(matching) != 1:
             return None
         question = matching[0]
-        if (question.get('text') != PROMPT or question.get('choices') != list(CHOICES)
-                or question.get('free_text_allowed') is not False
-                or not board_store.text(question.get('with_owner_at'))):
+        if not routed_question(question) or not has_answer_receipt(item, question):
             return None
         answer = question.get('answer')
         owner = (board_store.overlay_owner_name(overlay) or board_store.configured_owner_name()

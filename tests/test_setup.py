@@ -497,22 +497,39 @@ print(json.dumps({
         self.assertEqual(downloaded.call_count, int(status == 0))
         return result
 
-    def impeccable_board_consent(self, *, by='Owner', answer='Yes', **overrides):
-        common = self.git(self.project, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-        key = hashlib.sha256(os.fsencode(common)).hexdigest()
-        directory = Path(self.env['XDG_STATE_HOME']) / 'agent-kit/board'
-        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        destination = directory / f'{key}.json'
-        question = {
-            'id': 'q-design', 'text': 'Enable Impeccable design review for this project?',
-            'choices': ['Yes', 'No'], 'free_text_allowed': False, 'with_owner_at': '2026-01-01T00:00:00Z',
-            'answer': {'text': answer, 'by': by}, **overrides,
-        }
-        destination.write_text(json.dumps({
-            'version': 1, 'repository': {'repository_key': key},
-            'items': {'design-enrollment': {'deliverable': 'design-enrollment', 'questions': [question]}},
-        }))
-        destination.chmod(0o600)
+    def impeccable_board_consent(self, *, by='Owner', answer='Yes', receipt=True, **overrides):
+        env = {**self.env}
+        env.pop('PASEO_AGENT_ID', None)
+
+        def board(*args, payload=None):
+            result = subprocess.run([ROOT/'agent-kit', 'board', *args, '--json'], cwd=self.project, env=env,
+                                    input=payload, text=True, capture_output=True, check=True)
+            return json.loads(result.stdout)
+
+        identity = board('identity')
+        key = identity['repository_key']
+        destination = Path(self.env['XDG_STATE_HOME']) / 'agent-kit/board' / f'{key}.json'
+        destination.unlink(missing_ok=True)
+        board('add', 'Project design enrollment', '--deliverable', 'design-enrollment')
+        board('ask', 'design-enrollment', 'Enable Impeccable design review for this project?',
+              '--id', 'q-design', '--by', 'orchestrator', '--choice', 'Yes', '--choice', 'No')
+        item = board('with-owner', 'design-enrollment', 'q-design')['item']
+        owner = json.loads(destination.read_text())['repository']['project_owner']
+        payload = {'text': answer, 'by': owner,
+                   'delivery_plan': [{'kind': 'primary', 'agentId': 'orchestrator', 'workspaceId': 'workspace',
+                                      'title': 'Orchestrator', 'message': 'Design enrollment answer recorded.'}]}
+        board('answer', 'design-enrollment', 'q-design', '--repository-key', key,
+              '--if-updated-at', item['updated_at'], '--payload-stdin', payload=json.dumps(payload))
+        # Mutate only this isolated fixture to exercise rejection of malformed and legacy evidence.
+        if overrides or by != owner or not receipt:
+            state = json.loads(destination.read_text())
+            item = state['items']['design-enrollment']
+            question, = item['questions']
+            question['answer']['by'] = by
+            question.update(overrides)
+            if not receipt:
+                item.pop('delivery_receipts')
+            destination.write_text(json.dumps(state))
         return destination
 
     def impeccable_codex_trust(self, level='trusted', *, file=None, root=None):
@@ -643,7 +660,7 @@ else:
                 board.unlink()
                 self.assertEqual(invoke(raw).stdout, '')
                 self.assertEqual(invoke(raw, XDG_STATE_HOME=str(substitute_state)).stdout, '')
-                for evidence in ({'by': 'Other viewer'}, {'answer': 'No'}, {'with_owner_at': None},
+                for evidence in ({'by': 'Other viewer'}, {'answer': 'No'}, {'receipt': False}, {'with_owner_at': None},
                                  {'free_text_allowed': True}, {'choices': ['No', 'Yes']},
                                  {'text': 'A different question?'}):
                     self.impeccable_board_consent(**evidence)

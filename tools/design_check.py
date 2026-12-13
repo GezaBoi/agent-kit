@@ -23,8 +23,9 @@ def review_paths(root, base):
     # and unstaged edits. Renames contribute only the destination.
     changed = git('-C', str(root), 'diff', '--name-only', '-z', '--no-renames',
                   '--diff-filter=ACMT', os.fsdecode(merge_base), '--')
+    untracked = git('-C', str(root), 'ls-files', '--others', '--exclude-standard', '-z', '--')
     paths = []
-    for field in changed.split(b'\0'):
+    for field in sorted(set(changed.split(b'\0')) | set(untracked.split(b'\0'))):
         name = os.fsdecode(field)
         lower = name.lower()
         path = root/name

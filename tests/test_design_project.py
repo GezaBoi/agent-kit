@@ -38,9 +38,9 @@ class DesignProjectTests(unittest.TestCase):
     def git(self, *args, cwd=None):
         return subprocess.check_output(['git', *args], cwd=cwd or self.repo, text=True).strip()
 
-    def cli(self, *args, cwd=None, ok=True):
+    def cli(self, *args, cwd=None, ok=True, payload=None):
         result = subprocess.run([ROOT/'agent-kit', *args], cwd=cwd or self.repo, env=self.env,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, input=payload)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result
 
@@ -63,8 +63,14 @@ class DesignProjectTests(unittest.TestCase):
         if route:
             self.cli('board', 'with-owner', ITEM, QUESTION)
 
-    def answer(self, text, by=OWNER):
-        self.cli('board', 'answer', ITEM, QUESTION, '--text', text, '--by', by)
+    def answer(self, text, by=OWNER, *, ok=True, recipient='orchestrator'):
+        item = json.loads(self.cli('board', 'show', ITEM, '--json').stdout)['item']
+        payload = {'text': text, 'by': by,
+                   'delivery_plan': [{'kind': 'primary', 'agentId': recipient, 'workspaceId': 'workspace',
+                                      'title': 'Orchestrator', 'message': 'Design enrollment answer recorded.'}]}
+        return self.cli('board', 'answer', ITEM, QUESTION, '--repository-key', item['repository_key'],
+                        '--if-updated-at', item['updated_at'], '--payload-stdin', '--json',
+                        ok=ok, payload=json.dumps(payload))
 
     def context(self, *args, cwd=None):
         return json.loads(self.cli('design', 'context', '--json', *args, cwd=cwd).stdout)
@@ -107,7 +113,7 @@ class DesignProjectTests(unittest.TestCase):
         overlay = self.enroll('private')
         before = overlay.read_bytes()
         self.ask(route=False)
-        self.answer('Yes')
+        self.answer('Yes', ok=False)
         self.cli('design', 'decide', ok=False)
         self.assertEqual(overlay.read_bytes(), before)
 
@@ -115,7 +121,7 @@ class DesignProjectTests(unittest.TestCase):
         overlay = self.enroll('shared')
         before = overlay.read_bytes()
         self.ask()
-        self.answer('Yes', by='worker')
+        self.answer('Yes', by='worker', ok=False)
         self.cli('design', 'decide', ok=False)
         self.assertEqual(overlay.read_bytes(), before)
 
@@ -178,3 +184,58 @@ class DesignProjectTests(unittest.TestCase):
         for name, info in linked['documents'].items():
             self.assertTrue(info['exists'])
             self.assertEqual(Path(info['read']), directory/name)
+
+    def test_reserved_answer_requires_guarded_board_receipt(self):
+        overlay = self.enroll('shared')
+        before = overlay.read_bytes()
+        self.ask()
+        result = self.cli('board', 'answer', ITEM, QUESTION, '--text', 'Yes', '--by', OWNER, ok=False)
+        self.assertIn('Confirm design enrollment through Work Board', result.stderr)
+        self.answer('Yes', recipient='unrelated', ok=False)
+        self.answer('Yes')
+        board_file, = (self.base/'state/agent-kit/board').glob('*.json')
+        state = json.loads(board_file.read_text())
+        item = state['items'][ITEM]
+        receipt = item.pop('delivery_receipts')
+        board_file.write_text(json.dumps(state))
+        self.cli('design', 'decide', ok=False)
+        self.assertEqual(overlay.read_bytes(), before)
+        item['delivery_receipts'] = [{**receipt[0], 'question_id': 'q-other'}]
+        board_file.write_text(json.dumps(state))
+        self.cli('design', 'decide', ok=False)
+        receipt[0]['recipients'][0]['agentId'] = 'another-agent'
+        item['delivery_receipts'] = receipt
+        board_file.write_text(json.dumps(state))
+        self.cli('design', 'decide', ok=False)
+        self.assertEqual(overlay.read_bytes(), before)
+
+    def test_checkout_document_and_ancestor_symlinks_are_preserved(self):
+        self.enroll('shared', '[design]\nimpeccable = true')
+        outside = self.base/'external'
+        outside.mkdir()
+        target = outside/'DESIGN.md'
+        target.write_text('External document\n')
+        link = self.repo/'DESIGN.md'
+        link.symlink_to(target)
+        self.git('add', 'DESIGN.md')
+        self.git('commit', '-qm', 'Track incumbent symlink')
+        self.cli('design', 'context', '--publish', ok=False)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(), 'External document\n')
+        link.unlink()
+        docs = self.repo/'docs'
+        docs.symlink_to(outside, target_is_directory=True)
+        self.cli('design', 'context', '--prepare', ok=False)
+        self.assertTrue(docs.is_symlink())
+        self.assertEqual(target.read_text(), 'External document\n')
+
+    def test_private_context_symlink_is_preserved(self):
+        self.enroll('private', '[design]\nimpeccable = true')
+        data = self.context('--prepare')
+        target = self.base/'external.md'
+        target.write_text('External document\n')
+        private_doc = Path(data['documents']['DESIGN.md']['destination'])
+        private_doc.symlink_to(target)
+        self.cli('design', 'context', '--publish', ok=False)
+        self.assertTrue(private_doc.is_symlink())
+        self.assertEqual(target.read_text(), 'External document\n')

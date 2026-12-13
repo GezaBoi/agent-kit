@@ -6,15 +6,11 @@ import stat
 import tomllib
 from pathlib import Path
 
-from tools import board_store
+from tools import board_store, design_enrollment
 from tools.cli import ArgumentParser
 from tools.machine import impeccable_policy, project_overlay_path
 from tools.registry_paths import checkout_identity
 
-ITEM = 'design-enrollment'
-QUESTION = 'q-design'
-PROMPT = 'Enable Impeccable design review for this project?'
-ANSWERS = {'Yes': True, 'No': False}
 DOCUMENTS = ('PRODUCT.md', 'DESIGN.md')
 
 
@@ -68,22 +64,36 @@ def record_decision(kit, root, common):
     with kit.registry_lock():
         _, path = enrolled_overlay(kit, root, common)
         source = path.read_bytes().decode('utf-8')
-        current = impeccable_policy(tomllib.loads(source))
+        overlay = tomllib.loads(source)
+        current = impeccable_policy(overlay)
         if current is not None:
             return current
-        _, _, repository = board_store.context(root)
-        state = board_store.read_board(board_store.board_directory(), repository['repository_key'])
-        item = state['items'].get(ITEM, {}) if state else {}
-        for question in item.get('questions', []):
-            answer = question.get('answer') or {}
-            if (question.get('id') == QUESTION and question.get('text') == PROMPT
-                    and question.get('with_owner_at') and question.get('choices') == list(ANSWERS)
-                    and question.get('free_text_allowed') is False
-                    and answer.get('by') == repository['project_owner'] and answer.get('text') in ANSWERS):
-                decision = ANSWERS[answer['text']]
-                kit.atomic(path, decision_text(source, decision))
-                return decision
-        raise ValueError('no eligible project owner answer on the routed design enrollment question')
+        choice = design_enrollment.recorded_choice(common, overlay)
+        if choice is None:
+            raise ValueError('no eligible project owner answer on the routed design enrollment question')
+        decision = choice == 'Yes'
+        kit.atomic(path, decision_text(source, decision))
+        return decision
+
+
+def regular_document(path, root):
+    """Treat redirected or non-regular context files as errors, even when dangling."""
+    for part in reversed(path.parents):
+        if part == root or not part.is_relative_to(root):
+            continue
+        try:
+            mode = part.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f'design document directory must be a real directory: {part}')
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError(f'design document must be a regular file: {path}')
+    return True
 
 
 def context_document(root, name):
@@ -92,7 +102,7 @@ def context_document(root, name):
     for directory in (root, root/'.agents/context', root/'docs'):
         for alias in (name, stem.title()+'.md', name.lower()):
             path = directory/alias
-            if path.is_file():
+            if regular_document(path, root):
                 return path
     return None
 
@@ -126,8 +136,9 @@ def design_context(kit, root, common, *, prepare=False):
         existing = context_document(root, name)
         has_local = has_local or existing is not None
         destination = (root if mode == 'shared' else private)/name
+        saved = regular_document(destination, root if mode == 'shared' else common)
         documents[name] = {'read': str(existing or destination), 'destination': str(destination),
-                           'exists': bool(existing or destination.is_file())}
+                           'exists': existing is not None or saved}
     return {'impeccable': enabled, 'mode': mode, 'draft_directory': str(drafts), 'documents': documents,
             'impeccable_context_dir': str(private) if mode == 'private' and not has_local else None}
 
@@ -143,10 +154,8 @@ def publish_documents(kit, root, common):
         for name, document in context['documents'].items():
             source = drafts/name
             destination = Path(document['destination'])
-            if document['exists'] or not source.exists():
+            if document['exists'] or not regular_document(source, common):
                 continue
-            if source.is_symlink() or not source.is_file():
-                raise ValueError('design drafts must be regular files')
             # A missing tracked document may be a pending deletion. Preserve it.
             if (kit.tracked(root, name)
                     or board_store.git(root, 'cat-file', '-e', 'HEAD:'+name) is not None):

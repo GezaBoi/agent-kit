@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from . import board_lint
 from . import board_store as store
+from . import design_enrollment
 from .cli import ArgumentParser
 
 KINDS = ('acceptance', 'slice', 'finding')
@@ -350,6 +351,11 @@ def answer(item, args, stamp, by):
     question = find(item['questions'], args.question_id, 'question')
     if question['answer'] is not None:
         raise ValueError('question is already answered')
+    if item['deliverable'] == design_enrollment.ITEM_ID and question['id'] == design_enrollment.QUESTION_ID:
+        if (not getattr(args, 'payload_stdin', False) or not design_enrollment.routed_question(question)
+                or by != args.project_owner
+                or not design_enrollment.has_primary_recipient(args.delivery_plan, question.get('asked_by'))):
+            raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if args.text not in question['choices'] and not question['free_text_allowed']:
         raise ValueError('answer must be one of the recorded choices')
     question['answer'] = {'text': args.text, 'by': by, 'at': stamp}

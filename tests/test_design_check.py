@@ -69,9 +69,13 @@ class DesignCheckTests(unittest.TestCase):
         self.git('mv', 'Old Name.tsx', 'New Name.tsx')
         self.changed('theme.ts')
         (self.repo/'-- surface.css').write_text('Unstaged editing\n')
+        (self.repo/'Untracked.tsx').write_text('New component\n')
+        (self.repo/'.gitignore').write_text('Ignored.tsx\n')
+        (self.repo/'Ignored.tsx').write_text('Ignored component\n')
+        (self.repo/'build'/'scratch.ts').write_text('Generated source\n')
         status, report, _ = self.check([{'severity': 'warning', 'antipattern': 'spacing'}], 2)
         self.assertEqual(status, 0)
-        self.assertEqual(report['paths'], ['-- surface.css', 'New Name.tsx', 'theme.ts'])
+        self.assertEqual(report['paths'], ['-- surface.css', 'New Name.tsx', 'Untracked.tsx', 'theme.ts'])
         self.assertEqual(json.loads(self.called.read_text()),
                          ['impeccable', 'detect', '--no-config', '--json',
                           *(str(self.repo/path) for path in report['paths'])])
@@ -127,7 +131,6 @@ class DesignCheckTests(unittest.TestCase):
         outside = self.base/'outside.css'
         outside.write_text('Do not scan')
         (self.repo/'source.css').symlink_to(outside)
-        self.git('add', 'source.css')
         with self.assertRaisesRegex(ValueError, 'regular review source file'):
             self.check([], 0)
         self.assertFalse(self.called.exists())
