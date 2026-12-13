@@ -1,0 +1,180 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+from generate import validate_overlay
+from tools.machine import impeccable_policy
+
+ROOT = Path(__file__).resolve().parents[1]
+ITEM, QUESTION = 'design-enrollment', 'q-design'
+PROMPT = 'Enable Impeccable design review for this project?'
+OWNER = 'Project decision maker'
+
+
+class DesignProjectTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.repo = self.base/'repo'
+        self.repo.mkdir()
+        self.git('init', '-qb', 'main')
+        self.git('config', 'user.name', 'Test Author')
+        self.git('config', 'user.email', 'test@example.invalid')
+        self.git('commit', '-qm', 'Initialize', '--allow-empty')
+        self.config = self.base/'config'
+        self.config.mkdir()
+        self.env = {**os.environ, 'AGENT_KIT_CONFIG_HOME': str(self.config),
+                    'XDG_STATE_HOME': str(self.base/'state'), 'AGENT_KIT_PYTHON': sys.executable}
+        self.env.pop('PASEO_AGENT_ID', None)
+        self.env.pop('PASEO_HOST', None)
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output(['git', *args], cwd=cwd or self.repo, text=True).strip()
+
+    def cli(self, *args, cwd=None, ok=True):
+        result = subprocess.run([ROOT/'agent-kit', *args], cwd=cwd or self.repo, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result
+
+    def enroll(self, mode, extra=''):
+        common = self.repo/'.git'
+        (self.config/'repos.toml').write_text(f'[repos."{common}"]\nmode = "{mode}"\nrepo = "{self.repo}"\n')
+        overlay = self.repo/'agent-kit.toml'
+        if mode == 'private':
+            key = hashlib.sha256(os.fsencode(common)).hexdigest()[:24]
+            overlay = self.config/'overlays'/f'{key}.toml'
+            overlay.parent.mkdir()
+        overlay.write_text(f'{extra}\n# Preserve this comment\n[orchestrator]\n'
+                           f'owner = "{OWNER}"\naudience = "non-technical"\n')
+        return overlay
+
+    def ask(self, *, route=True):
+        self.cli('board', 'add', 'Project design enrollment', '--deliverable', ITEM)
+        self.cli('board', 'ask', ITEM, PROMPT, '--id', QUESTION, '--by', 'orchestrator',
+                 '--choice', 'Yes', '--choice', 'No')
+        if route:
+            self.cli('board', 'with-owner', ITEM, QUESTION)
+
+    def answer(self, text, by=OWNER):
+        self.cli('board', 'answer', ITEM, QUESTION, '--text', text, '--by', by)
+
+    def context(self, *args, cwd=None):
+        return json.loads(self.cli('design', 'context', '--json', *args, cwd=cwd).stdout)
+
+    def linked(self):
+        linked = self.base/'linked'
+        self.git('worktree', 'add', '-qb', 'review', str(linked))
+        return linked
+
+    def test_strict_optional_boolean(self):
+        self.assertIsNone(impeccable_policy({}))
+        for value in (True, False):
+            with self.subTest(value=value):
+                overlay = {'orchestrator': {'audience': 'non-technical', 'owner': OWNER},
+                           'design': {'impeccable': value}}
+                validate_overlay(overlay)
+                self.assertIs(impeccable_policy(overlay), value)
+        for value in ({'impeccable': 'true'}, {'impeccable': 1}, {'other': True}, [True], True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'design'):
+                validate_overlay({'orchestrator': {'audience': 'non-technical', 'owner': OWNER}, 'design': value})
+
+    def test_shared_decline_uses_effective_fallback_and_survives_succession(self):
+        overlay = self.enroll('shared', '"design" = {} # preserve inline')
+        linked = self.linked()
+        self.assertIsNone(self.context(cwd=linked)['impeccable'])
+        self.ask()
+        self.answer('No')
+        self.cli('design', 'decide', cwd=linked)
+        saved = overlay.read_text()
+        self.assertIn('"design" = { impeccable = false } # preserve inline', saved)
+        self.assertIn('# Preserve this comment', saved)
+        self.assertIs(self.context(cwd=linked)['impeccable'], False)
+        self.cli('design', 'decide')
+        self.assertEqual(overlay.read_text(), saved)
+        kickoff = self.cli('orchestrator', str(linked), '--predecessor', 'old-agent').stdout
+        self.assertIn('The project declined Impeccable', kickoff)
+        self.assertNotIn('Check for an existing owner answer', kickoff)
+
+    def test_unrouted_owner_answer_does_not_enable(self):
+        overlay = self.enroll('private')
+        before = overlay.read_bytes()
+        self.ask(route=False)
+        self.answer('Yes')
+        self.cli('design', 'decide', ok=False)
+        self.assertEqual(overlay.read_bytes(), before)
+
+    def test_worker_answer_does_not_enable(self):
+        overlay = self.enroll('shared')
+        before = overlay.read_bytes()
+        self.ask()
+        self.answer('Yes', by='worker')
+        self.cli('design', 'decide', ok=False)
+        self.assertEqual(overlay.read_bytes(), before)
+
+    def test_private_context_is_shared_across_linked_worktrees_without_staging(self):
+        overlay = self.enroll('private', '[design] # retain this heading')
+        design = self.repo/'DESIGN.md'
+        design.write_text('Incumbent design\n')
+        self.git('add', 'DESIGN.md')
+        self.git('commit', '-qm', 'Track incumbent design')
+        linked = self.linked()
+        self.cli('design', 'context', '--prepare', ok=False)
+        self.ask()
+        self.answer('Yes')
+        self.cli('design', 'decide', cwd=linked)
+        self.assertIs(tomllib.loads(overlay.read_text())['design']['impeccable'], True)
+        draft = Path(self.context('--prepare', cwd=linked)['draft_directory'])
+        (draft/'PRODUCT.md').write_text('Durable product\n')
+        (draft/'DESIGN.md').write_text('Do not replace design\n')
+        (draft/'.impeccable').mkdir()
+        (draft/'.impeccable'/'design.json').write_text('{}')
+        result = json.loads(self.cli('design', 'context', '--publish', '--json', cwd=linked).stdout)
+        [published] = result['published']
+        self.assertTrue(Path(published).is_relative_to(self.repo/'.git'))
+        self.assertEqual(Path(published).read_text(), 'Durable product\n')
+        for checkout in (self.repo, linked):
+            context = self.context(cwd=checkout)
+            self.assertEqual(context['documents']['PRODUCT.md']['read'], published)
+            self.assertEqual(context['documents']['DESIGN.md']['read'], str(checkout/'DESIGN.md'))
+            self.assertIsNone(context['impeccable_context_dir'])
+            self.assertEqual((checkout/'DESIGN.md').read_text(), 'Incumbent design\n')
+            self.assertEqual(self.git('status', '--porcelain', cwd=checkout), '')
+        self.assertFalse((self.repo/'agent-kit.toml').exists())
+        self.assertTrue((draft/'.impeccable'/'design.json').is_file())
+
+    def test_shared_publish_only_promotes_the_two_new_markdown_files(self):
+        self.enroll('shared', '[design]\nimpeccable = true')
+        draft = Path(self.context('--prepare')['draft_directory'])
+        for name in ('PRODUCT.md', 'DESIGN.md', 'preview.html', 'design.json'):
+            (draft/name).write_text('Proposed context\n')
+        result = json.loads(self.cli('design', 'context', '--publish', '--json').stdout)
+        self.assertEqual([Path(path).name for path in result['published']], ['PRODUCT.md', 'DESIGN.md'])
+        self.assertFalse((self.repo/'preview.html').exists())
+        self.assertFalse((self.repo/'design.json').exists())
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+        (draft/'DESIGN.md').write_text('Different design\n')
+        self.cli('design', 'context', '--publish')
+        self.assertEqual((self.repo/'DESIGN.md').read_text(), 'Proposed context\n')
+
+
+    def test_entirely_private_context_exposes_upstream_fallback(self):
+        self.enroll('private', '[design]\nimpeccable = true')
+        initial = self.context('--prepare')
+        draft = Path(initial['draft_directory'])
+        (draft/'PRODUCT.md').write_text('Product context\n')
+        (draft/'DESIGN.md').write_text('Design context\n')
+        self.cli('design', 'context', '--publish')
+        linked = self.context(cwd=self.linked())
+        directory = Path(linked['impeccable_context_dir'])
+        self.assertEqual(directory, Path(initial['impeccable_context_dir']))
+        for name, info in linked['documents'].items():
+            self.assertTrue(info['exists'])
+            self.assertEqual(Path(info['read']), directory/name)

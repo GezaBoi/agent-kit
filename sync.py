@@ -24,7 +24,7 @@ if __name__ == '__main__':
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
 from tools.cli import ArgumentParser
-from tools.machine import config_dir, heavy_mode
+from tools.machine import config_dir, heavy_mode, private_overlay_path
 from tools.registry_paths import registered_root
 
 ROOT = Path(__file__).resolve().parent
@@ -226,7 +226,7 @@ def existing_worktrees(repo):
 
 def sync_overlay_path(repo, common, mode):
     if mode == 'private':
-        return locations()[0]/'overlays'/f'{digest(str(common).encode())[:24]}.toml'
+        return private_overlay_path(common)
     return repo/'agent-kit.toml'
 
 
@@ -351,7 +351,7 @@ def doctor_report(path):
             for tool in ('heavy','pr-watch','checkpoint'):
                 executable=kit/'tools'/tool
                 if not executable.is_file() or not os.access(executable,os.X_OK): errors.append('tool missing or not executable: '+tool)
-            config=locations()[0]/'overlays'/f'{digest(str(common).encode())[:24]}.toml' if mode=='private' else repo/'agent-kit.toml'
+            config=sync_overlay_path(repo, common, mode)
             try:
                 expected=outputs(repo,kit,config,mode=='private')
                 for name,value in expected.items():
@@ -430,6 +430,7 @@ def command_parser():
         sub.add_parser(name, help=description)
     sub.add_parser('board',help='machine-local work board; board --help for commands')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
+    sub.add_parser('design',help='manage optional project design review; design --help for commands')
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
     sub.add_parser('worktrees',help='classify or safely archive linked worktrees; worktrees --help')
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
@@ -521,6 +522,9 @@ def main(argv=None):
     if args[:1] == ['agents']:
         from tools.agents import main as agents_main
         return agents_main(args[1:])
+    if args[:1] == ['design']:
+        from tools.design_project import main as design_main
+        return design_main(args[1:], sys.modules[__name__])
     if args[:1] == ['evidence']:
         from tools.evidence import main as evidence_main
         return evidence_main(args[1:])

@@ -54,13 +54,19 @@ def janitor_paths(data, key):
     return list(value)
 
 
-def _project_overlay_for(root, common):
+def private_overlay_path(common):
     import hashlib
+    return config_dir()/'overlays'/(hashlib.sha256(str(common).encode()).hexdigest()[:24]+'.toml')
+
+
+def project_overlay_path(root, common, *, entry=None):
+    """Resolve the same overlay for reading and for project-level updates."""
     config = root/'agent-kit.toml'
-    registry = config_dir()/'repos.toml'
-    entry = tomllib.loads(registry.read_text()).get('repos', {}).get(common, {}) if registry.exists() else {}
+    if entry is None:
+        registry = config_dir()/'repos.toml'
+        entry = tomllib.loads(registry.read_text()).get('repos', {}).get(str(common), {}) if registry.exists() else {}
     if entry.get('mode') == 'private':
-        config = config_dir()/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24]+'.toml')
+        config = private_overlay_path(common)
         if not config.exists():
             raise ValueError('private project overlay is missing; run agent-kit sync')
     elif not config.exists():
@@ -69,7 +75,23 @@ def _project_overlay_for(root, common):
         canonical = Path(entry['repo']) if entry.get('repo') else Path(common).parent
         if (canonical/'agent-kit.toml').exists():
             config = canonical/'agent-kit.toml'
+    return config
+
+
+def _project_overlay_for(root, common):
+    config = project_overlay_path(root, common)
     return tomllib.loads(config.read_text()) if config.exists() else {}
+
+
+def impeccable_policy(overlay):
+    """None is unasked. False records an explicit project decline."""
+    design = overlay.get('design', {})
+    if not isinstance(design, dict) or set(design) - {'impeccable'}:
+        raise ValueError('design must be a table containing only impeccable')
+    value = design.get('impeccable')
+    if 'impeccable' in design and type(value) is not bool:
+        raise ValueError('design.impeccable must be a boolean')
+    return value
 
 
 def project_context(cwd=None, *, git_executable='git'):
@@ -95,6 +117,7 @@ def project_context(cwd=None, *, git_executable='git'):
         raise ValueError('auto_evacuate must be a boolean')
     if 'evidence_dir' in data:
         evidence_directory(data, root)
+    impeccable_policy(data)
     pr_size(data)
     pr_watch(data)
     spec(data)
