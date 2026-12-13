@@ -424,6 +424,14 @@ opens the scoped goal list. The first open step supplies the phase chip. The
 chip counts distinct labels in step order, including completed steps. An
 unlabeled first open step shows its ordinal out of all retained steps.
 
+On a project's goals or deliverables view, select **Walk me through open
+items** to send `/o` and open the project orchestrator's chat. If the
+orchestrator is busy, Paseo queues the prompt. When several active
+orchestrators match the project, choose one from the list. When none match,
+the button is disabled and the board shows why. The connected Paseo host must
+support queueing prompts from plugins, as supplied by the Work Board's Paseo
+0.20.0 minimum.
+
 Leads and Orchestrators create and maintain items. Workers check only their own
 assigned checklist items and report outcomes to the Lead. Record owner questions
 with `agent-kit board ask` and report them through the normal owner channel.
@@ -469,7 +477,7 @@ owner_name = "Configured Owner"
 
 The plugin reads the file at the start of each request. Changes apply on the
 next request without a plugin reload or daemon restart. Set `send = false` to
-disable sends, including when the daemon's legacy
+disable server-side delivery of board answers, claims and resumes, including when the daemon's legacy
 `AGENT_KIT_WORK_BOARD_SEND=true` setting was present at plugin registration.
 If `send` is absent, that legacy setting can opt in. Otherwise sends default
 off. Omit `agent_kit` to search the absolute entries on the daemon's `PATH`.

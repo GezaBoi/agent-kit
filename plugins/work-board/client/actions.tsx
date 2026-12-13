@@ -11,7 +11,7 @@ import { overviewAnswerMutationKey, questionKey, questionState, questionThreads 
 
 export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> | null>(null);
 
-function useBoardActions() {
+export function useBoardActions() {
   const actions = useContext(BoardActions);
   if (!actions) throw new Error("Missing work board actions.");
   return actions;

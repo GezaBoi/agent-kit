@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add **Walk me through open items** to project goals and deliverables in Work Board. It sends `/o` to the project orchestrator and opens the chat. Paseo queues the prompt if the orchestrator is busy.
+
 # 0.9.4
 
 - Add optional `[agents_md] guide_header` for compact mode. Its text goes at the top of `.agent-kit-guide.md`, right after the generated marker, for projects whose documentation validators require header lines such as a lifecycle marker.

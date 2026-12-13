@@ -61,7 +61,8 @@ export function BoardScreen(props: ScreenProps) {
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
         compact={layout.compact || width < 720} />
         : selected ? <ProjectView key={key} repo={selected} now={now}
-          compact={layout.compact || width < 720} host={host} />
+          refreshProject={async () => (await catalog.refetch({ throwOnError: true })).data}
+          compact={layout.compact || width < 720} />
         : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
         : catalog.data ? <Overview hostId={host.id} repositories={catalog.data.repositories} now={now} openProject={selectProject} />
         : catalog.isPending && <Copy tone="muted">Loading work board…</Copy>}
@@ -79,7 +80,8 @@ function WorkspaceProject({ host, workspaceId, expectedKey, compact }: {
 
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
-    {matches && repo ? <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} host={host} compact={compact} />
+    {matches && repo ? <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} compact={compact}
+      refreshProject={async () => (await board.refetch({ throwOnError: true })).data} />
       : repo ? <Copy tone="warning">This workspace belongs to a different repository now.</Copy>
       : board.isPending && <Copy tone="muted">Loading project board…</Copy>}
   </>;
