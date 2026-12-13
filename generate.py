@@ -145,7 +145,16 @@ def compact_guide(repo, kit, rules, data, rendered_overlay, private, fallback):
 
 def outputs(repo, kit, config, private=False):
     repo, kit = Path(repo), Path(kit)
+    from tools.instructions_layout import is_adapter, load_settings, safe_path
+
     data = overlay(config)
+    opted_in = load_settings(repo, required=False) is not None
+    if opted_in:
+        for name in ('AGENTS.md', 'CLAUDE.md'):
+            safe_path(repo, name)
+        if private:
+            safe_path(repo, 'CLAUDE.local.md')
+    instruction_mode = data.get('agents_md', {}).get('mode', 'compact' if opted_in else 'inline')
     rules = {p.stem: p.read_text().strip() for p in sorted((kit/'core/rules').glob('*.md'))}
     if 'pr_size' in data:
         for role in ('lead', 'implementer', 'reviewer'):
@@ -159,7 +168,7 @@ def outputs(repo, kit, config, private=False):
     fallback = ('use the absolute path to the stable link supplied by the machine operator.'
                 if private else 'run `.agent-kit/agent-kit` from the repository root.')
     out = {}
-    if agents_md_mode(data) == 'compact':
+    if instruction_mode == 'compact':
         body = compact_body(kit, data.get('safety_prelude'))
         out[GUIDE] = compact_guide(repo, kit, rules, data, rendered_overlay, private, fallback)
     else:
@@ -179,7 +188,7 @@ def outputs(repo, kit, config, private=False):
         old = (repo/'AGENTS.md').read_text() if (repo/'AGENTS.md').exists() else ''
         out['AGENTS.md'] = section(old, body)
         old = (repo/'CLAUDE.md').read_text() if (repo/'CLAUDE.md').exists() else ''
-        out['CLAUDE.md'] = section(old, '@AGENTS.md')
+        out['CLAUDE.md'] = old if opted_in and is_adapter(old) else section(old, '@AGENTS.md')
     for role in ROLES:
         role_rules = rules[role] + ('\n\n'+rules.get('friction','') if role in ('lead','orchestrator') else '')
         text = role_rules + '\n\n' + rules['context-hygiene'] + '\n\n' + rules['token-policy'] + '\n\n' + rules['handoff-format'] + '\n\n' + rendered_overlay

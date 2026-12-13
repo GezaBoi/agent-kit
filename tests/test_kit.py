@@ -78,6 +78,25 @@ class KitTests(unittest.TestCase):
         self.assertEqual(skill.read_text(),'owner edit')
     def sync_failure(self,mode): return self.cli('sync',self.repo,'--mode',mode,'--source',self.source,ok=False)
 
+    def test_opted_in_sync_defaults_to_compact_and_keeps_project_routing(self):
+        for mode in ('shared', 'private'):
+            with self.subTest(mode=mode):
+                repo = self.base / mode
+                run('git', 'clone', self.origin, repo)
+                (repo / '.agent-kit-instructions.toml').write_text('')
+                (repo / 'AGENTS.md').write_text('## Instruction routing\n\nProject rules.\n')
+                (repo / 'CLAUDE.md').write_text('@AGENTS.md\n')
+                self.sync(mode, repo)
+                name = 'AGENTS.override.md' if mode == 'private' else 'AGENTS.md'
+                self.assertIn('Project rules.', (repo / name).read_text())
+                self.assertTrue((repo / generate.GUIDE).exists())
+                self.assertEqual((repo / 'CLAUDE.md').read_text(), '@AGENTS.md\n')
+                explicit = self.base / 'explicit.toml'
+                explicit.write_text((ROOT / 'core/templates/agent-kit.toml').read_text()
+                                    + '\n[agents_md]\nmode = "inline"\n')
+                self.cli('sync', repo, '--source', self.source, '--overlay', explicit)
+                self.assertFalse((repo / generate.GUIDE).exists())
+
     def test_instruction_mode_round_trip(self):
         overlay = ROOT/'core/templates/agent-kit.toml'
         config = self.base/'compact.toml'

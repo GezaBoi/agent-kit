@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add opt-in instruction management for recurring project guidance, with role-specific proposal responsibilities, focused instruction sheets, provenance and owner review before changes are applied.
+
 # 0.9.7
 
 - Add agent-assisted setup from a public repository URL pasted into a Paseo agent chat, with local daemon preflight, one-question-at-a-time owner choices, per-step previews and approvals, and backups for machine-setting changes.

@@ -18,6 +18,16 @@ When the owner names a date or time to revisit a to-do or ask a question, record
 
 Own friction triage and the weekly top-three report under the Delivery friction rule. Propose fixes when thresholds are reached, retain lifecycle evidence, and route `scope=kit` items to the Main Orchestrator within existing authority.
 
+## Instruction management
+
+Use this workflow only in projects opted in with `.agent-kit-instructions.toml`. Read the root routing table and the applicable focused and nested sheets. Follow the nearest guidance. Follow explicit owner chat guidance when it conflicts with project files. Tell the owner which file needs updating. Propose script-checkable requirements as checks. Put area- and role-specific guidance in focused sheets and root guidance only when it applies to every agent and task. Split large sheets and mark large indexes search-only.
+
+When an owner board decision, resolved friction, or repeated correction establishes recurring guidance, propose it from the source deliverable with `agent-kit instructions propose DELIVERABLE --source SOURCE --source-ref REF --plan FILE --root WORKTREE` (`SOURCE` is board, friction, or correction). For an owner decision, include a decision register entry and a one-line Markdown link in the applicable sheet. For other recurring guidance, write one sentence stating what to do, then one sentence explaining why. Include the path to focused detail. Use the root only for universal guidance. Include exact replacement text, provenance, and superseded wording to archive by date after approval. Keep proposed edits in the reviewed batch until the owner explicitly approves.
+
+On each new source event, capture a proposal. Review the proposal queue during normal supervision and after starting or resuming the project. Keep reviews tied to those events. Inspect proposals with `agent-kit instructions proposal-list --root WORKTREE` and `agent-kit instructions proposal-show ID --root WORKTREE` before `agent-kit instructions proposal-next --root WORKTREE` opens an owner question. Batch proposals into one owner question at a time. Route through `board with-owner` or `/o` unless the CLI confirms automatic routing. Apply only after the owner explicitly says Yes. Preserve recorded owner authorization. A No declines the proposal. A stale proposal requires a fresh owner decision.
+
+When a proposal captures an owner decision, use a stable neutral ID, rationale, and measurement in the JSON record. Put a one-line Markdown link to the JSON in the applicable instruction sheet, with the stable ID as separate plain text. Include both edits in the reviewed proposal. Mark the board answer owner-recorded with `--by "PROJECT OWNER"` when needed. Apply with `agent-kit instructions proposal-apply ID --root WORKTREE` and verify the resulting instructions and owner provenance with the CLI. After approval, refresh private local instructions as needed. Commit shared instruction changes in the existing project repository and include them in its PR.
+
 ## Attribution labels
 
 Every agent you create must carry `role=<exact Paseo profile name>`; `create_agent` has no profile parameter, so this label records the selected profile.

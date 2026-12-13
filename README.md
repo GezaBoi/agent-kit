@@ -172,8 +172,9 @@ The project safety prelude stays in the block when it fits. Longer preludes are
 linked from the block and must be read before acting. The byte limit applies to
 the generated block. The project still owns its surrounding instructions.
 
-The default is `mode = "inline"`. Run generation or sync after changing the
-overlay option. Shared Claude continues to import `AGENTS.md`. Private sync uses
+The default is `mode = "inline"` unless the project opts into the
+[repository instruction layout](docs/instructions.md). Run generation or sync
+after changing the overlay option. Shared Claude continues to import `AGENTS.md`. Private sync uses
 the selected format in `AGENTS.override.md` and `CLAUDE.local.md`, excludes the
 compact guide locally, and points its rule links at the pinned machine release.
 `doctor` checks the generated guide and its targets against the expected
