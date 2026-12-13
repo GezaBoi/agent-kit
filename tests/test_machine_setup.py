@@ -211,6 +211,7 @@ print(json.dumps(data[key]))
         roles = self.profiles()
         self.assertEqual(roles['Personal'], custom)
         self.assertEqual(roles['Orchestrator']['provider'], 'claude')
+        self.assertEqual(roles['Lead']['provider'], 'codex')
         self.assertEqual((roles['Lead']['id'], roles['Lead']['notes']), ('my-lead', 'PRIVATE_NOTES'))
         self.assertEqual(roles['Lead']['featureValues'], {'fast_mode': True})
         self.assertEqual(roles['Risk Reviewer']['model'], 'gpt-6.2-astra')
@@ -259,11 +260,14 @@ print(json.dumps(data[key]))
             {**CLAUDE_MODELS[0], 'contextWindowTokens': 200_000},
             CLAUDE_MODELS[1],
         ])
-        proposed = self.command()['proposed_values']
+        preview = self.command()
+        proposed = preview['proposed_values']
         self.assertEqual(proposed['claude']['autoCompactWindow'], 130_000)
         self.assertEqual(proposed['claude']['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '130000')
         rows = {row['name']: row for row in proposed['paseo']['daemon.agentProfiles']}
         self.assertEqual(rows['Watcher']['model'], 'claude-sonnet-5')
+        self.assertIn('configured preference haiku was unavailable; selected advertised fallback',
+                      preview['model_choice_reasons']['Watcher'])
         result = self.command('--preset', 'mixed', status=2)
         self.assertIn('requires', result['error'])
         self.assertEqual(list(self.home.iterdir()), [])
@@ -534,6 +538,61 @@ print(json.dumps(data[key]))
         self.assertIn('"modeId": "auto"', self.command(as_json=False))
         self.command('--apply', '--expect-plan', preview['plan_id'])
         self.assertEqual(self.profiles()['Orchestrator']['modeId'], 'auto')
+
+    def test_explicit_provider_override_reasons_and_unknown_profile_preservation(self):
+        self.discovery(providers=PROVIDERS)
+        machine = Path(self.env['XDG_CONFIG_HOME']) / 'agent-kit' / 'machine.toml'
+        machine.parent.mkdir(parents=True)
+        machine.write_text('[routing.profiles.Lead]\nclaude = "opus"\ncodex = "gpt-6.2-astra"\nmixed = "claude"\nthinking = "high"\n')
+        self.write('paseo', json.dumps({'daemon': {'agentProfiles': [
+            {'name': 'Personal Profile', 'provider': 'custom', 'model': 'keep-me'},
+        ]}}).encode())
+        preview = self.command('--providers', 'codex')
+        profiles = {row['name']: row for row in preview['proposed_values']['paseo']['daemon.agentProfiles']}
+        self.assertEqual(preview['preset'], 'codex')
+        self.assertEqual(profiles['Lead']['model'], 'gpt-6.2-astra')
+        self.assertIn('selected advertised model', preview['model_choice_reasons']['Lead'])
+        self.assertEqual(preview['unknown_profiles'], ['Personal Profile'])
+        mixed = self.command('--preset', 'mixed')
+        mixed_profiles = {row['name']: row for row in mixed['proposed_values']['paseo']['daemon.agentProfiles']}
+        self.assertEqual(mixed_profiles['Orchestrator']['provider'], 'claude')
+        self.assertEqual(mixed_profiles['Lead']['provider'], 'claude')
+        self.command('--providers', 'codex', '--apply')
+        self.assertEqual(self.profiles()['Personal Profile']['model'], 'keep-me')
+
+    def test_explicit_provider_list_rejects_unknown_and_duplicate_values(self):
+        for value in ('unknown', 'claude,claude', ''):
+            result = self.command('--providers', value, status=2)
+            self.assertFalse(result['ok'])
+
+    def test_provider_and_model_selection_require_advertised_availability(self):
+        self.discovery(providers=[PROVIDERS[0]])
+        unavailable = self.command('--providers', 'codex', status=2)
+        self.assertIn('requires available providers', unavailable['error'])
+        self.discovery(PROVIDERS, codex=[{'id': 'gpt-6.2-sol', 'enabled': False}])
+        no_models = self.command('--preset', 'codex', status=2)
+        self.assertIn('no selectable codex models', no_models['error'])
+
+    def test_positive_catalog_without_a_configured_match_fails_actionably(self):
+        self.discovery(PROVIDERS, claude=[{'id': 'unrelated-model'}])
+        claude = self.command('--preset', 'claude', status=2)
+        self.assertIn('no available Claude model matches', claude['error'])
+        self.discovery(PROVIDERS, codex=[{'id': 'unrelated-model'}])
+        codex = self.command('--preset', 'codex', status=2)
+        self.assertIn('no available Codex model matches', codex['error'])
+
+    def test_legacy_alias_fallback_is_reported_as_uncertain(self):
+        self.fixture.write_text(json.dumps({'providers': PROVIDERS}))
+        preview = self.command('--preset', 'claude')
+        self.assertIn('legacy fallback', preview['model_choice_reasons']['Orchestrator'])
+        self.assertIn('catalog discovery was unavailable', preview['model_choice_reasons']['Orchestrator'])
+        self.assertIn('subscription', preview['discovery_limits'])
+
+    def test_explicit_providers_require_a_discovered_model_catalog(self):
+        self.fixture.write_text(json.dumps({'providers': PROVIDERS}))
+        result = self.command('--providers', 'claude', status=2)
+        self.assertIn('model catalog is unavailable for explicitly selected provider claude', result['error'])
+        self.assertNotIn('PRIVATE_CLI_DIAGNOSTIC', json.dumps(result))
 
     def test_thinking_retained_only_for_unchanged_model_with_unknown_options(self):
         self.discovery(claude=[{'id': row['id']} for row in CLAUDE_MODELS])

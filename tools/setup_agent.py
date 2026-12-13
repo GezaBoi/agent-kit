@@ -5,7 +5,6 @@ from contextlib import redirect_stdout, nullcontext
 from dataclasses import dataclass
 import hashlib
 import importlib
-from inspect import signature
 from io import StringIO
 import json
 import os
@@ -277,21 +276,17 @@ class BuiltinSteps:
         return Step(summary, 'ready', {'location': '~/.local/bin/agent-kit'},
                     [str(plan.source), str(plan.destination)], run)
 
-    def selected_provider_flags(self):
-        providers = self.inputs['providers']
-        if 'requested_providers' in signature(machine_setup.plan).parameters:
-            return ['--providers', ','.join(providers)]
-        # The detached fixture also exercises the older planner's exact presets.
-        return ['--preset', providers[0] if len(providers) == 1 else 'mixed']
-
     def machine_profiles(self):
         summary = 'Set the selected provider defaults and Paseo agent profiles.'
         if self.guide.pending_reload():
             return Step(summary, 'blocked', {'stop': 'Review and resolve the pending Paseo reload first.'})
-        flags = self.selected_provider_flags()
+        flags = ('--providers', ','.join(self.inputs['providers']))
         preview = self.guide.machine_setup('--dry-run', *flags)
         if not preview.get('ok'):
-            return Step(summary, 'blocked', {'stop': 'Review agent-kit machine-setup --dry-run locally for details.'})
+            return Step(summary, 'blocked', {
+                'stop': 'Could not preview the Paseo profiles. Run the diagnostic command for details.',
+                'diagnostic_command': f'agent-kit machine-setup --dry-run --providers {flags[1]}',
+            })
         changes = preview['changed_files']
         needs_reload = preview['reload_required']
         review = {'proposed_values': preview['proposed_values'], 'providers': self.inputs['providers'],

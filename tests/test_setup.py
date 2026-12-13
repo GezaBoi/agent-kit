@@ -56,6 +56,8 @@ elif args == ['provider', 'ls']:
                'enabled': 'Enabled', 'modes': ['auto', 'full-access']}
               for provider in state['providers']]
 elif args[:2] == ['provider', 'models']:
+    if state.get('models_unavailable'):
+        sys.exit(1)
     result = [{'id': 'opus' if args[2] == 'claude' else 'gpt-6.2-sol'}]
     if state.get('stale_plan') and (Path(os.environ['PASEO_HOME']) / '.agent-kit-reload-pending').exists():
         result = [{'id': 'sonnet' if args[2] == 'claude' else 'gpt-6.1-sol'}]
@@ -277,6 +279,15 @@ class SetupTests(unittest.TestCase):
         self.assertIn('skills-codex', self.agent_plan(interview))
         invalid = {**interview, 'providers': ['claude']}
         self.cli('setup', 'plan', '--json', interview=invalid, status=2)
+
+    def test_agent_profile_plan_waits_for_selected_model_catalog(self):
+        self.data['models_unavailable'] = True
+        interview = self.agent_interview(providers=['codex'])
+        profiles = self.agent_plan(interview)['machine-profiles']
+        self.assertEqual(profiles['state'], 'blocked')
+        self.assertNotIn('approval', profiles)
+        self.assertIn('--providers codex', profiles['review']['diagnostic_command'])
+        self.assertFalse((self.paseo / 'config.json').exists())
 
     def test_agent_codex_machine_profiles_backup_and_recover_pending_reload(self):
         self.data['providers'] = ['codex']

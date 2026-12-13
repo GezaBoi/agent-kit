@@ -104,10 +104,20 @@ the same `PASEO_HOME` for agent-kit commands.
 
 `machine-setup` previews by default. It proposes role profiles and settings based on the
 discovered providers. The default preset is `auto`. You can also use `--preset claude`,
-`--preset codex`, or `--preset mixed`.
+`--preset codex`, or `--preset mixed`. The shipped preferences are in
+`core/routing.toml`; a machine owner can override individual entries in
+`[routing.profiles]` in `machine.toml`. Use `--providers claude,codex` to select
+the available providers explicitly. Shipped per-role mixed-provider choices and
+the Claude and Codex fallback chains are in `core/routing.toml`; a machine can
+override a role's mixed-provider choice under `[routing.profiles]`. The preview
+reports each selected model and the reason
+for its choice, and reports unknown existing Paseo profiles while preserving them.
+When catalog discovery is unavailable it identifies the legacy alias fallback and
+the resulting uncertainty; a discovered catalog with no configured match stops
+with guidance to check availability or routing.
 
 Review `changed_files` and `proposed_values`. If you authorize those changes, replace
-`PLAN_ID` with the preview’s `plan_id` and apply with the same preset. If the plan has
+`PLAN_ID` with the preview’s `plan_id` and apply with the same provider selection. If the plan has
 changed, preview it again and approve the new plan before applying.
 
 ```sh
