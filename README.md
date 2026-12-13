@@ -87,6 +87,8 @@ Set `[agents_md]` / `mode = "compact"` in the overlay to keep the generated
 instruction block within 1,500 UTF-8 bytes, including its markers. The block links
 to `.agent-kit-guide.md`, which lists the generated role skills and the full rules
 already vendored under `.agent-kit/core/rules/`. Commit the guide in shared mode.
+Set `guide_header` in the same table to put project text, such as lifecycle
+or ownership lines, at the top of the guide, right after its generated marker.
 The project safety prelude stays in the block when it fits. Longer preludes are
 linked from the block and must be read before acting. The byte limit applies to
 the generated block. The project still owns its surrounding instructions.
@@ -186,6 +188,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `heavy_classes` | string array | Classes used by the project |
 | `profiles` | string map, optional | Role to local profile name; documentation only |
 | `agents_md.mode` | `inline` or `compact`, optional | Entrypoint format for generated instruction files |
+| `agents_md.guide_header` | string of at most 15 lines, optional, compact only | Text placed after the generated marker at the top of `.agent-kit-guide.md`, e.g. documentation lifecycle lines a project validator requires |
 | `friction` | table, optional | Machine-local storage and fix-proposal thresholds; see [friction contract](docs/friction.md) |
 | `disposable` | string array, optional | Ignored paths/globs safe to regenerate during workspace cleanup; project opt-in |
 | `preserve` | string array, optional | Ignored paths/globs treated as data even when a disposal rule matches |

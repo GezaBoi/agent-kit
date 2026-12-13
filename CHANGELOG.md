@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add optional `[agents_md] guide_header` for compact mode. Its text goes at the top of `.agent-kit-guide.md`, right after the generated marker, for projects whose documentation validators require header lines such as a lifecycle marker.
+
 # 0.9.3
 
 - Add `agent-kit setup` for first-time onboarding. Preview changes with `--dry-run` or `--json`, then use the wizard to approve machine setup, install the Work Board, link the `/o` owner walk-through and the new `/tour` skill, and optionally pin, check and launch a first project. Agent-kit commands on a machine without setup print a one-line hint.
