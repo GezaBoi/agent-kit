@@ -26,7 +26,7 @@ class KitTests(unittest.TestCase):
     def setUpClass(cls):
         cls.release=tempfile.TemporaryDirectory(prefix='agent-kit-test-release-')
         cls.source=Path(cls.release.name)/'source'
-        shutil.copytree(ROOT,cls.source,ignore=shutil.ignore_patterns('.git','__pycache__'))
+        shutil.copytree(ROOT,cls.source,ignore=shutil.ignore_patterns('.git','__pycache__','node_modules'))
         run('git','init','-b','main',cwd=cls.source)
         run('git','add','.',cwd=cls.source)
         run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Release fixture',cwd=cls.source)
@@ -43,6 +43,7 @@ class KitTests(unittest.TestCase):
         run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Initial',cwd=self.origin)
         self.repo=self.base/'clone'; run('git','clone',self.origin,self.repo)
         self.env={**os.environ,'AGENT_KIT_CONFIG_HOME':str(self.base/'config'),'AGENT_KIT_DATA_HOME':str(self.base/'data'),'GIT_CONFIG_NOSYSTEM':'1','HEAVY_STATE_DIR':str(self.base/'heavy-state')}
+        self.env.pop('HEAVY_SCHEDULER', None)
     def cli(self,*args,ok=True):
         return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)
     def sync(self,mode,repo=None):

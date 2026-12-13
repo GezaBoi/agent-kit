@@ -274,6 +274,22 @@ def ask(item, args, stamp, by):
     return 'Asked '+identifier+': '+args.text, {'question': question}
 
 
+def triage_question(item, args, stamp, by):
+    question = find(item['questions'], args.question_id, 'question')
+    state = store.question_state(question)
+    if state in ('answered', 'resolved'):
+        raise ValueError(f'question is already {state}: {question["id"]}')
+    route = args.verb == 'with-owner'
+    if state == 'with_owner' or (state == 'seen' and not route):
+        return None, {'question': question}
+    if not question.get('seen_at'):
+        question['seen_at'] = stamp
+    if route:
+        question['with_owner_at'] = stamp
+    note = 'Routed to owner ' if route else 'Acknowledged '
+    return note+question['id'], {'question': question}
+
+
 def answer(item, args, stamp, by):
     question = find(item['questions'], args.question_id, 'question')
     if question['answer'] is not None:
@@ -540,6 +556,8 @@ def parser():
     question.add_argument('--free-text', action='store_true')
     question.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
                           help='ask a new question and close this answered question')
+    for verb in ('seen', 'with-owner'):
+        mutation(verb, triage_question).add_argument('question_id', type=slug, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
     reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
     reply.set_defaults(_answer_parser=reply)
@@ -593,8 +611,8 @@ def attention_count(data, viewer, timestamp, repository_matches):
             continue
         item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
         count += item['derived']['waiting_on_you']
-        count += sum(question['answer'] is None and not question.get('resolution')
-                     for question in item['questions'])
+        if viewer.casefold() == repo['project_owner'].casefold():
+            count += sum(question['state'] == 'with_owner' for question in item['questions'])
     return {'repository_key': repo['repository_key'], 'count': count}
 
 
@@ -780,13 +798,22 @@ def mutate(args, directory, root, common, repo):
                            'question_id': getattr(args, 'question_id', None)}
                 item.setdefault('delivery_receipts', []).append(receipt)
                 extras['receipt_id'] = receipt['id']
-        store.refresh_design(item, repo)
-        item['updated_at'] = stamp
-        item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
-    return {'item': store.project_item(item, repo, datetime.fromisoformat(stamp), 'Casey'), **extras}
+        if note is not None:
+            store.refresh_design(item, repo)
+            item['updated_at'] = stamp
+            item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
+    projected = store.project_item(item, repo, datetime.fromisoformat(stamp), 'Casey')
+    if 'question' in extras:
+        extras['question'] = find(projected['questions'], extras['question']['id'], 'question')
+    return {'item': projected, **extras}
 
 
-def emit(result, as_json):
+def emit_questions(questions):
+    for question in questions:
+        print(f"  {question['id']} · {question['state']} · {question['text']}")
+
+
+def emit(result, as_json, *, show_history=False):
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return
@@ -798,6 +825,7 @@ def emit(result, as_json):
     elif 'items' in result:
         for item in result['items']:
             print(f"{item['deliverable']}\t{item['status']}\t{item['title']}")
+            emit_questions(item['questions'])
     elif 'goals' in result:
         for goal in result['goals']:
             emit({'goal': goal}, False)
@@ -813,9 +841,11 @@ def emit(result, as_json):
             print('Next: '+item['next'])
         if 'question' in result:
             question = result['question']
-            print('Question: '+question['id'])
+            print(f"Question: {question['id']} · {question['state']}")
             if question.get('resolution') is not None:
                 print('Resolution: '+question['resolution']['note'])
+        elif show_history:
+            emit_questions(item['questions'])
     elif 'count' in result:
         print(f"{result['repository_key']}\t{result['count']}")
     else:
@@ -897,7 +927,7 @@ def main(argv=None):
                 result = mutate(args, directory, root, common, repo)
         if args.verb == 'check' and args.check == 'stale':
             result['lint_command'] = 'agent-kit board lint' + (' --all' if args.all else '')
-        emit(result, args.json)
+        emit(result, args.json, show_history=args.verb == 'show')
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'agent-kit board: {exc}', file=sys.stderr)

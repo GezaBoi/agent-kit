@@ -4,7 +4,10 @@ import { useState } from "react";
 import { ScrollView, View } from "react-native";
 import type { BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
-import { answerFeedback, openQuestions, overdueThreads, overviewAnswerMutationKey, projectItems, questionKey, recentlyDone } from "./view-data";
+import {
+  answerFeedback, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems, questionKey, recentlyDone,
+  visibleOwnerWait,
+} from "./view-data";
 import type { Repository, Target } from "./data";
 import type { RefreshProject } from "./orchestrators";
 import { age, Button, Card, Chip, Copy, styles, useColors } from "./ui";
@@ -21,11 +24,12 @@ export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_ke
 }
 
 function StatusChips({ item }: { item: BoardItem }) {
-  const { derived, owner_wait } = item;
+  const { derived } = item;
+  const wait = visibleOwnerWait(item);
   return <View style={styles.row}>
     <Chip>{statusNames[item.status]}</Chip>
     {derived.overdue && <Chip tone="warning">Overdue</Chip>}
-    {owner_wait && <Chip>Waiting {age(owner_wait.since)}</Chip>}
+    {wait && <Chip>Waiting {age(wait.since)}</Chip>}
     {derived.stale && <Chip tone="warning">Stale</Chip>}
   </View>;
 }
@@ -36,6 +40,7 @@ function OwnerName({ id, role }: { id: string; role: string | null }) {
 }
 
 function Summary({ item, detailed }: { item: BoardItem; detailed?: boolean }) {
+  const wait = visibleOwnerWait(item);
   const criteria = item.checklist.filter(({ kind }) => kind === "acceptance");
   const done = criteria.filter(({ status }) => status === "done").length;
   return <>
@@ -50,7 +55,7 @@ function Summary({ item, detailed }: { item: BoardItem; detailed?: boolean }) {
       {item.pr.ci && <Chip>CI {item.pr.ci}</Chip>}
       {item.pr.review && <Chip>{item.pr.review}</Chip>}
     </View>}
-    {item.owner_wait && <Copy tone="muted">Waiting on {item.owner_wait.for} · {item.owner_wait.reason}</Copy>}
+    {wait && <Copy tone="muted">Waiting on {wait.for} · {wait.reason}</Copy>}
     {item.next && <View style={styles.stack}>
       {detailed && <Copy heading="item">Next action</Copy>}
       <Copy>{detailed ? "" : "Next · "}{item.next}</Copy>
@@ -104,7 +109,7 @@ function Details({ item, target, highlight }: { item: BoardItem; target: Target 
 }
 
 function canClaim(item: BoardItem) {
-  return item.status !== "done" && (!item.owner_wait || item.derived.waiting_on_you)
+  return item.status !== "done" && (!visibleOwnerWait(item) || item.derived.waiting_on_you)
     && (item.derived.waiting_on_you || item.derived.stale || item.blockers.length > 0 || item.status === "blocked");
 }
 
@@ -215,8 +220,9 @@ export function Overview({ hostId, repositories, now, openProject }: {
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
   const active = rows.filter(({ item }) => item.status !== "done");
   const recent = recentlyDone(rows);
-  const toAnswer = rows.flatMap(({ repo, item }) => openQuestions(item).map((question) => ({ repo, item, question })))
-    .sort((a, b) => Date.parse(a.question.asked_at) - Date.parse(b.question.asked_at));
+  const toAnswer = active.flatMap(({ repo, item }) => ownerQuestions(item).map((question) => ({ repo, item, question })))
+    .sort((a, b) => Date.parse(a.question.with_owner_at ?? a.question.asked_at)
+      - Date.parse(b.question.with_owner_at ?? b.question.asked_at));
   const recentAnswers = new Set(useMutationState({
     filters: { mutationKey: overviewAnswerMutationKey(hostId), status: "success" },
     select: ({ options }) => options.mutationKey?.at(-1),
@@ -228,8 +234,8 @@ export function Overview({ hostId, repositories, now, openProject }: {
     return threads.length ? [{ repo, item, threads }] : [];
   });
   const waiting = active.filter(({ item }) => item.derived.waiting_on_you);
-  const othersWaiting = active.filter(({ item }) => item.owner_wait && !item.derived.waiting_on_you);
-  const remaining = active.filter(({ item }) => !item.owner_wait && !item.derived.waiting_on_you);
+  const othersWaiting = active.filter(({ item }) => visibleOwnerWait(item) && !item.derived.waiting_on_you);
+  const remaining = active.filter(({ item }) => !visibleOwnerWait(item) && !item.derived.waiting_on_you);
   const blocked = remaining.filter(({ item }) => item.status === "blocked" || item.blockers.length > 0);
   const unblocked = remaining.filter(({ item }) => item.status !== "blocked" && item.blockers.length === 0);
   const stale = unblocked.filter(({ item }) => item.derived.stale);
@@ -247,7 +253,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
   }
 
   function urgentFirst(a: typeof rows[number], b: typeof rows[number]) {
-    const urgency = (item: BoardItem) => item.owner_wait?.since ?? item.blockers[0]?.since ?? item.updated_at;
+    const urgency = (item: BoardItem) => visibleOwnerWait(item)?.since ?? item.blockers[0]?.since ?? item.updated_at;
     return Number(a.item.derived.attention_suppressed) - Number(b.item.derived.attention_suppressed)
       || Date.parse(urgency(a.item)) - Date.parse(urgency(b.item));
   }
@@ -261,7 +267,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
     </View>
     <View style={styles.section}>
       <GroupTitle title="Questions for you" count={toAnswer.length} />
-      {!toAnswer.length && <Copy tone="muted">No open questions.</Copy>}
+      {!toAnswer.length && <Copy tone="muted">No questions with the owner.</Copy>}
       {toAnswer.map(({ repo, item, question }) => <QuestionCard
         key={questionKey(item, question.id)}
         item={item} target={scopedTarget(repo, item)} question={question} now={now} overview />)}

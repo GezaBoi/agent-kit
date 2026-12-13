@@ -14,13 +14,19 @@ export function recentlyDone<T extends { item: BoardItem }>(rows: T[]) {
 }
 
 export function questionState(question: Question, now: number, followedUp = false) {
-  if (!question.answer) return "open";
-  if (question.resolution) return followedUp ? "followed-up" : "resolved";
-  return now - Date.parse(question.answer.at) >= waitingWarningMs ? "overdue" : "waiting";
+  if (question.state === "resolved" && followedUp) return "followed-up";
+  if (question.state === "answered" && question.answer) {
+    return now - Date.parse(question.answer.at) >= waitingWarningMs ? "overdue" : "waiting";
+  }
+  return question.state;
 }
 
-export function openQuestions(item: BoardItem) {
-  return item.questions.filter(({ answer }) => !answer);
+export function ownerQuestions(item: BoardItem) {
+  return item.questions.filter(({ state }) => state === "with_owner");
+}
+
+export function visibleOwnerWait(item: BoardItem) {
+  return item.derived.owner_wait_suppressed ? null : item.owner_wait;
 }
 
 export const overviewAnswerMutationKey = (hostId: string) => ["work-board", hostId, "overview-answer"] as const;

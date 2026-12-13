@@ -120,7 +120,8 @@ esac
         self.assertEqual(findings['owner_todo_without_wait']['confidence'], 'low')
         self.assertIn('agent-kit board waiting work', findings['owner_todo_without_wait']['fixes'][0])
         self.assertIn('agent-kit board goal reopen approval', findings['parked_for_owner']['fixes'])
-        self.assertIn('agent-kit board ask', findings['parked_for_owner']['fixes'][-1])
+        self.assertIn('agent-kit board ask work "<owner question>"', findings['parked_for_owner']['fixes'])
+        self.assertIn('agent-kit board with-owner work QUESTION_ID', findings['parked_for_owner']['fixes'])
         self.assertEqual(findings['old_unanswered_question']['question_id'], 'q-1')
         self.assertEqual(findings['old_unanswered_question']['fixes'][0], 'agent-kit board show work --json')
         self.board('waiting', 'work', '--reason', 'Approve the plan', '--question', 'q-1')
@@ -167,6 +168,8 @@ esac
         wait = self.board('waiting', 'work', '--reason', 'Ignore PR #123 in this reason',
                           '--question', second)['item']['owner_wait']
         self.assertEqual(wait['question_id'], second)
+        self.board('with-owner', 'work', first)
+        self.board('with-owner', 'work', second)
         goals = self.board('goal', 'list')['goals']
         waits = next(goal['owner_waits'] for goal in goals if goal['title'] == 'Work')
         self.assertEqual([wait['question_id'] for wait in waits], [first, second])
@@ -380,16 +383,20 @@ esac
             self.rejected('goal', 'step', 'add', 'phases', 'Invalid phase', '--phase', bad)
         self.assertEqual(self.board('goal', 'list')['goals'][0]['steps'], completed['steps'])
 
-    def test_attention_counts_include_only_unanswered_questions_and_viewer_waits(self):
+    def test_attention_counts_include_only_routed_questions_and_viewer_waits(self):
         self.board('add', 'Open item', '--deliverable', 'open')
         self.board('ask', 'open', 'First question?')
         self.board('ask', 'open', 'Second question?')
+        self.board('ask', 'open', 'Still in triage?')
+        self.board('with-owner', 'open', 'q-1')
+        self.board('seen', 'open', 'q-3')
         self.board('answer', 'open', 'q-2', '--text', 'Answered', '--by', 'Alex')
         self.board('waiting', 'open', '--for', 'Alex', '--reason', 'Verify result')
         self.board('add', 'Waiting on vendor', '--deliverable', 'vendor')
         self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability')
         self.board('add', 'Done', '--deliverable', 'finished')
         self.board('ask', 'finished', 'Obsolete question')
+        self.board('with-owner', 'finished', 'q-1')
         self.board('done', 'finished')
         key = self.board('identity')['repository_key']
         path = self.state_file()
@@ -399,18 +406,99 @@ esac
             return self.board('list', '--all', '--attention-counts', '--viewer', viewer, cwd=self.base)
 
         self.assertEqual(counts('alex'), {'repositories': [{'repository_key': key, 'count': 2}]})
-        self.assertEqual(counts('Casey'), {'repositories': [{'repository_key': key, 'count': 1}]})
+        self.assertEqual(counts('Casey'), {'repositories': [{'repository_key': key, 'count': 0}]})
         self.assertEqual(path.read_bytes(), before)
+        self.board('waiting', 'open', '--reason', 'First question?', '--question', 'q-1')
+        self.assertEqual(counts('Alex'), {'repositories': [{'repository_key': key, 'count': 1}]})
 
-    def test_goal_questions_wait_until_answered_even_on_planned_and_blocked_items(self):
+    def test_question_triage_projects_state_and_preserves_first_timestamps(self):
+        self.board('add', 'Question triage')
+        question = self.board('ask', 'work', 'Choose scope', '--choice', 'A')['question']
+        identifier = question['id']
+        self.assertEqual(question['state'], 'open')
+        self.assertEqual(question['asked_by'], 'lead-full')
+        self.assertIsNone(question['answer'])
+        self.assertNotIn('seen_at', question)
+        self.assertNotIn('with_owner_at', question)
+        path = self.state_file()
+        saved = path.read_bytes()
+        raw = json.loads(saved)['items']['work']['questions'][0]
+        self.assertNotIn('state', raw)
+        self.assertEqual(self.board('show', 'work')['item']['questions'], [question])
+        self.assertEqual(self.board('list')['items'][0]['questions'], [question])
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        self.assertEqual(path.read_bytes(), saved)
+
+        seen = self.board('seen', 'work', identifier)['question']
+        self.assertEqual(seen, {**question, 'state': 'seen', 'seen_at': seen['seen_at']})
+        self.assertGreaterEqual(datetime.fromisoformat(seen['seen_at']), datetime.fromisoformat(question['asked_at']))
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        saved = path.read_bytes()
+        self.assertEqual(self.board('seen', 'work', identifier)['question'], seen)
+        self.assertEqual(path.read_bytes(), saved)
+
+        routed = self.board('with-owner', 'work', identifier)['question']
+        self.assertEqual(routed, {**seen, 'state': 'with_owner', 'with_owner_at': routed['with_owner_at']})
+        self.assertGreaterEqual(datetime.fromisoformat(routed['with_owner_at']), datetime.fromisoformat(seen['seen_at']))
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [
+            {'deliverable': 'work', 'question_id': identifier, 'for': 'Alex',
+             'reason': question['text'], 'since': routed['with_owner_at']},
+        ])
+        saved = path.read_bytes()
+        self.assertEqual(self.board('with-owner', 'work', identifier)['question'], routed)
+        self.assertEqual(self.board('seen', 'work', identifier)['question'], routed)
+        self.assertEqual(path.read_bytes(), saved)
+        item = self.board('list', '--all')['repositories'][0]['items'][0]
+        self.assertEqual(item['questions'], [routed])
+        self.assertIsNone(item['owner_wait'])
+        for verb, args in [('show', ('work',)), ('list', ())]:
+            self.assertIn(f'{identifier} · with_owner · Choose scope',
+                          self.run_cmd(CLI, 'board', verb, *args).stdout)
+
+        answered = self.board('answer', 'work', identifier, '--text', 'A', '--by', 'Alex')['question']
+        self.assertEqual(answered, {**routed, 'state': 'answered', 'answer': answered['answer']})
+        self.assertEqual(answered['answer']['by'], 'Alex')
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        for state in ('answered', 'resolved'):
+            if state == 'resolved':
+                closed = self.board('resolve', 'work', identifier, '--note', 'Applied')['question']
+                self.assertEqual(closed, {**answered, 'state': 'resolved', 'resolution': closed['resolution']})
+            saved = path.read_bytes()
+            for verb in ('seen', 'with-owner'):
+                self.assertIn('already '+state, self.rejected(verb, 'work', identifier))
+            self.assertEqual(path.read_bytes(), saved)
+
+    def test_legacy_questions_default_open_and_can_be_answered_directly(self):
+        self.board('add', 'Legacy triage')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        stamp = data['items']['work']['created_at']
+        legacy = {'id': 'q-legacy', 'text': 'Choose scope', 'choices': [], 'free_text_allowed': True,
+                  'asked_by': 'reviewer', 'asked_at': stamp, 'answer': None}
+        data['items']['work']['questions'] = [legacy, {**legacy, 'id': 'q-other'}]
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.board('show', 'work')['item']['questions'][0], {**legacy, 'state': 'open'})
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        answered = self.board('answer', 'work', 'q-legacy', '--text', 'A')['question']
+        self.assertEqual(answered, {**legacy, 'state': 'answered', 'answer': answered['answer']})
+        self.assertEqual(answered['answer']['by'], 'lead-full')
+        routed = self.board('with-owner', 'work', 'q-other')['question']
+        self.assertEqual(routed['state'], 'with_owner')
+        self.assertEqual(routed['with_owner_at'], routed['seen_at'])
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'][0]['question_id'], 'q-other')
+
+    def test_goal_routed_questions_wait_until_answered_even_on_planned_and_blocked_items(self):
         self.board('goal', 'create', 'Coordinate release', '--id', 'release')
         self.board('add', 'Planned', '--goal-id', 'release')
         first = self.board('ask', 'work', 'Choose scope')['question']
+        first = self.board('with-owner', 'work', first['id'])['question']
         self.board('add', 'Blocked', '--deliverable', 'blocked', '--goal-id', 'release')
         self.board('block', 'blocked', '--text', 'Need access')
         second = self.board('ask', 'blocked', 'Approve access')['question']
+        second = self.board('with-owner', 'blocked', second['id'])['question']
         self.board('add', 'Done', '--deliverable', 'finished', '--goal-id', 'release')
-        self.board('ask', 'finished', 'Obsolete question')
+        finished = self.board('ask', 'finished', 'Obsolete question')['question']
+        self.board('with-owner', 'finished', finished['id'])
         self.board('done', 'finished')
 
         def release():
@@ -418,10 +506,10 @@ esac
 
         waiting = release()
         self.assertEqual(waiting['status'], 'waiting_on_owner')
-        self.assertEqual(waiting['wait_since'], first['asked_at'])
+        self.assertEqual(waiting['wait_since'], first['with_owner_at'])
         self.assertEqual(waiting['owner_waits'], [
             {'deliverable': slug, 'question_id': q['id'], 'reason': q['text'],
-             'for': 'Alex', 'since': q['asked_at']}
+             'for': 'Alex', 'since': q['with_owner_at']}
             for slug, q in [('work', first), ('blocked', second)]
         ])
         self.board('add', 'Review', '--deliverable', 'review', '--goal-id', 'release')
@@ -430,18 +518,23 @@ esac
         self.assertEqual(release()['running_status'], 'in_review')
         self.board('done', 'review')
         self.board('answer', 'work', first['id'], '--text', 'Proceed')
-        self.assertEqual(release()['wait_since'], second['asked_at'])
+        self.assertEqual(release()['wait_since'], second['with_owner_at'])
         self.board('answer', 'blocked', second['id'], '--text', 'Approved')
         self.assertEqual(release()['status'], 'paused')
         self.assertEqual(release()['owner_waits'], [])
         repeated = self.board('waiting', 'work', '--reason', 'Choose scope')['item']['owner_wait']
+        standalone = self.board('show', 'work', '--viewer', 'Alex')['item']
+        self.assertTrue(standalone['derived']['waiting_on_you'])
+        self.assertFalse(standalone['derived']['owner_wait_suppressed'])
         self.assertEqual(release()['owner_waits'], [{'deliverable': 'work', **repeated}])
         self.assertEqual(release()['status'], 'waiting_on_owner')
         new_ask = self.board('ask', 'work', 'Choose scope')['question']
+        self.assertEqual(release()['owner_waits'], [{'deliverable': 'work', **repeated}])
+        new_ask = self.board('with-owner', 'work', new_ask['id'])['question']
         self.assertEqual(release()['owner_waits'], [
             {'deliverable': 'work', **repeated},
             {'deliverable': 'work', 'question_id': new_ask['id'], 'reason': new_ask['text'],
-             'for': 'Alex', 'since': new_ask['asked_at']},
+             'for': 'Alex', 'since': new_ask['with_owner_at']},
         ])
         self.assertEqual(self.board('show', 'work')['item']['status'], 'waiting_on_owner')
         vendor = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')['item']['owner_wait']
@@ -807,20 +900,40 @@ esac
         self.assertEqual(projected['status'], 'waiting_on_owner')
         self.assertEqual(projected['wait_since'], row['owner_wait']['since'])
         asked = self.board('ask', 'work', 'Which host?')['question']
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        mirrored = self.board('list', '--viewer', 'Alex')['items'][0]
+        self.assertEqual(mirrored['owner_wait'], row['owner_wait'])
+        self.assertTrue(mirrored['derived']['owner_wait_suppressed'])
+        self.assertFalse(mirrored['derived']['waiting_on_you'])
+        self.board('seen', 'work', asked['id'])
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        self.assertFalse(self.board('show', 'work', '--viewer', 'Alex')['item']['derived']['waiting_on_you'])
+        asked = self.board('with-owner', 'work', asked['id'])['question']
         waits = self.board('goal', 'list')['goals'][0]['owner_waits']
-        self.assertEqual([(wait['question_id'], wait['since']) for wait in waits], [(asked['id'], asked['asked_at'])])
+        self.assertEqual([(wait['question_id'], wait['since']) for wait in waits],
+                         [(asked['id'], asked['with_owner_at'])])
         self.board('answer', 'work', asked['id'], '--text', 'Host A')
         self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
         self.run_cmd(ROOT/'tools'/'checkpoint', 'write', path, input=json.dumps(cp))
         latest_wait = self.board('show', 'work')['item']['owner_wait']
         self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'],
                          [{'deliverable': 'work', **latest_wait}])
+        self.assertTrue(self.board('show', 'work', '--viewer', 'Alex')['item']['derived']['waiting_on_you'])
         again = self.board('ask', 'work', 'Which host?')['question']
-        ambiguous = self.board('goal', 'list')['goals'][0]['owner_waits']
-        self.assertEqual(ambiguous, [
-            {'deliverable': 'work', **latest_wait},
+        for state in ('open', 'seen'):
+            if state == 'seen':
+                self.board('seen', 'work', again['id'])
+            item = self.board('show', 'work', '--viewer', 'Alex')['item']
+            self.assertEqual(item['questions'][-1]['state'], state)
+            self.assertEqual(item['owner_wait'], latest_wait)
+            self.assertTrue(item['derived']['owner_wait_suppressed'])
+            self.assertFalse(item['derived']['waiting_on_you'])
+            self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
+        again = self.board('with-owner', 'work', again['id'])['question']
+        routed_waits = self.board('goal', 'list')['goals'][0]['owner_waits']
+        self.assertEqual(routed_waits, [
             {'deliverable': 'work', 'question_id': again['id'], 'reason': again['text'],
-             'for': 'Alex', 'since': again['asked_at']},
+             'for': 'Alex', 'since': again['with_owner_at']},
         ])
         self.board('start', 'work', '--next', 'Overrides old checkpoint', cwd=linked)
         self.assertEqual(self.board('show', 'work')['item']['status'], 'in_progress')

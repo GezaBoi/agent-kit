@@ -1,11 +1,13 @@
 # Unreleased
 
 - Add **Walk me through open items** to project goals and deliverables in Work Board. It sends `/o` to the project orchestrator and opens the chat. Paseo queues the prompt if the orchestrator is busy.
-- Show a **Waiting on you** count on Paseo sidebar workspace rows when the project has unanswered board questions or deliverables waiting on the board viewer.
+- Show a **Waiting on you** count on Paseo sidebar workspace rows when the project has questions routed to the owner or standalone waits addressed to the board viewer.
 - Add `agent-kit release` to preview and approve ordered fast-forwards, test and atomically publish a version, and update registered repositories with managed-file checks and doctor. Plugin releases require candidate-bound visual smoke evidence or an explicit override. Interrupted releases can resume from verified local progress.
 - Reconcile exact-head Codex reviews and conversation markers with explicit findings flags, identify missing evidence when the review window expires, and follow replacement CI runs when GitHub cancels superseded runs.
 - Add read-only `agent-kit board lint [--json] [--all]` with repair commands for inconsistent goal links, stalled owner waits, old questions and goals without work. Link waits to an item question with `board waiting --question q-N` or a repository PR with `--pr N`. Stale-check JSON points to lint.
 - For opted-in PR size budgets, require a Lead's `## Size` reason before full review of an over-budget PR. `agent-kit pr-size --pr N` measures the exact GitHub head commit and checks for reason text without printing the body. Strict mode still fails at `split`.
+- Work board questions now support acknowledgment and explicit owner routing. List and show JSON expose question state and triage timestamps. Owner queues and `/o` include questions routed to the owner alongside independent owner to-dos.
+- Delivery rules avoid duplicate notification forwards while retaining meaningful reports and Paseo callbacks. Blocked heartbeat runs emit one stable final blocker line for fleet-watch.
 
 # 0.9.4
 

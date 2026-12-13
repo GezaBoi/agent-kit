@@ -91,11 +91,17 @@ def wait_findings(item, timestamp, prs):
     for identifier, question in questions.items():
         if (question['answer'] is None and question.get('resolution') is None
                 and timestamp - datetime.fromisoformat(question['asked_at']) > 3*store.DAY):
+            routed = store.question_state(question) == 'with_owner'
+            follow_up = ('Follow up with the owner.' if routed
+                         else 'Triage it and route it if it needs the owner.')
+            fixes = [review_wait[0]]
+            if not routed:
+                fixes.append(f'agent-kit board seen {deliverable} {identifier}')
+            fixes.append(f'agent-kit board resolve {deliverable} {identifier} --note "<outcome after answer>"')
             yield dict(code='old_unanswered_question', question_id=identifier,
                        asked_at=question['asked_at'],
-                       message='Question is over three days old. Verify and follow up with the owner, then resolve after an answer.',
-                       fixes=[review_wait[0],
-                              f'agent-kit board resolve {deliverable} {identifier} --note "<outcome after answer>"'])
+                       message='Question is over three days old. Verify it. ' + follow_up + ' Resolve after an answer.',
+                       fixes=fixes)
 
     wait = item['owner_wait']
     if item['status'] == 'done' or not wait:
@@ -133,7 +139,8 @@ def goal_findings(goal, items, owner):
         deliverable = active[0]['deliverable'] if active else 'DELIVERABLE'
         if not active:
             fixes.append(create)
-        fixes.append(f'agent-kit board ask {deliverable} "<owner question>"')
+        fixes.extend([f'agent-kit board ask {deliverable} "<owner question>"',
+                      f'agent-kit board with-owner {deliverable} QUESTION_ID'])
         yield dict(code='parked_for_owner',
                    message='Parked reason appears to require the owner. Reopen and ask on a linked deliverable. Add one if needed.',
                    fixes=fixes)
@@ -143,7 +150,9 @@ def goal_findings(goal, items, owner):
         yield dict(code='goal_without_work', message='Open goal has no remaining steps or running deliverables.',
                    fixes=[f'agent-kit board goal step add {identifier} "<next step>"'])
 
-    if any(item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold() for item in active):
+    if any((item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold())
+           or any(store.question_state(question) == 'with_owner' for question in item['questions'])
+           for item in active):
         return
     for step in remaining:
         if re.match(owner_action, step['text'], re.I):

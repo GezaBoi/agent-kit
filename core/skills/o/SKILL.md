@@ -10,6 +10,7 @@ argument-hint: "[goal or deliverable to start with]"
 The owner typed `/o` to go through everything open on this project's work board with you. Two phases: first make the board true, then walk the owner through what needs them, **one item at a time**.
 
 If `agent-kit` is unavailable on PATH, use the absolute launcher from the kickoff for every agent-kit command.
+After each successful CLI answer, send the asker or their Lead the question ID and decision once. Confirmed plugin answers already attempt delivery.
 
 ## Phase 1 — Check the board
 
@@ -20,7 +21,7 @@ Do this quietly. Don't ask the owner anything yet.
    - `agent-kit board list --json`;
    - `agent-kit board lint`;
    - `agent-kit board check stale`.
-2. Check each open goal, deliverable, owner question and "waiting" marker (`owner_wait`) against live evidence before trusting it:
+2. Check each open goal, deliverable, unresolved question and "waiting" marker (`owner_wait`) against live evidence before trusting it:
    - the assigned agents (`paseo` status and last activity);
    - the PR and branch state (`gh pr view`, whether the branch is merged);
    - the latest board activity;
@@ -31,17 +32,18 @@ Do this quietly. Don't ask the owner anything yet.
    - record progress that actually happened;
    - mark a deliverable done when its PR merged;
    - clear a "waiting" marker whose reason no longer holds, for example a PR it waits on has merged. Use `board start`, `board done` or `board block` with the true state;
-   - resolve answered questions with `board resolve ... --note` once the answer is handled. Follow up on unanswered questions that still need a decision;
+   - acknowledge `open` questions with `board seen DELIVERABLE QUESTION_ID`. Triage those and existing `seen` questions with `board answer ... --text` within authority or `board with-owner DELIVERABLE QUESTION_ID` for owner decisions;
+   - resolve handled answers with `board resolve ... --note`. Follow up on unanswered questions that still need a decision. For an obsolete unanswered question, answer with the reason if free text is allowed, then resolve. If no recorded choice applies, log why and leave it unanswered;
    - restart or re-dispatch stalled work that is within your authority.
 
-   Anything that needs the owner goes on the agenda instead. Examples: closing a goal, a real decision, an approval gate, something you can't judge.
-4. Build the agenda in this order:
-   1. open owner questions, oldest first;
+   Record and route any new deliverable question that needs the owner on its source deliverable.
+4. Refresh `board goal list --json` and build the agenda in this order:
+   1. questions with state `with_owner`, oldest routing time first;
    2. goals with no movement for 5 days or more;
    3. goals with no movement for 2 days or more;
    4. other goals or deliverables that need an owner decision.
 
-   Leave out anything that needs nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
+   Include independent to-dos for the project owner from the goal's `owner_waits` rows without a `question_id`. Leave out items that need nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
 5. Write a short check summary:
    - what you fixed, one line per fix;
    - the agenda as a numbered list, one line per item.
@@ -61,7 +63,7 @@ Write the brief as normal text **immediately** before the question tool call, wi
      - your recommendation: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no.
    - The question text repeats the core in 2–4 short lines (the point, the recommendation and the decision needed), so it reads on its own.
    - Option descriptions state what happens after each choice.
-   - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Then "Skip for now".
+   - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Use recorded choices when required. Then "Skip for now".
    - End the question text with "(or type a question)". The free-text answer is how the owner asks back.
    - The header is the item's short name, at most 12 characters.
 2. If the answer is a question, an objection, a request to explain, or unclear:
@@ -69,9 +71,10 @@ Write the brief as normal text **immediately** before the question tool call, wi
    - answer in text immediately before the new question, and repeat the core of the answer in the new question text;
    - start the new question with what is new ("You asked X: …"), and change the options when what you now know changes them. Never repeat the previous question with the same options.
 
-   Repeat until the owner decides or skips. There is no limit on rounds. Depth on one item beats speed through the list.
+   Repeat until the owner decides or skips. Leave skipped questions unanswered. There is no limit on rounds. Depth on one item beats speed through the list.
 3. Once the owner decides, act right away:
-   - record the decision on the board: `board resolve` (or `board ask --follow-up` if a new question remains), `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
+   - if the board question is unanswered, record the decision with `board answer DELIVERABLE QUESTION_ID --text "DECISION" --by "PROJECT OWNER"`, using the exact recorded choice when required. Once handled, use `board resolve` or `board ask --follow-up`. Route a follow-up that needs the owner with `board with-owner`;
+   - update other board state as needed with `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
    - if the decision gives the owner something to do (send a message, run a query, approve later), record it so it shows under "Waiting on you" and comes back at the next `/o`: `board waiting <deliverable> --reason "<the to-do, with any time window>"` (it defaults to the project owner). Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
    - save any draft the owner has to send or use (a message, a query) to a file under `agent-kit evidence path <deliverable> --create`, then reference that path in the reason. Never leave a draft only in the chat;

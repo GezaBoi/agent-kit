@@ -23,10 +23,16 @@ export const boardQuestion = z.object({
   free_text_allowed: z.boolean(),
   asked_by: z.string(),
   asked_at: timestamp,
+  state: z.enum(["open", "seen", "with_owner", "answered", "resolved"]).optional(),
+  seen_at: timestamp.optional(),
+  with_owner_at: timestamp.optional(),
   answer: z.object({ text: z.string(), by: z.string(), at: timestamp }).nullable(),
   follow_up_to: slug.optional(),
   resolution: z.object({ note: z.string(), at: timestamp }).optional(),
-});
+}).transform(({ state, ...question }) => ({
+  ...question,
+  state: state ?? (question.resolution ? "resolved" : question.answer ? "answered" : "open"),
+}));
 
 export const boardClaim = z.object({ by: z.string(), note: z.string(), since: timestamp });
 
@@ -91,6 +97,7 @@ export const boardItem = z.object({
     stale: z.boolean(),
     overdue: z.boolean(),
     waiting_on_you: z.boolean(),
+    owner_wait_suppressed: z.boolean().optional(),
     open_question_count: z.number().int().nonnegative(),
     attention_suppressed: z.boolean(),
     active: z.boolean(),
