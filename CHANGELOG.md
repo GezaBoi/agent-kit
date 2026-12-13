@@ -1,7 +1,11 @@
-# 0.9.7
+# Unreleased
 
 - Show projected goal states and group same-title implicit goals by repository in the CLI and Work Board. Queue summaries use the same goal states.
 - Link goal steps to deliverables and reflect their completion or reopening automatically. Goals finish when all recorded work is complete, with explicit owner closure retaining precedence.
+- Extend the read-only Work Board stale check with exact owner activity, locally verified merge and release follow-ups, and goal step completion mismatches. Add `board check --stale [--idle-hours N] [--all]` and warn before archiving agents with open deliverables.
+
+# 0.9.7
+
 - Add agent-assisted setup from a public repository URL pasted into a Paseo agent chat, with local daemon preflight, one-question-at-a-time owner choices, per-step previews and approvals, and backups for machine-setting changes.
 - Generate owner- and project-specific agent rules and role skills for Claude Code, Codex, or both, including provider-aware setup and routing overrides while preserving unrecognized local profiles.
 - Add staged Main Orchestrator setup with a private control workspace and explicit approval to adopt an eligible top-level session or transfer the role to a new top-level session.
@@ -9,7 +13,6 @@
 - Require Leads to record dependencies before waiting and Orchestrators to verify that open dependencies have active owners when a Lead finishes.
 - Open Work Board to Queue, with one owner question or wait at a time across projects. Answer with numbered choices or allowed free text, schedule items for Later, and see answer delivery and shipment alongside daily totals.
 - Answer pending Claude AskUserQuestion and synchronous Codex request_user_input forms from Queue. Open chat for approvals and questions that need provider-specific controls.
-- Extend the read-only Work Board stale check with exact owner activity, locally verified merge and release follow-ups, and goal step completion mismatches. Add `board check --stale [--idle-hours N] [--all]` and warn before archiving agents with open deliverables.
 
 # 0.9.6
 
