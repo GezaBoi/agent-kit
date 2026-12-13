@@ -1,0 +1,188 @@
+# Set up agent-kit with an owner
+
+This guide is for an agent helping an owner set up agent-kit on the owner's
+machine. Ask one question at a time, explain each proposed change, and wait for
+the owner's affirmative reply before applying each step. The owner chooses the
+scope and controls the machine.
+
+## 1. Confirm this is the setup agent context
+
+Before cloning, confirm that `PASEO_AGENT_ID` is present in the agent
+environment and that `PASEO_HOST` is unset, so setup targets the local Paseo
+daemon. Do not print or expose the agent ID. If the context is missing or
+`PASEO_HOST` is set, stop before checkout and ask the owner to continue from an
+agent chat on the target machine with local Paseo targeting.
+
+## 2. Get a durable checkout
+
+Paste this repository’s URL into a new agent chat in Paseo. Ask the owner to
+approve the clone location before creating it. Use a durable location readable
+by the local Paseo daemon, and retain the checkout and its release tags for
+maintenance. Do not clone into a temporary task worktree. If the owner has not
+chosen a location, ask one question and wait. Do not guess account names,
+private repository URLs, or credentials.
+
+```sh
+git clone <THIS_REPOSITORY_URL> <OWNER_APPROVED_DIRECTORY>
+cd <OWNER_APPROVED_DIRECTORY>
+```
+
+## 3. Require daemon preflight from the checkout
+
+Run the read-only preflight with the checkout's launcher. Show the owner a
+concise summary of whether setup can proceed and any constraints. This checks
+the Paseo CLI and local daemon, the current agent, and provider availability.
+If preflight fails, stop and help resolve the reported issue before continuing.
+
+```sh
+./agent-kit setup preflight --json
+```
+
+## 4. Interview one question at a time
+
+Ask the owner one question at a time and wait for each answer. Start with
+technical level because it changes how every later question, preview, and
+explanation should be phrased. Use the owner's preference consistently.
+
+1. **Technical level:** Ask whether the owner prefers `technical` or
+   `non-technical` explanations.
+2. **Name and login:** Ask what display name or login to use as `owner_name`.
+   Record what the owner provides. Do not infer identity.
+3. **Subscriptions and providers:** Ask which available providers they want to
+   use, based on preflight. Supported choices are Claude only (`claude`),
+   Codex only (`codex`), and mixed (`codex` and `claude`). The setup flow
+   supports each choice. Provider selection does not verify a subscription or
+   create one.
+4. **Projects:** Ask which existing local Git project folders to include. For
+   each, confirm the absolute path with the owner. An empty list is valid if
+   they do not want to include a project yet.
+
+Main Orchestrator is a core part of this setup flow. The optional
+`extensions.orchestrator` object accepts `control_dir` (an absolute local
+directory) and `provider` (a provider/model string such as `codex/<model>` or
+`claude/<model>`). Ask whether they want a specific location or provider/model.
+Do not guess. For adoption, the control directory must already exist, be
+private, and be the workspace of the current session. If it does not exist,
+ask the owner before creating it. For example:
+
+```sh
+mkdir -m 700 /Users/me/.local/share/agent-kit/control
+```
+
+Then explain the scaffold plan and request approval for its step.
+After scaffold completes, generate a fresh plan for the separate activate step
+and request its approval separately. Activation can adopt the current agent
+only when it is already top-level in the control workspace. Otherwise the plan
+may transfer to a new independent top-level agent: disclose that Paseo cannot
+move the current session, the new agent starts with the supplied kickoff, and
+the original session and conversation remain in their workspace. Explain
+whether the plan adopts or transfers before asking for approval. Never treat
+general setup approval as approval for either step.
+
+Efficiency is optional and its settings are also provided under
+`extensions.efficiency`. Ask whether the owner wants any of its distinct
+operations. Do not enable them by default. `agent-kit usage` ships with the kit
+and can be offered without installing an extension.
+
+## 5. Preview all steps
+
+Write interview answers as JSON to a private transient file, then pass that
+same input on standard input to the plan and apply commands. Set `umask 077`
+before creating it, keep it outside every project checkout, and delete it
+after setup. Do not commit it or include it in a project. The following core
+fields are valid. `extensions` is optional:
+
+```json
+{
+  "technical_level": "non-technical",
+  "owner_name": "Project Owner",
+  "providers": ["codex"],
+  "projects": [
+    {"path": "/Users/me/project-a"}
+  ]
+}
+```
+
+Use the owner's actual answers and paths in the working input. The example
+values illustrate the format. Replace them with the owner's choices. An
+owner-approved optional extension configuration can look like this:
+
+```json
+{
+  "orchestrator": {
+    "control_dir": "/Users/me/.local/share/agent-kit/control",
+    "provider": "codex/example-model"
+  },
+  "efficiency": {
+    "dev_insights": false,
+    "quota_launch_agent": false,
+    "weekly_schedule": false,
+    "timezone": "Etc/UTC"
+  }
+}
+```
+
+This object is the value of the top-level `extensions` key. Include only
+settings the owner selected. `provider` may be left unspecified. Setup can use
+a matching local profile or show the provider/model choice needed for a
+transfer. `timezone` is an optional IANA timezone override for the weekly
+schedule. Request the plan and review
+every step's `id`, `summary`, `review`, `state`, and, for ready steps,
+`approval`. Explain the specific effects in `review`, including destinations
+and any material changes. Clarify anything incomplete or unexpected before
+seeking approval.
+
+```sh
+./agent-kit setup plan --json < answers.json
+```
+
+## 6. Apply only individually approved steps
+
+For each ready step, preview and explain that step, then ask for an affirmative
+owner reply that clearly approves it. Silence, general enthusiasm, or approval
+of another step does not approve this step. Apply only that step using the
+exact `id` and `approval` digest from the current plan, with the same JSON
+input:
+
+```sh
+./agent-kit setup apply STEP --approve DIGEST < answers.json
+```
+
+Replace `STEP` and `DIGEST` with the values for the specifically approved
+step. The digest binds approval to the current step, review, interview, agent,
+and local setup context. If application reports a mismatch or fails, stop, show
+the result, and replan before asking for approval again. Report each outcome
+before proceeding to another step, and get a separate affirmative reply for
+every step, including Main Orchestrator.
+
+## 7. Rollback and optional changes
+
+Use only recovery guidance returned by the relevant step or documented for
+that operation. If an apply result includes `rollback.input`, merge its entries
+into the top-level setup interview JSON. For example, when the result contains
+`"rollback.input": {"rollback":"STAMP"}`, the next input includes
+`"rollback":"STAMP"` at the top level. Replan, review the
+`setup-file-rollback` step, explain its effects, and obtain the owner's
+affirmative approval before applying it with that step's current approval
+digest. Do not construct rollback paths or promise a general rollback command
+or automatic rollback.
+
+Before an owner approves an efficiency operation, disclose its actual scope:
+
+- `dev_insights` trusts and installs the local unsandboxed Paseo plugin, then
+  reloads it. The plugin reads usage, local project and agent metadata, and
+  GitHub pull request status for registered repositories. Its metadata access
+  is read-only. The step preview lists these effects.
+- `quota_launch_agent` installs and loads a recurring per-user macOS
+  LaunchAgent that records cached quota at login and every 15 minutes. Its
+  separate uninstall command is `agent-kit usage quota uninstall`. Uninstall
+  removes the managed LaunchAgent but retains quota history.
+- `weekly_schedule` creates a Paseo run for Monday at 07:00 in the selected
+  timezone (system timezone unless `timezone` overrides it). It runs usage,
+  cross-project friction, and context-audit reports and sends a numeric summary
+  to the verified active Main Orchestrator. Schedule removal is a separate
+  action in Paseo. Explain the recipient and schedule shown in the plan.
+
+Each selected efficiency operation has its own preview and approval. Leave
+unselected operations disabled. Do not describe the separate uninstall or
+schedule removal as a general rollback facility.

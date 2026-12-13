@@ -7,13 +7,10 @@ daemons, LaunchAgents or project rollout are installed automatically.
 
 ## Use
 
-Clone this private repository from your organization’s authorized URL and keep
-its release tags. Run `./agent-kit setup` from the clone. The wizard offers to
-configure the machine, install the Paseo Work Board and user-level skills, add
-the stable command link, and enroll and launch your first project. It asks for
-an explicit yes before making changes. Use `./agent-kit setup --dry-run` or
-`./agent-kit setup --json` for a read-only preview. See the
-[onboarding guide](docs/onboarding.md) for prerequisites and manual setup.
+For agent-assisted setup, paste this repository’s URL into a new agent chat in
+Paseo and follow the public [setup guide](SETUP-FOR-AGENTS.md). The guide covers
+the owner interview, per-step previews, and approvals. For the legacy manual
+wizard and its prerequisites, see the [onboarding guide](docs/onboarding.md).
 
 Keep the clone in a durable location. To install the link separately, preview it
 from that checkout. Apply it after the machine operator approves the destination
@@ -415,6 +412,8 @@ repository root (or `--workspace`); create a local workspace with
 labelled `role=Orchestrator` and `predecessor=`. It drops
 `PASEO_AGENT_ID`, so Paseo records no parent and archiving the launcher cannot cascade. Provider, thinking and mode
 come from flags or `[orchestrator]` in machine.toml. Printing needs no Paseo.
+
+For machine-wide kit coordination, see [Main Orchestrator setup](docs/main-orchestrator.md).
 
 ## Work board
 

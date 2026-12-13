@@ -14,9 +14,9 @@
 - Install and sign in to GitHub CLI (`gh`) if you want agents to check GitHub PRs and
   their status. Setup works without it.
 
-Clone the private agent-kit repository from your organization’s authorized URL. Keep the
-release tags and use a stable directory that the local Paseo daemon can read. The plugin
-and skill links refer back to this clone.
+Clone this public agent-kit repository using its repository URL. Keep the release tags
+and use a stable directory that the local Paseo daemon can read. The plugin and skill
+links refer back to this clone.
 
 ## Run the setup wizard
 
