@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.4
 
 - Add optional `[agents_md] guide_header` for compact mode. Its text goes at the top of `.agent-kit-guide.md`, right after the generated marker, for projects whose documentation validators require header lines such as a lifecycle marker.
 
