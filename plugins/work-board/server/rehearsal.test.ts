@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
-import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
+import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginScreenProps, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
@@ -18,6 +18,7 @@ import {
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
 import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
+import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
@@ -618,6 +619,72 @@ test("Queue ranks questions before standalone waits across projects and Skip is 
   }), /mark the wait done/);
   f.cli(f.repo, "done", "work");
   assert.equal((await f.rpc(boardShowRpc, f.target)).item.status, "done");
+});
+
+test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.foreign, "waiting", "work", "--reason", "Ordinary owner wait");
+  assert.throws(() => f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
+    "--design-url", "HTTP://127.0.0.1:8400/mockup/index.html", "--design-workspace", "workspace-local"),
+  (error: unknown) => error instanceof Error && "stderr" in error
+    && String(error.stderr).includes("unsafe design URL"));
+  const beforeReview = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const ordinary = beforeReview.repositories.flatMap(({ items }) => items)
+    .find(({ owner_wait }) => owner_wait?.reason === "Ordinary owner wait");
+  assert.ok(ordinary);
+  assert.ok(ordinary.owner_wait);
+  assert.equal(ordinary.owner_wait.reason, "Ordinary owner wait");
+  assert.equal(ordinary.owner_wait.design_url, undefined);
+
+  f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
+    "--design-url", "http://127.0.0.1:8400/mockup/index.html?mode=review#board",
+    "--design-workspace", "workspace-local");
+
+  const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const { cards } = projectQueue(repositories);
+  const card = cards.find((candidate) => candidate.kind === "question" && candidate.question.id === "q-rate");
+  assert.ok(card);
+  assert.equal(card.kind, "question");
+  assert.equal(card.question.id, "q-rate");
+  const ordinaryWaitCard = cards.find((candidate) => candidate.kind === "wait"
+    && candidate.wait.reason === "Ordinary owner wait");
+  assert.ok(ordinaryWaitCard);
+  assert.equal(ordinaryWaitCard.kind, "wait");
+  assert.equal(card.item.derived.owner_wait_suppressed, true);
+  assert.equal(visibleOwnerWait(card.item), null);
+  const ownerWait = card.item.owner_wait;
+  assert.ok(ownerWait);
+  assert.equal(ownerWait.question_id, card.question.id);
+  assert.equal(ownerWait.design_url, "http://127.0.0.1:8400/mockup/index.html?mode=review#board");
+  assert.equal(ownerWait.design_workspace, "workspace-local");
+  const review = linkedDesignReview(card.question.id, ownerWait);
+  assert.deepEqual(review, { url: ownerWait.design_url, workspaceId: "workspace-local" });
+  assert.equal(linkedDesignReview("q-other", ownerWait), null);
+
+  type WorkspaceBrowserInput = Parameters<NonNullable<NonNullable<PluginScreenProps["navigation"]>["openBrowser"]>>[0];
+  const calls: WorkspaceBrowserInput[] = [];
+  assert.ok(review);
+  const navigation: NonNullable<PluginScreenProps["navigation"]> = {
+    openAgent: () => {},
+    openWorkspace: () => {},
+    openBrowser: (input) => { calls.push(input); },
+  };
+  openDesignReview(navigation, review, "selected-host");
+  assert.deepEqual(calls, [{ url: review.url, workspaceId: review.workspaceId, serverId: "selected-host" }]);
+  assert.throws(() => openDesignReview(undefined, review, "selected-host"), /workspace browser is unavailable/i);
+  const unavailableWorkspace: NonNullable<PluginScreenProps["navigation"]> = {
+    openAgent: () => {},
+    openWorkspace: () => {},
+    openBrowser: () => { throw new Error("Workspace is unavailable on the requested host."); },
+  };
+  assert.throws(() => openDesignReview(unavailableWorkspace, review, "selected-host"), /workspace is unavailable/i);
+
+  const legacy = { ...card.item, owner_wait: { for: "Owner", reason: "Review", since: ownerWait.since } };
+  assert.equal(boardItem.parse(legacy).owner_wait?.design_url, undefined);
+  assert.equal(boardItem.parse(legacy).owner_wait?.design_workspace, undefined);
+  assert.throws(() => boardItem.parse({ ...card.item, owner_wait: { ...ownerWait,
+    design_url: "http://example.test:8400/mockup" } }));
 });
 
 test("Queue answers a choice through the asking agent and derives Shipped on reload", async (t) => {

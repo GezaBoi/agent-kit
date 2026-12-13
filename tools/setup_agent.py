@@ -27,7 +27,7 @@ AGENT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
 STEP_NAME = re.compile(r'[a-z][a-z0-9-]*(?:/[1-9][0-9]*)?')
 DIGEST = re.compile(r'[0-9a-f]{64}')
 INPUT_LIMIT = 64 * 1024
-EXTENSIONS = ('orchestrator', 'efficiency')
+EXTENSIONS = ('orchestrator', 'efficiency', 'impeccable')
 
 
 class SetupStop(ValueError):
@@ -138,7 +138,7 @@ def read_inputs():
     extensions = data.get('extensions', {})
     if (not isinstance(extensions, dict) or set(extensions) - set(EXTENSIONS)
             or any(not isinstance(value, dict) for value in extensions.values())):
-        raise SetupStop('Pass extension settings as objects keyed by orchestrator or efficiency.')
+        raise SetupStop('Pass extension settings as objects keyed by ' + ', '.join(EXTENSIONS) + '.')
     rollback = data.get('rollback')
     if rollback is not None and (not isinstance(rollback, str) or not machine_setup.STAMP.fullmatch(rollback)):
         raise SetupStop('Use the backup stamp returned by the setup file step for rollback.')
@@ -359,11 +359,14 @@ class BuiltinSteps:
             raise SetupStop('Local state changed during approval. Generate a new plan.')
 
     def file_journal(self):
+        from tools.setup_impeccable import journal_targets
+
         paths, machine_root = machine_setup.locations()
         return machine_root.with_name('setup-files'), {
             'machine-config': self.guide.managed_path('machine.toml'),
             'claude-rules': paths['claude'].parent / 'CLAUDE.md',
             'codex-rules': paths['codex'].parent / 'AGENTS.md',
+            **journal_targets(paths),
         }
 
     @staticmethod
@@ -392,29 +395,33 @@ class BuiltinSteps:
         return result
 
     def rollback_file(self):
-        summary = 'Restore a user instruction or machine configuration backup created by setup.'
+        summary = 'Restore the files covered by a guarded setup backup.'
         stamp = self.inputs['rollback']
         root, targets = self.file_journal()
         manifest = machine_setup.published_manifest(root / stamp, targets)
-        if manifest is None or len(manifest['files']) != 1:
+        if manifest is None:
             raise SetupStop('Choose a published setup file backup from this machine.')
-        name, saved = next(iter(manifest['files'].items()))
-        path = targets[name]
-        if saved['path'] != str(path):
-            raise SetupStop('The backup belongs to a different setup destination.')
-        review = {'backup_stamp': stamp, 'destination': str(path),
-                  'operation': 'restore' if saved['before'] is not None else 'remove'}
+        files = manifest['files']
+        destinations = []
+        for name, saved in files.items():
+            path = targets[name]
+            if saved['path'] != str(path):
+                raise SetupStop('The backup belongs to a different setup destination.')
+            destinations.append({'destination': str(path),
+                                 'operation': 'restore' if saved['before'] is not None else 'remove'})
+        review = {'backup_stamp': stamp}
+        review.update(destinations[0] if len(destinations) == 1 else {'files': destinations})
         if manifest['state'] == 'rolled_back':
             return Step(summary, 'complete', review)
-        current = machine_setup.snapshot(path).fingerprint()
-        if current not in (saved['before'], saved['after']):
+        current = {name: machine_setup.snapshot(targets[name]).fingerprint() for name in files}
+        if any(current[name] not in (saved['before'], saved['after']) for name, saved in files.items()):
             return Step(summary, 'blocked', {**review, 'stop': 'The destination has newer edits. Reconcile them locally.'})
         generation = machine_setup.journal_stamps(root)
         for newer_stamp in generation:
             if newer_stamp > stamp:
                 newer = machine_setup.published_manifest(root / newer_stamp, targets)
                 if (newer and newer['state'] != 'rolled_back'
-                        and machine_setup.overlaps(newer, targets, {name})):
+                        and machine_setup.overlaps(newer, targets, files)):
                     return Step(summary, 'blocked', {**review, 'stop': 'Review and roll back the newer setup backup first.'})
         fingerprint = [manifest, current, generation]
 

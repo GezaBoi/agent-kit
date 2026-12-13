@@ -1553,3 +1553,60 @@ esac
         self.assertIn('provide a deliverable', self.rejected('add', 'No label', env=env))
         self.assertEqual(self.board('add', 'Manual', '--deliverable', 'manual', env=env)['item']['owner'],
                          None)
+
+    def test_design_review_wait_round_trips_only_on_its_unanswered_question(self):
+        self.board('add', 'Design work')
+        self.board('start', 'work', '--next', 'Keep implementing')
+        question = self.board('ask', 'work', 'Does this layout work?', '--id', 'q-design')['question']['id']
+        self.board('with-owner', 'work', question)
+        result = self.board('waiting', 'work', '--reason', 'Review design', '--question', question,
+                            '--design-url', 'http://127.0.0.1:8400/mockup/index.html?mode=review#board',
+                            '--design-workspace', 'workspace-local')
+        wait = result['item']['owner_wait']
+        self.assertEqual(wait['question_id'], question)
+        self.assertEqual(wait['design_url'], 'http://127.0.0.1:8400/mockup/index.html?mode=review#board')
+        self.assertEqual(wait['design_workspace'], 'workspace-local')
+        self.assertIsNone(wait.get('pr_number'))
+        self.assertEqual(self.board('show', 'work')['item']['owner_wait'], wait)
+
+    def test_design_review_wait_rejects_missing_link_pr_and_unsafe_urls(self):
+        self.board('add', 'Design work')
+        self.board('start', 'work', '--next', 'Keep implementing')
+        question = self.board('ask', 'work', 'Review the layout?', '--id', 'q-design')['question']['id']
+        common = ('waiting', 'work', '--reason', 'Review design', '--question', question)
+        self.assertIn('owner-routed', self.rejected(*common, '--design-url', 'http://127.0.0.1:8400/mockup',
+                                                     '--design-workspace', 'workspace-local'))
+        self.board('with-owner', 'work', question)
+        unsafe = (
+            'HTTP://127.0.0.1:8400/mockup',
+            'https://127.0.0.1:8400/mockup', 'http://localhost:8400/mockup',
+            'http://127.0.0.1/mockup', 'http://127.0.0.1:8399/mockup',
+            'http://127.0.0.1:65536/mockup', 'http://user@127.0.0.1:8400/mockup',
+            'http://127.0.0.1:8400\\@example.test/mockup',
+            'http://127.0.0.1:8400/mockup\nnext',
+        )
+        self.assertIn('--design-url and --design-workspace',
+                      self.rejected(*common, '--design-url', 'http://127.0.0.1:8400/mockup'))
+        self.assertIn('--design-url and --design-workspace',
+                      self.rejected(*common, '--design-workspace', 'workspace-local'))
+        self.assertIn('--question', self.rejected('waiting', 'work', '--reason', 'Review design',
+                                                  '--design-url', 'http://127.0.0.1:8400/mockup',
+                                                  '--design-workspace', 'workspace-local'))
+        self.assertIn('cannot be combined', self.rejected('waiting', 'work', '--reason', 'Review design',
+                                                           '--pr', '4', '--design-url',
+                                                           'http://127.0.0.1:8400/mockup',
+                                                           '--design-workspace', 'workspace-local'))
+        for url in unsafe:
+            with self.subTest(url=url):
+                self.assertIn('unsafe design URL', self.rejected(*common, '--design-url', url,
+                                                                  '--design-workspace', 'workspace-local'))
+
+    def test_legacy_and_pr_waits_keep_their_existing_fields(self):
+        self.board('add', 'Legacy work')
+        legacy = self.board('waiting', 'work', '--reason', 'Review later')['item']['owner_wait']
+        self.assertNotIn('design_url', legacy)
+        self.assertNotIn('design_workspace', legacy)
+        self.board('start', 'work', '--next', 'Continue')
+        pr = self.board('waiting', 'work', '--reason', 'Wait for checks', '--pr', '8')['item']['owner_wait']
+        self.assertEqual(pr['pr_number'], 8)
+        self.assertNotIn('design_url', pr)

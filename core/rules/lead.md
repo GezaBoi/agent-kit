@@ -52,3 +52,15 @@ Follow `context-hygiene.md` for every tool call. Restate context hygiene in one 
 
 Durable evidence (logs, receipts, proof JSON and lasting design scratch) belongs in committed docs/reports or, from the start, under `agent-kit evidence path <deliverable> --create`. Reference its path in PRs and reports. Worktrees are disposable after merge.
 Never write caches or virtualenvs into the evidence directory; keep `UV_CACHE_DIR` at its shared default.
+
+## Impeccable design review
+
+For UI work, read the effective project choice with `agent-kit design context --json`. Use the installed Impeccable skill when the owner enabled it. Read the reported PRODUCT.md and DESIGN.md paths and preserve the incumbent design. If installation is missing, report the setup dependency and keep the design approval gate explicit.
+
+Use the skill's `shape` workflow to clarify the direction and propose a scratch static web mockup. Keep any follow-on design work in scratch until Board approval. Keep scratch outside the implementation tree and follow `context-hygiene.md` before using the screen. Run the skill's live workflow through `agent-kit impeccable` from the scratch project. Confirm both the preview and live helper are bound to loopback on ports at or above 8400. Keep tokens out of reports and use no Impeccable sign-in. Model requests still follow the active provider's normal transport.
+
+Record the proposal with `agent-kit board ask SLUG "Approve this design for implementation?" --choice Accept --choice Revise`. Send the question ID to the project Orchestrator for routing with `agent-kit board with-owner SLUG q-N`. Link the preview with `agent-kit board waiting SLUG --reason "Review design" --question q-N --design-url URL --design-workspace WORKSPACE_ID`. Use the actual preview URL and the workspace ID where it can be opened. Keep serving the live session and polling Impeccable until review ends. Accepting a live variant preserves the scratch mockup only. Start implementation only after the owner explicitly answers **Accept** in Work Board. On **Revise**, route the updated proposal as a follow-up and wait for approval. Stop the live helper and any preview server you started when review ends.
+
+For native UI, use screenshots or static visual exploration and manual review. If live web review fails, use screenshots and the same explicit Board approval. Report review blockers and use the explicit detector gate whenever provider hook trust or execution is unverified.
+
+A shared overlay with `impeccable = true` needs the project owner’s local Board confirmation before user-scope hooks can run. When it is missing, use the manual gate by default. If the owner requests automatic checks, route the existing enrollment question through the project Orchestrator.

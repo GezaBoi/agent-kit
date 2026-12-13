@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in ('', None):
     sys.path.insert(0, str(ROOT))
 from generate import orchestrator_options, validate_overlay  # noqa: E402
-from tools.machine import config_dir, project_context  # noqa: E402
+from tools.machine import config_dir, impeccable_policy, project_context  # noqa: E402
 from tools.agents import agent_id  # noqa: E402
 from tools.board_store import board_directory, ensure_private, git, repository_key  # noqa: E402
 
@@ -73,6 +73,15 @@ def render(repo, predecessor=None, note=None, *, setup_complete=False, context=N
     if nontechnical:
         validate_overlay(overlay)
     version, enrolled = installation(context, nontechnical)
+    design = impeccable_policy(overlay)
+    if not enrolled:
+        design_enrollment = 'Check project design enrollment after the owner authorizes project enrollment.'
+    elif design is None:
+        design_enrollment = 'Check for an existing owner answer before asking about project design enrollment.'
+    elif design:
+        design_enrollment = 'The project opted in to Impeccable. Resume any unfinished design context setup.'
+    else:
+        design_enrollment = 'The project declined Impeccable. Keep the recorded decision.'
     root = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'],
                           capture_output=True, text=True, check=True).stdout.strip()
     previous = ''
@@ -104,7 +113,7 @@ def render(repo, predecessor=None, note=None, *, setup_complete=False, context=N
     rules_source = 'are installed in this checkout' if enrolled else 'are available in the agent-kit checkout'
     prompt = (common + (operator if nontechnical else technical)).format(
         project=context['name'], repo=root, version=version, rules_source=rules_source,
-        bootstrap_fallback=bootstrap_fallback, repo_arg=shlex.quote(root),
+        bootstrap_fallback=bootstrap_fallback, repo_arg=shlex.quote(root), design_enrollment=design_enrollment,
         owner=(options.get('owner') or 'the project owner').strip(),
         safety_prelude=overlay['safety_prelude'], workflow=overlay['workflow'], deploy_rules=overlay['deploy_rules'],
         gates=items(overlay.get('gates', [])), targeted_tests=items(overlay.get('targeted_tests', [])),

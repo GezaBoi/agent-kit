@@ -41,6 +41,13 @@
         }
       }
     },
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "impeccable": {"type": "boolean"}
+      }
+    },
     "orchestrator": {
       "type": "object",
       "additionalProperties": false,

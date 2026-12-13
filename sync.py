@@ -24,7 +24,7 @@ if __name__ == '__main__':
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
 from tools.cli import ArgumentParser
-from tools.machine import config_dir, heavy_mode
+from tools.machine import config_dir, heavy_mode, private_overlay_path
 from tools.registry_paths import registered_root
 
 ROOT = Path(__file__).resolve().parent
@@ -36,20 +36,20 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage'}
+CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
-def git(repo, *args, check=True):
-    return subprocess.run(['git', '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
+def git(repo, *args, check=True, executable='git'):
+    return subprocess.run([executable, '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
 
 def locations():
     config = config_dir()
     cache = Path(os.environ.get('AGENT_KIT_DATA_HOME') or Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'agent-kit')
     return config, cache
 
-def identity(repo):
-    repo = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
-    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+def identity(repo, *, git_executable='git'):
+    repo = Path(git(repo, 'rev-parse', '--show-toplevel', executable=git_executable)).resolve()
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir', executable=git_executable)).resolve()
     return repo, common
 
 def digest(value): return hashlib.sha256(value).hexdigest()
@@ -226,7 +226,7 @@ def existing_worktrees(repo):
 
 def sync_overlay_path(repo, common, mode):
     if mode == 'private':
-        return locations()[0]/'overlays'/f'{digest(str(common).encode())[:24]}.toml'
+        return private_overlay_path(common)
     return repo/'agent-kit.toml'
 
 
@@ -351,7 +351,7 @@ def doctor_report(path):
             for tool in ('heavy','pr-watch','checkpoint'):
                 executable=kit/'tools'/tool
                 if not executable.is_file() or not os.access(executable,os.X_OK): errors.append('tool missing or not executable: '+tool)
-            config=locations()[0]/'overlays'/f'{digest(str(common).encode())[:24]}.toml' if mode=='private' else repo/'agent-kit.toml'
+            config=sync_overlay_path(repo, common, mode)
             try:
                 expected=outputs(repo,kit,config,mode=='private')
                 for name,value in expected.items():
@@ -431,6 +431,7 @@ def command_parser():
     sub.add_parser('instructions',help='scaffold and check repository instructions')
     sub.add_parser('board',help='machine-local work board; board --help for commands')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
+    sub.add_parser('design',help='manage optional project design review; design --help for commands')
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
     sub.add_parser('worktrees',help='classify or safely archive linked worktrees; worktrees --help')
     sub.add_parser('orchestrator',help='print or launch a project orchestrator kickoff; orchestrator --help for options')
@@ -438,6 +439,7 @@ def command_parser():
     sub.add_parser('setup',help='guide the first machine and project setup')
     sub.add_parser('setup-orchestrator',help='plan or apply Main Orchestrator setup')
     sub.add_parser('usage',help='local usage reporting and optional efficiency tooling')
+    sub.add_parser('impeccable',help='run the optional pinned Impeccable CLI')
     link = sub.add_parser('link', help='preview, install, or check the stable PATH entry point')
     link.add_argument('--bin-dir', type=Path, help='directory for the link (default: ~/.local/bin)')
     operation = link.add_mutually_exclusive_group()
@@ -495,6 +497,15 @@ def main(argv=None):
     if args[:1] == ['setup-orchestrator']:
         from tools.setup_orchestrator import main as setup_orchestrator_main
         return setup_orchestrator_main(args[1:])
+    if args[:1] == ['impeccable']:
+        from tools.impeccable import main as impeccable_main
+        return impeccable_main(args[1:])
+    if args[:2] in (['_impeccable-skill', 'claude'], ['_impeccable-skill', 'codex']):
+        from tools.impeccable import main as impeccable_main
+        return impeccable_main(args[2:], provider=args[1])
+    if len(args) == 3 and args[:2] in (['_impeccable-hook', 'claude'], ['_impeccable-hook', 'codex']):
+        from tools.impeccable import hook as impeccable_hook
+        return impeccable_hook(args[1], args[2], identity)
     if (from_runner and args[:1] not in (['_hook'], ['link']) and not json_output(args)
             and '--help' not in args and '-h' not in args):
         config = config_dir()
@@ -515,6 +526,9 @@ def main(argv=None):
     if args[:1] == ['agents']:
         from tools.agents import main as agents_main
         return agents_main(args[1:])
+    if args[:1] == ['design']:
+        from tools.design_project import main as design_main
+        return design_main(args[1:], sys.modules[__name__])
     if args[:1] == ['evidence']:
         from tools.evidence import main as evidence_main
         return evidence_main(args[1:])

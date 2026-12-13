@@ -11,11 +11,13 @@ import selectors
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import board_lint, board_stale
 from . import board_store as store
 from .agent_liveness import read_agent_activity
+from . import design_enrollment
 from .cli import ArgumentParser
 
 KINDS = ('acceptance', 'slice', 'finding')
@@ -42,6 +44,34 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError('expected a positive integer')
     return number
+
+
+def design_review_url(value):
+    if any(ord(char) < 0x20 or ord(char) == 0x7f or char == '\\' or char.isspace() for char in value):
+        raise argparse.ArgumentTypeError('unsafe design URL: whitespace, controls and backslashes are not allowed')
+    if not value.startswith('http://'):
+        raise argparse.ArgumentTypeError('unsafe design URL: scheme must be lowercase http')
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('unsafe design URL: expected an absolute loopback HTTP URL') from None
+    authority = re.fullmatch(r'127\.0\.0\.1:([0-9]+)', parsed.netloc)
+    if parsed.scheme != 'http' or not authority:
+        raise argparse.ArgumentTypeError('unsafe design URL: use HTTP on 127.0.0.1 with an explicit port')
+    port_text = authority.group(1)
+    if len(port_text) > 5 or str(int(port_text)) != port_text:
+        raise argparse.ArgumentTypeError('unsafe design URL: use a canonical explicit port')
+    port = int(port_text)
+    if not 8400 <= port <= 65535:
+        raise argparse.ArgumentTypeError('unsafe design URL: port must be between 8400 and 65535')
+    return value
+
+
+def workspace_id(value):
+    clean = nonempty(value)
+    if len(clean) > 256:
+        raise argparse.ArgumentTypeError('workspace ID must be at most 256 characters')
+    return clean
 
 
 def slug(value):
@@ -172,11 +202,21 @@ def block(item, args, stamp, by):
 
 
 def waiting(item, args, stamp, by):
+    has_design_url = args.design_url is not None
+    has_design_workspace = args.design_workspace is not None
+    if has_design_url != has_design_workspace:
+        raise ValueError('--design-url and --design-workspace must be provided together')
+    if has_design_url and args.pr:
+        raise ValueError('design review cannot be combined with --pr')
+    if has_design_url and not args.question:
+        raise ValueError('design review requires --question for an unanswered linked question')
     require_active(item)
     if args.question:
         question = find(item['questions'], args.question, 'question')
         if question['answer'] is not None or question.get('resolution') is not None:
             raise ValueError('waiting requires an unanswered question')
+        if has_design_url and store.question_state(question) != 'with_owner':
+            raise ValueError('design review requires an unanswered owner-routed question')
     transition(item, 'waiting_on_owner', stamp)
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
                           'since': stamp, **args.schedule}
@@ -184,6 +224,9 @@ def waiting(item, args, stamp, by):
         item['owner_wait']['question_id'] = args.question
     if args.pr:
         item['owner_wait']['pr_number'] = args.pr
+    if has_design_url:
+        item['owner_wait']['design_url'] = args.design_url
+        item['owner_wait']['design_workspace'] = args.design_workspace
     return 'Waiting on '+item['owner_wait']['for']+': '+args.reason, {}
 
 
@@ -311,6 +354,11 @@ def answer(item, args, stamp, by):
     question = find(item['questions'], args.question_id, 'question')
     if question['answer'] is not None:
         raise ValueError('question is already answered')
+    if item['deliverable'] == design_enrollment.ITEM_ID and question['id'] == design_enrollment.QUESTION_ID:
+        if (not getattr(args, 'payload_stdin', False) or not design_enrollment.routed_question(question)
+                or by != args.project_owner
+                or not design_enrollment.has_primary_recipient(args.delivery_plan, question.get('asked_by'))):
+            raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if args.text not in question['choices'] and not question['free_text_allowed']:
         raise ValueError('answer must be one of the recorded choices')
     question['answer'] = {'text': args.text, 'by': by, 'at': stamp}
@@ -516,6 +564,8 @@ def parser():
     reference = wait.add_mutually_exclusive_group()
     reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
+    wait.add_argument('--design-url', type=design_review_url, help='validated loopback mockup URL for an owner design review')
+    wait.add_argument('--design-workspace', type=workspace_id, help='Paseo workspace ID containing the mockup')
     finish = mutation('done', done)
     later = mutation('defer', defer)
     defer_target = later.add_mutually_exclusive_group(required=True)
