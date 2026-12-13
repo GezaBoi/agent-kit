@@ -6,12 +6,13 @@ import { View } from "react-native";
 import { boardNotBefore, boardQueueActionRpc } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { Surface } from "./board";
-import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList } from "./data";
+import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
+import { goalLabelsByDeliverable, goalStatusSummary } from "./goal-data";
 import { Later } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
 import { observeLiveQuestions } from "./live-question-directory";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
-import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
+import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueItemSummary, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
 import { QueueChoices, QueueLayout } from "./queue-layout";
 import { goalScreenId, screenId } from "./scope";
 import { age, Button, Card, Copy, Input, styles } from "./ui";
@@ -27,9 +28,12 @@ export function QueueScreen(props: PluginScreenProps) {
 
 function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScreenProps) {
   const board = useBoardList(host.id, globalScope);
+  const goals = useGoalList({ scope: globalScope });
   const cache = useQueryClient();
   const { agents } = usePaseo();
-  const projection = useMemo(() => projectQueue(board.data?.repositories ?? []), [board.data]);
+  const goalLabels = useMemo(() => goalLabelsByDeliverable(goals.data?.repositories ?? []), [goals.data]);
+  const goalSummary = goalStatusSummary(goals.data?.repositories ?? []);
+  const projection = useMemo(() => projectQueue(board.data?.repositories ?? [], goalLabels), [board.data, goalLabels]);
   const [skipped, setSkipped] = useState<ReadonlySet<string>>(() => new Set());
   const [lastAnswerKey, setLastAnswerKey] = useState<string>();
   const [showHistory, setShowHistory] = useState(false);
@@ -70,6 +74,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const liveCards = live?.cards.filter(({ key, form }) => !form || changed.get(key) !== form.signature) ?? [];
   const boardCards = live?.complete || live?.error ? projection.cards : projection.cards.filter(({ kind }) => kind === "question");
   const { card, skippedCount } = queueTurn(mergeQueue(boardCards, liveCards), skipped);
+  const currentGoal = card && card.kind !== "live" && goalLabels.get(`${card.repo.repository_key}/${card.item.deliverable}`);
   const lastAnswer = projection.answers.find(({ key }) => key === lastAnswerKey);
   const today = board.data?.ownerTimezone
     ? queueToday(board.data.repositories, Date.now(), board.data.ownerTimezone) : null;
@@ -143,6 +148,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
           disabled={board.isFetching || pending} press={() => {
             setError(undefined);
             void board.refetch();
+            void goals.refetch();
             void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "preview"] });
             latestLive.current = undefined;
             setLive(undefined);
@@ -155,6 +161,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
     {live?.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
     {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
     {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
+    {currentGoal && <Copy tone="muted">{currentGoal.title} · {currentGoal.status}</Copy>}
     {lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
     {card?.kind === "live" ? <LiveQuestionCard key={card.key} card={card} busy={pending}
       status={liveStatuses.get(card.key) ?? (submitted.current.has(card.key) ? "unconfirmed" : undefined)}
@@ -176,7 +183,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
           press={() => setShowHistory(!showHistory)} />
       </View>
       {showHistory && projection.answers.slice(0, historyLimit).map((row) => <Card key={row.key} muted>
-        <Copy tone="muted">{row.repo.project} · {row.item.title}</Copy>
+        <Copy tone="muted">{queueItemSummary(row.repo, row.item, goalLabels)}</Copy>
         <Copy>{row.question.text}</Copy>
         <Copy tone="muted">{row.question.answer.text}</Copy>
         <AnswerStatus row={row} />
@@ -187,6 +194,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
     </View>}
     {today ? <Copy tone="muted">{today.answered} answered today · {today.shipped} shipped today</Copy>
       : board.data && <Copy tone="warning">Check the board owner time zone to see today’s totals.</Copy>}
+    {goalSummary && <Copy tone="muted">Goals · {goalSummary}</Copy>}
   </QueueLayout>;
 }
 

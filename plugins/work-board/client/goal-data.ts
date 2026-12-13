@@ -57,23 +57,46 @@ function oldestFirst(a: GoalAsk, b: GoalAsk) {
   return Date.parse(a.since) - Date.parse(b.since) || a.since.localeCompare(b.since) || a.key.localeCompare(b.key);
 }
 
-const stages = ["waiting", "active", "review", "stale", "paused", "done"] as const;
-export type GoalStage = typeof stages[number];
+const stages = ["waiting_on_owner", "active", "scheduled", "blocked", "idle", "done"] as const;
+const statusNames = {
+  waiting_on_owner: "Waiting on owner", active: "Active", scheduled: "Scheduled",
+  blocked: "Blocked", idle: "Idle", done: "Done",
+} satisfies Record<BoardGoal["status"], string>;
 
-export function goalStage(goal: BoardGoal, asks: readonly GoalAsk[], now: number): GoalStage {
-  if (goal.status === "done") return "done";
-  if (goal.status === "active" && asks.length) return runningStage(goal);
-  if (asks.length || goal.status === "waiting_on_owner") return "waiting";
-  if (goal.scheduled_only) return "paused";
-  if (now - Date.parse(goal.updated_at) >= 2 * dayMs) return "stale";
-  if (goal.status === "paused") return "paused";
-  return runningStage(goal);
+export function goalStatusLabel(goal: BoardGoal): string {
+  const label = statusNames[goal.status];
+  if (goal.status === "active" && goal.running_status === "in_review") return "In review";
+  if (goal.status === "scheduled" && goal.activation_at) {
+    const date = new Date(goal.activation_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    return `${label} · ${date}`;
+  }
+  if (goal.status === "idle" && goal.idle_hours !== null) return `${label} · ${goal.idle_hours}h`;
+  return label;
 }
 
-function runningStage(goal: BoardGoal): "review" | "active" {
-  if (goal.running_status) return goal.running_status === "in_review" ? "review" : "active";
-  return goal.deliverables.some(({ status }) => status === "in_review")
-    && !goal.deliverables.some(({ status }) => status === "in_progress") ? "review" : "active";
+export function findGoal(goals: readonly BoardGoal[], goalId: string | undefined) {
+  return goals.find(({ id, aliases }) => id === goalId || (goalId && aliases?.includes(goalId)));
+}
+
+export function goalLabelsByDeliverable(repos: readonly GoalRepository[]) {
+  const labels = new Map<string, { title: string; status: string }>();
+  for (const repo of repos) {
+    for (const goal of repo.goals) {
+      const label = { title: goal.title, status: goalStatusLabel(goal) };
+      for (const item of goal.deliverables) {
+        if (item.repository_key === repo.repository_key) labels.set(`${repo.repository_key}/${item.deliverable}`, label);
+      }
+    }
+  }
+  return labels;
+}
+
+export function goalStatusSummary(repos: readonly GoalRepository[]) {
+  const counts = new Map<BoardGoal["status"], number>();
+  for (const { goals } of repos) {
+    for (const { status } of goals) counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+  return stages.flatMap((status) => counts.has(status) ? `${statusNames[status]} ${counts.get(status)}` : []).join(" · ");
 }
 
 export function goalOverview(repos: readonly GoalRepository[], now: number) {
@@ -96,11 +119,11 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
         parked.push({ goal, asks });
         return [];
       }
-      return [{ goal, asks, stage: goalStage(goal, asks, now) }];
+      return [{ goal, asks }];
     });
     if (!rows.length && !parked.length) return [];
     const updated = repo.goals.reduce((latest, goal) => Math.max(latest, Date.parse(goal.updated_at)), -Infinity);
-    rows.sort((a, b) => stages.indexOf(a.stage) - stages.indexOf(b.stage) || newestGoalFirst(a, b));
+    rows.sort((a, b) => stages.indexOf(a.goal.status) - stages.indexOf(b.goal.status) || newestGoalFirst(a, b));
     parked.sort(newestGoalFirst);
     return [{ repo, rows, parked, updated }];
   });

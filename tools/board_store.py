@@ -3,6 +3,7 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from time import monotonic
 import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .agent_liveness import LIVE_STATUSES
 from .machine import config_dir, project_overlay
 
 SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}\Z')
@@ -554,8 +556,61 @@ def goal_id(item):
     return identifier if isinstance(identifier, str) and identifier else None
 
 
-def goal_items(data, identifier):
-    return (item for item in data['items'].values() if goal_id(item) == identifier)
+def goal_groups(data, *, synthesize=True):
+    """Group implicit goals by exact title inside a single repository."""
+    goals = data['goals'].copy()
+    items = {}
+    for item in data['items'].values():
+        if goal_id(item) not in goals:
+            if not synthesize:
+                continue
+            item = item.copy()
+            implicit_goal(goals, item)
+        items.setdefault(goal_id(item), []).append(item)
+
+    groups = {}
+    for goal in sorted(goals.values(), key=lambda row: (datetime.fromisoformat(row['created_at']), row['id'])):
+        key = ('title', goal['title']) if goal['implicit'] else ('id', goal['id'])
+        members, deliverables = groups.setdefault(key, ([], []))
+        members.append(goal)
+        deliverables.extend(items.get(goal['id'], []))
+    return sorted(groups.values(), key=lambda group: group[0][0]['id'])
+
+
+def combined_goal(members):
+    goal = members[0]
+    if len(members) == 1:
+        return goal
+    closures = sorted((row['closure'] for row in members if row['closure']),
+                      key=lambda row: datetime.fromisoformat(row['at']))
+    closure = closures[-1] if len(closures) == len(members) else None
+    history = []
+    for row in [*(entry for member in members for entry in member['prior_closures']), *closures]:
+        if row != closure and row not in history:
+            history.append(row)
+    parked = max((row['parked'] for row in members if row['parked']),
+                 key=lambda row: datetime.fromisoformat(row['at']), default=None)
+    return {**goal, 'aliases': [row['id'] for row in members[1:]], 'parked': parked,
+            'updated_at': max((row['updated_at'] for row in members), key=datetime.fromisoformat),
+            'steps': [step for row in members for step in row['steps']],
+            'closure': closure,
+            'prior_closures': sorted(history, key=lambda row: datetime.fromisoformat(row['at']))}
+
+
+def project_steps(steps, items):
+    done_at = {item['deliverable']: item.get('done_at') or item['updated_at']
+               for item in items if item['status'] == 'done'}
+    return [{**step, 'completed_at': done_at.get(step['deliverable'])} if 'deliverable' in step else step.copy()
+            for step in steps]
+
+
+def goal_done_at(goal, items, steps):
+    if goal['closure']:
+        return goal['closure']['at']
+    if (items or steps) and all(step['completed_at'] for step in steps) and all(item['status'] == 'done' for item in items):
+        return max([*(item['done_at'] or item['updated_at'] for item in items),
+                    *(step['completed_at'] for step in steps)], key=datetime.fromisoformat)
+    return None
 
 
 def goal_waits(item, owner):
@@ -573,22 +628,46 @@ def goal_waits(item, owner):
     return waits
 
 
-def project_goal(goal, items, repository, timestamp, viewer):
+def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None):
     items = sorted(items, key=lambda row: row['deliverable'])
-    statuses = {item['status'] for item in items}
-    running = next((status for status in RUNNING if status in statuses), None)
-    deliverables = [project_item(item, repository, timestamp, viewer)
+    repository_matches = cache(same_repository)
+    deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches)
                     for item in items]
     waits = [wait for item in deliverables for wait in goal_waits(item, repository['project_owner'])]
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
-    status = ('done' if goal['closure'] else 'active' if running else
-              'waiting_on_owner' if waits else 'paused')
     open_items = [item for item in deliverables if item['status'] != 'done']
-    remaining = [step for step in goal['steps'] if step['completed_at'] is None]
-    scheduled_only = (status == 'paused' and bool(open_items) and not remaining
-                      and all(item['derived']['scheduled_only'] for item in open_items))
-    return {**goal, 'status': status, 'done_at': goal['closure']['at'] if goal['closure'] else None,
-            'remaining_steps': remaining, 'scheduled_only': scheduled_only,
+    steps = project_steps(goal['steps'], deliverables)
+    remaining = [step for step in steps if step['completed_at'] is None]
+    done_at = goal_done_at(goal, deliverables, steps)
+    activities = agent_activity or {}
+    live = []
+    for item in open_items:
+        activity = activities.get(item.get('owner'))
+        if activity and not activity['archived'] and activity['status'] in LIVE_STATUSES:
+            live.append(item)
+    running = next((status for status in RUNNING if any(item['status'] == status for item in live)), None)
+    owner_waiting = any(wait['for'].casefold() == repository['project_owner'].casefold() for wait in waits)
+    scheduled_slugs = {item['deliverable'] for item in open_items if item['derived']['scheduled_only']}
+    scheduled = (bool(open_items) and len(scheduled_slugs) == len(open_items)
+                 and all(step.get('deliverable') in scheduled_slugs for step in remaining))
+    blocked = any(item['status'] == 'blocked' or item['blockers'] for item in open_items)
+    status = ('done' if done_at else 'active' if live else 'waiting_on_owner' if owner_waiting
+              else 'scheduled' if scheduled else 'blocked' if blocked else 'idle')
+    activation = None
+    if status == 'scheduled':
+        activation = min((row['derived']['activation_at'] for item in open_items
+                          for row in [*item['questions'], item['owner_wait'] or {}] if is_scheduled(row)),
+                         key=datetime.fromisoformat)
+    idle_hours = None
+    if status == 'idle':
+        last_activity = max([datetime.fromisoformat(goal['updated_at']),
+                            *(datetime.fromisoformat(item['updated_at']) for item in deliverables),
+                            *(activity['last_activity_at'] for item in open_items
+                              if (activity := activities.get(item.get('owner'))) and activity['last_activity_at'])])
+        idle_hours = max(0, (timestamp - last_activity) // timedelta(hours=1))
+    return {**goal, 'status': status, 'done_at': done_at, 'steps': steps,
+            'remaining_steps': remaining, 'scheduled_only': status == 'scheduled',
+            'activation_at': activation, 'idle_hours': idle_hours,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
             'wait_since': waits[0]['since'] if waits else None}
 
@@ -601,7 +680,9 @@ def stale_goal(goal, timestamp, threshold):
     reasons = []
     if days >= threshold:
         reasons.append('no_movement')
-    if goal['status'] == 'paused' and goal['remaining_steps']:
+    # Keep the existing stale-check reasons while projected goal labels evolve.
+    if (goal['remaining_steps'] and not goal['owner_waits']
+            and not any(item['status'] in RUNNING for item in goal['deliverables'])):
         reasons.append('paused_with_steps')
     if not reasons:
         return None

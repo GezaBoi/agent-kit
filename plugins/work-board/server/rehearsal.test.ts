@@ -168,7 +168,7 @@ test("goal progress uses the first open step and counts distinct phases in step 
 });
 
 test("goal sidebar keeps one row per goal and one oldest-first row per actionable ask", async (t) => {
-  const { goalOverview } = await import("../client/goal-data");
+  const { goalOverview, goalStatusLabel } = await import("../client/goal-data");
   const { boardGoalListRpc } = await import("../shared/board");
   const f = await fixture(t);
   f.cli(f.repo, "goal", "create", "Release", "--id", "release");
@@ -182,8 +182,11 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "ask", "work", "Internal scope?", "--id", "q-seen", "--by", "reviewer");
   f.cli(f.repo, "seen", "work", "q-seen");
   f.cli(f.repo, "ask", "work", "Untriaged?", "--id", "q-open", "--by", "reviewer");
-  f.cli(f.repo, "add", "Running", "--deliverable", "running", "--goal-id", "release");
+  f.cli(f.repo, "add", "Running", "--deliverable", "running", "--owner", "reviewer", "--goal-id", "release");
   f.cli(f.repo, "start", "running", "--next", "Finish");
+  const records = join(f.base, "paseo", "agents", "example-provider");
+  await mkdir(records, { recursive: true });
+  await writeFile(join(records, "reviewer.json"), JSON.stringify({ id: "reviewer", lastStatus: "running" }));
   f.cli(f.repo, "add", "Waiting", "--deliverable", "waiting", "--goal-id", "release");
   f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
@@ -199,7 +202,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
     [question, "Approve the release notes", "Approve timing?", "Review the sketch", "Foreign ask"]);
   const active = model.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(active.goal.status, "active");
-  assert.equal(active.stage, "active");
+  assert.equal(goalStatusLabel(active.goal), "Active");
   assert.equal(active.asks.length, 4);
   assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 5);
   const first = model.waiting[0];
@@ -223,7 +226,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const updated = goalOverview(refreshed.repositories, Date.now());
   assert.deepEqual(updated.waiting.map(({ text }) => text), ["Approve the release notes", "Foreign ask"]);
   const reviewed = updated.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
-  assert.equal(reviewed.stage, "review");
+  assert.equal(goalStatusLabel(reviewed.goal), "In review");
   assert.equal(reviewed.asks.length, 1);
 
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
@@ -232,11 +235,11 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const review = { ...active.goal, id: "review", running_status: "in_review" as const, deliverables: [{
     ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
   }], owner_waits: [], wait_since: null };
-  const paused = { ...review, id: "paused", status: "paused" as const, deliverables: [] };
-  const stale = { ...paused, id: "stale", updated_at: new Date(now - 2 * 86_400_000).toISOString() };
-  const many = Array.from({ length: 10 }, (_, index) => ({ ...paused, id: `paused-${index}` }));
-  const sections = goalOverview([{ ...local, goals: [...many, paused, stale, recent, old, review, active.goal] }], now);
-  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ stage }) => stage), ["active", "review", "stale"]);
+  const idle = { ...review, id: "idle", status: "idle" as const, idle_hours: 3, deliverables: [] };
+  const blocked = { ...idle, id: "blocked", status: "blocked" as const };
+  const many = Array.from({ length: 10 }, (_, index) => ({ ...idle, id: `idle-${index}` }));
+  const sections = goalOverview([{ ...local, goals: [...many, idle, blocked, recent, old, review, active.goal] }], now);
+  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)), ["Active", "In review", "Blocked"]);
   assert.equal(sections.groups[0].rows.length, 14);
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });
@@ -273,7 +276,7 @@ test("goal sidebar groups parked goals and omits only empty parked implicit goal
   const model = goalOverview(sidebar, Date.now());
   const local = model.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
   assert.deepEqual(local.rows.map(({ goal }) => goal.id), ["release"]);
-  assert.equal(local.rows[0].stage, "waiting");
+  assert.equal(local.rows[0].goal.status, "waiting_on_owner");
   assert.deepEqual(local.parked.map(({ goal }) => goal.id).sort(), [attached.id, "later"].sort());
   assert.ok(model.groups.some(({ repo, parked }) => repo.repository_key !== f.target.repositoryKey && !parked.length));
   assert.deepEqual(model.waiting.map(({ key }) => key), before.waiting.map(({ key }) => key));
@@ -1013,8 +1016,8 @@ test("Later preserves independent active asks in Goals and All Deliverables", as
   assert.equal(questionAsk(at + 2 * 86_400_000).aged, true);
 });
 
-test("scheduled-only goals skip the stale label and explicit next work stays visible", async (t) => {
-  const { goalStage } = await import("../client/goal-data");
+test("scheduled-only goals show their activation and explicit next work stays visible", async (t) => {
+  const { goalStatusLabel } = await import("../client/goal-data");
   const f = await fixture(t);
   const scope = { kind: "global" } as const;
   const date = "2099-12-16";
@@ -1024,9 +1027,10 @@ test("scheduled-only goals skip the stale label and explicit next work stays vis
     return repositories.find(({ projectId }) => projectId === "project")!.goals[0];
   }
   let goal = await current();
-  const afterFiveDays = Date.parse(goal.updated_at) + 5 * 86_400_000;
   assert.equal(hasCurrentWork(goal.deliverables[0]), false);
-  assert.equal(goalStage(goal, [], afterFiveDays), "paused");
+  assert.equal(goal.status, "scheduled");
+  assert.equal(goal.activation_at, "2099-12-15T23:00:00.000000Z");
+  assert.match(goalStatusLabel(goal), /^Scheduled · /);
   const badge = await f.rpc(boardAttentionRpc, {});
   assert.deepEqual(badge, { workspaces: [], next_activation: "2099-12-15T23:00:00.000000Z" });
   f.cli(f.repo, "start", "work", "--next", "Implement validation");
@@ -1034,7 +1038,37 @@ test("scheduled-only goals skip the stale label and explicit next work stays vis
   goal = await current();
   assert.equal(goal.deliverables[0].next, "Implement validation");
   assert.equal(hasCurrentWork(goal.deliverables[0]), true);
-  assert.equal(goalStage(goal, [], afterFiveDays), "stale");
+  assert.equal(goalStatusLabel(goal), "Idle · 0h");
+});
+
+test("Queue summaries use scoped goal projections without losing deliverable titles", async (t) => {
+  const { findGoal, goalLabelsByDeliverable, goalStatusSummary } = await import("../client/goal-data");
+  const { boardGoalLeadRpc } = await import("../shared/board");
+  const f = await fixture(t);
+  const { scope, repositoryKey } = f.target;
+  const before = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
+  const [original] = before.repositories[0].goals;
+  f.cli(f.repo, "add", "Second delivery", "--goal", original.title, "--deliverable", "second");
+  f.cli(f.repo, "waiting", "work", "--reason", "First review", "--question", "q-rate", "--not-before", "2099-12-16");
+  f.cli(f.repo, "waiting", "second", "--reason", "Second review", "--not-before", "2099-12-17");
+  f.cli(f.repo, "goal", "step", "add", original.id, "Ship second", "--deliverable", "second");
+  const scoped = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
+  const [group] = scoped.repositories[0].goals;
+  const [alias] = group.aliases!;
+  assert.equal(group.id, original.id);
+  assert.equal(findGoal(scoped.repositories[0].goals, alias), group);
+  assert.equal((await f.rpc(boardGoalLeadRpc, { scope, repositoryKey, goalId: alias })).lead?.agentId, "lead");
+  assert.equal(group.steps[0].deliverable, "second");
+  const labels = goalLabelsByDeliverable(scoped.repositories);
+  assert.deepEqual(labels.get(`${repositoryKey}/work`), labels.get(`${repositoryKey}/second`));
+  const { repositories } = await f.rpc(boardListRpc, { scope });
+  const queue = projectQueue(repositories, labels);
+  assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));
+  assert.ok(queue.later[1].title.includes(" · Second delivery · Scheduled"));
+  assert.equal(goalStatusSummary(scoped.repositories), "Scheduled 1");
+  assert.equal(goalStatusSummary([{ ...scoped.repositories[0], goals: [
+    group, { ...group, status: "blocked" }, { ...group, status: "idle" },
+  ] }]), "Scheduled 1 · Blocked 1 · Idle 1");
 });
 
 test("board refresh waits for the earliest boundary and retains polling on older responses", async () => {

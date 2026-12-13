@@ -135,6 +135,7 @@ const goalStep = z.object({
   id: slug,
   text: z.string(),
   phase: z.string().optional(),
+  deliverable: slug.optional(),
   created_at: timestamp,
   completed_at: timestamp.nullable(),
 });
@@ -147,15 +148,18 @@ const goalClosure = z.object({
 });
 const boardGoal = z.object({
   id: slug,
+  aliases: z.array(slug).optional(),
   title: z.string(),
   implicit: z.boolean(),
-  status: z.enum(["active", "waiting_on_owner", "paused", "done"]),
+  status: z.enum(["active", "waiting_on_owner", "scheduled", "blocked", "idle", "done"]),
   created_at: timestamp,
   updated_at: timestamp,
   done_at: timestamp.nullable(),
   steps: z.array(goalStep),
   remaining_steps: z.array(goalStep),
   scheduled_only: z.boolean().optional(),
+  activation_at: timestamp.nullable(),
+  idle_hours: z.number().int().nonnegative().nullable(),
   deliverables: z.array(boardItem),
   owner_waits: z.array(z.object({
     deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,

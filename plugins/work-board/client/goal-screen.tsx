@@ -5,7 +5,7 @@ import { View } from "react-native";
 import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
 import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
-import { goalAsks, goalProgress } from "./goal-data";
+import { findGoal, goalAsks, goalProgress, goalStatusLabel } from "./goal-data";
 import { GoalsOverview, sinceLabel } from "./goals-sidebar";
 import { boardRefreshMs } from "./scope";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useColors } from "./ui";
@@ -45,7 +45,7 @@ function GoalContent({ params, host, navigation, open }: Props) {
   const scope = goalScope(params);
   const list = useGoalList({ scope, repositoryKey: key });
   const repo = list.data?.repositories.find((row) => row.repository_key === key);
-  const goal = repo?.goals.find(({ id }) => id === goalId);
+  const goal = repo && findGoal(repo.goals, goalId);
   const item = goal?.deliverables.find((row) => row.repository_key === key && row.deliverable === deliverable);
   const { deliverable: _deliverable, ...parent } = params;
   const now = list.dataUpdatedAt;
@@ -138,9 +138,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
     ? item.questions.filter((q) => q.answer && (recent.has(questionKey(item, q.id))
       || (item === focusItem && q.id === params.questionId))).map((question) => ({ item, question })) : []);
   const progress = goalProgress(goal.steps);
-  const status = goal.status === "done" ? "Done" : goal.status === "active"
-    ? (goal.running_status === "in_review" ? "In review" : "Active")
-    : goal.status === "waiting_on_owner" ? asks.length ? "Waiting on you" : "Waiting on owner" : "Paused";
+  const status = goal.status === "waiting_on_owner" && asks.length ? "Waiting on you" : goalStatusLabel(goal);
   return <>
     <View style={styles.stack}>
       <View style={styles.row}>
@@ -151,7 +149,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
       </View>
       <Copy heading="page">{goal.title}</Copy>
       <Copy tone="muted">Created {age(goal.created_at, now)} · Updated {age(goal.updated_at, now)}</Copy>
-      {goal.parked && goal.status === "paused" && <Copy tone="muted">{goal.parked.reason}</Copy>}
+      {goal.parked && goal.status !== "done" && <Copy tone="muted">{goal.parked.reason}</Copy>}
       <PhaseProgress steps={goal.steps} />
     </View>
     {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>

@@ -143,6 +143,9 @@ def wait_findings(item, timestamp, prs):
 
 
 def goal_findings(goal, items, owner):
+    steps = store.project_steps(goal['steps'], items)
+    if store.goal_done_at(goal, items, steps):
+        return
     identifier = goal['id']
     create = f'agent-kit board add "<deliverable title>" --deliverable "<slug>" --goal-id {identifier}'
     active = [item for item in items if item['status'] != 'done']
@@ -164,7 +167,7 @@ def goal_findings(goal, items, owner):
                    message='Parked reason appears to require the owner. Reopen and ask on a linked deliverable. Add one if needed.',
                    fixes=fixes)
 
-    remaining = [step for step in goal['steps'] if step['completed_at'] is None]
+    remaining = [step for step in steps if step['completed_at'] is None]
     if not parked and not remaining and not any(item['status'] in store.RUNNING for item in items):
         yield dict(code='goal_without_work', message='Open goal has no remaining steps or running deliverables.',
                    fixes=[f'agent-kit board goal step add {identifier} "<next step>"'])
@@ -181,24 +184,21 @@ def goal_findings(goal, items, owner):
 
 def lint_repository(data, repository, cwd, timestamp):
     findings = []
-    grouped = {}
     prs = PullRequests(cwd, repository['repository_key'])
     goals = data['goals']
     for deliverable, item in sorted(data['items'].items()):
         identifier = store.goal_id(item)
-        if identifier in goals:
-            grouped.setdefault(identifier, []).append(item)
-        else:
+        if identifier not in goals:
             findings.append(dict(code='unlinked_deliverable' if identifier is None else 'dangling_deliverable',
                                  deliverable=deliverable, goal_id=identifier,
                                  message='Deliverable needs a saved goal link.',
                                  fixes=[f'agent-kit board goal attach OPEN_GOAL_ID {deliverable}']))
         for finding in wait_findings(item, timestamp, prs):
             findings.append(dict(finding, deliverable=deliverable, goal_id=identifier))
-    for identifier, goal in sorted(goals.items()):
-        if not goal['closure']:
-            for finding in goal_findings(goal, grouped.get(identifier, []), repository['project_owner']):
-                findings.append(dict(finding, goal_id=identifier))
+    for members, items in store.goal_groups(data, synthesize=False):
+        goal = store.combined_goal(members)
+        for finding in goal_findings(goal, items, repository['project_owner']):
+            findings.append(dict(finding, goal_id=goal['id']))
     return {**repository, 'findings': findings, 'unavailable_pr_checks': prs.unavailable}
 
 

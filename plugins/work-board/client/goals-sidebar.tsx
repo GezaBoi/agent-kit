@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
-import { goalOverview, goalProgress, type GoalAsk, type GoalStage } from "./goal-data";
+import { goalOverview, goalProgress, goalStatusLabel, type GoalAsk } from "./goal-data";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 
@@ -29,36 +29,33 @@ function RowText({ theme, text, small, muted, warning, lines = 1 }: {
   }}>{text}</Text>;
 }
 
-function statusLine(goal: BoardGoal, stage: GoalStage, now: number) {
-  if (stage === "waiting") return goal.owner_waits[0]
-    ? `Waiting on ${goal.owner_waits[0].for} ${sinceLabel(goal.owner_waits[0].since, now)}` : "Waiting on owner";
-  if (stage === "done" && goal.done_at) return `Done ${sinceLabel(goal.done_at, now).replace(/^since /, "")}`;
-  if (stage === "stale") return `Stale · no update ${sinceLabel(goal.updated_at, now)}`;
-  if (stage === "paused") return goal.parked?.reason ? `Paused · ${goal.parked.reason}` : "Paused";
-  if (stage === "review") {
+function statusLine(goal: BoardGoal, now: number) {
+  const label = goalStatusLabel(goal);
+  if (goal.status === "done" && goal.done_at) return `${label} ${sinceLabel(goal.done_at, now).replace(/^since /, "")}`;
+  if (goal.status === "idle" && goal.parked) return `${label} · ${goal.parked.reason}`;
+  if (goal.status === "active" && goal.running_status === "in_review") {
     const review = goal.deliverables.find((item) => item.status === "in_review");
     const pr = review?.pr;
-    return pr ? `In review · PR #${pr.number}${pr.review ? ` · ${pr.review}` : ""}` : "In review";
+    if (pr) return `${label} · PR #${pr.number}${pr.review ? ` · ${pr.review}` : ""}`;
   }
-  const count = goal.remaining_steps.length;
-  const next = goal.deliverables.find(({ status }) => status === "in_progress")?.next;
-  return [count ? `${count} ${count === 1 ? "step" : "steps"} left` : "", next].filter(Boolean).join(" · ") || "In progress";
+  if (goal.status === "active") {
+    const count = goal.remaining_steps.length;
+    const next = goal.deliverables.find((item) => item.status === "in_progress")?.next;
+    return [label, count ? `${count} ${count === 1 ? "step" : "steps"} left` : "", next].filter(Boolean).join(" · ");
+  }
+  return label;
 }
 
-function GoalRow({ theme, repo, goal, stage, asks, now, open }: {
-  theme: Theme; repo: GoalRepository; goal: BoardGoal; stage: GoalStage; asks: GoalAsk[];
+function GoalRow({ theme, repo, goal, asks, now, open }: {
+  theme: Theme; repo: GoalRepository; goal: BoardGoal; asks: GoalAsk[];
   now: number; open: OpenGoal;
 }) {
   const { colors } = theme;
   const phase = goal.status !== "done" && goalProgress(goal.steps).chip;
-  const staleDays = Math.floor((now - Date.parse(goal.updated_at)) / 86_400_000);
-  const chip = phase || (stage === "review" ? "In review" : stage === "stale" ? `Stale · ${staleDays}d`
-    : stage === "paused" ? "Paused" : stage === "done" ? "Done" : null);
-  const muted = stage === "paused" || stage === "done";
+  const muted = goal.status === "idle" || goal.status === "scheduled" || goal.status === "done";
   const pointer = asks[0] ? `↑ Waiting on you ${sinceLabel(asks[0].since, now)}` : null;
-  const running = stage === "active" || stage === "review";
-  const summary = pointer && running ? (stage === "review" ? "In review" : "In progress")
-    : pointer ?? statusLine(goal, stage, now);
+  const running = goal.status === "active";
+  const summary = pointer && !running ? pointer : statusLine(goal, now);
   return <Pressable
     accessibilityRole="button"
     accessibilityLabel={`${goal.title}, ${summary}${pointer && running ? `, ${pointer}` : ""}${phase ? `, ${phase}` : ""}`}
@@ -66,14 +63,14 @@ function GoalRow({ theme, repo, goal, stage, asks, now, open }: {
     style={({ pressed }) => ({
       minHeight: 44, paddingHorizontal: 10, paddingVertical: 6, gap: 8, flexDirection: "row",
       alignItems: "center", borderWidth: 1, borderRadius: 6, borderColor: colors.border,
-      borderStyle: stage === "stale" ? "dashed" : "solid", backgroundColor: pressed ? colors.surface2 : colors.surface1,
+      backgroundColor: pressed ? colors.surface2 : colors.surface1,
     })}
   >
     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
       <RowText theme={theme} text={goal.title} muted={muted} lines={2} />
       <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 6 }}>
-        {chip && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
-          <RowText theme={theme} text={chip} small muted={!phase} />
+        {phase && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
+          <RowText theme={theme} text={phase} small />
         </View>}
         <RowText theme={theme} text={summary} small muted warning={Boolean(pointer && !running)} />
       </View>
@@ -120,7 +117,7 @@ function ProjectGoals({ group, theme, now, open }: {
         style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowParked((shown) => !shown)}>
         <RowText theme={theme} text={`Parked (${parked.length}) · ${showParked ? "Hide" : "Show"}`} small muted />
       </Pressable>
-      {showParked && parked.map((row) => <GoalRow key={row.goal.id} {...row} stage="paused"
+      {showParked && parked.map((row) => <GoalRow key={row.goal.id} {...row}
         repo={repo} theme={theme} now={now} open={open} />)}
     </>}
   </View>;
@@ -186,7 +183,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
           <RowText theme={theme} text={`${model.recent.length} done this week · ${showDone ? "Hide" : "Show ›"}`} small muted />
         </Pressable>
         {showDone && model.recent.map(({ repo, goal }) => <GoalRow key={`${repo.repository_key}/${goal.id}`}
-          repo={repo} goal={goal} stage="done" asks={[]} theme={theme} now={now} open={openGoal} />)}
+          repo={repo} goal={goal} asks={[]} theme={theme} now={now} open={openGoal} />)}
       </View>}
     </>}
   </ScrollView>;

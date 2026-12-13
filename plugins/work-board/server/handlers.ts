@@ -190,7 +190,8 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const repo = scope.kind === "global"
       ? (await cli.goalsAll()).repositories.find((row) => row.repository_key === repositoryKey)
       : await cli.goals(location.cwd);
-    const goal = repo?.repository_key === repositoryKey && repo.goals.find(({ id }) => id === goalId);
+    const goal = repo?.repository_key === repositoryKey
+      && repo.goals.find(({ id, aliases }) => id === goalId || aliases?.includes(goalId));
     if (!goal || goal.deliverables.some((item) => item.repository_key !== repositoryKey)) {
       throw new Error("The selected goal does not belong to this board repository.");
     }

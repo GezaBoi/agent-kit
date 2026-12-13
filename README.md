@@ -439,6 +439,9 @@ agent-kit board goal create "Make onboarding easier" --id onboarding --step "Rev
 agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding
 agent-kit board goal attach onboarding existing-deliverable
 agent-kit board goal step add onboarding "Get feedback" --phase "Review"
+agent-kit board goal step add onboarding "Publish the guide" --deliverable guide
+agent-kit board goal step link onboarding STEP_ID guide
+agent-kit board goal step unlink onboarding STEP_ID
 agent-kit board goal step complete onboarding STEP_ID
 agent-kit board goal step remove onboarding STEP_ID
 agent-kit board goal list --json
@@ -450,14 +453,25 @@ agent-kit board goal done onboarding --owner-approval "Owner's approval in proje
 agent-kit board goal reopen onboarding
 ```
 
-Goals are active while any child is in progress or in review, waiting on the
-owner when no child is running and a child awaits the owner, and paused otherwise.
-Only explicit closure marks a goal done. Closure requires no running children.
-Reopen a closed goal before starting or moving its children, attaching more
-children, or editing its steps. Reopening retains earlier closure records.
-Attaching moves the deliverable to the selected goal and leaves its previous goal
-open. `board add --goal "legacy text"` still sets the deliverable's goal text and
-can be combined with `--goal-id`.
+A linked step follows the completion time of a deliverable in the same goal.
+Starting that deliverable again reopens the step. Unlinking restores its manual
+completion state. Unlink or remove any referencing steps before moving a
+deliverable to another goal. `board add --goal "legacy text"` still sets the
+deliverable's goal text and can be combined with `--goal-id`.
+
+A goal shows **Done** once all attached deliverables and steps are complete and
+there is at least one deliverable or step. Adding or reopening work can change
+that projected status. Explicit closure takes precedence and requires no
+running deliverables. Reopen an explicitly closed goal before editing its steps,
+starting or moving its deliverables, or adding work to it. Reopening retains
+earlier closure records.
+
+Open goals show **Active** when an open deliverable's owner was last known to be
+running or initializing, then **Waiting on owner** for an actionable owner wait.
+When all remaining work is scheduled, the goal shows **Scheduled** and the
+earliest activation. Otherwise, blockers take precedence over **Idle**. Idle
+hours use the latest known goal, deliverable, or open deliverable owner's
+activity. Deliberately parked goals retain their reason.
 
 The owner uses `--as-owner` directly. An orchestrator uses `--owner-approval`
 with a reference to explicit approval and attribution from `PASEO_AGENT_ID` or
@@ -467,10 +481,11 @@ files and on callers following the owner approval rules.
 
 The first local goal read or successful board write upgrades an existing
 board from version 1 to 2 in the same file under the repository lock with an
-atomic replacement. Each legacy deliverable gets its own implicit goal, even
-when legacy goal text is shared or the deliverable is already done. Its fields
-and timestamps are preserved, and a completed deliverable's goal starts paused.
-A standalone `board add` also creates an implicit goal. Global reads project old
+atomic replacement. Each legacy deliverable gets a saved implicit goal with its
+original fields and timestamps. A standalone `board add` also creates a saved
+implicit goal. Goal lists group implicit goals with the exact same title within
+each repository. The oldest member supplies the group ID and other saved IDs
+remain usable. Explicit goals have their own rows. Global reads project old
 boards in memory with the same IDs. Listing a repository with no board creates
 no state.
 
@@ -479,9 +494,11 @@ Local goal JSON has `repository_key`, `project`, `project_owner`, `cwd`,
 `repositories` and omits `workspace_root`. Identify a goal by the repository
 key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
 `created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
-`closure`, `prior_closures`, and the last `parked` note. Step records have
-`id`, `text`, `created_at`, nullable `completed_at` and an optional single-line
-`phase` label. Each goal nests its board items in `deliverables`. `owner_waits`
+`closure`, `prior_closures`, and the last `parked` note. Grouped goals include
+`aliases`. Scheduled goals report `activation_at`, and idle goals report
+`idle_hours`. Step records have `id`, `text`, `created_at`, nullable
+`completed_at`, an optional single-line `phase` label and an optional linked
+`deliverable` slug. Each goal nests its board items in `deliverables`. `owner_waits`
 contains waiting deliverable slugs, recipients (`for`), reasons and `since`
 timestamps, even when a sibling is running. A question with the owner
 includes its `question_id` and uses its routing time or activation time, whichever is later. A standalone owner wait or
