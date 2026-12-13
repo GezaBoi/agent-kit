@@ -17,7 +17,8 @@ import {
 } from "../client/view-data";
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
-import { projectQueue, queueToday, queueTurn } from "../client/queue-data";
+import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
+import { liveCards } from "../client/live-questions";
 import { runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
@@ -575,6 +576,24 @@ test("Queue ranks questions before standalone waits across projects and Skip is 
   assert.deepEqual(cards.map((card) => card.kind === "question" ? card.question.id : card.wait.reason),
     ["q-stage", "q-rate", "Verify the handoff", "Confirm the rollout"]);
   assert.deepEqual(later.map(({ text }) => text), ["In the future", "Schedule this?"]);
+  const live = ["claude", "codex"].flatMap((provider) => {
+    const questions = [{ ...(provider === "codex" ? { id: "decision" } : {}), header: "Decision",
+      question: "Proceed?", options: [{ label: "Proceed" }] }];
+    return liveCards("fixture-host", { agent: {
+      id: provider, provider, title: null, labels: { role: "Orchestrator" },
+      pendingPermissions: [{
+        provider, id: "approval", name: "Review plan", kind: "plan",
+      }, {
+        provider, id: "question", name: provider === "claude" ? "AskUserQuestion" : "request_user_input", kind: "question",
+        input: { questions }, ...(provider === "codex" ? { metadata: { questions } } : {}),
+      }],
+    } });
+  });
+  const mixed = mergeQueue(cards, live);
+  assert.deepEqual(live.filter(({ form }) => form).map(({ form }) => form?.provider), ["claude", "codex"]);
+  assert.deepEqual(mixed.map((card) => card.kind === "live" ? card.requestKind : card.kind),
+    ["question", "question", "question", "question", "plan", "plan", "wait", "wait"]);
+  assert.equal(queueTurn(mixed.slice(2), new Set([live[1].key])).card, live[3]);
   const before = await readFile(f.argvLog, "utf8");
   const skipped = new Set([cards[0].key]);
   assert.deepEqual(queueTurn(cards, skipped), { card: cards[1], skippedCount: 1 });

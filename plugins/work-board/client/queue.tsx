@@ -1,28 +1,34 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import { useActionHandler, useActionScope, useAgent, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import { boardNotBefore, boardQueueActionRpc } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { Surface } from "./board";
 import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList } from "./data";
 import { Later } from "./later";
-import { choiceActions, projectQueue, queueActionScope, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
+import { LiveQuestionCard } from "./live-question-card";
+import { observeLiveQuestions } from "./live-question-directory";
+import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
+import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
 import { QueueChoices, QueueLayout } from "./queue-layout";
 import { goalScreenId, screenId } from "./scope";
 import { age, Button, Card, Copy, Input, styles } from "./ui";
 import { scopedTarget } from "./views";
 
 const globalScope = { kind: "global" } as const;
+const liveVerificationDelayMs = 4_000;
+type LiveDirectory = { cards: LiveCard[]; complete: boolean; error?: Error };
 
 export function QueueScreen(props: PluginScreenProps) {
   return <Surface {...props}><QueueContent key={props.host.id} {...props} /></Surface>;
 }
 
-function QueueContent({ host, layout, theme, openScreen }: PluginScreenProps) {
+function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScreenProps) {
   const board = useBoardList(host.id, globalScope);
   const cache = useQueryClient();
+  const { agents } = usePaseo();
   const projection = useMemo(() => projectQueue(board.data?.repositories ?? []), [board.data]);
   const [skipped, setSkipped] = useState<ReadonlySet<string>>(() => new Set());
   const [lastAnswerKey, setLastAnswerKey] = useState<string>();
@@ -31,7 +37,39 @@ function QueueContent({ host, layout, theme, openScreen }: PluginScreenProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const busy = useRef(false);
-  const { card, skippedCount } = queueTurn(projection.cards, skipped);
+  const [live, setLive] = useState<LiveDirectory>();
+  const [liveRefresh, setLiveRefresh] = useState(0);
+  const latestLive = useRef<LiveDirectory | undefined>(undefined);
+  const checkTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const mounted = useRef(false);
+  const submitted = useRef(new Set<string>());
+  const [liveStatuses, setLiveStatuses] = useState<ReadonlyMap<string, "waiting" | "unconfirmed">>(new Map());
+  const [changed, setChanged] = useState<ReadonlyMap<string, string>>(new Map());
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      for (const timer of checkTimers.current.values()) clearTimeout(timer);
+      checkTimers.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const stop = observeLiveQuestions(agents, host.id, (cards, complete, error) => {
+      const directory = { cards, complete, error };
+      latestLive.current = directory;
+      setLive(directory);
+    });
+    return () => {
+      latestLive.current = undefined;
+      stop();
+    };
+  }, [agents, host.id, liveRefresh]);
+
+  const liveCards = live?.cards.filter(({ key, form }) => !form || changed.get(key) !== form.signature) ?? [];
+  const boardCards = live?.complete || live?.error ? projection.cards : projection.cards.filter(({ kind }) => kind === "question");
+  const { card, skippedCount } = queueTurn(mergeQueue(boardCards, liveCards), skipped);
   const lastAnswer = projection.answers.find(({ key }) => key === lastAnswerKey);
   const today = board.data?.ownerTimezone
     ? queueToday(board.data.repositories, Date.now(), board.data.ownerTimezone) : null;
@@ -51,6 +89,50 @@ function QueueContent({ host, layout, theme, openScreen }: PluginScreenProps) {
     }
   }
 
+  function skip(key: string) {
+    if (busy.current) return;
+    setError(undefined);
+    setSkipped((current) => new Set([...current, key]));
+  }
+
+  function answerLive(target: LiveCard, answers: readonly LiveAnswer[]) {
+    const signature = target.form?.signature;
+    if (!signature || submitted.current.has(target.key)) return;
+    void act(async () => {
+      const result = await submitLiveQuestion(agents, target, answers, () =>
+        latestLive.current?.cards.some(({ key, form }) => key === target.key && form?.signature === signature) === true);
+      if (!mounted.current) return;
+      if (result === "changed") {
+        setChanged((current) => new Map(current).set(target.key, signature));
+      } else if (result === "waiting" || result === "unconfirmed") {
+        submitted.current.add(target.key);
+        const observedGone = () => {
+          const directory = latestLive.current;
+          return directory?.complete === true && !directory.cards.some(({ key }) => key === target.key);
+        };
+        if (!observedGone()) setLiveStatuses((current) => new Map(current).set(target.key, result));
+        if (result === "waiting" && !observedGone()) {
+          const timer = setTimeout(async () => {
+            const outcome = observedGone() ? "gone" : await checkLiveDispatch(agents, target);
+            if (checkTimers.current.get(target.key) !== timer) return;
+            checkTimers.current.delete(target.key);
+            if (observedGone() || outcome === "gone") {
+              setChanged((current) => new Map(current).set(target.key, signature));
+              setLiveStatuses((current) => {
+                const next = new Map(current);
+                next.delete(target.key);
+                return next;
+              });
+            } else {
+              setLiveStatuses((current) => new Map(current).set(target.key, "unconfirmed"));
+            }
+          }, liveVerificationDelayMs);
+          checkTimers.current.set(target.key, timer);
+        }
+      }
+    });
+  }
+
   return <QueueLayout compact={layout.compact}>
     <View style={styles.split}>
       <Copy heading="page">Queue</Copy>
@@ -62,22 +144,27 @@ function QueueContent({ host, layout, theme, openScreen }: PluginScreenProps) {
             setError(undefined);
             void board.refetch();
             void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "preview"] });
+            latestLive.current = undefined;
+            setLive(undefined);
+            setChanged(new Map());
+            setLiveRefresh((current) => current + 1);
           }} />
       </View>
     </View>
     {board.isError && <Copy tone="warning">{errorText(board.error)}</Copy>}
+    {live?.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
     {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
     {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
     {lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
-    {card ? <CurrentCard key={card.key} card={card} hostId={host.id} desktop={layout.platform === "web"}
-      busy={pending} act={act} skip={() => {
-        if (busy.current) return;
-        setError(undefined);
-        setSkipped((current) => new Set([...current, card.key]));
-      }} answering={() => setLastAnswerKey(card.key)} />
-      : board.data ? <Card><Copy heading="section">
+    {card?.kind === "live" ? <LiveQuestionCard key={card.key} card={card} busy={pending}
+      status={liveStatuses.get(card.key) ?? (submitted.current.has(card.key) ? "unconfirmed" : undefined)}
+      answer={(answers) => answerLive(card, answers)}
+      skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />
+      : card ? <CurrentCard key={card.key} card={card} hostId={host.id} desktop={layout.platform === "web"}
+        busy={pending} act={act} skip={() => skip(card.key)} answering={() => setLastAnswerKey(card.key)} />
+      : board.data && live?.complete && !board.isError && !live.error ? <Card><Copy heading="section">
         {skippedCount ? "You’ve reached the end of Queue" : "Nothing needs you"}
-      </Copy></Card> : board.isFetching ? <Copy tone="muted">Loading Queue…</Copy> : null}
+      </Copy></Card> : (board.isFetching || (!live?.complete && !live?.error)) && <Copy tone="muted">Loading Queue…</Copy>}
     {skippedCount > 0 && <View style={styles.row}>
       <Button label={`Revisit skipped (${skippedCount})`} disabled={pending}
         press={() => { setError(undefined); setSkipped(new Set()); }} />

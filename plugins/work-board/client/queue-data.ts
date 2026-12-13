@@ -1,5 +1,6 @@
 import type { BoardItem } from "../shared/board";
 import type { Repository } from "./data";
+import type { LiveCard } from "./live-questions";
 import { laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder, visibleOwnerWait } from "./view-data";
 
 type Question = BoardItem["questions"][number];
@@ -58,7 +59,16 @@ export function projectQueue(repositories: readonly Repository[]) {
   return { cards: [...questions, ...waits], later, answers };
 }
 
-export function queueTurn(cards: readonly QueueCard[], skipped: ReadonlySet<string>) {
+export function mergeQueue(cards: readonly QueueCard[], live: readonly LiveCard[]) {
+  return [
+    ...cards.filter(({ kind }) => kind === "question"),
+    ...live.filter(({ requestKind }) => requestKind === "question"),
+    ...live.filter(({ requestKind }) => requestKind !== "question"),
+    ...cards.filter(({ kind }) => kind === "wait"),
+  ];
+}
+
+export function queueTurn<T extends { key: string }>(cards: readonly T[], skipped: ReadonlySet<string>) {
   const card = cards.find(({ key }) => !skipped.has(key));
   const skippedCount = cards.filter(({ key }) => skipped.has(key)).length;
   return { card, skippedCount };

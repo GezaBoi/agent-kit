@@ -1,6 +1,7 @@
 # Unreleased
 
 - Open Work Board to Queue, with one owner question or wait at a time across projects. Answer with numbered choices or allowed free text, schedule items for Later, and see answer delivery and shipment alongside daily totals.
+- Answer pending Claude AskUserQuestion and synchronous Codex request_user_input forms from Queue. Open chat for approvals and questions that need provider-specific controls.
 
 # 0.9.6
 
