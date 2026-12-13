@@ -5,7 +5,8 @@ repository-local instruction layout. Use `--root PATH` to select a different
 worktree. Use `--rules-path PATH` to scaffold the rule sheet in a custom
 directory. Commit the generated configuration, instruction pair, and rule directory
 with the project. If the root already has instruction files or the selected rules
-directory has content, use the migration workflow. Running init again after the
+directory has content, use the
+[migration preview](instructions-migration.md). Running init again after the
 layout is configured leaves your files as they are.
 
 Keep the project overview and essential constraints in `AGENTS.md`. Place

@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from tools.cli import ArgumentParser
-from tools import instructions_proposals
+from tools import instructions_migration, instructions_proposals
 from tools.instructions_layout import scaffold, worktree_root
 
 
@@ -52,5 +52,6 @@ def main(args=None):
     check.add_argument('--json', action='store_true', help='print a structured report')
     check.set_defaults(func=check_command)
     instructions_proposals.register(commands)
+    instructions_migration.register(commands)
     options = parser.parse_args(args)
     return options.func(options)

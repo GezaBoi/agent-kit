@@ -1,0 +1,295 @@
+"""Migration proposals operate only on temporary fixture repositories."""
+
+import argparse
+from dataclasses import asdict
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools import instructions_migration as migration
+
+
+class MigrationTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve() / 'repository'
+        self.root.mkdir()
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode('utf-8'))
+
+    def plan(self, **kwargs):
+        return migration.migration_plan(self.root, **kwargs)
+
+    def edits(self, plan):
+        return {edit.path: (edit.before, edit.after) for edit in plan.edits}
+
+    def parse(self, *args):
+        parser = argparse.ArgumentParser()
+        migration.register(parser.add_subparsers(required=True))
+        return parser.parse_args(['plan', '--root', str(self.root), *args])
+
+    def test_default_routes_exact_h2_sections_without_changing_originals(self):
+        source = (
+            '# Overview\n\nStanding guidance.\n\n'
+            '## LEAD\n\n<!-- keep this comment -->\nOwn the delivery.\n\n'
+            '### Reviews\n\nKeep review records.\n\n'
+            '## Lead and Worker\n\nShared duties.\n\n'
+            '<!-- agent-kit:begin -->\n## Worker\n\nManaged text.\n<!-- agent-kit:end -->\n'
+        )
+        self.write('AGENTS.md', source)
+        self.write('packages/AGENTS.md', '## Lead\n\nLocal instructions.\n')
+        self.write('packages/CLAUDE.md', '@AGENTS.md\n')
+        plan = self.plan()
+        edits = self.edits(plan)
+        self.assertEqual(set(edits), {
+            'AGENTS.md', 'CLAUDE.md', '.agent-kit-instructions.toml', 'docs/rules/lead.md',
+        })
+        self.assertEqual(edits['docs/rules/lead.md'], (None, source[source.index('## LEAD'):source.index('## Lead and')]))
+        original, revised = edits['AGENTS.md']
+        self.assertEqual(original, source)
+        self.assertIn('## Instruction routing', revised)
+        self.assertIn('[LEAD](docs/rules/lead.md)', revised)
+        self.assertIn('## Lead and Worker\n\nShared duties.', revised)
+        self.assertRegex('\n'.join(plan.notes), 'Lead and Worker.*single role or area')
+        self.assertIn(source[source.index('<!-- agent-kit:begin -->'):], revised)
+        self.assertEqual(plan.nested, ['packages/AGENTS.md', 'packages/CLAUDE.md'])
+        self.assertEqual((self.root / 'AGENTS.md').read_bytes(), source.encode())
+        self.assertFalse((self.root / 'CLAUDE.md').exists())
+        self.assertFalse((self.root / 'docs').exists())
+
+    def test_linked_duplicate_and_fenced_headings_stay_in_place(self):
+        source = (
+            '# Project\n\n[See UI](#ui).\n\n'
+            '## UI\n\nLocal styles.\n\n'
+            '## DB\n\nSee [schema][schema].\n\n'
+            '## Tickets\n\nOwn ticket changes.\n\n'
+            '## tickets\n\nAdditional ticket instructions.\n\n'
+            '```markdown\n## Permissions\nInside a code fence.\n```\n'
+            '<!--\n## Domain\nInside a comment.\n-->\n'
+        )
+        self.write('AGENTS.md', source)
+        plan = self.plan()
+        self.assertEqual(plan.moved, {})
+        self.assertIn(source, self.edits(plan)['AGENTS.md'][1])
+        self.assertEqual(plan.retained, ['UI', 'DB', 'Tickets', 'tickets'])
+        self.assertRegex('\n'.join(plan.notes), 'UI.*link')
+        self.assertRegex('\n'.join(plan.notes), 'DB.*link')
+        self.assertRegex('\n'.join(plan.notes), '[Tt]ickets.*ambiguous')
+
+    def test_unclosed_front_matter_needs_manual_review(self):
+        source = '---\ntitle: Project\n## Worker\n\nDo not move this.\n'
+        self.write('AGENTS.md', source)
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertEqual(plan.moved, {})
+        self.assertIn('unclosed YAML front matter', '\n'.join(plan.notes))
+        self.assertEqual((self.root / 'AGENTS.md').read_text(), source)
+
+    def test_public_cli_submits_and_reports_invalid_arguments_without_tracebacks(self):
+        env = {**os.environ, 'XDG_STATE_HOME': str(self.root.parent / 'state'),
+               'AGENT_KIT_CONFIG_HOME': str(self.root.parent / 'config'),
+               'PASEO_HOME': str(self.root.parent / 'paseo'), 'PASEO_AGENT_ID': '',
+               'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+        kit = Path(migration.__file__).resolve().parents[1] / 'agent-kit'
+        source = '## Worker\n\nKeep a delivery checklist.\n'
+        self.write('AGENTS.md', source)
+        self.write('src/AGENTS.md', '# Nested instructions\n')
+        subprocess.run(['git', 'add', '.'], cwd=self.root, env=env, check=True, capture_output=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture',
+                        'commit', '-qm', 'Fixture'], cwd=self.root, env=env, check=True, capture_output=True)
+
+        def cli(*args):
+            return subprocess.run([kit, *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+
+        board = cli('board', 'add', 'Migration review', '--deliverable', 'migration', '--json')
+        self.assertEqual(board.returncode, 0, board.stderr)
+        env['GIT_LITERAL_PATHSPECS'] = '1'
+        result = cli('instructions', 'plan', '--root', str(self.root), '--json',
+                     '--submit', '--deliverable', 'migration')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['nested'], ['src/AGENTS.md'])
+        listed = cli('instructions', 'proposal-list', '--root', str(self.root))
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(plan['proposal']['id'], {item['id'] for item in json.loads(listed.stdout)})
+        self.assertEqual((self.root / 'AGENTS.md').read_text(), source)
+        self.assertFalse((self.root / '.agent-kit-instructions.toml').exists())
+        for args in (('--move', 'Invalid'), ('--submit', '--deliverable', 'Invalid slug')):
+            with self.subTest(args=args):
+                invalid = cli('instructions', 'plan', *args)
+                self.assertEqual(invalid.returncode, 2, invalid.stderr)
+                self.assertNotIn('Traceback', invalid.stderr)
+
+    def test_explicit_mappings_use_configured_rules_path_and_suppress_defaults(self):
+        self.write('.agent-kit-instructions.toml', 'rules_path = "handbook/rules"\n')
+        self.write('AGENTS.md', '## UI\n\nKeep this.\n\n## Build policy\n\nUse the build tool.\n')
+        plan = self.plan(moves=['Build policy=handbook/rules/build.md'])
+        self.assertEqual(plan.moved, {'Build policy': 'handbook/rules/build.md'})
+        self.assertEqual(plan.retained, ['UI'])
+        self.assertNotIn('.agent-kit-instructions.toml', self.edits(plan))
+        self.assertIn('[Build policy](handbook/rules/build.md)', self.edits(plan)['AGENTS.md'][1])
+        with self.assertRaisesRegex(ValueError, 'rules path'):
+            self.plan(moves=['Build policy=docs/rules/build.md'])
+
+    def test_occupied_and_symlink_targets_are_never_overwritten(self):
+        self.write('AGENTS.md', '## Lead\n\nLead instructions.\n\n## UI\n\nUI instructions.\n')
+        self.write('docs/rules/lead.md', 'Existing sheet.\n')
+        external = self.root.parent / 'external.md'
+        external.write_text('Outside the repository.\n')
+        (self.root / 'docs/rules/ui.md').symlink_to(external)
+        plan = self.plan()
+        self.assertFalse(plan.moved)
+        self.assertRegex('\n'.join(plan.notes), 'Lead.*exists')
+        self.assertRegex('\n'.join(plan.notes), 'UI.*symlink')
+        self.assertEqual(external.read_text(), 'Outside the repository.\n')
+
+    def test_unsafe_root_guides_are_rejected(self):
+        external = self.root.parent / 'other.md'
+        external.write_text('Outside the repository.\n')
+        (self.root / 'CLAUDE.md').symlink_to(external)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            self.plan()
+
+    def test_already_routed_repository_is_unchanged(self):
+        self.write('AGENTS.md', '# Project\n\n## Instruction Routing\n\n## Lead\n\nKeep this.\n')
+        self.write('CLAUDE.md', '@AGENTS.md\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertRegex('\n'.join(plan.notes), 'already.*routing')
+
+    def test_legacy_claude_body_requires_opt_in_and_survives_conversion(self):
+        body = '# Claude project notes\r\n\r\n<!-- retained -->\r\nExact project prose.'
+        self.write('AGENTS.md', '# Project\n\nExisting root instructions.\n')
+        self.write('CLAUDE.md', body)
+        pending = self.plan()
+        self.assertEqual(pending.edits, [])
+        self.assertRegex('\n'.join(pending.notes), 'CLAUDE.md.*--migrate-claude')
+        edits = self.edits(self.plan(migrate_claude=True))
+        before, adapter = edits['CLAUDE.md']
+        self.assertEqual(before, body)
+        self.assertIn('@AGENTS.md', adapter)
+        self.assertTrue(edits['AGENTS.md'][1].endswith(body))
+        self.assertEqual((self.root / 'CLAUDE.md').read_bytes(), body.encode())
+
+    def test_legacy_claude_imports_and_links_need_manual_review(self):
+        for body in ('@nested/guide.md\n', '## Overview\n\n[Overview](#overview)\n'):
+            with self.subTest(body=body):
+                self.write('CLAUDE.md', body)
+                plan = self.plan(migrate_claude=True)
+                self.assertEqual(plan.edits, [])
+                self.assertRegex('\n'.join(plan.notes), 'CLAUDE.md.*manual')
+
+    def test_nested_links_to_root_sections_keep_the_target_in_root(self):
+        self.write('AGENTS.md', '## Domain\n\nDomain guidance.\n')
+        self.write('packages/CLAUDE.md', '[Shared domain](../AGENTS.md#domain)\n')
+        plan = self.plan()
+        self.assertEqual(plan.retained, ['Domain'])
+        self.assertRegex('\n'.join(plan.notes), 'Domain.*link')
+
+    def test_preview_and_submit_use_same_edits(self):
+        self.write('AGENTS.md', '## Worker\n\nLocal duties: café.\n')
+        preview = self.parse('--json')
+        submit = self.parse('--json', '--submit', '--deliverable', 'migration')
+        output = io.StringIO()
+        with patch.object(migration.proposals, 'submit') as queue, redirect_stdout(output):
+            preview.func(preview)
+            queue.assert_not_called()
+            self.assertFalse((self.root / '.agent-kit-instructions.toml').exists())
+        result = json.loads(output.getvalue())
+        self.assertIn('+++ b/docs/rules/worker.md', result['diff'])
+        measurements = {row['path']: row for row in result['measurements']}
+        self.assertEqual(measurements['docs/rules/worker.md'], {
+            'path': 'docs/rules/worker.md', 'before_bytes': None,
+            'after_bytes': len('## Worker\n\nLocal duties: café.\n'.encode()),
+        })
+        output = io.StringIO()
+        with patch.object(migration.proposals, 'submit', return_value={'id': 'proposal'}) as queue, redirect_stdout(output):
+            submit.func(submit)
+        args, kwargs = queue.call_args
+        self.assertEqual(args, (self.root,))
+        self.assertEqual(kwargs['source'], 'migration')
+        self.assertEqual(kwargs['deliverable'], 'migration')
+        self.assertEqual([asdict(edit) for edit in kwargs['edits']], result['edits'])
+        self.assertEqual(json.loads(output.getvalue())['proposal'], {'id': 'proposal'})
+
+    def test_setext_routing_is_recognized(self):
+        self.write('AGENTS.md', 'Instruction routing\n-------------------\n\n## UI\n\nUI rules.\n')
+        self.assertEqual(self.plan().edits, [])
+
+    def test_mapped_section_does_not_take_the_following_setext_section(self):
+        self.write('AGENTS.md', '## Lead\n\nLead guidance.\n\nOverview\n--------\n\nStanding guidance.\n')
+        edits = self.edits(self.plan())
+        self.assertEqual(edits['docs/rules/lead.md'][1], '## Lead\n\nLead guidance.\n\n')
+        self.assertIn('Overview\n--------\n\nStanding guidance.', edits['AGENTS.md'][1])
+
+    def test_legacy_or_existing_adapter_with_managed_markers(self):
+        self.write('AGENTS.md', '# Project\n')
+        self.write('CLAUDE.md', '<!-- agent-kit:begin -->\n@AGENTS.md\n<!-- agent-kit:end -->\n')
+        self.assertNotIn('CLAUDE.md', self.edits(self.plan()))
+        self.write('CLAUDE.md', '<!-- agent-kit:begin -->\nCustom body.\n<!-- agent-kit:end -->\n')
+        plan = self.plan(migrate_claude=True)
+        self.assertFalse(plan.edits)
+        self.assertRegex('\n'.join(plan.notes), 'CLAUDE.md.*manual')
+
+    def test_incomplete_markdown_does_not_hide_routing_or_move_sections(self):
+        for body in ('## Lead\n\n```markdown\n## UI\n', '## Lead\n\n<!-- open comment'):
+            with self.subTest(body=body):
+                self.write('AGENTS.md', body)
+                plan = self.plan()
+                self.assertEqual(plan.edits, [])
+                self.assertRegex('\n'.join(plan.notes), 'AGENTS.md.*manual')
+
+    def test_automatic_alias_collision_retains_both_sections(self):
+        self.write('AGENTS.md', '## DB\n\nDatabase rules.\n\n## Database\n\nOther rules.\n')
+        plan = self.plan()
+        self.assertFalse(plan.moved)
+        self.assertEqual(plan.retained, ['DB', 'Database'])
+        self.assertRegex('\n'.join(plan.notes), 'DB.*same')
+
+    def test_marked_kit_block_does_not_detach_project_subsections(self):
+        self.write('AGENTS.md', '## Lead\n\nLead duties.\n\n'
+                   '<!-- agent-kit:begin -->\nKit rules.\n<!-- agent-kit:end -->\n\n'
+                   '### Lead follow-up\n\nKeep project notes where they are.\n')
+        plan = self.plan()
+        self.assertEqual(plan.retained, ['Lead'])
+        self.assertRegex('\n'.join(plan.notes), 'Lead.*managed block')
+
+    def test_unlinked_crlf_section_and_existing_plain_adapter_are_preserved(self):
+        body = '## Domain\r\n\r\nDomain guidance with no final newline.'
+        self.write('AGENTS.md', '# Project\r\n\r\n' + body)
+        self.write('CLAUDE.md', '@AGENTS.md\r\n')
+        edits = self.edits(self.plan())
+        self.assertEqual(edits['docs/rules/domain.md'], (None, body))
+        self.assertIn('## Instruction routing\r\n', edits['AGENTS.md'][1])
+        self.assertNotIn('CLAUDE.md', edits)
+
+    def test_explicit_mappings_reject_escapes_and_new_nested_guides(self):
+        self.write('AGENTS.md', '## Lead\n\nLead duties.\n')
+        cases = {
+            'Lead=docs/rules/../escape.md': 'rules path',
+            'Lead=docs/rules/AGENTS.md': 'nested instruction guide',
+            'Lead=docs/rules/claude.md': 'nested instruction guide',
+        }
+        for option, message in cases.items():
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, message):
+                self.plan(moves=[option])
+
+    def test_submit_requires_deliverable(self):
+        args = self.parse('--submit')
+        with self.assertRaisesRegex(ValueError, '--deliverable'):
+            args.func(args)
+
+
+if __name__ == '__main__':
+    unittest.main()
