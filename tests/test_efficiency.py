@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
 from unittest.mock import patch
 
 from tools import quota_log, setup_efficiency, usage, weekly_usage
@@ -277,9 +278,11 @@ class EfficiencySetupTests(unittest.TestCase):
 
 
 class WeeklyIntegrationTests(unittest.TestCase):
-    def fixture(self, claude_home, codex_home, providers):
-        day = dt.datetime.now(dt.timezone.utc).date()
-        day -= dt.timedelta(days=day.weekday() + 1)
+    sunday = dt.datetime(2026, 12, 13, 21, 40, tzinfo=dt.timezone.utc)
+    completed_week_end = dt.date(2026, 12, 6)
+
+    def fixture(self, claude_home, codex_home, providers, day):
+        written_at = dt.datetime.combine(day, dt.time(12), dt.timezone.utc).timestamp()
         if 'claude' in providers:
             path = claude_home / 'projects/example/session.jsonl'
             path.parent.mkdir(parents=True)
@@ -287,6 +290,7 @@ class WeeklyIntegrationTests(unittest.TestCase):
                      'message': {'model': 'example-claude', 'usage': {'input_tokens': 100, 'output_tokens': 10}}}
                     for i in range(30)]
             path.write_text(''.join(json.dumps(item) + '\n' for item in data))
+            os.utime(path, (written_at, written_at))
         if 'codex' in providers:
             path = codex_home / 'sessions' / day.strftime('%Y/%m/%d') / 'session.jsonl'
             path.parent.mkdir(parents=True)
@@ -299,11 +303,17 @@ class WeeklyIntegrationTests(unittest.TestCase):
                                  'total_token_usage': {key: value * (i + 1) for key, value in item.items()},
                              }}})
             path.write_text(''.join(json.dumps(item) + '\n' for item in data))
-        return day
+            os.utime(path, (written_at, written_at))
 
-    def commands(self, providers, replace=False):
+    def commands(self, providers, *, replace=False, symlink_temp=False):
         with tempfile.TemporaryDirectory() as name:
             home = Path(name).resolve()
+            scratch = home / 'scratch'
+            scratch.mkdir()
+            temp_root = scratch
+            if symlink_temp:
+                temp_root = home / 'temp-alias'
+                temp_root.symlink_to(scratch, target_is_directory=True)
             paseo = home / 'paseo-home'
             readings = paseo / 'usage-limits'
             readings.mkdir(parents=True)
@@ -312,14 +322,17 @@ class WeeklyIntegrationTests(unittest.TestCase):
                 'example-claude': {'inputPerToken': .00001},
             }}))
             claude_home, codex_home = home / 'custom-claude', home / 'custom-codex'
-            day = self.fixture(claude_home, codex_home, providers)
+            day = self.completed_week_end
+            self.fixture(claude_home, codex_home, providers, day)
             cli = home / 'paseo'
             cli.write_text(f'#!{sys.executable}\n{FAKE_PASEO}')
             cli.chmod(0o700)
             delivery = home / 'message.txt'
-            env = dict(os.environ, HOME=str(home), TZ='UTC', XDG_STATE_HOME=str(home / 'state'),
+            env = dict(PATH=os.environ.get('PATH', os.defpath), HOME=str(home), TZ='UTC',
+                       TMPDIR=str(temp_root), XDG_STATE_HOME=str(home / 'state'),
                        CLAUDE_CONFIG_DIR=str(claude_home), CODEX_HOME=str(codex_home),
                        XDG_DATA_HOME=str(home / 'data'), GIT_CEILING_DIRECTORIES=str(home.parent),
+                       XDG_CACHE_HOME=str(home / 'cache'), GIT_CONFIG_NOSYSTEM='1',
                        XDG_CONFIG_HOME=str(home / 'config'), AGENT_KIT_CONFIG_HOME=str(home / 'config'),
                        AGENT_KIT_FRICTION_DIR=str(home / 'friction'), PASEO_HOST='unexpected-host',
                        PASEO_HOME=str(home / 'wrong-daemon'), FIXTURE_PASEO_HOME=str(paseo),
@@ -336,16 +349,22 @@ class WeeklyIntegrationTests(unittest.TestCase):
                                        '--until', str(day), '--format', 'json'], cwd=home, env=env,
                                       capture_output=True, text=True, timeout=30, check=True)
             self.assertEqual(json.loads(isolated.stdout)['calls'], 0)
-            weekly = subprocess.run([*base, 'weekly', '--paseo-home', str(paseo), '--recipient', APPROVED,
-                                     '--timezone', 'UTC', '--paseo-cli', str(cli)], cwd=home, env=env,
-                                    capture_output=True, text=True, timeout=30)
+            stderr = StringIO()
+            with chdir(home), patch.dict(os.environ, env, clear=True), \
+                    patch.object(tempfile, 'tempdir', str(temp_root)), \
+                    redirect_stdout(StringIO()), redirect_stderr(stderr):
+                status = weekly_usage.main(['--paseo-home', str(paseo), '--recipient', APPROVED,
+                                            '--timezone', 'UTC', '--paseo-cli', str(cli)],
+                                           clock=self.sunday.astimezone)
             if replace:
-                self.assertEqual(weekly.returncode, 2)
-                self.assertEqual((home / 'inspect').read_text(), '2')
+                self.assertEqual(status, 2)
+                self.assertEqual((home / 'inspect').read_text(), '2', stderr.getvalue())
                 self.assertFalse(delivery.exists())
                 return
-            self.assertEqual(weekly.returncode, 0, weekly.stderr)
+            self.assertEqual(status, 0, stderr.getvalue())
+            self.assertEqual((home / 'inspect').read_text(), '2')
             message = delivery.read_text()
+            self.assertIn('Weekly efficiency summary for 2026-11-30 through 2026-12-06', message)
             self.assertIn(f'{30 * len(providers)} calls', message)
             self.assertIn('Cross-project friction:', message)
             self.assertIn('estimated tool-output carry', message)
@@ -357,4 +376,7 @@ class WeeklyIntegrationTests(unittest.TestCase):
                 self.commands(providers)
 
     def test_weekly_refuses_recipient_that_changed_during_collection(self):
-        self.commands(('codex',), replace=True)
+        self.commands(('codex',), replace=True, symlink_temp=True)
+
+    def test_weekly_sunday_delivers_completed_week_with_symlinked_temp_root(self):
+        self.commands(('codex',), symlink_temp=True)
