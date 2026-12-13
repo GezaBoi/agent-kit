@@ -1,5 +1,7 @@
 # 0.9.7
 
+- Add owner opt-in for Impeccable design review, shared or private product and design context, and explicit Work Board approval of live web mockups. Reviewers can run `agent-kit design check --base REF` over the review diff when provider hooks are unverified.
+
 - Add agent-assisted setup from a public repository URL pasted into a Paseo agent chat, with local daemon preflight, one-question-at-a-time owner choices, per-step previews and approvals, and backups for machine-setting changes.
 - Generate owner- and project-specific agent rules and role skills for Claude Code, Codex, or both, including provider-aware setup and routing overrides while preserving unrecognized local profiles.
 - Add staged Main Orchestrator setup with a private control workspace and explicit approval to adopt an eligible top-level session or transfer the role to a new top-level session.

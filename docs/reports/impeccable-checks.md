@@ -6,7 +6,7 @@ The pinned Impeccable detector (`impeccable@4.13.11`, engine `0.1.46`) was run i
 
 Manual review adjudicated eight warnings as false positives: four side-tab reports are status-semantic examples, and four monotonous-spacing reports are deliberate recurrences on the documented spacing scale. The remaining warnings and all advisories are unclassified; they were not individually reviewed. Counts include the eight adjudicated warnings.
 
-Use the detector's default error threshold. Warnings and advisories require manual review; an operational failure or error blocks the check. Optional SARIF output is available for future tooling, but no CI workflow was added. A static React Native source scan cannot establish the quality of rendered screens.
+Use the kit’s error threshold. The pinned detector returns exit 2 for primary warnings as well as errors. Warnings and advisories require manual review; an operational failure or error blocks the check. Optional SARIF output is available for future tooling, but no CI workflow was added. A static React Native source scan cannot establish the quality of rendered screens.
 
 ## Method and evidence
 

@@ -165,6 +165,9 @@ def main(argv, kit):
     parser = ArgumentParser(prog='agent-kit design', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('decide', help='persist the routed project owner’s enrollment answer')
+    detector = commands.add_parser('check', help='check supported source in the review diff')
+    detector.add_argument('--base', required=True, help='local target ref for the review merge base')
+    detector.add_argument('--sarif', action='store_true', help='emit the pinned detector’s SARIF report')
     context = commands.add_parser('context', help='report effective policy and design document paths')
     context.add_argument('--json', action='store_true', help='report paths as structured data')
     action = context.add_mutually_exclusive_group()
@@ -172,6 +175,9 @@ def main(argv, kit):
     action.add_argument('--publish', action='store_true', help='promote new Markdown drafts without staging them')
     args = parser.parse_args(argv)
     root, common = board_store.identity(Path.cwd())
+    if args.command == 'check':
+        from tools.design_check import check
+        return check(root, args.base, sarif=args.sarif)
     if args.command == 'decide':
         print('design.impeccable = '+str(record_decision(kit, root, common)).lower())
     elif args.publish:
