@@ -127,11 +127,11 @@ def summary(start, end, usage, friction, audit):
     return '\n'.join(lines) + '\n'
 
 
-def run(home, expected, timezone, paseo):
+def run(home, expected, timezone, paseo, *, clock=dt.datetime.now):
     env = local_env()
     tz = zone(timezone)
     env['TZ'] = tz.key
-    today = dt.datetime.now(tz).date()
+    today = clock(tz).date()
     end = today - dt.timedelta(days=today.weekday() + 1)
     start = end - dt.timedelta(days=6)
     week = start.strftime('%G-W%V')
@@ -149,7 +149,9 @@ def run(home, expected, timezone, paseo):
             raise ValueError('The approved Main Orchestrator changed. Review and recreate the weekly schedule.')
 
     verify_destination()
-    with tempfile.TemporaryDirectory(prefix='agent-kit-weekly-') as name:
+    # The audit writer rejects symlink parents, including macOS's /var alias.
+    scratch_root = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix='agent-kit-weekly-', dir=scratch_root) as name:
         work = Path(name)
         usage = data_command([*runner, 'usage', 'report', *dates, '--format', 'json'], 'usage report', env)
         friction = data_command([*runner, 'friction', 'digest', '--all-projects', '--week', week,
@@ -168,7 +170,7 @@ def run(home, expected, timezone, paseo):
             raise ValueError('Paseo did not confirm weekly summary delivery.')
 
 
-def main(argv=None):
+def main(argv=None, *, clock=dt.datetime.now):
     parser = argparse.ArgumentParser(prog='agent-kit usage weekly', description=__doc__, allow_abbrev=False)
     parser.add_argument('--paseo-home', type=Path, required=True)
     parser.add_argument('--recipient', required=True)
@@ -178,7 +180,7 @@ def main(argv=None):
     if not args.paseo_home.is_absolute() or not args.paseo_cli.is_absolute() or not AGENT_ID.fullmatch(args.recipient):
         parser.error('use absolute local Paseo paths and the approved full agent ID')
     try:
-        run(args.paseo_home, args.recipient, args.timezone, args.paseo_cli)
+        run(args.paseo_home, args.recipient, args.timezone, args.paseo_cli, clock=clock)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f'Weekly efficiency summary failed ({type(error).__name__}). Check the local schedule and approved destination.',
               file=sys.stderr)
