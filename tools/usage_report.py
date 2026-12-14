@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 from tools import claude_usage, codex_usage
 from tools.machine_setup import Snapshot, atomic_write
@@ -430,37 +431,88 @@ def project_for_cwd(cwd, roots, git_projects=None, benchmarks=None):
     return project or "unknown"
 
 
+def _opencode_count(value):
+    # OpenCode counters are JSON numbers written by JavaScript.
+    if type(value) in (int, float) and 0 <= value <= 2**53 - 1 and value == int(value):
+        return int(value)
+    return None
+
+
+def _opencode_usage(usage):
+    if not isinstance(usage, dict) or not isinstance(cache := usage.get("cache", {}), dict):
+        raise ValueError("Invalid OpenCode token counters")
+    counts = (
+        _opencode_count(usage.get("input", 0)),
+        _opencode_count(cache.get("read", 0)),
+        _opencode_count(cache.get("write", 0)),
+        _opencode_count(usage.get("output", 0)),
+        _opencode_count(usage.get("reasoning", 0)),
+    )
+    if None in counts:
+        raise ValueError("Invalid OpenCode token count")
+    uncached, read, write, output, reasoning = counts
+    total = _opencode_count(usage.get("total"))
+    subtotal = uncached + read + write + output
+    # v1.3.0 stores the SDK's output; v1.19.0 subtracts reasoning first.
+    # Both can pass through an SDK total. Use exact per-message reconciliation
+    # as evidence for including separate reasoning. Otherwise keep the stored
+    # subtotal and flag cases where an inclusive reading is uncorroborated.
+    if reasoning and total == subtotal + reasoning:
+        return (uncached, read, write, output + reasoning), False
+    ambiguous = reasoning > 0 and (total != subtotal or reasoning > output)
+    return (uncached, read, write, output), ambiguous
+
+
 def read_opencode(path, start, end, missing):
     rows = []
-    if not path.exists():
-        return rows
+    malformed = ambiguous = 0
     try:
-        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        sessions = {r["id"]: dict(r) for r in con.execute("SELECT id,directory,parent_id,agent FROM session")}
-        for msg in con.execute("SELECT id,session_id,time_created,data FROM message"):
-            try:
-                data = json.loads(msg["data"])
-            except (TypeError, ValueError):
-                continue
-            if data.get("role") != "assistant":
-                continue
-            day = iso_day(data.get("time", {}).get("created", msg["time_created"]))
-            if not day or not start <= day <= end:
-                continue
-            usage = data.get("tokens") or {}
-            if not any(usage.get(k, 0) for k in ("input", "output", "reasoning")):
-                continue
-            cache = usage.get("cache") or {}
-            model = data.get("modelID") or "unknown"
-            provider = data.get("providerID") or "opencode"
-            session = sessions.get(msg["session_id"], {})
-            rows.append(dict(provider=f"opencode/{provider}", model=model, day=day, source="opencode", sid=msg["session_id"],
-                             ts=data.get("time", {}).get("created", msg["time_created"]), tok=(int(usage.get("input", 0) or 0), int(cache.get("read", 0) or 0), int(cache.get("write", 0) or 0), int(usage.get("output", 0) or 0)),
-                             cwd=session.get("directory", ""), opencode_agent=session.get("agent")))
-        con.close()
-    except (OSError, sqlite3.Error) as e:
-        missing.append(f"{path} ({type(e).__name__})")
+        if not path.exists():
+            return rows
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            columns = {column[1] for column in con.execute("PRAGMA table_info(session)")}
+            agent_column = "s.agent" if "agent" in columns else "NULL"
+            messages = con.execute(
+                f"SELECT m.session_id, m.time_created, CAST(m.data AS BLOB), s.directory, {agent_column} "
+                "FROM message m LEFT JOIN session s ON s.id = m.session_id"
+            )
+            for sid, created, payload, cwd, agent in messages:
+                try:
+                    data = json.loads(payload)
+                    if not isinstance(data, dict):
+                        raise ValueError("Invalid OpenCode message")
+                    if data.get("role") != "assistant":
+                        continue
+                    time = data.get("time", {})
+                    stamp = time.get("created", created) if isinstance(time, dict) else None
+                    day = iso_day(stamp) if type(stamp) in (int, float, str) else None
+                    if day is None or not isinstance(sid, str) or not sid:
+                        raise ValueError("Invalid OpenCode message metadata")
+                    if not start <= day <= end or data.get("tokens") is None:
+                        continue
+                    tok, unresolved = _opencode_usage(data["tokens"])
+                except (TypeError, ValueError, RecursionError):
+                    malformed += 1
+                    continue
+                ambiguous += unresolved
+                if not any(tok) and not unresolved:
+                    continue
+                model = data.get("modelID")
+                provider = data.get("providerID")
+                provider = provider if isinstance(provider, str) and provider else "opencode"
+                rows.append(dict(provider=f"opencode/{provider}", model=model if isinstance(model, str) and model else "unknown",
+                                 day=day, source="opencode", sid=sid, ts=stamp, tok=tok,
+                                 cwd=cwd if isinstance(cwd, str) else "", opencode_agent=agent if isinstance(agent, str) else None))
+    except (OSError, sqlite3.Error):
+        missing.append("OpenCode SQLite database could not be read")
+    if malformed:
+        missing.append(f"OpenCode SQLite reader skipped {malformed} malformed message row(s)")
+    if ambiguous:
+        print(
+            "OpenCode usage coverage is incomplete. "
+            f"Used the stored subtotal for {ambiguous} message(s) with ambiguous reasoning counters.",
+            file=sys.stderr,
+        )
     return rows
 
 
