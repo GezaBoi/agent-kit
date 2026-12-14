@@ -21,7 +21,7 @@ def activity_time(value):
     return None
 
 
-def read_record(path, identifier):
+def raw_record(path, identifier):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
@@ -35,6 +35,41 @@ def read_record(path, identifier):
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(row, dict) or row.get('id', identifier) != identifier:
+        return None
+    return row
+
+
+def agent_directory():
+    return Path(os.environ.get('PASEO_HOME') or Path.home()/'.paseo').expanduser()/'agents'
+
+
+def caller_agent():
+    if identifier := os.environ.get('PASEO_AGENT_ID'):
+        return identifier
+    sessions = {
+        'claude': {os.environ.get('CLAUDE_SESSION_ID'), os.environ.get('CLAUDE_CODE_SESSION_ID')} - {None, ''},
+        'codex': {os.environ.get('CODEX_THREAD_ID'), os.environ.get('CODEX_SESSION_ID')} - {None, ''},
+    }
+    if not any(sessions.values()):
+        return None
+    matches = set()
+    for path in agent_directory().glob('*/*.json'):
+        row = raw_record(path, path.stem)
+        if not row or row.get('archivedAt') or row.get('archived'):
+            continue
+        ids = sessions.get(row.get('provider')) if isinstance(row.get('provider'), str) else None
+        if not ids:
+            continue
+        for key in ('runtimeInfo', 'persistence'):
+            session = row.get(key)
+            if isinstance(session, dict) and isinstance(session.get('sessionId'), str) and session['sessionId'] in ids:
+                matches.add(path.stem)
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def read_record(path, identifier):
+    row = raw_record(path, identifier)
+    if row is None:
         return None
     if any(row.get(key) is not None and not isinstance(row[key], str) for key in ('status', 'lastStatus')):
         return None
@@ -51,7 +86,7 @@ def read_agent_activity(identifiers):
     identifiers = {identifier for identifier in identifiers if isinstance(identifier, str) and identifier}
     if not identifiers:
         return {}
-    directory = Path(os.environ.get('PASEO_HOME') or Path.home()/'.paseo').expanduser()/'agents'
+    directory = agent_directory()
     seen = set()
     result = {}
     for path in directory.rglob('*.json'):

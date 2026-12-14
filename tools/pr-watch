@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import notifications
 import machine
+from agent_liveness import caller_agent
+import pr_watch_events as events
 import pr_watch_policy as policy
 
 
@@ -33,18 +35,22 @@ def duration(value):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument("--repo", required=True, help="OWNER/REPO")
-    p.add_argument("--pr", type=int, required=True)
-    p.add_argument("--notify", required=True, help="Paseo agent ID")
+    p.add_argument("--repo", help="OWNER/REPO")
+    p.add_argument("--pr", type=int)
+    p.add_argument("--notify", help="Paseo agent ID (defaults to the calling agent)")
     p.add_argument("--notify-fallback")
-    p.add_argument("--_notification",help=argparse.SUPPRESS)
+    p.add_argument("--_watch", help=argparse.SUPPRESS)
     p.add_argument("--required-only", action="store_true", help="watch only branch-protection required checks (repos with protection only)")
     p.add_argument("--no-checks-grace", type=duration, default=600, help="how long an empty check list counts as still pending (default 10m)")
     p.add_argument("--head")
     p.add_argument("--timeout", type=duration, default=3 * 3600)
     p.add_argument("--review-wait", type=duration, default=30 * 60)
     p.add_argument("--interval", type=int, default=60)
-    p.add_argument("--background", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--background", action="store_true", help="detach (default inside a recognized agent)")
+    mode.add_argument("--foreground", action="store_true", help="wait for a final report in this process")
+    mode.add_argument("--snapshot", action="store_true", help="query current state once without sending or posting")
+    mode.add_argument("--recover", metavar="ID", help="read saved observations and event delivery receipts")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-fail-fast", action="store_true", help="wait for all checks even after a failure")
     p.add_argument("--no-post", action="store_true", help="do not post on-demand Codex requests")
@@ -359,25 +365,61 @@ def detached(opts):
     safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", opts.repo)
     logdir = Path(os.environ.get("PR_WATCH_LOG_DIR", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "pr-watch")))
     logdir.mkdir(parents=True, exist_ok=True)
-    logfile = logdir / f"{safe_repo}-{opts.pr}-{stamp}.log"
-    identifier=None if opts.dry_run else notifications.register("pr-watch",opts.notify,opts.notify_fallback,logfile)
-    child = [sys.executable, str(Path(__file__).resolve())] + [x for x in sys.argv[1:] if x != "--background"]
-    if identifier: child += ["--_notification",identifier]
-    with logfile.open("ab") as out:
-        proc = subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+    if opts.dry_run:
+        logfile = logdir / f'{safe_repo}-{opts.pr}-{stamp}-dry-run.log'
+        proc = launch_watch(logfile)
+        print(f'PID: {proc.pid}\nLog: {logfile}')
+        return
+    head = opts.head or get_head(opts.repo, opts.pr)
+    if not policy.valid_sha(head):
+        raise ValueError('detached watch requires a full head SHA')
+    route = notifications.route_for(opts.notify, opts.notify_fallback)
+    identifier = events.subscription_id(os.environ.get('GH_HOST') or 'github.com', opts.repo, opts.pr, head, route[0])
+    with events.record(identifier) as (path, previous):
+        if events.active(previous):
+            pid, logfile = previous['pid'], previous['log']
+        else:
+            logfile = logdir / f"{safe_repo}-{opts.pr}-{stamp}-{identifier[:8]}.log"
+            proc = launch_watch(logfile, '--_watch', identifier)
+            pid = proc.pid
+            row = {**(previous or {}), 'id': identifier, 'repo': opts.repo, 'pr': opts.pr, 'head': head,
+                   'state': 'watching', 'route': route, 'pid': pid, 'log': str(logfile),
+                   'expires_at': time.time() + opts.timeout + opts.review_wait + 1800}
+            row.setdefault('events', [])
+            row.setdefault('snapshot', {})
+            notifications.save(path, row)
+    print(f'Watch: {identifier}\nHead: {head}\nPID: {pid}\nLog: {logfile}\n'
+          f'Recovery: agent-kit pr-watch --recover {identifier}')
+
+
+def launch_watch(logfile, *extra):
+    args = [x for x in sys.argv[1:] if x != '--background']
+    child = [sys.executable, str(Path(__file__).resolve()), *args, *extra]
+    with logfile.open('ab') as out:
+        return subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True, close_fds=True)
-    if identifier: notifications.attach(identifier,proc.pid)
-    print(f"PID: {proc.pid}\nLog: {logfile}\nNotification: {identifier}")
 
 
 def main():
-    opts = parser().parse_args()
-    if not re.fullmatch(r"[^/]+/[^/]+", opts.repo) or opts.pr < 1:
-        parser().error("--repo must be OWNER/REPO and --pr must be positive")
-    if opts.background:
+    cli = parser()
+    opts = cli.parse_args()
+    if opts.recover:
+        print(json.dumps(events.recover(opts.recover), indent=2))
+        return 0
+    if not opts.repo or not re.fullmatch(r"[^/]+/[^/]+", opts.repo) or not opts.pr or opts.pr < 1:
+        cli.error("--repo must be OWNER/REPO and --pr must be positive")
+    if opts._watch:
+        return watch_events(opts, opts._watch)
+    if opts.snapshot:
+        return watch_events(opts)
+    caller = caller_agent()
+    opts.notify = opts.notify or caller
+    if not opts.notify and not opts.dry_run:
+        cli.error("--notify is required outside a recognized agent")
+    if opts.background or (caller and not opts.foreground and not opts.dry_run):
         detached(opts)
         return 0
-    identifier=None if opts.dry_run else (opts._notification or notifications.register('pr-watch',opts.notify,opts.notify_fallback))
+    identifier=None if opts.dry_run else notifications.register('pr-watch',opts.notify,opts.notify_fallback)
     if identifier: notifications.attach(identifier,os.getpid())
     try:
         return watch(opts,identifier)
@@ -386,20 +428,201 @@ def main():
         raise
 
 
-def watch(opts,identifier):
+def review_config():
     try:
         overlay = machine.project_overlay()
     except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
         # Watching a remote PR never requires an enrolled, valid local project.
         overlay = {}
-    config = machine.pr_watch(overlay)
-    enabled = config['codex_request'] == 'on-demand' or 'review_carryover_verifier' in config
-    notes = []; carried = None; root = None
-    try:
-        if enabled: root = policy.git(Path.cwd(), 'rev-parse', '--show-toplevel')
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        notes.append('codex request undetermined: '+str(exc))
-        enabled = False
+    return machine.pr_watch(overlay)
+
+
+def review_root(config, notes):
+    if config['codex_request'] == 'on-demand' or 'review_carryover_verifier' in config:
+        try:
+            return policy.git(Path.cwd(), 'rev-parse', '--show-toplevel')
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            notes.append('codex request undetermined: '+str(exc))
+    return None
+
+
+def apply_review_policy(opts, config, root, head, review, notes):
+    carried = None
+    if review.outcome is None and 'review_carryover_verifier' in config:
+        try:
+            completed, _, _ = policy.history(opts.repo, opts.pr)
+            earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
+            if earlier:
+                carried, reason = policy.verify(config['review_carryover_verifier'], root, opts.repo, opts.pr, head, earlier)
+                if reason:
+                    notes.append('Review carry-over declined: '+reason)
+        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+            notes.append('Review carry-over unavailable: '+str(exc))
+    blocked = False
+    if carried:
+        # Refresh mutable blockers after verification.
+        try:
+            review = policy.review_evidence(opts.repo, opts.pr, head)
+            blocked = review.blocks_carryover or policy.unresolved(opts.repo, opts.pr)
+        except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
+            carried = None
+            notes.append('Review carry-over declined: current blockers unavailable')
+    if config['codex_request'] == 'on-demand':
+        try:
+            note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, bool(carried))
+            if note:
+                notes.append(note)
+        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+            notes.append('codex request undetermined: '+str(exc))
+    return review, carried, blocked
+
+
+def checks_command(opts):
+    cmd = ['gh', 'pr', 'checks', str(opts.pr), '-R', opts.repo, '--json', 'name,state,bucket,link,workflow']
+    if opts.required_only:
+        cmd.insert(6, '--required')
+    return cmd
+
+
+def confirmed_checks(opts, head, cmd, superseded, completed):
+    checks, confirm = check_snapshot(opts, head, cmd, superseded, completed)
+    if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
+        checks, confirm = check_snapshot(opts, head, cmd, superseded, completed)
+    return checks + confirm
+
+
+def review_arrivals(opts, head):
+    rows = policy.api(opts.repo, f'pulls/{opts.pr}/reviews')
+    submitted = {str(row['id']): row['state'] for row in rows
+                 if row.get('commit_id') == head and row.get('state') in policy.SUBMITTED}
+    return {'reviews': submitted}, rows
+
+
+def thread_state(opts, head):
+    result = {}
+    for thread in policy.review_threads(opts.repo, opts.pr, exact=True):
+        first = next(iter(thread['comments']['nodes']), None)
+        if first and (first.get('originalCommit') or {}).get('oid') == head:
+            result[thread['id']] = thread['isResolved']
+    return {'threads': result}
+
+
+OBSERVATION_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
+
+
+def watch_events(opts, identifier=None):
+    if identifier:
+        with events.record(identifier) as (_, row):
+            if not row or row['pid'] != os.getpid():
+                return 1
+            head = row['head']
+        events.drain(row)
+    else:
+        head = opts.head or get_head(opts.repo, opts.pr)
+    if not policy.valid_sha(head):
+        raise ValueError('snapshot requires a full head SHA')
+    notes = []
+    config = review_config() if identifier else {}
+    root = review_root(config, notes) if identifier else None
+    started = time.monotonic()
+    ci_deadline = started + opts.timeout
+    review_deadline = None
+    interval = max(60, opts.interval)
+    superseded_runs, completed_runs = {}, {}
+    errors = {}
+    policy_done = False
+    previous_ci = None
+    cmd = checks_command(opts)
+
+    def observe(label, query):
+        try:
+            result = query()
+        except OBSERVATION_ERRORS as exc:
+            count = errors.get(label, (0, ''))[0] + 1
+            errors[label] = count, poll_error(exc)
+            return None
+        errors.pop(label, None)
+        return result
+
+    while True:
+        now = time.monotonic()
+        current = observe('head', lambda: get_head(opts.repo, opts.pr))
+        update, ci_report = {}, None
+        if current == head:
+            checks = observe('CI', lambda: confirmed_checks(opts, head, cmd, superseded_runs, completed_runs))
+            if checks is not None:
+                waiting = [row for row in checks if row.get('bucket') == 'pending']
+                failed = [row for row in checks if row.get('bucket') in ('fail', 'cancel')]
+                if failed and (not opts.no_fail_fast or not waiting):
+                    ci = 'fail'
+                elif checks and not waiting:
+                    ci = 'pass'
+                elif not checks and (not identifier or now - started >= opts.no_checks_grace):
+                    ci = 'no checks'
+                else:
+                    ci = 'pending'
+                if identifier and ci == 'pending' and review_deadline is None and now >= ci_deadline:
+                    ci = 'timeout'
+                update['ci'] = ci
+                if identifier and ci != 'pending' and ci != previous_ci:
+                    ci_report = (f'CI: {ci.upper()}\n' +
+                                 make_report(opts.repo, opts.pr, head, ci, failed, pending=waiting if failed else ()))
+                previous_ci = ci
+                if ci != 'pending' and review_deadline is None:
+                    review_deadline = now + opts.review_wait
+
+            reviews = observe('submitted reviews', lambda: review_arrivals(opts, head))
+            if reviews is not None:
+                submitted, raw_reviews = reviews
+                update.update(submitted)
+                review = observe('Codex review', lambda: policy.review_evidence(
+                    opts.repo, opts.pr, head, reviews=raw_reviews))
+                if review is not None:
+                    if root and not policy_done and update.get('ci') == 'pass':
+                        review, carried, blocked = apply_review_policy(opts, config, root, head, review, notes)
+                        policy_done = bool(carried or review.outcome)
+                        if carried:
+                            status = 'blocked' if blocked else 'carried'
+                            update['review_policy'] = (f'Codex review: {status} from {carried["carried_from"]}\n'
+                                'Original review provenance: ' + json.dumps(carried['original_review_provenance'], sort_keys=True))
+                    update['codex'] = review.outcome
+                    update['codex_findings'] = [list(finding) for finding in review.findings[:12]]
+            threads = observe('review threads', lambda: thread_state(opts, head))
+            if threads is not None:
+                update.update(threads)
+            current = observe('head verification', lambda: get_head(opts.repo, opts.pr))
+        if current and current != head:
+            update = {'watch': 'Superseded head. Current head: ' + current}
+            ci_report = None
+        elif current is None:
+            update, ci_report = {}, None
+        if not identifier:
+            print(json.dumps({'repo': opts.repo, 'pr': opts.pr, 'head': head, **update,
+                              'errors': {name: error for name, (_, error) in errors.items()}}, sort_keys=True))
+            return int(bool(errors or 'watch' in update))
+
+        exhausted = [f'{name}: {detail}' for name, (count, detail) in errors.items() if count >= 5]
+        deadline = review_deadline if review_deadline is not None else ci_deadline
+        remaining = deadline - time.monotonic()
+        if not update.get('watch') and errors and (remaining <= 0 or exhausted):
+            details = exhausted or [f'{name}: {detail}' for name, (_, detail) in errors.items()]
+            update['watch'] = 'Observation incomplete: ' + '; '.join(details)
+        if notes:
+            for note in dict.fromkeys(notes):
+                progress('review', head, note)
+            notes.clear()
+        events.publish(identifier, update, ci_report)
+        if 'watch' in update or remaining <= 0:
+            events.finish(identifier)
+            return 0
+        time.sleep(min(interval, remaining))
+
+
+def watch(opts,identifier):
+    config = review_config()
+    notes = []; carried = None
+    root = review_root(config, notes)
+    enabled = root is not None
     interval = max(60, opts.interval)
     head = opts.head
     started = time.monotonic()
@@ -416,16 +639,12 @@ def watch(opts,identifier):
                 progress('checks', head, 'superseded')
                 status = "superseded head"
                 break
-            cmd = ["gh", "pr", "checks", str(opts.pr), "-R", opts.repo, "--json", "name,state,bucket,link,workflow"]
-            if opts.required_only: cmd.insert(6, "--required")
-            checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
-            if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
-                checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
+            cmd = checks_command(opts)
+            checks = confirmed_checks(opts, head, cmd, superseded_runs, completed_runs)
             if get_head(opts.repo, opts.pr) != head:
                 progress('checks', head, 'superseded')
                 status = 'superseded head'
                 break
-            checks.extend(confirm)
             pending = [c for c in checks if c.get("bucket") == "pending"]
             failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
             passed = sum(c.get('bucket') in ('pass', 'skipping') for c in checks)
@@ -475,34 +694,8 @@ def watch(opts,identifier):
                     break
                 review = policy.review_evidence(opts.repo, opts.pr, head)
                 if enabled:
-                    if review.outcome is None and 'review_carryover_verifier' in config:
-                        try:
-                            completed, _, _ = policy.history(opts.repo, opts.pr)
-                            earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
-                            if earlier:
-                                carried, reason = policy.verify(config['review_carryover_verifier'], root,
-                                                                opts.repo, opts.pr, head, earlier)
-                                if reason: notes.append('Review carry-over declined: '+reason)
-                        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                            notes.append('Review carry-over unavailable: '+str(exc))
-                    carry_eligible = bool(carried)
-                    if carried:
-                        # Verification is not a current-head review or a PASS. Refresh
-                        # all mutable blockers after the verifier has returned.
-                        try:
-                            review = policy.review_evidence(opts.repo, opts.pr, head)
-                            blocked = (review.blocks_carryover
-                                       or policy.unresolved(opts.repo, opts.pr))
-                            if blocked: status = 'blocked'
-                        except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
-                            carried = None
-                            notes.append('Review carry-over declined: current blockers unavailable')
-                    if config['codex_request'] == 'on-demand':
-                        try:
-                            note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, carry_eligible)
-                            if note: notes.append(note)
-                        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                            notes.append('codex request undetermined: '+str(exc))
+                    review, carried, blocked = apply_review_policy(opts, config, root, head, review, notes)
+                    if blocked: status = 'blocked'
                     if get_head(opts.repo, opts.pr) != head:
                         progress('review', head, 'superseded', review_until)
                         status = 'superseded head'; carried = None
@@ -545,6 +738,6 @@ def watch(opts,identifier):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except subprocess.CalledProcessError as exc:
-        print(f"pr-watch: command failed: {shlex.join(exc.cmd)}", file=sys.stderr)
+    except (subprocess.SubprocessError, ValueError) as exc:
+        print(f"pr-watch: {poll_error(exc) if isinstance(exc, subprocess.SubprocessError) else exc}", file=sys.stderr)
         raise SystemExit(2)

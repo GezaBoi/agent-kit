@@ -90,9 +90,9 @@ def save(path,row):
 
 
 @contextlib.contextmanager
-def record(identifier):
+def record(identifier, directory=None):
     if not identifier or any(c not in '0123456789abcdef' for c in identifier): raise ValueError('invalid notification id')
-    directory=root(); directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    directory=directory or root(); directory.mkdir(parents=True,exist_ok=True,mode=0o700)
     fd=os.open(directory/(identifier+'.lock'),os.O_CREAT|os.O_RDWR,0o600)
     with os.fdopen(fd,'a') as guard:
         fcntl.flock(guard,fcntl.LOCK_EX)
@@ -100,7 +100,7 @@ def record(identifier):
         yield path,normalize(json.loads(path.read_text())) if path.exists() else None
 
 
-def register(kind,target,fallback=None,log=None):
+def route_for(target,fallback=None):
     target=agent_id(target); fallback=agent_id(fallback)
     try: current=inspect(target)
     except ProbeError: current=None
@@ -109,12 +109,24 @@ def register(kind,target,fallback=None,log=None):
     explicit=bool(fallback)
     fallback=agent_id(fallback or parent)
     if fallback==target: fallback=None
-    identifier=uuid.uuid4().hex
+    source='explicit' if fallback and explicit else 'parent-at-submit' if fallback else 'unavailable'
+    return target, fallback, source
+
+
+def enqueue(identifier, kind, route, log=None, report=None):
+    target, fallback, source = route
     row={'id':identifier,'kind':kind,'target':target,'fallback':fallback,
-         'fallback_source':'explicit' if fallback and explicit else 'parent-at-submit' if fallback else 'unavailable',
+         'fallback_source':source,
          'state':'pending','created_at':time.time(),'worker_pid':os.getpid(),'log':str(log) if log else None,
-         'report':None,'recipient':None,'reason':None}
-    with record(identifier) as (path,_): save(path,row)
+         'report':report,'recipient':None,'reason':None}
+    with record(identifier) as (path,existing):
+        if existing is None:
+            save(path,row)
+
+
+def register(kind,target,fallback=None,log=None):
+    identifier=uuid.uuid4().hex
+    enqueue(identifier, kind, route_for(target,fallback), log)
     return identifier
 
 
@@ -133,14 +145,15 @@ def interim(identifier,report):
     return deliver(identifier,report,terminal=False)
 
 
-def deliver(identifier,report,*,terminal=True):
+def deliver(identifier,report,*,terminal=True,probe_window=None):
     with record(identifier) as (path,row):
         if row['state']!='pending': return row['state']=='accepted'
         delivery=row if terminal else {'at':time.time()}
         if not terminal: row.setdefault('interim',[]).append(delivery)
         delivery['report']=report
         delivery['attempts']=[]
-        deadline=time.monotonic()+max(0,float(os.environ.get('AGENT_KIT_NOTIFY_PROBE_WINDOW','600')))
+        configured=max(0,float(os.environ.get('AGENT_KIT_NOTIFY_PROBE_WINDOW','600')))
+        deadline=time.monotonic()+(configured if probe_window is None else min(configured,probe_window))
         routes=[('target',row['target']),('fallback',row.get('fallback'))]
         tried=set(); rows={}; hops=0; anchor=row.get('fallback') or row['target']
         while routes:

@@ -23,8 +23,18 @@ human gates through the board.
 
 ## Heavy and PR watch outbox
 
-`heavy --background --notify AGENT_ID` and `pr-watch --notify AGENT_ID`
-register a report before work starts. Both accept `--notify-fallback AGENT_ID`.
+Inside an agent, `agent-kit pr-watch --repo OWNER/REPO --pr NUMBER` registers an
+exact-head subscription and immediately prints its recovery command. Use the
+printed `agent-kit pr-watch --recover ID` to review past observations and their
+delivery states. Use `agent-kit pr-watch --snapshot --repo OWNER/REPO --pr NUMBER
+--head FULL_SHA` for a fresh read without dispatching callbacks. Exact-head
+observations are committed before delivery. Each event gets a durable outbox ID
+and uses the same bounded routing as heavy completion. An interrupted or
+stopped worker can be restarted with the same registration command and head.
+
+`heavy --background --notify AGENT_ID` and `pr-watch --foreground --notify AGENT_ID`
+register a completion report before work starts. Both tools accept
+`--notify-fallback AGENT_ID`.
 Without it, the target’s parent agent is inspected and recorded at submission;
 a later parent change does not silently redirect ownership. Pass an explicit
 orchestrator fallback for root agents or when ancestry cannot be inspected.

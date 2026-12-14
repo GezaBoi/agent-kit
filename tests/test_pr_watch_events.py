@@ -1,0 +1,135 @@
+"""PR watch callbacks through the provider-neutral CLI and durable outbox."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).resolve().parents[1] / 'tools/pr-watch'
+HEAD = 'a' * 40
+OTHER = 'b' * 40
+
+FAKE_GH = '''
+import json, os, sys
+args = sys.argv[1:]
+head = 'a' * 40
+other = 'b' * 40
+if args[:2] == ['pr', 'view']:
+    result = {'headRefOid': head}
+elif args[:2] == ['pr', 'checks']:
+    result = [{'name': 'CI', 'bucket': 'pass'}]
+elif args[:2] == ['api', 'graphql']:
+    result = [{'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [
+        {'id': 'right', 'isResolved': True, 'comments': {'nodes': [{'originalCommit': {'oid': head}}]}},
+        {'id': 'wrong', 'isResolved': True, 'comments': {'nodes': [{'originalCommit': {'oid': other}}]}},
+    ]}}}}}]
+elif args[0] == 'api':
+    result = [[]]
+    if args[1].endswith('/reviews'):
+        result = [[
+            {'id': 42, 'commit_id': head, 'state': 'APPROVED', 'submitted_at': '2026-01-01T00:00:00Z'},
+            {'id': 43, 'commit_id': other, 'state': 'APPROVED', 'submitted_at': '2026-01-01T00:00:00Z'},
+        ]]
+    if args[1].endswith('/issues/7/comments') and os.environ.get('REVIEW_CONNECTOR'):
+        body = '<!-- codex-review-state:v1 ' + json.dumps({'code_review': {
+            'commit_sha': head, 'status': 'completed', 'has_any_findings': False,
+            'has_unresolved_findings': False,
+        }}) + ' -->'
+        result = [[{'body': body, 'user': {'login': 'chatgpt-codex-connector[bot]'}}]]
+else:
+    raise AssertionError(args)
+print(json.dumps(result))
+'''
+
+FAKE_PASEO = '''
+import json, os, sys
+args = sys.argv[1:]
+if args[0] == 'inspect':
+    print(json.dumps({'id': args[1], 'status': 'idle'}))
+elif args[0] == 'send':
+    with open(os.environ['SEND_LOG'], 'a') as log:
+        print(json.dumps(args[1:3]), file=log)
+else:
+    raise AssertionError(args)
+'''
+
+
+class EventWatchTests(unittest.TestCase):
+    def setup_fixture(self, directory, caller, provider, connector):
+        root = Path(directory)
+        for name, body in [('gh', FAKE_GH), ('paseo', FAKE_PASEO)]:
+            file = root / name
+            file.write_text('#!' + sys.executable + '\n' + body)
+            file.chmod(0o755)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('PASEO_AGENT_ID', 'CLAUDE_SESSION_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID')}
+        env.update(PATH=f'{root}{os.pathsep}{os.environ["PATH"]}', PASEO_HOME=str(root / 'paseo-home'),
+                   HEAVY_STATE_DIR=str(root / 'outbox'), PR_WATCH_LOG_DIR=str(root / 'logs'),
+                   SEND_LOG=str(root / 'sends'))
+        if provider == 'paseo':
+            env['PASEO_AGENT_ID'] = caller
+        else:
+            native = 'provider-session'
+            agents = Path(env['PASEO_HOME']) / 'agents' / provider
+            agents.mkdir(parents=True)
+            (agents / f'{caller}.json').write_text(json.dumps({
+                'id': caller, 'provider': provider, 'persistence': {'sessionId': native},
+            }))
+            env['CODEX_THREAD_ID' if provider == 'codex' else 'CLAUDE_SESSION_ID'] = native
+        if connector:
+            env['REVIEW_CONNECTOR'] = '1'
+        return env
+
+    def cli(self, env, *args):
+        return subprocess.run([str(TOOL), *args], env=env, text=True, capture_output=True, timeout=20)
+
+    def test_agent_defaults_and_read_only_recovery_in_all_provider_modes(self):
+        for mode, provider, connector in [
+            ('Claude-only', 'claude', False), ('Codex-only', 'codex', True), ('mixed', 'paseo', True),
+        ]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                caller = 'agent-' + provider
+                env = self.setup_fixture(directory, caller, provider, connector)
+                args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s', '--no-post')
+                result = self.cli(env, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                command = next(line for line in result.stdout.splitlines()
+                               if line.startswith('Recovery: agent-kit pr-watch --recover '))
+                identifier = command.split()[-1]
+                for _ in range(40):
+                    receipt = self.cli(env, '--recover', identifier)
+                    self.assertEqual(receipt.returncode, 0, receipt.stderr)
+                    data = json.loads(receipt.stdout)
+                    if data['state'] == 'finished':
+                        break
+                self.assertEqual(data['state'], 'finished')
+                saved = Path(env['SEND_LOG']).read_text().splitlines()
+                sends = [json.loads(line) for line in saved]
+                self.assertTrue(all(target == caller for target, _ in sends))
+                self.assertEqual(len(sends), 3)
+                again = self.cli(env, *args)
+                self.assertIn(identifier, again.stdout)
+                snapshot = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--snapshot', '--head', HEAD)
+                self.assertEqual(snapshot.returncode, 0, snapshot.stderr)
+                data = json.loads(snapshot.stdout)
+                self.assertEqual(data['head'], HEAD)
+                self.assertEqual(data['threads'], {'right': True})
+                self.assertEqual(set(data['reviews']), {'42'})
+                self.assertEqual(data['codex'], 'clean' if connector else None)
+                self.assertEqual(Path(env['SEND_LOG']).read_text().splitlines(), saved)
+
+    def test_foreground_override_returns_a_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'agent-codex', 'paseo', False)
+            result = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--foreground', '--review-wait', '0s')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sent = json.loads(Path(env['SEND_LOG']).read_text())
+            self.assertEqual(sent[0], 'agent-codex')
+            self.assertIn('Overall: pass', sent[1])
+            self.assertNotIn('Recovery:', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

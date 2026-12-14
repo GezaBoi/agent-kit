@@ -120,8 +120,9 @@ class ReviewEvidence:
                 or any(priority in ('P0', 'P1') for _, priority in self.findings))
 
 
-def review_evidence(repo, pr, head):
-    reviews = api(repo, f'pulls/{pr}/reviews')
+def review_evidence(repo, pr, head, *, reviews=None):
+    if reviews is None:
+        reviews = api(repo, f'pulls/{pr}/reviews')
     inline = api(repo, f'pulls/{pr}/comments')
     comments = api(repo, f'issues/{pr}/comments')
     markers = current_markers(reviews, comments, head)
@@ -204,16 +205,22 @@ def verify(prefix, root, repo, pr, head, original):
         return None, f'verifier unavailable or malformed: {exc}'
 
 
-def unresolved(repo, pr):
+def review_threads(repo, pr, *, exact=False):
     owner, name = repo.split('/')
     query = '''query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
       repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){
         nodes{isResolved} pageInfo{hasNextPage endCursor}}}}}'''
+    if exact:
+        query = query.replace('nodes{isResolved}', 'nodes{id isResolved comments(first:1){nodes{originalCommit{oid}}}}')
     proc = command(['gh', 'api', 'graphql', '--paginate', '--slurp', '-f', 'query='+query,
                            '-f', 'owner='+owner, '-f', 'name='+name, '-F', 'pr='+str(pr)])
     pages = json.loads(proc.stdout)
-    return any(not node['isResolved'] for page in pages for node in
-               page['data']['repository']['pullRequest']['reviewThreads']['nodes'])
+    return [node for page in pages for node in
+            page['data']['repository']['pullRequest']['reviewThreads']['nodes']]
+
+
+def unresolved(repo, pr):
+    return any(not node['isResolved'] for node in review_threads(repo, pr))
 
 
 def git(root, *args, raw=False):
