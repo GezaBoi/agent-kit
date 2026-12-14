@@ -1,6 +1,7 @@
 """Decode Codex rollouts for the usage report and context audit."""
 import datetime as dt
 import json
+import math
 import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -518,8 +519,139 @@ def read_codex(root, start, end, day_for, missing, diagnostics=None):
     streams = chain(transcript_streams(root, 'sessions', missing=missing),
                     transcript_streams(root, 'archived_sessions', recursive=False, missing=missing))
     decoded = decode(streams, start, end, day_for, diagnostics, root=root, missing=missing)
-    rows = [dict(provider='codex', sid=call.event.sid, source=str(call.event.path), cwd=call.event.cwd,
-                 model=call.model, day=call.event.day, ts=call.event.timestamp, tok=call.tokens)
-            for call in decoded.calls]
+    rows = []
+    for call in decoded.calls:
+        event = call.event
+        response_ids = {member.response for member in (event, *call.members) if member.response}
+        model = call.model
+        primary = str(event.path), event.sid, event.timestamp, model
+        aliases = dict.fromkeys(
+            (str(member.path), member.sid, member.timestamp, member.model)
+            for member in (event, *call.members)
+            if member.last and partition(member.last) == call.tokens
+            and type(member.timestamp) in (str, int, float)
+        )
+        if type(event.timestamp) in (str, int, float):
+            aliases.pop(primary, None)
+        rows.append(dict(provider='codex', sid=event.sid, source=str(event.path), cwd=event.cwd,
+                         model=model, day=event.day, ts=event.timestamp, tok=call.tokens,
+                         response_id=next(iter(response_ids)) if len(response_ids) == 1 else None,
+                         cache_aliases=tuple(aliases)))
     return rows, dict(filesScanned=decoded.files_scanned, diskDays=decoded.disk_days,
                       sessionIds=decoded.session_ids, weeklyQuota=decoded.quota[1] if decoded.quota else None)
+
+
+def cache_response_id(raw):
+    """Extract an explicitly labeled response ID from a scan-cache row."""
+    # Paseo's Codex dedupKey is a timestamp/model/counter fingerprint.
+    camel = text(raw.get('responseId'))
+    snake = text(raw.get('response_id'))
+    return None if camel and snake and camel != snake else camel or snake
+
+
+def _cache_locations(source, sid):
+    if source:
+        yield 'source', source
+    if sid:
+        yield 'session', sid
+
+
+def _cache_signatures(timestamp, model):
+    seconds = timestamp_order(timestamp)
+    if seconds is not None and model and model != 'unknown':
+        milliseconds = seconds * 1000
+        if math.isfinite(milliseconds):
+            return (seconds, model), (math.floor(milliseconds), model)
+    return None, None
+
+
+_AMBIGUOUS = -1
+
+
+def _unique_cache_match(index, keys):
+    match = None
+    for key in keys:
+        candidates = index.get(key)
+        if not candidates:
+            continue
+        if len(candidates) != 1:
+            return _AMBIGUOUS
+        candidate = next(iter(candidates))
+        if match is not None and match != candidate:
+            return _AMBIGUOUS
+        match = candidate
+    return match
+
+
+def reconcile_cache(native_rows, cache_rows):
+    """Return decoded Codex rows followed by unmatched normalized Codex cache rows.
+
+    Both inputs use the report's source, sid, ts, model, and tok fields. Cache
+    callers may supply response_id from cache_response_id. Native rows may
+    carry cache_aliases from read_codex. Other providers are handled by callers.
+    """
+    native_rows = list(native_rows)
+    cache_rows = list(cache_rows)
+    by_response, by_signature, anonymous = defaultdict(set), defaultdict(set), defaultdict(set)
+    for index, row in enumerate(native_rows):
+        response = row.get('response_id')
+        primary = row['source'], row['sid'], row['ts'], row['model']
+        for source, sid, timestamp, model in (primary, *row.get('cache_aliases', ())):
+            signatures = _cache_signatures(timestamp, model)
+            locations = list(_cache_locations(source, sid))
+            # The filename UUID survives a move into the archive even when
+            # the decoded event has a different thread ID.
+            suffix = session_uuid(Path(source).stem) if source else None
+            if suffix and suffix != sid:
+                locations.append(('session', suffix))
+            for location in locations:
+                if response:
+                    by_response[location, response].add(index)
+                for precision, signature in enumerate(signatures):
+                    if signature is None:
+                        continue
+                    key = location, precision, signature, row['tok']
+                    by_signature[key].add(index)
+                    if not response:
+                        anonymous[key].add(index)
+
+    confirmed = set()
+    claimed = set()
+    fallback = {}
+    for index, row in enumerate(cache_rows):
+        response = row.get('response_id')
+        locations = tuple(_cache_locations(row['source'], row['sid']))
+        if response:
+            match = _unique_cache_match(by_response, ((loc, response) for loc in locations))
+            if match == _AMBIGUOUS:
+                continue
+            if match is not None:
+                confirmed.add(index)
+                claimed.add(match)
+                continue
+        timestamp = row['ts']
+        precision = int(type(timestamp) in (int, float) and timestamp > 10**11)
+        # Numeric millisecond stamps are all the scanner normally provides.
+        # Keep finer precision for cache rows that preserve their ISO timestamp.
+        signature = _cache_signatures(timestamp, row['model'])[precision]
+        if not signature:
+            continue
+        # Older scanners labeled inclusive input as uncached. Use the
+        # alternative partition for matching only, preserving cached rows as read.
+        counts = row['tok']
+        legacy = partition(counts)
+        partitions = {counts, legacy} if legacy is not None else {counts}
+        # An explicit ID can fall back to an anonymous native call only.
+        match = _unique_cache_match(anonymous if response else by_signature,
+                                    ((loc, precision, signature, tok)
+                                     for loc in locations for tok in partitions))
+        if match is not None and match != _AMBIGUOUS:
+            fallback[index] = match
+
+    # Counter evidence must identify a single pair. Explicit matches take
+    # precedence even when a competing anonymous cache row appears first.
+    attempts = Counter(fallback.values())
+    for index, match in fallback.items():
+        if match not in claimed and attempts[match] == 1:
+            confirmed.add(index)
+    return native_rows + [row for index, row in enumerate(cache_rows) if index not in confirmed]
