@@ -1,4 +1,6 @@
 """PR watch callbacks through the provider-neutral CLI and durable outbox."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -6,8 +8,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import unittest
+from unittest.mock import patch
+
+from test_pr_watch import watch
 
 TOOL = Path(__file__).resolve().parents[1] / 'tools/pr-watch'
 HEAD = 'a' * 40
@@ -174,8 +180,8 @@ class EventWatchTests(unittest.TestCase):
             self.assertNotIn('Watch', fields)
             delivered = [json.loads(line) for line in Path(env['SEND_LOG']).read_text().splitlines()]
             self.assertEqual(len(delivered), 2)
-            self.assertTrue(all(target == 'recipient' and identity == 'caller'
-                                for target, _, identity, _ in delivered))
+            self.assertTrue(all(target == 'recipient' and identity == 'caller' and flags == ['--no-wait']
+                                for target, _, identity, flags in delivered))
 
     def test_explicit_event_target_uses_verified_native_caller_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -208,6 +214,48 @@ class EventWatchTests(unittest.TestCase):
             self.assertEqual(restarted.returncode, 0, restarted.stderr)
             self.assertNotIn(f'PID: {os.getpid()}\n', restarted.stdout)
             self.assertEqual(len(self.finished(env, identifier)['events']), 3)
+
+    def test_recovery_probe_and_restart_are_serialized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'caller', 'paseo', False)
+            env['GH_HOST'] = 'github.com'
+            identifier = watch.events.subscription_id('github.com', 'owner/repo', 7, HEAD, 'caller')
+            lease_entered = Event()
+            release_lease = Event()
+            real_lease = watch.events.lease
+
+            @contextmanager
+            def paused_lease(watch_id):
+                with real_lease(watch_id) as lease:
+                    lease_entered.set()
+                    if not release_lease.wait(5):
+                        raise TimeoutError('test did not release recovery lease')
+                    yield lease
+
+            with patch.dict(os.environ, {'HEAVY_STATE_DIR': env['HEAVY_STATE_DIR']}):
+                with watch.events.record(identifier) as (path, _):
+                    watch.notifications.save(path, {'id': identifier, 'pid': os.getpid(), 'state': 'watching',
+                                                    'expires_at': time.time() + 60, 'events': [], 'snapshot': {}})
+                with patch.object(watch.events, 'lease', side_effect=paused_lease), ThreadPoolExecutor() as pool:
+                    recovery = pool.submit(watch.events.recover, identifier)
+                    try:
+                        self.assertTrue(lease_entered.wait(5))
+                        args = [str(TOOL), '--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s']
+                        with subprocess.Popen(args, env=env, text=True, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE) as restart:
+                            try:
+                                with self.assertRaises(subprocess.TimeoutExpired):
+                                    restart.communicate(timeout=.5)
+                            finally:
+                                release_lease.set()
+                            stdout, stderr = restart.communicate(timeout=10)
+                            self.assertEqual(restart.returncode, 0, stderr)
+                    finally:
+                        release_lease.set()
+                    self.assertEqual(recovery.result(timeout=5)['state'], 'interrupted')
+                self.assertIn(f'Watch: {identifier}', stdout)
+                self.assertNotIn(f'PID: {os.getpid()}\n', stdout)
+                self.assertEqual(len(self.finished(env, identifier)['events']), 3)
 
 
 if __name__ == '__main__':

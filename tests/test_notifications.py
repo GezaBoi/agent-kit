@@ -96,6 +96,7 @@ else: raise SystemExit(2)
             time.sleep(.02)
         self.assertEqual(self.sends()[0][1],'owner'); self.assertEqual(len(self.sends()),1)
         self.assertIn('Exit code: 0',self.sends()[0][2]); self.assertIn(result['log'],self.sends()[0][2])
+        self.assertEqual(self.sends()[0][3:], ['--no-wait'])
     def test_pr_watch_uses_same_durable_fallback_path(self):
         gh=self.bin/'gh'; gh.write_text('''#!/usr/bin/env python3
 import json,sys

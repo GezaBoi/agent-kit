@@ -183,8 +183,10 @@ def deliver(identifier,report,*,terminal=True,probe_window=None):
                     environment = dict(os.environ)
                     if row.get('caller'):
                         environment['PASEO_AGENT_ID'] = row['caller']
-                    sent=subprocess.run(['paseo','send',recipient,outgoing[:4000],'--no-wait','--behavior','queue'],
-                                        capture_output=True,text=True,timeout=30,env=environment)
+                    command = ['paseo', 'send', recipient, outgoing[:4000], '--no-wait']
+                    if row['kind'] == 'pr-watch-event':
+                        command.extend(['--behavior', 'queue'])
+                    sent=subprocess.run(command,capture_output=True,text=True,timeout=30,env=environment)
                     success=sent.returncode==0
                     attempt['exit']=sent.returncode
                     reason='accepted by Paseo (not a model-delivery receipt)' if success else 'send failed'

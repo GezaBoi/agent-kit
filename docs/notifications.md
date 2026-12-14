@@ -62,10 +62,11 @@ Each recipient still gets an initial probe bounded to 15 seconds, even if that
 window is exhausted. Every skipped or attempted route records its reason and
 probe count, including the last probe error. Archived recipients are never sent
 to, even when persistent: normal send can revive archived agents.
-The notifier uses `paseo send ID REPORT --no-wait --behavior queue` so callbacks
-wait for an active turn to finish. A PR watcher retains the verified caller ID
-separately from its chosen recipient and carries that identity to the send
-process. Queued notifications can load closed persistent runtimes.
+Subscription events use `paseo send ID REPORT --no-wait --behavior queue`
+so they wait for an active turn to finish. Heavy-job and synchronous or legacy
+background PR completion reports use Paseo's default send behavior. A PR
+watcher retains the verified caller ID separately from its chosen recipient
+and carries that identity to the send process.
 After queue acknowledgement it checks for an active recipient, allowing ten
 seconds for recovery (`AGENT_KIT_NOTIFY_RESUME_WAIT` overrides this worker wait).
 Unavailable/nonpersistent recipients, failed sends or unconfirmed recovery route

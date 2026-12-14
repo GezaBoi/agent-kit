@@ -40,10 +40,10 @@ def recover(identifier):
     with record(identifier) as (_, row):
         if row is None:
             raise ValueError('PR watch registration not found')
-    if row['state'] == 'watching':
-        with lease(identifier) as fd:
-            if fd is not None:
-                row['state'] = 'interrupted'
+        if row['state'] == 'watching':
+            with lease(identifier) as fd:
+                if fd is not None:
+                    row['state'] = 'interrupted'
     for event in row['events']:
         with notifications.record(event['id']) as (_, delivery):
             event['delivery'] = delivery['state'] if delivery else 'queued'

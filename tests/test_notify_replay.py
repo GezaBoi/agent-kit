@@ -51,6 +51,7 @@ def callback_replay(fixture, provider, connector, *, unavailable_threads=False, 
     pr = fixture['pr_changes']
     clock = [0]
     sends = []
+    head_reads = {}
     watcher = f'{provider}-watcher'
     supervisor = 'claude-lead' if provider == 'codex' and connector == 'mixed' else f'{provider}-lead'
     opts = watch.parser().parse_args([
@@ -76,10 +77,12 @@ def callback_replay(fixture, provider, connector, *, unavailable_threads=False, 
             category = 'carried'
         elif 'Codex review: blocked from' in body:
             category = 'blocked'
+        elif 'Exact-head Codex verdict supersedes carried review.' in body:
+            category = 'superseded'
         elif 'New exact-head reviews:' in body:
             category = 'reviews'
             if connector:
-                assert 'Codex review: clean' in body
+                assert ('Codex review: findings' if connector == 'findings' else 'Codex review: clean') in body
         elif 'Exact-head review threads:' in body:
             category = 'threads'
         elif 'review threads: gh api timed out' in body:
@@ -94,7 +97,8 @@ def callback_replay(fixture, provider, connector, *, unavailable_threads=False, 
         return {'reviews': seen}, []
 
     def codex(*_, **__):
-        verdict = 'clean' if connector and clock[0] >= pr['reviews'] else None
+        outcome = 'findings' if connector == 'findings' else 'clean'
+        verdict = outcome if connector and clock[0] >= pr['reviews'] else None
         return watch.policy.ReviewEvidence(formal_verdict=verdict)
 
     def threads(*_):
@@ -108,6 +112,9 @@ def callback_replay(fixture, provider, connector, *, unavailable_threads=False, 
         return [PENDING if pending else PASS]
 
     def pr_state(*_):
+        head_reads[clock[0]] = head_reads.get(clock[0], 0) + 1
+        if clock[0] == fixture.get('verify_timeout_at') and head_reads[clock[0]] == 2:
+            raise subprocess.TimeoutExpired(['gh', 'pr', 'view'], 30)
         closed = fixture.get('close', {})
         status = closed['state'] if closed and clock[0] >= closed['time'] else 'OPEN'
         return HEAD, status
@@ -131,8 +138,10 @@ def callback_replay(fixture, provider, connector, *, unavailable_threads=False, 
                 patch.object(watch.notifications.subprocess, 'run', side_effect=send), \
                 contextlib.redirect_stdout(io.StringIO()):
             with watch.events.record(identifier) as (path, _):
+                snapshot = {'carryover': carried, 'review_policy': watch.carryover_report(carried, 'carried')} \
+                    if fixture.get('prior_carry') else {}
                 watch.notifications.save(path, {'id': identifier, 'repo': 'owner/repo', 'pr': 7, 'head': HEAD,
-                                                 'pid': os.getpid(), 'events': [], 'snapshot': {}, 'log': None,
+                                                 'pid': os.getpid(), 'events': [], 'snapshot': snapshot, 'log': None,
                                                  'route': [watcher, supervisor, 'parent-at-submit'], 'state': 'watching'})
             if watch.watch_events(opts, identifier):
                 raise AssertionError('watcher failed')
@@ -179,6 +188,14 @@ class NotifyReplayTest(unittest.TestCase):
         self.assertEqual(sends, [('ci', 0), ('carried', 0), ('blocked', 120)])
         self.assertIn('Codex review: blocked from', snapshot['review_policy'])
         self.assertFalse(any(snapshot['threads'].values()))
+
+    def test_failed_head_verification_cannot_discard_committed_carryover_state(self):
+        fixture = {'poll_seconds': 60, 'pr_changes': {'ci': 0, 'reviews': 60, 'threads': 1000},
+                   'urgent_statuses': {}, 'prior_carry': True, 'old_thread_opens': 1000, 'verify_timeout_at': 60}
+        sends, _, snapshot = callback_replay(fixture, 'codex', 'findings', raw=True)
+        self.assertEqual(sends, [('ci', 0), ('reviews', 120), ('superseded', 120)])
+        self.assertIsNone(snapshot['carryover'])
+        self.assertIn('Exact-head Codex verdict supersedes', snapshot['review_policy'])
 
     def test_changed_codex_findings_notify_without_a_new_formal_review(self):
         previous = {'codex': 'findings', 'codex_findings': [['file.py', 'P2']]}

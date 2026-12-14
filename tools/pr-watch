@@ -616,6 +616,10 @@ def watch_events(opts, identifier=None):
 
     while True:
         now = time.monotonic()
+        # A check and review observation belongs to the pinned head only after
+        # the closing head check. Keep its in-memory state transactional too.
+        verified_state = (superseded_runs, completed_runs, previous_ci, ci_deadline,
+                          review_deadline, carried, policy_done)
         current = observe('head', lambda: get_pr(opts.repo, opts.pr))
         update, ci_report = {}, None
         if current == (head, 'OPEN'):
@@ -688,6 +692,9 @@ def watch_events(opts, identifier=None):
                 if threads is not None:
                     update.update(threads)
             current = observe('head verification', lambda: get_pr(opts.repo, opts.pr))
+        if current != (head, 'OPEN'):
+            (superseded_runs, completed_runs, previous_ci, ci_deadline,
+             review_deadline, carried, policy_done) = verified_state
         if current is None:
             update, ci_report = {}, None
         elif current[1] != 'OPEN':
