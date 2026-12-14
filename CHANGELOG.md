@@ -1,3 +1,8 @@
+# Unreleased
+
+- Adopt existing instruction routing tables and topic-sheet directories in migration plans, preserve and flag unmapped rows, and preview moving standalone Claude prose alongside an existing root import.
+- Exclude sync-generated private overrides and shared instruction blocks from project instruction budgets and routing checks.
+
 # 0.9.12
 
 - Usage reports and context audits: count each Claude Code, Codex and OpenCode call once by its immutable identity across replays and rollout formats, reconcile cached Codex usage per call, price usage with component-aware rates that report gaps instead of guessing, attribute tool output and context carry to the right calls, align weekly report windows, and read transcripts with bounded memory without exposing private content.

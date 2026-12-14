@@ -9,10 +9,11 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
-from tools import instructions_migration as migration
+from tools import instructions_check, instructions_migration as migration
 
 
 class MigrationTest(unittest.TestCase):
@@ -193,6 +194,111 @@ class MigrationTest(unittest.TestCase):
         self.assertIn('@AGENTS.md', adapter)
         self.assertTrue(edits['AGENTS.md'][1].endswith(body))
         self.assertEqual((self.root / 'CLAUDE.md').read_bytes(), body.encode())
+
+    def test_claude_root_import_and_prose_become_adapter_and_shared_guidance(self):
+        self.write('AGENTS.md', '# Project\n')
+        for root_import in ('@AGENTS.md\n', '<!-- agent-kit:begin -->\r\n@AGENTS.md\r\n<!-- agent-kit:end -->\r\n'):
+            with self.subTest(root_import=root_import):
+                prose = 'Review the [Claude hook guide](docs/hook-guide.md) before changing hook configuration.\n'
+                self.write('docs/hook-guide.md', '# Hooks\n')
+                self.write('CLAUDE.md', root_import + '\n' + prose)
+                self.assertEqual(self.plan().edits, [])
+                plan = self.plan(migrate_claude=True)
+                edits = self.edits(plan)
+                self.assertTrue(migration.layout.is_adapter(edits['CLAUDE.md'][1]))
+                self.assertTrue(edits['AGENTS.md'][1].endswith(prose))
+                self.assertNotIn('@AGENTS.md', edits['AGENTS.md'][1])
+                self.assertRegex('\n'.join(plan.notes), 'Review provider-specific instructions')
+                migration.proposals.validate_managed(
+                    next(edit for edit in plan.edits if edit.path == 'CLAUDE.md'), 'migration')
+
+    def test_existing_topic_layout_is_integrated_across_root_guide_combinations(self):
+        table = (
+            '| Task | Guide |\n| --- | --- |\n'
+            '| Layout | [UI](docs/topics/ui.md) |\n'
+            '| Storage | [Storage][storage] |\n'
+        )
+        self.write('docs/topics/ui.md', '# UI\n')
+        self.write('docs/topics/storage.md', '# Storage\n\n[Safety](storage/safety.md)\n')
+        self.write('docs/topics/storage/safety.md', '# Safety\n')
+        source = ('# Project\n\n## Task guides\n\n' + table + '\n[storage]: docs/topics/storage.md\n'
+                  '\n## Worker\n\nKeep this related project guidance.\n')
+        for agents, claude in ((source, None), (source, '@AGENTS.md\n'), (None, source)):
+            with self.subTest(agents=agents is not None, claude=claude is not None):
+                for name, body in (('AGENTS.md', agents), ('CLAUDE.md', claude)):
+                    (self.root / name).unlink(missing_ok=True)
+                    if body is not None:
+                        self.write(name, body)
+                plan = self.plan(migrate_claude=agents is None)
+                edits = self.edits(plan)
+                self.assertEqual(tomllib.loads(edits[migration.layout.CONFIG_NAME][1])['rules_path'], 'docs/topics')
+                revised = edits['AGENTS.md'][1]
+                self.assertNotIn('## Task guides', revised)
+                self.assertEqual(revised.count(table), 1)
+                self.assertIn('## Instruction routing\n\n' + table, revised)
+                self.assertIn('## Worker\n\nKeep this related project guidance.', revised)
+                self.assertFalse(any(edit.path.startswith('docs/') for edit in plan.edits))
+                for edit in plan.edits:
+                    self.write(edit.path, edit.after)
+                report = instructions_check.check(self.root)
+                self.assertTrue(report['ok'], report)
+                self.assertEqual(report['reachable_rules'], [
+                    'docs/topics/storage.md', 'docs/topics/storage/safety.md', 'docs/topics/ui.md'])
+                (self.root / migration.layout.CONFIG_NAME).unlink()
+
+        self.write('docs/topics/storage/safety.md', 'K' * 13000)
+        self.write('docs/topics/unrouted.md', '# Unrouted\n')
+        self.write(migration.layout.CONFIG_NAME, 'rules_path = "docs/topics"\n')
+        report = instructions_check.check(self.root)
+        self.assertEqual({(item['code'], item['path']) for item in report['diagnostics']}, {
+            ('rule_budget_exceeded', 'docs/topics/storage/safety.md'),
+            ('unreachable_rule', 'docs/topics/unrouted.md'),
+        })
+
+    def test_unmapped_routing_rows_stay_and_are_listed_in_the_preview(self):
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('docs/images/build.png', 'Image placeholder\n')
+        rows = ('| Build | [Build](docs/topics/build.md) |\n'
+                '| External | [Reference](https://example.org/reference) |\n'
+                '| Diagram | [Image](docs/images/build.png) |\n'
+                '| Reminder |\n')
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n' + rows)
+        plan = self.plan()
+        self.assertIn(rows, self.edits(plan)['AGENTS.md'][1])
+        notes = '\n'.join(plan.notes)
+        for row in rows.splitlines()[1:]:
+            self.assertIn(row, notes)
+        self.assertNotIn(rows.splitlines()[0], notes)
+
+    def test_rules_path_flag_overrides_detection_without_discarding_the_table(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Guide |\n| --- |\n| [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write(migration.layout.CONFIG_NAME, 'root_budget_bytes = 9000\n')
+        args = self.parse('--rules-path', 'docs/manual', '--submit', '--deliverable', 'migration')
+        with patch.object(migration.proposals, 'submit', return_value={'id': 'proposal', 'deliverable': 'migration',
+                                                                     'status': 'pending'}) as queue, redirect_stdout(io.StringIO()):
+            args.func(args)
+        edits = queue.call_args.kwargs['edits']
+        migration.proposals.validate_edits(edits, 'migration',
+                                           ('docs/manual', 'docs/decisions/instructions.json', 'docs/decisions/archive'),
+                                           None)
+        after = {edit.path: edit.after for edit in edits}
+        config = tomllib.loads(after[migration.layout.CONFIG_NAME])
+        self.assertEqual(config['rules_path'], 'docs/manual')
+        self.assertEqual(config['root_budget_bytes'], 9000)
+        self.assertIn('| [Build](docs/topics/build.md) |', after['AGENTS.md'])
+        with self.assertRaisesRegex(ValueError, 'worktree-relative'):
+            self.plan(rules_path='../outside')
+
+    def test_table_examples_do_not_change_the_default_when_no_layout_exists(self):
+        self.write('docs/topics/build.md', '# Build\n')
+        example = '| Task | Guide |\n| --- | --- |\n| Build | [Build](docs/topics/build.md) |\n'
+        source = '# Project\n\n```markdown\n' + example + '```\n'
+        self.write('AGENTS.md', source)
+        edits = self.edits(self.plan())
+        self.assertEqual(tomllib.loads(edits[migration.layout.CONFIG_NAME][1])['rules_path'], 'docs/rules')
+        self.assertTrue(edits['AGENTS.md'][1].startswith(source))
+        self.assertTrue(edits['AGENTS.md'][1].endswith('| When | Read |\n| --- | --- |\n'))
 
     def test_legacy_claude_imports_and_links_need_manual_review(self):
         for body in ('@nested/guide.md\n', '## Overview\n\n[Overview](#overview)\n'):

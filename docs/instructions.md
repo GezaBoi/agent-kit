@@ -60,13 +60,15 @@ continues to apply. To review a change before applying it, use the
 ## Check the layout
 
 Run `agent-kit instructions check` from the worktree or pass `--root PATH`.
-The check is read-only. Add `--json` for a stable report containing the effective
-Codex root, stored byte counts, reachable rule files, and diagnostics. Missing or
+The check is read-only. Add `--json` for a stable report containing the root
+used for project routing, measured byte counts, reachable rule files, and diagnostics. Missing or
 invalid configuration and other errors give a nonzero exit status. Warnings
 leave the exit status successful.
 
-The check measures root and nested `AGENTS.md` files and any effective
-`AGENTS.override.md` alongside them. It also measures live rule sheets. Rule files named `index.md` or `README.md`, ignoring case,
+The check measures project text in root and nested `AGENTS.md` files, any
+project-owned `AGENTS.override.md` alongside them, and live rule sheets. It
+excludes kit-managed blocks in shared guides and the generated private root
+override from project byte budgets and routing. Rule files named `index.md` or `README.md`, ignoring case,
 use the smaller index budget. At or above the warning percentage, a file warns.
 A file fails only when it exceeds its byte limit.
 
@@ -84,8 +86,8 @@ superseded material to the separate archive. A managed private Codex override
 can become stale after changes to root project instructions. Run
 `agent-kit sync <worktree>` to regenerate the private outputs. If sync reports
 drift, use `agent-kit doctor <worktree>` to inspect the pin and generated files.
-The check compares project text in each effective override with the canonical
-file, excluding managed blocks. Claude imports the current `AGENTS.md` directly
+The check compares project text in project-owned overrides with the canonical
+file. Claude imports the current `AGENTS.md` directly
 and can also load the separate, locally generated `CLAUDE.local.md`.
 
 ### Routing and references

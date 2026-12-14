@@ -46,7 +46,15 @@ def project_text(text, replacement=''):
     if text.count(BEGIN) != 1 or text.count(END) != 1 or text.index(BEGIN) > text.index(END):
         raise ValueError('malformed generated section')
     start, end = text.index(BEGIN), text.index(END) + len(END)
-    return text[:start] + replacement * text.count('\n', start, end) + text[end:]
+    before, after = text[:start], text[end:]
+    if replacement:
+        return before + replacement * text.count('\n', start, end) + after
+    newline = '\r\n' if after.startswith('\r\n') else '\n'
+    if after.startswith(newline):
+        after = after[len(newline):]
+    if not after and before.endswith(newline * 2):
+        before = before[:-len(newline)]
+    return before + after
 
 
 def markdown_lines(text):
@@ -102,7 +110,17 @@ def destinations(line, definitions):
 
 
 def table_cells(line):
-    return [cell.strip() for cell in re.split(r'(?<!\\)\|', line.strip().strip('|'))]
+    cells = re.split(r'(?<!\\)\|', line.strip())
+    if len(cells) == 1:
+        return []
+    start = int(not cells[0])
+    end = len(cells) - int(not cells[-1])
+    return [cell.strip() for cell in cells[start:end]]
+
+
+def table_delimiter(cells, previous):
+    return (bool(cells) and len(previous) == len(cells)
+            and all(TABLE_DELIMITER.fullmatch(cell) for cell in cells))
 
 
 def anchors(text):
@@ -157,12 +175,18 @@ def nested_inventory(root):
     return {name for name in os.fsdecode(inventory).split('\0') if '/' in name}
 
 
+def is_rule_file(relative):
+    path = Path(relative)
+    return (path.name.lower().endswith('.md') and path.name not in (*PAIR_NAMES, OVERRIDE)
+            and not is_reserved_path(relative))
+
+
 def rule_inventory(root, path):
     for directory, subdirs, files in os.walk(path, followlinks=False):
         subdirs[:] = sorted(name for name in subdirs if name.casefold() not in EXCLUDED_DIRS)
         for name in sorted(files):
             relative = (Path(directory) / name).relative_to(root).as_posix()
-            if name.lower().endswith('.md') and name not in (*PAIR_NAMES, OVERRIDE) and not is_reserved_path(relative):
+            if is_rule_file(relative):
                 yield relative
 
 
@@ -190,8 +214,9 @@ class Check:
                 if path.is_file():
                     data = path.read_bytes()
                     text = data.decode('utf-8')
-                    project_text(text)
-                    self.documents[name] = (text, len(data))
+                    project = project_text(text)
+                    size = len(project.encode('utf-8')) if Path(name).name == 'AGENTS.md' else len(data)
+                    self.documents[name] = (text, size)
                     return self.documents[name]
                 if path.exists():
                     raise ValueError('expected a regular file')
@@ -248,7 +273,7 @@ class Check:
                 else:
                     definitions[key] = match[2] or match[3]
         active = found = in_table = False
-        previous = []
+        previous, previous_number = [], 0
         route_keys, edges = set(), set()
         for number, line in lines:
             if DEFINITION.fullmatch(line):
@@ -257,12 +282,12 @@ class Check:
                 active = line.strip() == ROUTING_HEADING
                 found |= active
             cells = table_cells(line) if active else []
-            delimiter = (len(cells) >= 2 and len(previous) == len(cells)
-                         and all(TABLE_DELIMITER.fullmatch(cell) for cell in cells))
-            is_row = active and in_table and len(cells) >= 2 and not delimiter
+            consecutive = number == previous_number + 1
+            delimiter = consecutive and table_delimiter(cells, previous)
+            is_row = active and consecutive and in_table and bool(cells) and not delimiter
             in_table = delimiter or is_row
-            previous = cells
-            links = list(destinations(line if not is_row else ' '.join(cells[1:]), definitions))
+            previous, previous_number = cells, number
+            links = list(destinations(line, definitions))
             if is_row:
                 key = label_key(cells[0])
                 if not key or not links:
@@ -310,15 +335,16 @@ class Check:
         override_text, _ = self.read(override)
         if not override_text or not override_text.strip():
             return canonical
+        # Private sync owns the entire root override, including its copy of AGENTS.md.
+        if override == OVERRIDE and BEGIN in override_text:
+            return canonical
         canonical_text, _ = self.read(canonical)
         if canonical_text is not None:
             base = project_text(canonical_text).strip().splitlines()
             local = project_text(override_text).strip().splitlines()
             if base != local:
-                remedy = ('Run agent-kit sync <worktree> and use agent-kit doctor <worktree> if sync reports drift.'
-                          if override == OVERRIDE and BEGIN in override_text else
-                          'Align the override with the project instructions in its directory.')
-                self.add('stale_override', override, f'Project text differs from {canonical}. {remedy}')
+                self.add('stale_override', override, f'Project text differs from {canonical}. '
+                         'Align the override with the project instructions in its directory.')
         return override
 
     def check_decisions(self):
@@ -333,11 +359,10 @@ class Check:
         canonical, adapter = PAIR_NAMES
         self.check_pair(canonical, adapter)
         effective = self.effective_instruction(canonical, OVERRIDE)
-        root_sizes = {name: size for name in (canonical, OVERRIDE)
-                      if (size := self.read(name)[1]) is not None}
         self.check_decisions()
 
         entries = [canonical] if effective == canonical else [canonical, effective]
+        root_sizes = {name: size for name in entries if (size := self.read(name)[1]) is not None}
         for name in entries:
             self.budget(name, 'root')
 

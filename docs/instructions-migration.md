@@ -8,8 +8,21 @@ the root sections selected for a rule sheet, the sections staying in
 before and after UTF-8 byte totals. Use `--json` for the
 same preview with structured edits and diagnostics.
 
-The plan proposes a root routing table, repository-local configuration
-when missing, and a Claude adapter if needed. The default move candidates
+The plan integrates a routing table that already links to repository topic
+sheets. It uses their directory as `rules_path` and converts the table in
+place under `## Instruction routing`. The table keeps its rows and link
+targets, and the sheets stay at their existing paths. The preview lists any
+rows that need review, such as links to an external site or a non-sheet file.
+After migration, run `agent-kit instructions check` to validate routing
+coverage and byte budgets for the existing sheets.
+
+Use `--rules-path PATH` to override the selected directory. An existing
+configuration supplies the directory when present. Without a layout to
+adopt or a configured directory, the plan uses `docs/rules` and proposes a
+new routing table.
+
+The plan also proposes repository-local configuration when missing and a
+Claude adapter if needed. When there is no routing table to adopt, the default move candidates
 are exact, case-insensitive second-level headings named Lead,
 Orchestrator, Worker, DB, Database, Permissions, UI, Tickets, or Domain.
 Project overview and standing guidance stay in the root. Duplicate
@@ -27,11 +40,14 @@ in their original directories, where their instructions retain nearest
 precedence.
 
 A root `CLAUDE.md` containing standalone instructions pauses the plan
-until you request `--migrate-claude`. With that option the preview shows
-the original standalone text appended to `AGENTS.md` and an adapter
-replacing `CLAUDE.md`. Review the scope change before submitting because
-the migrated prose becomes shared. Managed or mixed legacy content that
-requires provider-specific interpretation is flagged for manual review.
+until you request `--migrate-claude`. This includes files that already
+import `@AGENTS.md` and also contain project prose. The preview shows the
+standalone text in `AGENTS.md` and the pure `@AGENTS.md` adapter in
+`CLAUDE.md`. Review any provider-specific wording before submitting
+because the migrated prose becomes shared. Other imports and managed
+content beyond the root import require manual review. A standalone Claude
+guide without the root import also needs manual review for links outside
+its routing table.
 Standalone Claude files with YAML front matter also require manual review,
 including files that start with a UTF-8 byte order mark.
 

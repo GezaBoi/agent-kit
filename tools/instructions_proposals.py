@@ -236,7 +236,13 @@ def validate_edits(edits, source, paths, checker):
         if kit_owned(edit.path):
             raise ValueError(f'kit-owned path: {edit.path}')
         validate_managed(edit, source)
-        if edit.path == CONFIG and source == 'migration' and edit.before is None and edit.after is not None:
+        if edit.path == CONFIG and source == 'migration' and edit.after is not None:
+            if edit.before is not None:
+                before, after = (asdict(Settings(**tomllib.loads(text))) for text in (edit.before, edit.after))
+                before.pop('rules_path')
+                after.pop('rules_path')
+                if before != after:
+                    raise ValueError('migration can only change rules_path in the existing instruction configuration')
             continue
         if path == decisions:
             register_edit = edit

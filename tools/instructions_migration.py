@@ -1,7 +1,7 @@
 """Read-only migration plans and explicit submission to the proposal queue."""
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import re
 from urllib.parse import quote, unquote
 
 from generate import BEGIN, END
+from tools import instructions_check as checks
 from tools import instructions_layout as layout
 from tools import instructions_proposals as proposals
 from tools.board import slug
@@ -61,6 +62,21 @@ class Heading:
     indented: bool = False
 
 
+@dataclass(frozen=True)
+class RoutingTable:
+    start: int
+    end: int
+    rows: tuple[tuple[str | None, ...], ...]
+
+
+@dataclass(frozen=True)
+class ExistingRouting:
+    table: RoutingTable
+    targets: tuple[tuple[str | None, ...], ...]
+    rules_path: str
+    matched_sheets: int
+
+
 def managed_block(text):
     """Return the exact managed range, including the lines holding its markers."""
     if BEGIN not in text and END not in text:
@@ -90,6 +106,15 @@ def uncomment(line, in_comment):
     return line, False
 
 
+def front_matter_end(text):
+    if opening := FRONT_MATTER_OPEN.match(text):
+        closing = re.search(r'^(?:---|\.\.\.)[ \t]*\r?$', text[opening.end():], re.M)
+        if closing is None:
+            raise ValueError('unclosed YAML front matter')
+        return opening.end() + closing.end()
+    return 0
+
+
 def find_headings(text):
     """Identify reviewable headings and refuse ambiguous document boundaries."""
     block = managed_block(text)
@@ -98,12 +123,7 @@ def find_headings(text):
     fence = None
     in_comment = False
     paragraph = None
-    front_matter = 0
-    if opening := FRONT_MATTER_OPEN.match(text):
-        closing = re.search(r'^(?:---|\.\.\.)[ \t]*\r?$', text[opening.end():], re.M)
-        if closing is None:
-            raise ValueError('unclosed YAML front matter')
-        front_matter = opening.end() + closing.end()
+    front_matter = front_matter_end(text)
     for source in text.splitlines(keepends=True):
         start, position = position, position + len(source)
         line = source.rstrip('\r\n')
@@ -199,6 +219,89 @@ def link_markup(text):
     return LINK_MARKUP.search(visible) or IMPORT.search(visible)
 
 
+def visible_lines(text):
+    end = front_matter_end(text)
+    if end:
+        _, newline, rest = text[end:].partition('\n')
+        text = '\n' * (text.count('\n', 0, end) + bool(newline)) + rest
+    return dict(checks.markdown_lines(checks.project_text(text, '\n')))
+
+
+def routing_tables(text):
+    lines = visible_lines(text)
+    definitions = {}
+    for line in lines.values():
+        if match := checks.DEFINITION.fullmatch(line):
+            definitions.setdefault(checks.label_key(match[1]), match[2] or match[3])
+
+    for number, line in lines.items():
+        cells = checks.table_cells(line)
+        if not checks.table_delimiter(cells, checks.table_cells(lines.get(number - 1, ''))):
+            continue
+        rows = []
+        end = number + 1
+        while next_cells := checks.table_cells(lines.get(end, '')):
+            if checks.table_delimiter(next_cells, cells):
+                break
+            rows.append(tuple(value for value, _ in checks.destinations(lines[end], definitions)))
+            end += 1
+        if rows:
+            yield RoutingTable(number - 2, end - 1, tuple(rows))
+
+
+def sheet_target(root, value):
+    if value is not None:
+        try:
+            target, _ = checks.target_path(root, ROOT_GUIDE, value)
+            if (target and checks.is_rule_file(target) and (root / target).is_file()
+                    and not set(Path(target).parent.parts) & checks.EXCLUDED_DIRS):
+                return target
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def routing_layout(root, source, settings, preferred):
+    candidates = []
+    for table in routing_tables(source):
+        targets = tuple(tuple(sheet_target(root, value) for value in links) for links in table.rows)
+        sheets = {target for row in targets for target in row if target is not None}
+        if not sheets:
+            continue
+        counts = Counter(parent for target in sorted(sheets) for parent in Path(target).parents
+                         if parent.parts)
+        if preferred is not None:
+            candidates.append(ExistingRouting(table, targets, preferred, counts[Path(preferred)]))
+            continue
+        for path in sorted(counts, key=lambda path: (-counts[path], -len(path.parts), path.as_posix())):
+            try:
+                layout.validate_settings(root, replace(settings, rules_path=path.as_posix()))
+            except ValueError:
+                continue
+            candidates.append(ExistingRouting(table, targets, path.as_posix(), counts[path]))
+            break
+    return max(candidates, key=lambda candidate: candidate.matched_sheets, default=None)
+
+
+def standalone_claude(text):
+    if FRONT_MATTER_OPEN.match(text):
+        raise ValueError('may contain document front matter')
+    if any(heading.title.casefold() == ROUTING_HEADING.casefold() for heading in find_headings(text)):
+        raise ValueError('contains an existing instruction routing heading')
+    adapter = None
+    if block := managed_block(text):
+        start, end = block
+        adapter = text[start:end]
+        if not layout.is_adapter(adapter):
+            raise ValueError('contains a managed block with provider-specific content')
+        text = text[:start] + text[end:]
+    lines = text.splitlines(keepends=True)
+    imports = {number for number, line in checks.markdown_lines(text)
+               if line.strip() == lines[number - 1].strip() == '@AGENTS.md'}
+    prose = ''.join(line for number, line in enumerate(lines, 1) if number not in imports)
+    return prose, adapter or (layout.adapter_text() if imports else None)
+
+
 def linked_anchor(headings, references):
     fragments = {
         fragment.rstrip('.,;:') for fragment in FRAGMENT.findall(unquote(references).casefold())
@@ -210,6 +313,41 @@ def linked_anchor(headings, references):
     return False
 
 
+def route_rows(rows, newline, *, single_column=False):
+    lines = []
+    for title, path in rows.items():
+        label = re.sub(r'([\\[\]|*_<>~\x60])', r'\\\1', title)
+        link = f'[{label}]({quote(path)})'
+        columns = link if single_column else f'{label} | {link}'
+        lines.append(f'| {columns} |{newline}')
+    return ''.join(lines)
+
+
+def adopt_table(text, table, rows, references, plan):
+    lines = text.splitlines(keepends=True)
+    start = sum(map(len, lines[:table.start]))
+    end = sum(map(len, lines[:table.end]))
+    newline = '\r\n' if lines[table.start].endswith('\r\n') else '\n'
+    prefix = text[:start]
+    headings = find_headings(prefix)
+    if headings:
+        previous = headings[-1]
+        heading_lines = prefix[previous.start:].splitlines()
+        if (previous.level == 2 and previous.movable and not link_markup(heading_lines[0])
+                and not any(line.strip() for line in heading_lines[1:])
+                and references is not None and not linked_anchor([previous], text[start:] + prefix + references)):
+            prefix = prefix[:previous.start]
+            if previous.title in plan.retained:
+                plan.retained.remove(previous.title)
+    if prefix and prefix.splitlines()[-1].strip():
+        prefix += newline
+    routing = prefix + layout.ROUTING_HEADING + newline * 2 + text[start:end]
+    if rows and not routing.endswith('\n'):
+        routing += newline
+    single_column = len(checks.table_cells(lines[table.start + 1])) == 1
+    return routing + route_rows(rows, newline, single_column=single_column) + text[end:]
+
+
 def route_text(root_guide, rows, rules_path):
     first_break = re.search(r'\r?\n', root_guide or '')
     newline = first_break[0] if first_break else '\n'
@@ -219,11 +357,7 @@ def route_text(root_guide, rows, rules_path):
         template = marker + tail
         if not template:
             raise ValueError('root scaffold is missing its instruction routing section')
-    lines = template.rstrip('\r\n').splitlines()
-    for title, path in rows.items():
-        label = re.sub(r'([\\[\]|*_<>~\x60])', r'\\\1', title)
-        lines.append(f'| {label} | [{label}]({quote(path)}) |')
-    routing = newline.join(lines) + newline
+    routing = newline.join(template.splitlines()) + newline + route_rows(rows, newline)
     return append_text(root_guide, routing, newline) if root_guide is not None else routing
 
 
@@ -234,11 +368,10 @@ def append_text(text, addition, newline='\n'):
     return text + separator + addition
 
 
-def select_moves(root, source, headings, settings, explicit, references, plan):
-    mappings = explicit or {
-        key: (Path(settings.rules_path) / filename).as_posix()
-        for key, filename in DEFAULT_SHEETS.items()
-    }
+def select_moves(root, source, headings, settings, explicit, references, plan, *, automatic):
+    mappings = explicit
+    if automatic and not mappings:
+        mappings = {key: (Path(settings.rules_path) / filename).as_posix() for key, filename in DEFAULT_SHEETS.items()}
     sections = [heading for heading in headings if heading.level <= 2]
     counts = Counter(heading.title.casefold() for heading in sections if heading.level == 2)
     destinations = Counter(
@@ -281,7 +414,7 @@ def select_moves(root, source, headings, settings, explicit, references, plan):
                         reason = f'{path} already exists'
                 except ValueError as exc:
                     reason = str(exc)
-        if not path and not explicit and set(re.findall(r'\w+', key)) & DEFAULT_SHEETS.keys():
+        if not path and automatic and not explicit and set(re.findall(r'\w+', key)) & DEFAULT_SHEETS.keys():
             reason = 'the title does not identify a single role or area'
         if reason:
             plan.notes.append(f'{title} stays in {ROOT_GUIDE} ({reason})')
@@ -298,13 +431,13 @@ def select_moves(root, source, headings, settings, explicit, references, plan):
     return ''.join(kept)
 
 
-def migration_plan(root, *, moves=(), migrate_claude=False):
+def migration_plan(root, *, moves=(), migrate_claude=False, rules_path=None):
     """Calculate exact text edits for a Git worktree without writing files or state."""
     root = Path(root)
     plan = Plan()
     configured = layout.load_settings(root, required=False)
-    settings = configured or layout.validate_settings(root, layout.Settings())
-    explicit = explicit_mappings(settings.rules_path, moves)
+    settings = configured or layout.Settings()
+    preferred = rules_path if rules_path is not None else configured.rules_path if configured else None
     before = read_optional(root, ROOT_GUIDE)
     claude = read_optional(root, CLAUDE_GUIDE)
     guides = nested_guides(root, plan)
@@ -321,39 +454,75 @@ def migration_plan(root, *, moves=(), migrate_claude=False):
     if before is not None:
         plan.notes.append('The root overview and shared guidance stay in AGENTS.md.')
 
-    legacy = None
+    legacy = adapter = None
     if claude is not None:
         try:
             if not layout.is_adapter(claude.replace('\r\n', '\n')):
                 if not migrate_claude:
                     plan.notes.append(f'{CLAUDE_GUIDE} has standalone content. Review a conversion with --migrate-claude')
                     return plan
-                if managed_block(claude) or link_markup(claude):
-                    raise ValueError('contains a managed block, link, or import')
-                if FRONT_MATTER_OPEN.match(claude):
-                    raise ValueError('may contain document front matter')
-                if any(heading.title.casefold() == ROUTING_HEADING.casefold() for heading in find_headings(claude)):
-                    raise ValueError('contains an existing instruction routing heading')
-                legacy = claude
+                legacy, adapter = standalone_claude(claude)
         except ValueError as exc:
             plan.notes.append(f'{CLAUDE_GUIDE} needs manual migration ({exc})')
             return plan
+
+    root_routing = routing_layout(root, before or '', settings, preferred)
+    legacy_routing = routing_layout(root, legacy or '', settings, preferred)
+    if legacy is not None:
+        lines = legacy.splitlines(keepends=True)
+        if legacy_routing:
+            table = legacy_routing.table
+            lines = [line for line in lines[:table.start] + lines[table.end:]
+                     if not checks.DEFINITION.fullmatch(line.rstrip('\r\n'))]
+        prose = ''.join(lines)
+        unsupported = IMPORT.search(COMMENT.sub('', prose)) if adapter else link_markup(prose)
+        if unsupported:
+            plan.notes.append(f'{CLAUDE_GUIDE} needs manual migration (contains a link or import outside the routing table)')
+            return plan
+
+    routing = root_routing or legacy_routing
+    selected = preferred if preferred is not None else routing.rules_path if routing else settings.rules_path
+    settings = layout.validate_settings(root, replace(settings, rules_path=selected))
+    explicit = explicit_mappings(settings.rules_path, moves)
 
     # A nested link to AGENTS.md might point to its local guide. Treat it as
     # a possible root reference unless it can be ruled out without rebasing.
     references = None if None in guides else '\n'.join(
         text for text in [*guides, claude or ''] if 'agents.md#' in unquote(text).casefold()
     )
-    retained = select_moves(root, before or '', headings, settings, explicit, references, plan)
-    revised = route_text(retained if before is not None else None, plan.moved, settings.rules_path)
+    retained = select_moves(root, before or '', headings, settings, explicit, references, plan, automatic=routing is None)
+    if routing:
+        table = routing.table
+        guide = before if root_routing else legacy
+        lines = guide.splitlines(keepends=True)
+        plan.notes.append(f'Convert the existing routing table to {layout.ROUTING_HEADING} using {settings.rules_path}')
+        for index, row in enumerate(routing.targets, table.start + 2):
+            key = checks.table_cells(lines[index])[0]
+            if not key or not row or any(target is None or not Path(target).is_relative_to(settings.rules_path)
+                                         for target in row):
+                plan.notes.append(f'Routing row needs review and was preserved: {lines[index].strip()}')
+        if root_routing:
+            original_table = lines[table.start:table.end]
+            remaining_lines = retained.splitlines(keepends=True)
+            table = next((candidate for candidate in routing_tables(retained)
+                          if remaining_lines[candidate.start:candidate.end] == original_table), None)
+            if table is None:
+                plan.notes.append('The routing table overlaps an ambiguous section move. Review the root guide.')
+                return Plan(nested=plan.nested, notes=plan.notes)
+            revised = adopt_table(retained, table, plan.moved, references, plan)
+        else:
+            revised = retained
+            legacy = adopt_table(legacy, table, plan.moved, references, plan)
+    else:
+        revised = route_text(retained if before is not None else None, plan.moved, settings.rules_path)
     if legacy is not None:
         revised = append_text(revised, '<!-- Migrated from CLAUDE.md -->\n\n' + legacy)
-        plan.notes.append(f'Original {CLAUDE_GUIDE} prose becomes shared in {ROOT_GUIDE}')
+        plan.notes.append(f'Original {CLAUDE_GUIDE} prose becomes shared in {ROOT_GUIDE}. Review provider-specific instructions.')
     plan.edit(ROOT_GUIDE, before, revised)
     if claude is None or legacy is not None:
-        plan.edit(CLAUDE_GUIDE, claude, layout.adapter_text())
-    if configured is None:
-        plan.edit(layout.CONFIG_NAME, None, layout.config_text(settings))
+        plan.edit(CLAUDE_GUIDE, claude, adapter or layout.adapter_text())
+    if configured != settings:
+        plan.edit(layout.CONFIG_NAME, read_optional(root, layout.CONFIG_NAME), layout.config_text(settings))
     return plan
 
 
@@ -370,7 +539,7 @@ def run(args):
     if args.reissue and not args.submit:
         raise ValueError('--reissue requires --submit')
     root = layout.worktree_root(args.root).resolve()
-    plan = migration_plan(root, moves=args.move, migrate_claude=args.migrate_claude)
+    plan = migration_plan(root, moves=args.move, migrate_claude=args.migrate_claude, rules_path=args.rules_path)
     diff = proposals.render_diff(plan.edits)
     measurements = [measurement(edit) for edit in plan.edits]
     proposal = None
@@ -406,6 +575,7 @@ def run(args):
 def register(subparsers):
     parser = subparsers.add_parser('plan', help='preview an instruction layout migration')
     parser.add_argument('--root', '--project', type=Path, default=Path.cwd(), metavar='PATH')
+    parser.add_argument('--rules-path', metavar='PATH', help='override the detected rule-sheet directory')
     parser.add_argument('--move', action='append', default=[], metavar='HEADING=PATH',
                         help='map a root H2 to a rule sheet. Repeat to map multiple sections')
     parser.add_argument('--migrate-claude', action='store_true',

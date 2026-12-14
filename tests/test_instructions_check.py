@@ -106,21 +106,29 @@ class InstructionCheckTests(InstructionsFixture, unittest.TestCase):
         self.assertIn('nested_budget_exceeded', self.codes(report))
         self.assertEqual(report['sizes']['src/AGENTS.md'], len(nested.read_bytes()))
 
-    def test_effective_override_budget_and_stale_managed_copy(self):
+    def test_generated_private_override_is_excluded_from_project_checks(self):
         self.init_layout()
-        root = (self.repo / 'AGENTS.md').read_text()
-        override = self.put('AGENTS.override.md', root + '\n<!-- agent-kit:begin -->\n'
-                            + 'K' * 8192 + '\n<!-- agent-kit:end -->\n')
-        report = self.check_layout(ok=False)
-        self.assertEqual(report['root_instruction'], 'AGENTS.override.md')
-        self.assertEqual(report['root_sizes']['AGENTS.override.md'], len(override.read_bytes()))
-        self.assertNotIn('stale_override', self.codes(report))
-        self.write_root(suffix='New project constraints.\n')
-        report = self.check_layout(ok=False)
-        stale = next(item for item in report['diagnostics'] if item['code'] == 'stale_override')
-        self.assertIn('agent-kit sync', stale['message'])
+        baseline = self.check_layout()
+        self.put('.git/info/exclude', 'AGENTS.override.md\nCLAUDE.local.md\n')
+        block = '<!-- agent-kit:begin -->\n' + 'K' * 49000 + '\n<!-- agent-kit:end -->\n'
+        override = self.put('AGENTS.override.md', '# Stale copy from before migration\n\n' + block)
+        self.put('CLAUDE.local.md', block)
+        self.assertEqual(self.check_layout(), baseline)
         override.write_text('Override replaces root and has no routes.\n')
         self.assertIn('unreachable_rule', self.codes(self.check_layout(ok=False)))
+
+    def test_shared_managed_block_is_excluded_from_project_budget_and_routing(self):
+        self.init_layout()
+        root = self.repo / 'AGENTS.md'
+        project_size = len(root.read_bytes())
+        self.put(CONFIG, f'root_budget_bytes = {project_size}\n')
+        with root.open('a') as stream:
+            stream.write('\n<!-- agent-kit:begin -->\n' + 'K' * 49000
+                         + '\n[Kit guide](missing-kit-guide.md)\n<!-- agent-kit:end -->\n')
+        report = self.check_layout()
+        self.assertEqual(report['root_sizes']['AGENTS.md'], project_size)
+        self.assertEqual(report['reachable_rules'], ['docs/rules/verification.md'])
+        self.assertEqual(self.codes(report), {'root_budget_warning'})
 
     def test_unmanaged_and_ignored_nested_overrides_are_checked(self):
         self.init_layout()
