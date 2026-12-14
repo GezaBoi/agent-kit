@@ -175,7 +175,9 @@ def record_owner(record, stem, parent, current_session):
     if marked_child or (parent and (not explicit or explicit == parent)):
         sid = parent or session
         child = (agent or stem).removeprefix("agent-") if parent or agent else None
-        return (sid, child), sid, True, bool(explicit and (explicit == parent or explicit == stem))
+        # A child path can contain replayed parent records with the same session ID.
+        origin = marked_child and bool(explicit and explicit in (parent, stem))
+        return (sid, child), sid, True, origin
     return session, session, False, explicit == stem
 
 

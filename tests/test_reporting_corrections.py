@@ -213,6 +213,24 @@ class ReportingCorrectionsTests(unittest.TestCase):
         self.assertEqual(price_call("CLAUDE-CODE", "Sonnet", (2, 0, 0, 4), rates).total, 4)
         self.assertEqual(price_call("claude", "sonnet", (0, 0, 0, 4), rates).total, 12)
 
+    def test_claude_qualified_rate_beats_bare_rate_before_and_after_native_reconciliation(self):
+        self.write_json(self.limits / "model-rates.json", {"rates": {
+            "claude/sonnet": {"outputPerToken": 1},
+            "sonnet": {"outputPerToken": 0.5},
+        }})
+        self.cache(dict(providerId="claude-code", model="sonnet", timestamp=STAMP,
+                        messageId="message", breakdown={"outputTokens": 4}))
+        for native in (False, True):
+            with self.subTest(native=native):
+                if native:
+                    self.claude({"type": "assistant", "sessionId": "session", "message": {
+                        "id": "message", "model": "sonnet", "usage": {"output_tokens": 4},
+                    }})
+                report = self.report()
+                self.assertEqual(report["calls"], 1)
+                self.assertEqual(report["snapshot"]["totalCost"], 4)
+                self.assertEqual(report["snapshot"]["pricingCoverage"]["status"], "complete")
+
     def test_private_report_keeps_explicit_custom_role_with_safe_default_category(self):
         self.claude({"type": "assistant", "message": {"model": "example", "usage": {"output_tokens": 1}}})
         agents = self.paseo / "agents"

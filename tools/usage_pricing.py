@@ -59,15 +59,16 @@ class PricingResult:
 def _configured_rates(provider, model, rates):
     backend = provider.rsplit("/", 1)[-1]
     bare_model = model.rsplit("/", 1)[-1]
-    qualifiers = [provider, backend, None]
+    qualifiers = [provider, backend]
+    if backend.casefold() in _CLAUDE_PROVIDERS:
+        qualifiers.extend(alias for alias in _CLAUDE_PROVIDERS if alias != backend.casefold())
+    qualifiers.append(None)
     if provider.startswith("opencode"):
         qualifiers.append("opencode")
     keys = [(f"{qualifier}/{model}", model) if qualifier is not None else (model, None)
             for qualifier in qualifiers]
     if bare_model != model:
         keys.append((bare_model, None))
-    if backend.casefold() in _CLAUDE_PROVIDERS:
-        keys.extend((f"{alias}/{model}", model) for alias in _CLAUDE_PROVIDERS if alias != backend.casefold())
 
     resolved = {}
     for key, qualified_model in dict.fromkeys(keys):

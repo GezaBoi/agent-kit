@@ -7,9 +7,10 @@ import tempfile
 import tracemalloc
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import context_audit, usage_report
+from tools.usage_pricing import ReportCostBudget
 from tools.usage_records import ReadDiagnostics, transcript_streams
 
 
@@ -63,12 +64,12 @@ class ClaudeReconciliationTests(unittest.TestCase):
     def report(self):
         return usage_report.build(self.args)[1]
 
-    def audit(self):
+    def audit(self, attribute=None):
         start = dt.date.fromisoformat(self.args.since)
         end = dt.date.fromisoformat(self.args.until)
         with patch.multiple(context_audit, START=start, END=end):
             return context_audit.parse_claude(
-                transcript_streams(self.project.parent.parent, "projects"), {}, ReadDiagnostics(),
+                transcript_streams(self.project.parent.parent, "projects"), attribute, ReadDiagnostics(),
             )
 
     def run_context_report(self):
@@ -126,6 +127,45 @@ class ClaudeReconciliationTests(unittest.TestCase):
                          [(3, "parent", str(original_cwd), False), (4, "parent", str(original_cwd), False)])
         self.assertEqual({sid: [call["output"] for call in group["calls"]]
                           for sid, group in self.audit().items()}, {"parent": [3, 4]})
+
+    def test_unmarked_replay_under_own_session_keeps_parent_owner(self):
+        record = assistant("m", 4, request="r", sessionId="parent", cwd="/a")
+        self.claude("parent.jsonl", record)
+        self.claude("parent/subagents/agent-child.jsonl", dict(record, cwd="/b"))
+        rates = {"sonnet": {"outputPerToken": 1}}
+        self.write_json("usage-limits/model-rates.json", {"rates": rates})
+
+        with self.subTest(entry_point="usage report"):
+            data = self.report()
+            row, = data["rows"]
+            self.assertEqual((row["sid"], row["cwd"], row["subagent"]), ("parent", "/a", False))
+            self.assertEqual(data["snapshot"]["totalCost"], 4)
+
+        with self.subTest(entry_point="context audit"):
+            attribute = Mock(return_value=(None, "Claude Code User", "example"))
+            sessions = self.audit(attribute)
+            self.assertEqual(list(sessions), ["parent"])
+            attribute.assert_called_once_with({
+                "provider": "claude-code", "sid": "parent", "cwd": "/a",
+                "subagent": False, "model": "sonnet",
+            })
+            session = sessions["parent"]
+            call, = session["calls"]
+            context_audit.price_calls(session["calls"], session["provider"], rates, ReportCostBudget(), {})
+            self.assertEqual((call["output"], call["ownCost"]), (4, 4))
+
+    def test_marked_and_standalone_child_keep_child_owner(self):
+        record = assistant("m", 4, request="r", sessionId="parent", cwd="/a")
+        for marked in (False, True):
+            with self.subTest(marked_child_with_parent_copy=marked):
+                child = dict(record, cwd="/b")
+                if marked:
+                    self.claude("parent.jsonl", record)
+                    child["isSidechain"] = True
+                self.claude("parent/subagents/agent-child.jsonl", child)
+                row, = self.report()["rows"]
+                self.assertEqual((row["sid"], row["cwd"], row["subagent"]), ("parent", "/b", True))
+                self.assertEqual(list(self.audit()), [("parent", "child")])
 
     def test_metadata_empty_and_synthetic_rows_do_not_count_toward_sample(self):
         user = dict(assistant("user", 9), type="user")

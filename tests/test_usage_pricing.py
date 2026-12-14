@@ -17,6 +17,18 @@ class UsagePricingTests(unittest.TestCase):
         self.assertEqual(result.component_rates["input"].reference, "example-provider/example-model")
         self.assertEqual(result.component_rates["output"].reference, "example-model")
 
+    def test_claude_rates_prefer_exact_then_equivalent_then_bare_per_component(self):
+        rates = {
+            "CLAUDE-CODE/sonnet": {"outputPerToken": 0},
+            "anthropic/sonnet": {"outputPerToken": 5, "cacheReadPerToken": 0},
+            "sonnet": {"inputPerToken": 1, "cacheReadPerToken": 2, "outputPerToken": 3},
+        }
+        result = price_call("claude-code", "sonnet", (2, 3, 0, 4), rates)
+        self.assertEqual(result.total, 2)
+        self.assertEqual(result.component_rates["output"].reference, "CLAUDE-CODE/sonnet")
+        self.assertEqual(result.component_rates["cache_read"].reference, "anthropic/sonnet")
+        self.assertEqual(result.component_rates["input"].reference, "sonnet")
+
     def test_explicit_zero_write_and_read_are_known(self):
         rates = {"example-model": {
             "inputPerToken": 3.0, "cacheReadPerToken": 0.0, "cacheWritePerToken": 0.0,
