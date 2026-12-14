@@ -79,10 +79,10 @@ export function findGoal(goals: readonly BoardGoal[], goalId: string | undefined
 }
 
 export function goalLabelsByDeliverable(repos: readonly GoalRepository[]) {
-  const labels = new Map<string, { title: string; status: string }>();
+  const labels = new Map<string, { title: string; status: string; goalId: string; repositoryKey: string }>();
   for (const repo of repos) {
     for (const goal of repo.goals) {
-      const label = { title: goal.title, status: goalStatusLabel(goal) };
+      const label = { title: goal.title, status: goalStatusLabel(goal), goalId: goal.id, repositoryKey: repo.repository_key };
       for (const item of goal.deliverables) {
         if (item.repository_key === repo.repository_key) labels.set(`${repo.repository_key}/${item.deliverable}`, label);
       }

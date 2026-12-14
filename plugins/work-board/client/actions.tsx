@@ -1,3 +1,4 @@
+import { BoardLinks, Choice, itemFileTarget } from "./board-links";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -135,6 +136,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const disabled = mutation.isPending || !confirmedRecipients;
   const askMeta = overview ? `${item.project} · ${item.title} · ` : "";
   const state = questionState(question, now, followedUp);
+  const files = itemFileTarget(item, target?.scope);
 
   return <Card muted={Boolean(question.answer)}>
     <View style={styles.row}>
@@ -147,15 +149,15 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
       {state === "resolved" && <Chip tone="success">Resolved</Chip>}
       {state === "followed-up" && <Chip>Resolved · Followed up</Chip>}
     </View>
-    <Copy heading="item">{question.text}</Copy>
+    <Copy heading="item"><BoardLinks text={question.text} target={files} /></Copy>
     {question.answer ? <>
-      <Copy tone="muted">{question.answer.by} · {question.answer.text} · Answered {age(question.answer.at, now)}</Copy>
-      {question.resolution && <Copy>{question.resolution.note}</Copy>}
+      <Copy tone="muted">{question.answer.by} · <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
+      {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
     </>
       : <>
         {target && !responding ? <Button label="Answer…" press={() => setResponding(true)} /> : target ? <>
           {question.choices.length > 0 && <View accessibilityRole="radiogroup" style={styles.row}>
-            {question.choices.map((label, index) => <Button key={index} label={label} radio
+            {question.choices.map((label, index) => <Choice key={index} text={label} target={files} radio
               selected={!custom && choice === index} disabled={mutation.isPending}
               press={() => { setChoice(index); setCustom(false); }} />)}
             {question.free_text_allowed && <Button label="Write an answer" radio selected={custom}
@@ -228,7 +230,7 @@ export function ClaimControl({ item, target, canClaim }: {
   return <View style={styles.stack}>
     {item.claim && <>
       <Copy tone="warning">{item.claim.by} is on it · {age(item.claim.since)}</Copy>
-      {item.claim.note ? <Copy tone="muted">{item.claim.note}</Copy> : null}
+      {item.claim.note ? <Copy tone="muted"><BoardLinks text={item.claim.note} target={itemFileTarget(item, target?.scope)} /></Copy> : null}
     </>}
     {input ? <View style={styles.stack}>
       <Input label="Add a short note (optional)" value={note} change={setNote} disabled={mutation.isPending} />

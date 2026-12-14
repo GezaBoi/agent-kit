@@ -10,6 +10,7 @@ import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenIn
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
+import { boardFileRpc } from "../shared/file-preview";
 import { collectPages } from "../shared/pages";
 import {
   answerFeedback, hasCurrentWork, laterRows, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
@@ -374,6 +375,7 @@ type Agent = {
   status: "closed" | "idle";
   archivedAt: string | null;
   provider?: "claude" | "codex";
+  pendingPermissions?: { id: string; kind: string }[];
   labels: Record<string, string>;
 };
 
@@ -570,6 +572,80 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
+
+test("the viewer RPC binds the file request to the board item and keeps failures generic", async (t) => {
+  const f = await fixture(t, false);
+  const draft = join(".git", "agent-kit-design", `draft-${"c".repeat(24)}`);
+  const design = join(f.repo, draft);
+  await mkdir(design, { recursive: true });
+  const path = join(design, "DESIGN.md");
+  await writeFile(path, "# Example");
+  assert.deepEqual(await f.rpc(boardFileRpc, { ...f.target, path }), {
+    kind: "markdown", name: "DESIGN.md", size: 9, text: "# Example",
+  });
+  const global = { ...f.target, scope: { kind: "global" } as const };
+  assert.equal((await f.rpc(boardFileRpc, { ...global, path })).kind, "markdown");
+  const foreignDesign = join(f.foreign, draft);
+  await mkdir(foreignDesign, { recursive: true });
+  const foreignDraft = join(foreignDesign, "DESIGN.md");
+  await writeFile(foreignDraft, "# Foreign design draft");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: foreignDraft }), /unavailable for Work Board preview/);
+  await writeFile(join(f.repo, "README.md"), "# Main checkout");
+  await writeFile(join(f.linked, "README.md"), "# Item worktree");
+  for (const target of [f.target, global]) {
+    const relative = await f.rpc(boardFileRpc, { ...target, path: "README.md" });
+    assert.equal(relative.kind, "markdown");
+    assert.equal(relative.text, "# Item worktree");
+  }
+
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, deliverable: "missing", path }),
+    /Could not read this deliverable/);
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, scope: { kind: "workspace", workspaceId: "foreign" }, path }),
+    /does not belong/);
+  const secret = join(f.linked, ".env");
+  await writeFile(secret, "private fixture contents");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: secret }),
+    { message: "This file is unavailable for Work Board preview." });
+  const data = join(f.base, "data");
+  await mkdir(data);
+  const artifact = join(data, "report.md");
+  await writeFile(artifact, "# Artifact");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: artifact }), /unavailable for Work Board preview/);
+  const foreign = boardRepository.parse(f.cli(f.foreign, "list"));
+  const foreignBoard = join(f.base, "state", "agent-kit", "board", `${foreign.repository_key}.json`);
+  assert.ok((await readFile(foreignBoard, "utf8")).includes("Foreign item"));
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: foreignBoard }), /unavailable for Work Board preview/);
+  const external = join(f.base, "project-evidence");
+  await mkdir(external);
+  const externalFile = join(external, "report.md");
+  await writeFile(externalFile, "# Evidence");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: externalFile }), /unavailable for Work Board preview/);
+  const foreignEvidence = join(f.base, "foreign-evidence");
+  await mkdir(foreignEvidence);
+  const foreignFile = join(foreignEvidence, "report.md");
+  await writeFile(foreignFile, "# Other evidence");
+  await writeFile(f.machine, [
+    "[work_board.file_roots]",
+    `"${f.target.repositoryKey}" = [${JSON.stringify(external)}]`,
+    `"${foreign.repository_key}" = [${JSON.stringify(foreignEvidence)}]`,
+  ].join("\n"));
+  assert.equal((await f.rpc(boardFileRpc, { ...f.target, path: externalFile })).kind, "markdown");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: foreignFile }), /unavailable for Work Board preview/);
+  assert.equal((await f.rpc(boardFileRpc, {
+    scope: { kind: "workspace", workspaceId: "foreign" },
+    repositoryKey: foreign.repository_key, deliverable: "work", path: foreignFile,
+  })).kind, "markdown");
+
+  const reviewer = f.agents.get("reviewer")!;
+  for (const provider of ["claude", "codex"] as const) {
+    reviewer.provider = provider;
+    reviewer.pendingPermissions = [{ id: "live-question", kind: "question" }];
+    assert.equal((await f.rpc(boardFileRpc, { agentId: reviewer.id, requestId: "live-question", path })).kind, "markdown");
+  }
+  await assert.rejects(f.rpc(boardFileRpc, { agentId: reviewer.id, requestId: "stale-question", path }),
+    /agent question is unavailable/);
+  assert.deepEqual(f.messages, []);
+});
 
 const sampleRepository = "example-org/example-repo";
 const pullNumber = 17;
@@ -1407,6 +1483,11 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   assert.equal(group.steps[0].deliverable, "second");
   const labels = goalLabelsByDeliverable(scoped.repositories);
   assert.deepEqual(labels.get(`${repositoryKey}/work`), labels.get(`${repositoryKey}/second`));
+  const goalLabel = labels.get(`${repositoryKey}/work`);
+  assert.equal(goalLabel?.title, group.title);
+  assert.equal(goalLabel?.goalId, group.id);
+  assert.equal(goalLabel?.repositoryKey, repositoryKey);
+  assert.match(goalLabel?.status ?? "", /^Scheduled/);
   const { repositories } = await f.rpc(boardListRpc, { scope });
   const queue = projectQueue(repositories, labels);
   assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));

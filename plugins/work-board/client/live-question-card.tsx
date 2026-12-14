@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { View } from "react-native";
+import { BoardLinks, Choice } from "./board-links";
+import { boardLinkLabels } from "../shared/board-links";
 import { liveResponse, type LiveAnswer, type LiveCard } from "./live-questions";
 import { Button, Card, Copy, Input, styles } from "./ui";
 
@@ -14,6 +16,7 @@ type Props = {
 
 export function LiveQuestionCard({ card, busy, status, answer, openChat, skip }: Props) {
   const form = card.form;
+  const target = { agentId: card.agentId, requestId: card.requestId };
   const [draft, setDraft] = useState<{ signature: string; answers: readonly LiveAnswer[] }>();
   const answers = draft?.signature === form?.signature && draft
     ? draft.answers : form?.fields.map(() => ({ choices: [], text: "" })) ?? [];
@@ -27,27 +30,27 @@ export function LiveQuestionCard({ card, busy, status, answer, openChat, skip }:
 
   return <Card>
     {card.project && <Copy tone="muted">{card.project}</Copy>}
-    <Copy heading="section">{card.title}</Copy>
+    <Copy heading="section"><BoardLinks text={card.title} target={target} /></Copy>
     <Copy tone="muted">{card.agent}{card.role && ` · ${card.role}`}</Copy>
     {form ? form.fields.map((field, index) => {
       const fieldAnswer = answers[index];
       return <View style={styles.stack} key={index}>
-        <Copy heading="item">{field.question}</Copy>
+        <Copy heading="item"><BoardLinks text={field.question} target={target} /></Copy>
         {field.multiSelect && field.options.length > 0 && <Copy tone="muted">Select one or more options.</Copy>}
         {field.options.map(({ label, description }, optionIndex) => {
           const selected = fieldAnswer.choices.includes(optionIndex);
           return <View key={optionIndex} style={styles.stack}>
-            <Button label={label} radio={!field.multiSelect} selected={selected} disabled={disabled}
+            <Choice text={label} target={target} radio={!field.multiSelect} selected={selected} disabled={disabled}
               press={() => {
                 const choices = !field.multiSelect ? [optionIndex] : selected
                   ? fieldAnswer.choices.filter((choice) => choice !== optionIndex)
                   : [...fieldAnswer.choices, optionIndex];
                 change(index, { choices, text: field.multiSelect ? fieldAnswer.text : "" });
               }} />
-            {description && <Copy tone="muted">{description}</Copy>}
+            {description && <Copy tone="muted"><BoardLinks text={description} target={target} /></Copy>}
           </View>;
         })}
-        {field.freeText && <Input label={`Answer for ${field.header}`}
+        {field.freeText && <Input label={`Answer for ${boardLinkLabels(field.header)}`}
           placeholder={field.options.length ? "Write another answer" : "Your answer"} value={fieldAnswer.text}
           disabled={disabled} change={(text) => change(index, { text, choices: field.multiSelect ? fieldAnswer.choices : [] })} />}
         {field.multiSelect && fieldAnswer.text.includes(",") &&

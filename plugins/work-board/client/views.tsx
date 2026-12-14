@@ -12,6 +12,7 @@ import {
 import type { Repository, Target } from "./data";
 import type { RefreshProject } from "./orchestrators";
 import { age, Button, Card, Chip, Copy, styles, useAppearance, useColors } from "./ui";
+import { BoardLinks, itemFileTarget } from "./board-links";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 
@@ -45,12 +46,13 @@ function OwnerName({ id, role }: { id: string; role: string | null }) {
   return <Copy tone="muted">{title || role || "Owner"} · {id.slice(0, 8)}</Copy>;
 }
 
-function Summary({ item, detailed }: { item: BoardItem; detailed?: boolean }) {
+function Summary({ item, scope, detailed }: { item: BoardItem; scope?: BoardScope; detailed?: boolean }) {
+  const files = itemFileTarget(item, scope);
   const wait = visibleOwnerWait(item);
   const criteria = item.checklist.filter(({ kind }) => kind === "acceptance");
   const done = criteria.filter(({ status }) => status === "done").length;
   return <>
-    {detailed && item.goal && <Copy>{item.goal}</Copy>}
+    {detailed && item.goal && <Copy><BoardLinks text={item.goal} target={files} /></Copy>}
     <View style={styles.row}>
       {item.owner ? <OwnerName id={item.owner} role={item.role} /> : <Copy tone="muted">No Lead assigned</Copy>}
       {criteria.length > 0 && <Copy tone="muted">{done}/{criteria.length} criteria</Copy>}
@@ -61,15 +63,15 @@ function Summary({ item, detailed }: { item: BoardItem; detailed?: boolean }) {
       {item.pr.ci && <Chip>CI {item.pr.ci}</Chip>}
       {item.pr.review && <Chip>{item.pr.review}</Chip>}
     </View>}
-    {wait && <Copy tone="muted">Waiting on {wait.for} · {wait.reason}</Copy>}
+    {wait && <Copy tone="muted">Waiting on {wait.for} · <BoardLinks text={wait.reason} target={files} /></Copy>}
     {item.next && <View style={styles.stack}>
       {detailed && <Copy heading="item">Next action</Copy>}
-      <Copy>{detailed ? "" : "Next · "}{item.next}</Copy>
+      <Copy>{detailed ? "" : "Next · "}<BoardLinks text={item.next} target={files} /></Copy>
     </View>}
     {item.blockers.length > 0 && <View style={styles.stack}>
       {detailed && <Copy heading="item">Blockers</Copy>}
       {item.blockers.map((blocker, index) => <Copy key={index} tone="warning">
-        {detailed ? "" : "Blocker · "}{blocker.text} · {blocker.severity} · {age(blocker.since)}
+        {detailed ? "" : "Blocker · "}<BoardLinks text={blocker.text} target={files} /> · {blocker.severity} · {age(blocker.since)}
       </Copy>)}
     </View>}
     {item.jobs.map((job, index) => <Copy key={index} tone="muted">
@@ -79,6 +81,7 @@ function Summary({ item, detailed }: { item: BoardItem; detailed?: boolean }) {
 }
 
 function Details({ item, target, highlight }: { item: BoardItem; target: Target | null; highlight?: string }) {
+  const files = itemFileTarget(item, target?.scope);
   return <>
     <View style={styles.section}>
       <Copy heading="section">Checklist · {item.checklist.filter(({ status }) => status === "done").length}/{item.checklist.length}</Copy>
@@ -93,8 +96,8 @@ function Details({ item, target, highlight }: { item: BoardItem; target: Target 
             <Copy tone="muted">{check.kind === "acceptance" ? "Acceptance criterion" : check.kind}</Copy>
             {mine && <Chip>Your item</Chip>}
           </View>
-          <Copy heading="item">{check.text}</Copy>
-          {check.note && <Copy>{check.note}</Copy>}
+          <Copy heading="item"><BoardLinks text={check.text} target={files} /></Copy>
+          {check.note && <Copy><BoardLinks text={check.note} target={files} /></Copy>}
           {check.assignee && <View style={styles.row}>
             <Copy tone="muted">Assignee · {check.assignee.slice(0, 8)}</Copy>
             <ChatButton target={target} destination={{ kind: "checklist", checkId: check.id }}
@@ -107,7 +110,7 @@ function Details({ item, target, highlight }: { item: BoardItem; target: Target 
       <Copy heading="section">Activity</Copy>
       {item.activity.length === 0 && <Copy tone="muted">No board activity recorded.</Copy>}
       {item.activity.map((event, index) => <View key={index} style={styles.stack}>
-        <Copy>{event.text}</Copy>
+        <Copy><BoardLinks text={event.text} target={files} /></Copy>
         <Copy tone="muted">{event.agent ? `${event.agent.slice(0, 8)} · ` : ""}{age(event.at)}</Copy>
       </View>)}
     </View>
@@ -124,11 +127,12 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
   now: number;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const files = itemFileTarget(item, target?.scope);
   return <Card stale={item.derived.stale} muted={muted || item.derived.attention_suppressed}>
     {openProject && <Copy tone="muted">{item.project}</Copy>}
     <StatusChips item={item} />
-    <Copy heading="item">{item.title}</Copy>
-    <Summary item={item} />
+    <Copy heading="item"><BoardLinks text={item.title} target={files} /></Copy>
+    <Summary item={item} scope={target?.scope} />
     {showQuestions ? <QuestionThreads item={item} target={target} now={now} />
       : item.derived.open_question_count > 0 && <Copy tone="muted">
       {item.derived.open_question_count} open {item.derived.open_question_count === 1 ? "question" : "questions"}
@@ -142,7 +146,7 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
       <ChatButton target={target} destination={{ kind: "owner" }} />
     </View>
     {expanded && <>
-      {item.goal && <Copy>{item.goal}</Copy>}
+      {item.goal && <Copy><BoardLinks text={item.goal} target={files} /></Copy>}
       <Details item={item} target={target} />
     </>}
   </Card>;
@@ -152,13 +156,14 @@ export function DeliverableView({ repo, item, scope, now, highlight }: {
   repo: Pick<Repository, "projectId" | "repository_key" | "project">; item: BoardItem; scope?: BoardScope; now: number; highlight?: string;
 }) {
   const target = scopedTarget(repo, item, scope);
+  const files = itemFileTarget(item, scope);
   const { theme } = useAppearance();
   return <>
     <View style={styles.stack}>
       <Copy tone="muted">{repo.project}</Copy>
       <StatusChips item={item} />
-      <Copy heading="page">{item.title}</Copy>
-      <Summary item={item} detailed />
+      <Copy heading="page"><BoardLinks text={item.title} target={files} /></Copy>
+      <Summary item={item} scope={scope} detailed />
       <View style={styles.row}><ChatButton target={target} destination={{ kind: "owner" }} /></View>
     </View>
     <Mockups item={item} target={target} />
@@ -168,7 +173,7 @@ export function DeliverableView({ repo, item, scope, now, highlight }: {
       {!item.questions.length && <Copy tone="muted">No questions recorded.</Copy>}
       <QuestionThreads item={item} target={target} now={now} />
     </View>
-    <Later rows={laterRows(item)} theme={theme} />
+    <Later rows={laterRows(item).map((row) => ({ ...row, target: files }))} theme={theme} />
     <Details item={item} target={target} highlight={highlight} />
   </>;
 }
@@ -215,7 +220,7 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
       {!rows.length && <Copy tone="muted">No deliverables</Copy>}
     </View>;
   });
-  const later = items.flatMap((item) => laterRows(item).map((row) => ({ ...row, title: item.title })))
+  const later = items.flatMap((item) => laterRows(item).map((row) => ({ ...row, title: item.title, target: itemFileTarget(item, scope) })))
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   return <>
     {title}
@@ -238,7 +243,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
   const toAnswer = active.flatMap(({ repo, item }) => ownerQuestions(item).map((question) => ({ repo, item, question })))
     .sort((a, b) => ownerQuestionOrder(a.question, b.question));
   const later = active.flatMap(({ repo, item }) => laterRows(item).map((row) => ({
-    ...row, title: `${repo.project} · ${item.title}`, open: () => openProject(repo.repository_key),
+    ...row, title: `${repo.project} · ${item.title}`, target: itemFileTarget(item), open: () => openProject(repo.repository_key),
   }))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const recentAnswers = new Set(useMutationState({
     filters: { mutationKey: overviewAnswerMutationKey(hostId), status: "success" },
@@ -298,7 +303,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
       <GroupTitle title="Waiting for agent" count={overdue.reduce((count, row) => count + row.threads.length, 0)} />
       {overdue.map(({ repo, item, threads }) => <Card key={`${repo.repository_key}/${item.deliverable}`}>
         <Copy tone="muted">{repo.project}</Copy>
-        <Copy heading="item">{item.title}</Copy>
+        <Copy heading="item"><BoardLinks text={item.title} target={itemFileTarget(item)} /></Copy>
         <QuestionThreads item={item} target={scopedTarget(repo, item)} now={now} threads={threads} />
       </Card>)}
     </View>}

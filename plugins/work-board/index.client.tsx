@@ -2,17 +2,20 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardCommands } from "./client/commands";
+import { FileViewer } from "./client/file-viewer";
 import { GoalScreen } from "./client/goal-screen";
 import { GoalsOverview } from "./client/goals-sidebar";
 import { OwnerWaitBadge, ownerWaitIcon } from "./client/owner-wait-badge";
 import { BoardPill } from "./client/pills";
 import { QueueScreen } from "./client/queue";
 import { choiceActions, queueActionScope } from "./client/queue-data";
-import { agentPanelId, goalScreenId, queueScreenId, screenId } from "./client/scope";
+import { BoardAppearance } from "./client/ui";
+import { agentPanelId, fileScreenId, goalScreenId, queueScreenId, screenId } from "./client/scope";
 
 export default function contribute(client: PluginClientContext) {
   const removers = [
     client.addComposerPillItem({ id: "board", title: "Work board", Component: BoardPill }),
+    client.addScreen({ id: fileScreenId, title: "File preview", Component: FileViewer }),
     client.addScreen({ id: queueScreenId, title: "Queue", Component: QueueScreen }),
     ...choiceActions.flatMap((id, index) => [
       client.addAction({ id, title: `Answer Queue choice ${index + 1}`, context: "global" }),
@@ -34,10 +37,15 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSidebarView({
       id: "work-board-goals", title: "Work board goals",
-      Component: ({ dismiss, ...props }) => <GoalsOverview {...props} open={(params) => {
-        client.openScreen({ screenId: goalScreenId, params });
-        dismiss();
-      }} />,
+      Component: ({ dismiss, ...props }) => {
+        const openScreen: PluginClientContext["openScreen"] = (input) => {
+          client.openScreen(input);
+          dismiss();
+        };
+        return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen }}>
+          <GoalsOverview {...props} open={(params) => openScreen({ screenId: goalScreenId, params })} />
+        </BoardAppearance.Provider>;
+      },
     }),
     client.addSidebarHeaderItem({
       id: "work-board", title: "Work board",

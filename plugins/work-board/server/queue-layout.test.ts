@@ -2,16 +2,25 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
 import type { ReactElement } from "react";
+import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
+import type { BoardGoal } from "../shared/board";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
 const nativeMock = `
   export const View = "View", Pressable = "Pressable", ScrollView = "ScrollView",
     Text = "Text", TextInput = "TextInput", StyleSheet = { create: (styles) => styles };
 `;
+const pluginMock = "export async function openExternalUrl() {} export function useRpc() {} export function usePaseo() {}";
 const loader = `
   export function resolve(specifier, context, next) {
     if (specifier === "react-native") {
       return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativeMock))}, shortCircuit: true };
+    }
+    if (specifier === "@getpaseo/plugin/client") {
+      return {
+        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(pluginMock))},
+        shortCircuit: true,
+      };
     }
     return next(specifier, context);
   }
@@ -21,6 +30,7 @@ test("compact Queue renders one column with numbered choices and disables unavai
   register("data:text/javascript," + encodeURIComponent(loader));
   const { QueueChoices, QueueLayout } = await import("../client/queue-layout");
   const { Button } = await import("../client/ui");
+  const { Choice } = await import("../client/board-links");
   const selected: string[] = [];
   const renderChoices = (disabled: boolean) => QueueChoices({
     choices: ["Approve", "Request changes"],
@@ -33,12 +43,66 @@ test("compact Queue renders one column with numbered choices and disables unavai
   assert.equal(compact.type, "View");
   assert.deepEqual(compact.props.style, { width: "100%", maxWidth: 620, alignSelf: "center", gap: 12 });
   assert.equal(compact.props.children, choices);
-  type ButtonProps = Parameters<typeof Button>[0];
-  const options = choices.props.children as ReactElement<ButtonProps>[];
-  assert.deepEqual(options.map((option) => option.type), [Button, Button]);
-  assert.deepEqual(options.map(({ props }) => props.label), ["1. Approve", "2. Request changes"]);
-  options[1].props.press();
+  type ChoiceProps = Parameters<typeof Choice>[0];
+  const options = choices.props.children as ReactElement<ChoiceProps>[];
+  assert.deepEqual(options.map((option) => option.type), [Choice, Choice]);
+  const buttons = options.map(({ props }) => Choice(props));
+  assert.deepEqual(buttons.map(({ type }) => type), [Button, Button]);
+  assert.deepEqual(buttons.map(({ props }) => props.label), ["1. Approve", "2. Request changes"]);
+  buttons[1].props.press();
   assert.deepEqual(selected, ["Request changes"]);
-  assert.ok((renderChoices(true)!.props.children as ReactElement<ButtonProps>[])
-    .every(({ props }) => props.disabled));
+  assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
+    .every(({ props }) => Choice(props).props.disabled));
+});
+
+test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {
+  register("data:text/javascript," + encodeURIComponent(loader));
+  const { LaterRow } = await import("../client/later");
+  const { BoardLinks } = await import("../client/board-links");
+  const theme = { colors: { foreground: "#fff", foregroundMuted: "#ddd", surface1: "#111" } } as PluginScreenProps["theme"];
+  const row = { key: "work", title: "Review [Draft](draft.md)", text: "Question", label: "Later", at: "" };
+  let opens = 0;
+  const navigable = LaterRow({ row: { ...row, open: () => { opens++; } }, theme });
+  const button = navigable.props.children[0];
+  assert.equal(button.type, "Pressable");
+  assert.deepEqual(button.props.children.props.children, ["Review Draft", " ›"]);
+  button.props.onPress();
+  assert.equal(opens, 1);
+  const standalone = LaterRow({ row, theme }).props.children[0];
+  assert.equal(standalone.props.children.type, BoardLinks);
+  assert.equal(standalone.props.children.props.text, row.title);
+});
+
+test("Goal overview title links are siblings of the goal navigation control", async () => {
+  register("data:text/javascript," + encodeURIComponent(loader));
+  const { GoalRow } = await import("../client/goals-sidebar");
+  const { BoardLinks } = await import("../client/board-links");
+  const stamp = "2026-01-01T00:00:00Z";
+  const goal: BoardGoal = {
+    id: "review", title: "Review [Draft](draft.md)", implicit: false, status: "active",
+    created_at: stamp, updated_at: stamp, done_at: null, steps: [], remaining_steps: [],
+    activation_at: null, idle_hours: null, deliverables: [], owner_waits: [], wait_since: null,
+    closure: null, prior_closures: [], parked: null,
+  };
+  const theme = { colors: { foreground: "#fff", foregroundMuted: "#ddd", surface1: "#111" } } as PluginScreenProps["theme"];
+  const scope = { kind: "global" } as const;
+  const repositoryKey = "a".repeat(64);
+  const opened: PluginScreenParams[] = [];
+  const props = { theme, scope, repo: { repository_key: repositoryKey }, asks: [], now: Date.parse(stamp),
+    open: (params: PluginScreenParams) => opened.push(params) };
+  const [title, button] = GoalRow({ ...props, goal }).props.children;
+  const rowText = title.props.children;
+  const titleLink = rowText.type(rowText.props).props.children;
+  assert.equal(titleLink.type, BoardLinks);
+  assert.equal(titleLink.props.text, goal.title);
+  assert.deepEqual(titleLink.props.target, { scope, repositoryKey, goalId: goal.id });
+  assert.equal(button.type, "Pressable");
+  assert.equal(button.props.accessibilityLabel, "Review Draft, Active");
+  assert.equal(button.props.children[0].props.children[0], false);
+  button.props.onPress();
+  assert.deepEqual(opened, [{ repositoryKey, goalId: goal.id }]);
+
+  const [plainTitle, plainButton] = GoalRow({ ...props, goal: { ...goal, title: "Review Draft" } }).props.children;
+  assert.equal(plainTitle, false);
+  assert.equal(plainButton.props.children[0].props.children[0].props.text, "Review Draft");
 });

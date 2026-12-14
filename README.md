@@ -609,6 +609,27 @@ the button is disabled and the board shows why. The connected Paseo host must
 support queueing prompts from plugins, as supplied by the Work Board's Paseo
 0.20.0 minimum.
 
+Use Markdown links such as `[Design](file:///path/to/repository/DESIGN.md)`
+in Work Board text. Tap the label on desktop or mobile to read the host file
+in Paseo. HTTP and HTTPS links open externally. By default, the viewer can read
+the board item's Git worktrees and common directory. Relative link destinations
+resolve from the item's worktree. The viewer renders UTF-8 text, Markdown,
+and PNG, JPEG or WebP images. Files above 256 KiB for text or 4 MiB for images
+show metadata only, as do unsupported file types. For native clients, the Mac
+host converts WebP using its built-in image tools. Linux hosts can use FFmpeg
+for the same fallback. The viewer blocks credential filenames and paths outside
+the allowed roots. The Git common directory exposes only agent-kit's generated
+draft `PRODUCT.md` and `DESIGN.md` files at their direct paths.
+
+For evidence stored elsewhere, add the project's evidence directories to the
+daemon's `machine.toml`. Use the repository key from `agent-kit board identity --json`.
+Each configured directory is a read-only preview root for that repository.
+
+```toml
+[work_board.file_roots]
+"<repository-key>" = ["/path/to/project/evidence"]
+```
+
 The **Waiting on you** badge on a Paseo sidebar workspace row counts that
 project's questions routed to the owner and standalone waits addressed to the
 board viewer. Zero counts are hidden. Toggle the badge under the sidebar's **Show**

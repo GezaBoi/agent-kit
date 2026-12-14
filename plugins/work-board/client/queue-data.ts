@@ -1,5 +1,6 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import type { FileTarget } from "../shared/file-preview";
 import type { Repository } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveCard } from "./live-questions";
@@ -38,7 +39,7 @@ export function queueItemSummary(repo: Repository, item: BoardItem, labels?: Ret
 export function projectQueue(repositories: readonly Repository[], goalLabels?: ReturnType<typeof goalLabelsByDeliverable>) {
   const questions: (QueueCard & { kind: "question" })[] = [];
   const waits: (QueueCard & { kind: "wait" })[] = [];
-  const later: (ReturnType<typeof laterRows>[number] & { title: string })[] = [];
+  const later: (ReturnType<typeof laterRows>[number] & { title: string; target: FileTarget })[] = [];
   const answers: QueueAnswer[] = [];
   for (const repo of repositories) {
     for (const item of repo.items) {
@@ -57,7 +58,8 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
       }
       for (const row of laterRows(item)) {
-        later.push({ ...row, title: queueItemSummary(repo, item, goalLabels) });
+        later.push({ ...row, title: queueItemSummary(repo, item, goalLabels),
+          target: { scope: { kind: "global" }, repositoryKey: item.repository_key, deliverable: item.deliverable } });
       }
     }
   }

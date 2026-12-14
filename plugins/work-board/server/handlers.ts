@@ -15,12 +15,13 @@ import {
   type BoardGoal,
   type BoardItem,
 } from "../shared/board";
+import { boardFileRpc } from "../shared/file-preview";
 import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
 import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
-import { resolveScope, verifiedLocations, verifiedWorkspaceRepositories, type Daemon } from "./scope";
+import { resolveScope, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
@@ -145,6 +146,54 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     }
     const { repositories } = await cli.listAll(deliverable);
     return { repositories: await routedRepositories(paseo, cli, repositories), ownerTimezone: cli.ownerTimezone };
+  });
+
+  server.handle(boardFileRpc, async (input, { paseo }) => {
+    const cli = await BoardCli.forRequest();
+    if ("agentId" in input) {
+      const row = await paseo.agents.ref(input.agentId).refresh();
+      const agent = row?.agent;
+      if (!agent || agent.id !== input.agentId || agent.archivedAt || agent.internal || !agent.workspaceId
+        || !agent.pendingPermissions.some(({ id, kind }) => id === input.requestId && kind === "question")) {
+        throw new Error("The agent question is unavailable for Work Board preview.");
+      }
+      const ws = await workspace(paseo, agent.workspaceId);
+      const cwd = ws?.workspaceDirectory;
+      if (!cwd) throw new Error("The agent question has no registered Git workspace.");
+      const repos = await cli.identities([cwd, agent.cwd]);
+      const repositoryKey = repos.get(cwd);
+      if (!repositoryKey || repos.get(agent.cwd) !== repositoryKey) {
+        throw new Error("The agent question has no verified Git repository.");
+      }
+      return cli.filePreview(cwd, { repositoryKey, path: input.path, compatibleImages: input.compatibleImages });
+    }
+    if ("deliverable" in input) {
+      let checkouts: string[];
+      if (input.scope.kind === "global") {
+        // The global board also shows repositories without a Paseo project.
+        const { repositories } = await cli.listAll(input.deliverable);
+        const repo = repositories.find(({ repository_key }) => repository_key === input.repositoryKey);
+        const item = repo?.items.find(({ deliverable }) => deliverable === input.deliverable);
+        if (!repo || !item) throw new Error("Could not read this deliverable.");
+        checkouts = [item.worktree, repo.cwd];
+      } else {
+        const { location, item } = await readTarget(paseo, cli, input);
+        checkouts = [item.worktree, location.cwd];
+      }
+      // Relative references use the item's recorded checkout when it is still
+      // present. The verified board location covers archived or retired worktrees.
+      const identities = await cli.identities([...new Set(checkouts)], { requireCheckoutRoot: true });
+      const cwd = checkouts.find((directory) => identities.get(directory) === input.repositoryKey);
+      if (!cwd) throw new Error("This board repository has no available Git checkout.");
+      return cli.filePreview(cwd, input);
+    }
+    const location = input.scope.kind === "global" ? undefined : await resolveScope(paseo, input.scope);
+    const repo = location ? await cli.goals(location.cwd)
+      : (await cli.goalsAll()).repositories.find(({ repository_key }) => repository_key === input.repositoryKey);
+    if (repo?.repository_key !== input.repositoryKey || !repo.goals.some(({ id }) => id === input.goalId)) {
+      throw new Error("The selected goal does not belong to this board repository.");
+    }
+    return cli.filePreview(location?.cwd ?? repo.cwd, input);
   });
 
   server.handle(boardAttentionRpc, async (_input, { paseo }) => {

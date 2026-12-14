@@ -2,6 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { slug, type BoardItem } from "../shared/board";
 import { isOrchestratorRole } from "../shared/roles";
 
+export const fileScreenId = "file-preview";
 export const screenId = "board";
 export const queueScreenId = "board-queue";
 export const goalScreenId = "board-goal";
