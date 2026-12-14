@@ -1,5 +1,7 @@
 # Unreleased
 
+- Work Board renders Markdown file links in questions, deliverables, goals and history as tappable links that open a read-only in-board viewer for text and images (PNG, JPEG, WebP), limited to the item's own repository and configured per-repository roots; secret stores and Git internals stay blocked.
+- Agents are notified of PR, CI and board changes instead of polling: pr-watch events are delivered to the subscribing agent (queued, not steering), and `agent-kit board check stale --polling` flags agents that still poll.
 - Add platform-aware Impeccable enrollment, design review, and adaptation for native apps. The design check scans web changes in mixed diffs and flags native changes for manual audit. Native Board approvals use simulator or device screenshots, with optional Expo web approximations.
 - Add tailnet-only, read-only preview leases, Work Board design links that verify the shared page and sample its assets, and a client command and standalone script for Impeccable Live over SSH.
 - Count each Claude Code message and request once using its most complete usage snapshot in usage reports and context audits, including when a partial snapshot is replayed.
