@@ -111,7 +111,39 @@ def run_matches_pr(run, pr):
     return not associated or any(item['number'] == pr for item in associated)
 
 
-def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
+def optional_review_checks(repo, pr, head, linked, latest, required_cmd):
+    candidates = [
+        check for check, run_id in linked
+        if (run := latest.get(run_id)) and run.get('event') in ('pull_request_review', 'pull_request_review_comment')
+        and run.get('status') == 'completed' and run.get('conclusion') in ('cancelled', 'skipped')
+        and (check.get('bucket') in ('cancel', 'skipping') or check.get('state') in ('CANCELLED', 'SKIPPED'))
+        and run_matches_pr(run, pr)
+    ]
+    if not candidates or not required_cmd:
+        return []
+    try:
+        required = check_rows(required_cmd)
+        if any(row['bucket'] not in ('pass', 'skipping') for row in required):
+            return []
+        names = {row['name'] for row in required}
+        optional = [row for row in candidates if row['name'] not in names]
+        if not optional:
+            return []
+        required_passes = {row['link'] for row in required if row['bucket'] == 'pass' and row.get('link')}
+        for check, run_id in linked:
+            if not run_id or check.get('link') not in required_passes or check.get('bucket') != 'pass':
+                continue
+            run = json_cmd(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}'])
+            if (run['id'] == run_id and run['head_sha'] == head and run['event'] == 'pull_request'
+                    and run['status'] == 'completed' and run['conclusion'] == 'success' and run_matches_pr(run, pr)):
+                return optional
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        # Without the required projection and exact-head run proof, keep every check.
+        pass
+    return []
+
+
+def follow_replacement_checks(repo, pr, head, checks, superseded, completed, required_cmd=None):
     """Keep waiting for proven replacements even if the stale check rows disappear."""
     linked = [(check, actions_run_id(repo, check)) for check in checks]
     candidates = set(superseded.values())
@@ -127,6 +159,12 @@ def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
                 raise ValueError('Replacement run does not match the watched head')
             continue
         latest[run_id] = details
+    optional = optional_review_checks(repo, pr, head, linked, latest, required_cmd)
+    linked = [(check, run_id) for check, run_id in linked if check not in optional]
+    relevant = {run_id for _, run_id in linked} | set(superseded.values())
+    for run_id, details in sorted(latest.copy().items()):
+        if run_id not in relevant:
+            continue
         if details['conclusion'] != 'cancelled':
             continue
         origin = run_origin(details)
@@ -180,8 +218,9 @@ def check_rows(cmd):
 
 def check_snapshot(opts, head, cmd, superseded, completed):
     checks = check_rows(cmd)
+    required_cmd = None if opts.required_only else [*cmd[:6], '--required', *cmd[6:]]
     try:
-        return follow_replacement_checks(opts.repo, opts.pr, head, checks, superseded, completed)
+        return follow_replacement_checks(opts.repo, opts.pr, head, checks, superseded, completed, required_cmd)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         if opts.no_fail_fast:
             raise
@@ -382,10 +421,10 @@ def watch(opts,identifier):
             checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
             if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
                 checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
-                if get_head(opts.repo, opts.pr) != head:
-                    progress('checks', head, 'superseded')
-                    status = 'superseded head'
-                    break
+            if get_head(opts.repo, opts.pr) != head:
+                progress('checks', head, 'superseded')
+                status = 'superseded head'
+                break
             checks.extend(confirm)
             pending = [c for c in checks if c.get("bucket") == "pending"]
             failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]

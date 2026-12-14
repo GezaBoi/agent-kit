@@ -40,12 +40,15 @@ if args[:2] == ["pr", "view"]:
     result = {"headRefOid": scenario["head"]}
 elif args[:2] == ["pr", "checks"]:
     expected = ["pr", "checks", pr, "-R", scenario["repository"]]
-    if scenario["required"]:
+    projection = "--required" in args and not scenario["required"]
+    if scenario["required"] or projection:
         expected.append("--required")
     assert args == expected + ["--json", "name,state,bucket,link,workflow"]
-    poll += 1
-    counter.write_text(str(poll))
-    result = scenario["polls"][min(poll, len(scenario["polls"]) - 1)]["checks"]
+    if not projection:
+        poll += 1
+        counter.write_text(str(poll))
+    snapshot = scenario["polls"][min(poll, len(scenario["polls"]) - 1)]
+    result = snapshot["required_checks" if projection else "checks"]
 elif args[0] == "api":
     snapshot = scenario["polls"][min(poll, len(scenario["polls"]) - 1)]
     if snapshot.get("api_error"):
@@ -57,7 +60,7 @@ elif args[0] == "api":
         run_id = int(args[1].rsplit("/", 1)[-1])
         result = next(run for run in active if run["id"] == run_id)
     else:
-        workflow_id = scenario["cancelled_run"]["workflow_id"]
+        workflow_id = int(args[1].split("/workflows/", 1)[1].split("/", 1)[0])
         endpoint = base + f"/workflows/{workflow_id}/runs?head_sha={scenario['head']}&per_page=100"
         assert args == ["api", endpoint, "--paginate", "--slurp"]
         result = [{"workflow_runs": active}]
@@ -109,6 +112,23 @@ class SupersededWorkflowTests(unittest.TestCase):
                 self.assertEqual(watch.watch(opts, None), 0)
             count = int((root / 'poll').read_text()) + 1
         return out.getvalue(), count
+
+    def test_optional_review_run_requires_proof_of_green_pr_workflow(self):
+        refresh = {**CANCELLED, 'event': 'pull_request_review', 'workflow_id': 7002}
+        cancelled = {**OLD_CHECKS[0], 'name': 'Review metadata refresh'}
+        failed = {**cancelled, 'bucket': 'fail', 'state': 'FAILURE'}
+        for label, check, run, qa, required, expected in (
+            ('optional', cancelled, refresh, REPLACEMENT, NEW_CHECKS, 'pass'),
+            ('required', cancelled, refresh, REPLACEMENT, NEW_CHECKS + [cancelled], 'fail'),
+            ('no protection proof', cancelled, refresh, REPLACEMENT, [], 'fail'),
+            ('wrong QA head', cancelled, refresh, {**REPLACEMENT, 'head_sha': 'a' * 40}, NEW_CHECKS, 'fail'),
+            ('failed refresh', failed, {**refresh, 'conclusion': 'failure'}, REPLACEMENT, NEW_CHECKS, 'fail'),
+            ('failed job in cancelled run', failed, refresh, REPLACEMENT, NEW_CHECKS, 'fail'),
+        ):
+            with self.subTest(case=label):
+                sample = poll([check, *NEW_CHECKS], qa, refresh)
+                report, _ = self.invoke([{**sample, 'required_checks': required}])
+                self.assertIn(f'Overall: {expected}', report)
 
     def test_waits_for_same_head_replacement_after_old_rows_disappear(self):
         queued = {**REPLACEMENT, 'status': 'queued', 'conclusion': None}
