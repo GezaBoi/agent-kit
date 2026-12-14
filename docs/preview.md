@@ -13,11 +13,18 @@ max_lifetime_hours = 24
 helper_port = 8400
 ```
 
-Serve points to a separate kit-owned loopback proxy. It forwards GET and HEAD, rejects upgrades, and removes Impeccable’s injected live script and token from HTML. Port 8400, the configured helper port, and any explicitly supplied live helper port are reserved. A failed helper probe stops sharing.
+Serve points to a separate kit-owned loopback proxy. The proxy and Work Board check the full Serve configuration for exactly one route to the proxy, on the registered HTTPS port and path, with Funnel disabled for that route. A second route to the reserved proxy port blocks forwarding and makes Work Board use loopback. The proxy forwards GET and HEAD, rejects upgrades, and removes Impeccable’s injected live script and token from HTML. It accepts a single relative `Location` header that stays on the preview origin. Other locations return HTTP 502. Port 8400, the configured helper port, and any explicitly supplied live helper port are reserved. A failed helper probe stops sharing.
 
-The worker stops at expiry, when the lease is revoked, or when the backend listener’s PID or process start time changes. The kit keeps its proxy port reserved while a stale route may still point to it. A host restart or forced termination of the port guard can release the reservation before a persisted Serve route is swept. `agent-kit preview list` shows lease age, expiry, and conflicts. Repeat `preview share` on the same port to renew it. `preview unshare --port PORT` revokes the lease and attempts to remove its route. Share, list, and Board stale checks sweep expired leases and closed or answered work. Board answer, resolve, and done also schedule cleanup.
+The worker stops at expiry, when the lease is revoked, or when the backend listener’s PID or process start time changes. Switching `preview.tailnet` to `off` stops existing workers and schedules route cleanup. The kit keeps the proxy port reserved while a stale route may still point to it. `agent-kit preview list` shows lease age, expiry, and conflicts. Repeat `preview share` on the same port to renew it. `preview unshare --port PORT` revokes the lease and attempts to remove its route. Share, list, and Board stale checks sweep expired leases and closed or answered work. Board answer, resolve, and done also schedule cleanup.
 
-A mixed Serve configuration or Funnel on an owned port is a conflict. The kit revokes forwarding and keeps the ledger entry and reservation while a route to that proxy exists. Resolve the external conflict before retrying cleanup. Use serial changes on the same Serve port. The installed Tailscale CLI checks revisions during its own write, but its public node-level commands cannot apply the revision from the kit’s earlier inspection. The raw Serve LocalAPI offers conditional writes and is documented as unstable. The kit locks its own changes and checks before and after the CLI mutation. See [the LocalAPI client contract](https://github.com/tailscale/tailscale/blob/main/client/local/serve.go).
+A mixed Serve configuration or Funnel on an owned port is a conflict. The kit revokes forwarding and keeps the ledger entry and reservation while a route to that proxy exists. Resolve the external conflict before retrying cleanup.
+
+## Accepted limits for live previews
+
+- A foreign change on the same Serve port can land between the kit’s final check and the Tailscale CLI write. Make changes to that port one at a time. The CLI has its own revision check, and there is no supported way for the kit to pass in the revision it inspected earlier. See [the LocalAPI client contract](https://github.com/tailscale/tailscale/blob/main/client/local/serve.go).
+- After a host restart or forced termination of the port guard, a restored Serve route can reach whatever later binds the proxy port until the next sweep. Run `agent-kit preview list` after Tailscale starts to sweep stale routes.
+- A live-edit token may appear in JavaScript or in the page’s initial application state. The token can be used only with loopback access to the live helper. The HTTPS link provides no access to that helper.
+- A GET request can trigger side effects in the development server. Use test data for shared previews.
 
 ## Live editing over SSH
 

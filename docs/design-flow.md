@@ -26,7 +26,7 @@ If live web review is unavailable, the Lead can offer static screenshots and rec
 
 Run `agent-kit preview share --port 8401` for other local HTTP previews you send to the owner. Include the HTTPS link and the loopback link, or include the reported reason when only loopback is available. Link an existing Board question with `--deliverable SLUG --question q-N` from its repository. For new questions, use `board ask --preview-port PORT` to create the share and include both links in the question automatically. An HTTPS design URL must match a verified, unexpired share linked to that exact question.
 
-See [Preview shares](preview.md) for machine settings, lease behavior, cleanup, and the standalone SSH client.
+Use test data in shared previews. GET requests can trigger changes in the development server. See [Preview shares](preview.md) for machine settings, lease behavior, cleanup, live preview limits, and the standalone SSH client.
 
 
 ## Native interface review

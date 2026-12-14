@@ -135,14 +135,23 @@ def port_entries(config, port):
     )
 
 
-def route_references(config, port):
-    """Keep the reservation until every reference to this proxy is gone."""
+def targets_port(target, port):
+    if target.startswith('unix:'):
+        return False
+    if target.isascii() and target.isdecimal():
+        return int(target) == port
+    url = urlsplit(target if '://' in target else '//' + target)
+    return url.port == port
+
+
+def route_reference_count(config, port):
+    """Count every Serve handler that could reach the loopback proxy port."""
+    count = 0
     for key in ('Foreground', 'Services'):
         for nested in config_map(config, key).values():
             if not isinstance(nested, dict):
                 raise ValueError('Tailscale returned invalid nested Serve status')
-            if route_references(nested, port):
-                return True
+            count += route_reference_count(nested, port)
     targets = []
     for server in config_map(config, 'Web').values():
         if not isinstance(server, dict):
@@ -156,15 +165,10 @@ def route_references(config, port):
         if not isinstance(tcp, dict):
             raise ValueError('Tailscale returned invalid TCP status')
         if isinstance(tcp.get('TCPForward'), str):
-            targets.append('http://' + tcp['TCPForward'])
-    for target in targets:
-        try:
-            url = urlsplit(target)
-            if url.port == port and url.hostname in ('127.0.0.1', 'localhost', '::1'):
-                return True
-        except ValueError:
-            continue
-    return False
+            targets.append(tcp['TCPForward'])
+    # A hostname in another handler can resolve to loopback. Treat the port as
+    # reserved across all destinations instead of trusting a DNS lookup.
+    return count + sum(targets_port(target, port) for target in targets)
 
 
 def serve_entry(config, port, host, proxy_port=None):
@@ -185,6 +189,11 @@ def serve_entry(config, port, host, proxy_port=None):
         if tcp == {str(port): {'HTTPS': True}} and web == expected and not funnel:
             return 'matching'
     return 'foreign'
+
+
+def exclusive_serve(config, port, host, proxy_port):
+    return (serve_entry(config, port, host, proxy_port) == 'matching'
+            and route_reference_count(config, proxy_port) == 1)
 
 
 def start_serve(port, proxy_port):
@@ -364,10 +373,10 @@ def remove(path, entries, port, tailnet):
     proxy_port = share.get('proxy_port')
     state = serve_entry(config, port, tailnet.host, proxy_port)
     # Legacy records cannot authorize changing the former direct backend route.
-    references = route_references(config, proxy_port or port)
+    references = route_reference_count(config, proxy_port or port)
     if state == 'matching':
         stop_serve(port)
-        references = route_references(serve_config(), proxy_port)
+        references = route_reference_count(serve_config(), proxy_port)
     if references:
         reason = ('Tailscale Serve conflict: route to the kit proxy remains; lease revoked' if proxy_port
                   else 'Tailscale Serve conflict: legacy direct route requires manual removal')
@@ -391,7 +400,7 @@ def sweep_locked(path, entries, tailnet, enabled):
             reason = cleanup_reason(port, share, now, tailnet, enabled)
             if not reason and tailnet.host == share['host']:
                 config = serve_config()
-                if serve_entry(config, port, share['host'], share.get('proxy_port')) != 'matching':
+                if not exclusive_serve(config, port, share['host'], share.get('proxy_port')):
                     reason = 'Tailscale Serve changed'
             if reason:
                 outcome = remove(path, entries, port, tailnet)
@@ -491,7 +500,8 @@ def share_locked(path, entries, port, scope, *, helper_hint=None, pending_questi
         config = serve_config()
         proxy_port = previous.get('proxy_port') if previous else None
         state = serve_entry(config, port, tailnet.host, proxy_port)
-        if state not in ('vacant', 'matching') or (previous and state != 'matching'):
+        if state not in ('vacant', 'matching') or (previous and not exclusive_serve(
+                config, port, tailnet.host, proxy_port)):
             return finish('port occupied by a foreign Tailscale ' + ('Funnel entry' if state == 'funnel' else 'Serve entry'))
         if previous and previous['backend_listener'] != identity:
             return finish('the backend listener changed; unshare before creating a new lease')
@@ -520,7 +530,7 @@ def share_locked(path, entries, port, scope, *, helper_hint=None, pending_questi
                 raise ValueError('Tailscale Serve changed before the lease could be installed')
             start_serve(port, share['proxy_port'])
         verify(https_url(tailnet.host, port))
-        if (serve_entry(serve_config(), port, tailnet.host, share['proxy_port']) != 'matching'
+        if (not exclusive_serve(serve_config(), port, tailnet.host, share['proxy_port'])
                 or not preview_lease.ready(share)):
             raise ValueError('Tailscale did not install the expected private Serve entry')
         share = {**share, 'verified': True}
@@ -568,7 +578,7 @@ def review_status(port, share, timestamp):
     if share.get('revoked') or datetime.fromisoformat(share['expires_at']) <= timestamp:
         return share.get('conflict') or 'Preview lease ended'
     config = serve_config(timeout=0.65)
-    if serve_entry(config, port, share['host'], share.get('proxy_port')) != 'matching':
+    if not exclusive_serve(config, port, share['host'], share.get('proxy_port')):
         return 'Tailscale Serve conflict or route unavailable'
     if not preview_lease.ready(share):
         return 'Preview lease ended'

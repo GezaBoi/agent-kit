@@ -1,4 +1,5 @@
 """Public preview and board commands with isolated state and a fake Tailscale CLI."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -351,6 +352,96 @@ sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
         finally:
             connection.close()
         self.preview('unshare')
+
+    def test_extra_ingress_blocks_forwarding_and_board_link(self):
+        self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
+        question = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead',
+                            '--preview-port', self.port)['question']['id']
+        self.cli('board', 'with-owner', 'work', question)
+        self.cli('board', 'waiting', 'work', '--reason', 'Review', '--question', question,
+                 '--design-url', self.url, '--design-workspace', 'workspace-local')
+        config = json.loads(self.serve.read_text())
+        proxy = config['Web'][f'{HOST}:{self.port}']['Handlers']['/']['Proxy']
+        proxy_port = int(proxy.rsplit(':', 1)[1])
+        other_port = str(self.port - 1)
+        other_host = f'{HOST}:{other_port}'
+        extra_web = {'TCP': {**config['TCP'], other_port: {'HTTPS': True}},
+                     'Web': {**config['Web'], other_host: {'Handlers': {'/preview': {'Proxy': proxy}}}}}
+        scenarios = {
+            'second web route': extra_web,
+            'Funnel on a different route to the proxy': {**extra_web, 'AllowFunnel': {other_host: True}},
+            'Funnel on the kit route': {**config, 'AllowFunnel': {f'{HOST}:{self.port}': True}},
+            'foreground TCP forwarding': {**config, 'Foreground': {'session': {
+                'TCP': {other_port: {'TCPForward': f'localhost:{proxy_port}'}}}}},
+            'service web forwarding': {**config, 'Services': {'svc:preview': {
+                'TCP': {other_port: {'HTTPS': True}},
+                'Web': {other_host: {'Handlers': {'/': {'Proxy': str(proxy_port)}}}}}}},
+        }
+        try:
+            for name, changed in scenarios.items():
+                with self.subTest(name=name):
+                    self.serve.write_text(json.dumps(changed))
+                    with closing(HTTPConnection('127.0.0.1', proxy_port, timeout=3)) as connection:
+                        connection.request('GET', '/')
+                        self.assertEqual(connection.getresponse().status, 503)
+                    wait = self.cli('board', 'show', 'work')['item']['owner_wait']
+                    self.assertEqual(wait['design_url'], f'http://127.0.0.1:{self.port}')
+                    self.assertIn('conflict', wait['design_preview_status'])
+        finally:
+            self.serve.write_text(json.dumps(config))
+        self.assertEqual(self.cli('board', 'show', 'work')['item']['owner_wait']['design_url'], self.url)
+
+    def test_switching_policy_off_stops_existing_proxy_and_removes_route(self):
+        result = self.preview('share')
+        self.assertEqual(result['tailnet_url'], self.url)
+        try:
+            (self.config / 'machine.toml').write_text('[preview]\ntailnet = "off"\n')
+            self.assert_proxy_dead(result['proxy_port'])
+            deadline = time.monotonic() + 8
+            while self.mutations()[-1][-1] != 'off' and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(self.mutations()[-1][-1], 'off')
+            self.assertEqual(self.cli('preview', 'list')['shares'], [])
+        finally:
+            self.preview('unshare')
+
+    def test_proxy_allows_only_same_origin_relative_locations(self):
+        class Redirect(Page):
+            locations = ()
+
+            def do_GET(self):
+                if self.path != '/redirect':
+                    return super().do_GET()
+                self.send_response(302)
+                for location in self.locations:
+                    self.send_header('Location', location)
+                self.end_headers()
+
+            do_HEAD = do_GET
+
+        self.server.RequestHandlerClass = Redirect
+        result = self.preview('share')
+        try:
+            for location in ('/preview?mode=light#section', '../preview', '?mode=light', '#section'):
+                with self.subTest(location=location):
+                    Redirect.locations = (location,)
+                    with closing(HTTPConnection('127.0.0.1', result['proxy_port'], timeout=3)) as connection:
+                        connection.request('GET', '/redirect')
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 302)
+                        self.assertEqual(response.getheader('Location'), location)
+            for locations in ((self.url + '/preview',), ('//other.example.ts.net/preview',),
+                              ('/\\other.example.ts.net/preview',), ('/\t/other.example.ts.net',),
+                              ('http://localhost:8400/live.js?token=fixture',), ('/preview', '/another')):
+                with self.subTest(locations=locations):
+                    Redirect.locations = locations
+                    with closing(HTTPConnection('127.0.0.1', result['proxy_port'], timeout=3)) as connection:
+                        connection.request('HEAD', '/redirect')
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 502)
+                        self.assertIsNone(response.getheader('Location'))
+        finally:
+            self.preview('unshare')
 
     def test_reserved_and_unknown_helper_ports_are_refused(self):
         self.assertIn('helper', self.cli('preview', 'share', '--port', 8400, success=False))

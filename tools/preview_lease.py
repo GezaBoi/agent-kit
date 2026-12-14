@@ -13,7 +13,7 @@ import time
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-from . import board_store as store, preview_live
+from . import board_store as store, machine, preview_live
 
 MAX_RESPONSE = 32 * 1024 * 1024
 RESPONSE_HEADERS = {'content-type', 'content-language', 'content-disposition', 'location'}
@@ -118,6 +118,8 @@ def registration(path, port, identifier):
 def current(path, port, identifier, *, pending=False):
     from .preview import board_reason
     try:
+        if not machine.preview_policy()[0]:
+            return None
         entry = registration(path, port, identifier)
         now = store.now()
         if not entry or entry.get('revoked') or datetime.fromisoformat(entry['expires_at']) <= now:
@@ -130,6 +132,15 @@ def current(path, port, identifier, *, pending=False):
     except (OSError, ValueError):
         pass
     return None
+
+
+def relative_location(value):
+    if not value or value.startswith('//') or '\\' in value:
+        return False
+    if any(char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+        return False
+    url = urlsplit(value)
+    return not (url.scheme or url.netloc)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -173,9 +184,9 @@ class Handler(BaseHTTPRequestHandler):
         decoded = unquote(urlsplit(self.path).path).lower().replace('\\', '/')
         if '.impeccable' in decoded.split('/') or decoded.endswith('/live.js'):
             return self.send_error(404)
-        from .preview import serve_config, serve_entry
+        from .preview import exclusive_serve, serve_config
         try:
-            if serve_entry(serve_config(timeout=0.75), port, entry['host'], entry['proxy_port']) != 'matching':
+            if not exclusive_serve(serve_config(timeout=0.75), port, entry['host'], entry['proxy_port']):
                 return self.send_error(503)
         except ValueError:
             return self.send_error(503)
@@ -189,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
                 upstream.request(self.command, self.path, headers={'Accept-Encoding': 'identity'})
                 response = upstream.getresponse()
                 if response.status < 200 or response.getheader('Content-Encoding', 'identity').lower() != 'identity':
+                    return self.send_error(502)
+                locations = response.headers.get_all('Location', [])
+                if locations and (len(locations) != 1 or not relative_location(locations[0])):
                     return self.send_error(502)
                 body = response.read(MAX_RESPONSE + 1) if self.command == 'GET' else b''
                 if len(body) > MAX_RESPONSE:
@@ -244,6 +258,10 @@ def run(fd, path, port, identifier):
         # The worker has exited, and the guard never handles HTTP requests.
         with suppress(OSError):
             sock.shutdown(socket.SHUT_RDWR)
+        with suppress(OSError, ValueError):
+            if not machine.preview_policy()[0]:
+                from .preview import schedule_sweep
+                schedule_sweep()
         while True:
             try:
                 if not registration(path, port, identifier):
