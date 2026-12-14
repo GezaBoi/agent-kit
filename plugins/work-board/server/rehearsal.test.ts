@@ -484,6 +484,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   ]);
 
   const messages: [string, string][] = [];
+  const deliveryBehaviors: (string | undefined)[] = [];
   const sendFailures = new Set<string>();
   const hooks = {
     onRefresh: (_id: string) => {},
@@ -522,9 +523,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
             },
           };
         },
-        send: async (message: string) => {
+        send: async (message: string, options?: { activeTurnBehavior?: string }) => {
           await hooks.onSend(id);
           messages.push([id, message]);
+          deliveryBehaviors.push(options?.activeTurnBehavior);
           if (sendFailures.has(id)) throw new Error("Uncertain send acknowledgement");
         },
       }),
@@ -569,7 +571,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     const { recipients } = await rpc(boardPreviewRpc, preview);
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
-  return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
+  return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
 
@@ -1091,6 +1093,7 @@ test("Queue saves allowed free text and distinguishes uncertain delivery from ab
   assert.equal(custom?.delivery, "Answered · Delivery unconfirmed");
   assert.equal(external?.delivery, "Answered · No delivery receipt");
   assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.deliveryBehaviors, ["queue"]);
   assert.ok(f.messages[0][1].includes(JSON.stringify(text)));
 });
 
@@ -1246,6 +1249,7 @@ test("configured owner precedence drives messages and saved action attribution",
   assert.doesNotMatch(f.messages[0][1], /\b(?:he|she|him|her)\b/i);
   assert.match(f.messages[1][1], /FYI — Owner finished handling/);
   assert.match(f.messages[1][1], /unless they ask/);
+  assert.deepEqual(f.deliveryBehaviors, ["queue", "queue", "queue", "queue", "queue"]);
   const argv = (await readFile(f.argvLog, "utf8")).split("\0");
   for (const owner of [overlayOwner, "Machine Owner", "Owner"]) {
     assert.ok(argv.every((arg) => !arg.includes(owner)), "Configured owner data reached CLI arguments");

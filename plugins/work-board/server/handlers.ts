@@ -380,7 +380,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     for (const [index, { handle, ...recipient }] of routes.entries()) {
       let status: "accepted" | "unconfirmed" = "accepted";
       try {
-        await handle.send(plan[index].message);
+        await handle.send(plan[index].message, { activeTurnBehavior: "queue" });
       } catch {
         status = "unconfirmed";
       }

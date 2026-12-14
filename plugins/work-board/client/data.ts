@@ -1,8 +1,9 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { useQuery, type QueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 import type { output } from "zod";
 import { boardAttentionRpc, boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
+import { useBoardQuery } from "./query";
 import { boardRefreshDelay, earliestActivation, itemActivationTimes } from "./refresh";
 import { boardRefreshMs } from "./scope";
 
@@ -20,12 +21,11 @@ export function refreshBoardLists(cache: QueryClient, hostId: string) {
   void cache.invalidateQueries({ queryKey: goalKey });
 }
 
-export function useGoalList(input: RpcInput<typeof boardGoalListRpc>) {
+export function useGoalList(input: RpcInput<typeof boardGoalListRpc>, hostId?: string) {
   const list = useRpc(boardGoalListRpc);
-  return useQuery({
+  return useBoardQuery(hostId, {
     queryKey: [...goalKey, "list", input],
     queryFn: () => list(input),
-    retry: false,
     refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
       (repo) => repo.goals.flatMap((goal) => goal.status === "done" ? [] : itemActivationTimes(goal.deliverables)),
     ) ?? []), Date.now()),
@@ -34,10 +34,9 @@ export function useGoalList(input: RpcInput<typeof boardGoalListRpc>) {
 
 export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc>["scope"], deliverable?: string) {
   const list = useRpc(boardListRpc);
-  return useQuery({
+  return useBoardQuery(hostId, {
     queryKey: [...boardKey(hostId), "list", scope, deliverable],
     queryFn: () => list({ scope, deliverable }),
-    retry: false,
     refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
       (repo) => itemActivationTimes(repo.items),
     ) ?? []), Date.now()),
@@ -46,10 +45,9 @@ export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc
 
 export function useBoardAttention(hostId: string) {
   const attention = useRpc(boardAttentionRpc);
-  return useQuery({
+  return useBoardQuery(hostId, {
     queryKey: attentionKey(hostId),
     queryFn: () => attention({}),
-    retry: false,
     // Keep sidebar rows on one poll schedule, even when they mount at different times.
     staleTime: boardRefreshMs,
     refetchInterval: (query) => boardRefreshDelay(query, earliestActivation([query.state.data?.next_activation]), Date.now()),

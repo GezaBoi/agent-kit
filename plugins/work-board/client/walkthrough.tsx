@@ -1,9 +1,9 @@
 import { usePaseo, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { View } from "react-native";
 import { boardKey, errorText, recipientName, type Repository } from "./data";
 import { listProjectOrchestrators, startOwnerWalkthrough, type RefreshProject } from "./orchestrators";
+import { useBoardQuery } from "./query";
 import { boardRefreshMs } from "./scope";
 import { Button, Copy, styles } from "./ui";
 
@@ -14,13 +14,12 @@ export function ProjectWalkthrough({ host, navigation, repo, refreshProject, com
 }) {
   const paseo = usePaseo();
   const { projectId } = repo;
-  const orchestrators = useQuery({
+  const orchestrators = useBoardQuery(host.id, {
     queryKey: [...boardKey(host.id), "orchestrators", projectId],
     queryFn: () => projectId ? listProjectOrchestrators(paseo.agents, projectId) : [],
     enabled: Boolean(projectId),
     refetchInterval: boardRefreshMs,
     staleTime: boardRefreshMs,
-    retry: false,
   });
   const [choosing, setChoosing] = useState(false);
   const [sending, setSending] = useState(false);

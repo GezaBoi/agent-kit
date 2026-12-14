@@ -1,6 +1,6 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
@@ -14,6 +14,7 @@ import { Later } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
 import { observeLiveQuestions } from "./live-question-directory";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
+import { useBoardQuery } from "./query";
 import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueItemSummary, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
 import { QueueChoices, QueueLayout } from "./queue-layout";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
@@ -32,7 +33,7 @@ export function QueueScreen(props: PluginScreenProps) {
 
 function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScreenProps) {
   const board = useBoardList(host.id, globalScope);
-  const goals = useGoalList({ scope: globalScope });
+  const goals = useGoalList({ scope: globalScope }, host.id);
   const cache = useQueryClient();
   const { agents } = usePaseo();
   const goalLabels = useMemo(() => goalLabelsByDeliverable(goals.data?.repositories ?? []), [goals.data]);
@@ -57,8 +58,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const listApprovals = useRpc(boardMergeApprovalsRpc);
   const approveMerge = useRpc(boardMergeApproveRpc);
   const approvalsKey = [...boardKey(host.id), "merge-approvals"];
-  const approvals = useQuery({
-    queryKey: approvalsKey, queryFn: () => listApprovals({}), refetchInterval: boardRefreshMs, retry: false,
+  const approvals = useBoardQuery(host.id, {
+    queryKey: approvalsKey, queryFn: () => listApprovals({}), refetchInterval: boardRefreshMs,
   });
 
   useEffect(() => {
