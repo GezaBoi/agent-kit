@@ -1,7 +1,7 @@
 // Use the same host Python dependency as the board CLI. Directory-relative
 // opens with O_NOFOLLOW keep a symlink swap from redirecting the file read.
 export const readFilePreview = String.raw`
-import base64, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
+import base64, fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
 from contextlib import ExitStack
 from pathlib import Path
 if sys.version_info < (3, 11):
@@ -9,72 +9,100 @@ if sys.version_info < (3, 11):
 
 TEXT_LIMIT = 256 * 1024
 IMAGE_LIMIT = 4 * 1024 * 1024
-SECRET = re.compile(r'^\.env|\.pem$|\.p12$|\.pfx$|key|^credentials|^secrets?(?:[._-]|$)|'
-                    r'^\.(?:ssh|gnupg|aws|kube|docker|netrc|npmrc|pypirc|git-credentials)$|'
-                    r'^(?:machine\.toml|config\.worktree|id_rsa|id_ed25519)$', re.I)
+SECRET_BASENAME = re.compile(
+    r'(?:\.env.*|auth\.json|\.?credentials.*|\.?secrets?(?:[._-].*)?|'
+    r'\.(?:ssh|gnupg|aws|kube|docker|netrc|npmrc|pypirc|git-credentials)|'
+    r'id_(?:rsa|ed25519)(?:[._-].*)?|.*\.(?:pem|p12|pfx|key|keychain(?:-db)?)|'
+    r'keychains|machine\.toml|config\.worktree)', re.I)
 TEXT = set('txt text log md markdown mdx rst adoc csv tsv json jsonl yaml yml toml ini cfg conf '
            'xml html css scss js jsx ts tsx py sh bash zsh go rs rb php java kt swift c h cpp cs '
            'sql diff patch'.split())
 
-def git(cwd, *args):
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+def descriptor_path(fd):
+    if sys.platform == 'darwin':
+        data = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+        return Path(os.fsdecode(data.split(b'\0', 1)[0]))
+    return Path(os.readlink(f'/proc/self/fd/{fd}'))
+
+def open_directory(stack, path, parent=None):
+    fd = os.open('/', DIRECTORY_FLAGS) if parent is None else os.dup(parent)
+    try:
+        for component in (path.parts[1:] if parent is None else path.parts):
+            child = os.open(component, DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except OSError:
+        os.close(fd)
+        raise
+    stack.callback(os.close, fd)
+    return fd
+
+def git(directory, *args):
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
-    return subprocess.check_output(['git', '--no-optional-locks', *args], cwd=cwd,
-                                   env=env, stderr=subprocess.DEVNULL, timeout=2)
-
-def git_path(cwd, *args):
-    return Path(os.fsdecode(git(cwd, 'rev-parse', *args).removesuffix(b'\n'))).resolve(strict=True)
-
-def add_root(roots, path, *, reject_redirect=False):
-    if not path.is_absolute() or '..' in path.parts:
-        return
+    # This subprocess inherits the opened checkout as its working directory,
+    # even if a different object appears at the same path.
+    previous = os.open('.', DIRECTORY_FLAGS)
     try:
-        resolved = path.resolve(strict=True)
-        if resolved not in (Path('/'), Path.home().resolve()) and resolved.is_dir():
-            if not reject_redirect or resolved == path:
-                roots.append((path, resolved))
-    except (OSError, RuntimeError):
-        pass
+        os.fchdir(directory)
+        return subprocess.check_output(['git', '--no-optional-locks', *args],
+                                       env=env, stderr=subprocess.DEVNULL, timeout=2)
+    finally:
+        os.fchdir(previous)
+        os.close(previous)
 
-def allowed_roots(cwd, request):
-    common = git_path(cwd, '--path-format=absolute', '--git-common-dir')
+def git_path(directory, *args):
+    return Path(os.fsdecode(git(directory, 'rev-parse', *args).removesuffix(b'\n'))).resolve(strict=True)
+
+def allowed_roots(stack, origin, raw, request):
+    common = git_path(origin, '--path-format=absolute', '--git-common-dir')
     key = hashlib.sha256(os.fsencode(common)).hexdigest()
-    if key != request['repositoryKey']:
+    if key != request['repositoryKey'] or common in (Path('/'), Path.home().resolve()):
         raise ValueError()
-    requested = Path(request['path'])
-    roots = [(common, common)]
-    for field in git(cwd, 'worktree', 'list', '--porcelain', '-z').split(b'\0'):
+    common_fd = open_directory(stack, common)
+    if descriptor_path(common_fd) != common:
+        raise ValueError()
+    roots = [(common, common_fd)]
+    home = Path.home().resolve()
+    for field in git(origin, 'worktree', 'list', '--porcelain', '-z').split(b'\0'):
         if not field.startswith(b'worktree '):
             continue
         path = Path(os.fsdecode(field.removeprefix(b'worktree ')))
-        # A stale worktree registration or a repo at the old location grants nothing.
+        if (not path.is_absolute() or '..' in path.parts or path in (Path('/'), home)
+                or not raw.is_relative_to(path)):
+            continue
         try:
-            canonical = path.resolve()
-            if not requested.is_relative_to(path) and not requested.is_relative_to(canonical):
-                continue
-            if git_path(path, '--show-toplevel') == canonical and git_path(
-                    path, '--path-format=absolute', '--git-common-dir') == common:
-                add_root(roots, path)
+            worktree = open_directory(stack, path)
+            if (git_path(worktree, '--show-toplevel') == path
+                    and git_path(worktree, '--path-format=absolute', '--git-common-dir') == common
+                    and descriptor_path(worktree) == path
+                    and os.path.samestat(os.stat(common), os.fstat(common_fd))):
+                roots.append((path, worktree))
         except (OSError, RuntimeError, subprocess.SubprocessError):
             continue
-    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state').expanduser()/'agent-kit'
-    data_default = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'agent-kit'
-    data = Path(os.environ.get('AGENT_KIT_DATA_HOME') or data_default).expanduser()
-    for path in (state, data):
-        add_root(roots, path, reject_redirect=True)
-    home = Path.home().resolve()
     for path in request['extraRoots']:
         path = Path(path).expanduser()
         anchor = home if path.is_relative_to(home) else Path('/')
-        if path.is_absolute() and not forbidden(path, anchor, common):
-            add_root(roots, path, reject_redirect=True)
+        if (not path.is_absolute() or '..' in path.parts or path in (Path('/'), home)
+                or not raw.is_relative_to(path) or forbidden(path, anchor, common)):
+            continue
+        try:
+            fd = open_directory(stack, path)
+            if descriptor_path(fd) == path:
+                roots.append((path, fd))
+        except OSError:
+            continue
     return roots, common
 
 def forbidden(path, root, common):
     parts = tuple(part.casefold() for part in path.relative_to(root).parts)
-    if any(SECRET.search(part) for part in parts):
+    if any(SECRET_BASENAME.fullmatch(part) for part in parts):
         return True
-    if '.git' in parts and 'config' in parts[parts.index('.git') + 1:]:
+    full = tuple(part.casefold() for part in path.parts)
+    if full[-2:] in (('.git', 'config'), ('gh', 'hosts.yml'), ('gh', 'hosts.yaml')):
         return True
     return path.is_relative_to(common) and tuple(part.casefold() for part in path.relative_to(common).parts[:1]) == ('config',)
 
@@ -83,8 +111,6 @@ def image_mime(data):
         return 'image/png'
     if data.startswith(b'\xff\xd8\xff'):
         return 'image/jpeg'
-    if data.startswith((b'GIF87a', b'GIF89a')):
-        return 'image/gif'
     if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
         return 'image/webp'
     return None
@@ -116,12 +142,7 @@ def native_webp(data):
         pass
     return None
 
-def preview(cwd, request):
-    raw = Path(request['path'])
-    if not raw.is_absolute() or '..' in raw.parts:
-        raise ValueError()
-    roots, common = allowed_roots(cwd, request)
-    resolved = raw.resolve(strict=True)
+def authorized_file(stack, raw, resolved, roots, common):
     home = Path.home().resolve()
     for path in (raw, resolved):
         if path.is_relative_to(home):
@@ -130,38 +151,51 @@ def preview(cwd, request):
                 raise ValueError()
     # Check every containing boundary. An overlapping root must not hide a
     # secret directory component from a broader approved root.
-    approved = False
-    for alias, root in roots:
-        spelling = alias if raw.is_relative_to(alias) else root
-        spelled_inside = raw.is_relative_to(spelling)
+    approved = None
+    for root, fd in roots:
+        spelled_inside = raw.is_relative_to(root)
         resolved_inside = resolved.is_relative_to(root)
-        if ((spelled_inside and forbidden(raw, spelling, common))
+        if ((spelled_inside and forbidden(raw, root, common))
                 or (resolved_inside and forbidden(resolved, root, common))):
             raise ValueError()
-        approved |= spelled_inside and resolved_inside
+        if spelled_inside and resolved_inside:
+            approved = root, fd
     if not approved:
         raise ValueError()
-    # Open canonical components without following links and cap the bytes read from the descriptor.
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root, root_fd = approved
+    relative = resolved.relative_to(root)
+    if not relative.parts or descriptor_path(root_fd) != root:
+        raise ValueError()
+    directory = open_directory(stack, relative.parent, root_fd)
+    fd = os.open(relative.name, FILE_FLAGS, dir_fd=directory)
+    stream = stack.enter_context(os.fdopen(fd, 'rb'))
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or descriptor_path(fd) != resolved or descriptor_path(root_fd) != root):
+        raise ValueError()
+    return stream, info
+
+def preview(request):
+    raw = Path(request['path'])
+    if '..' in raw.parts:
+        raise ValueError()
     with ExitStack() as stack:
-        directory = os.open('/', directory_flags)
-        stack.callback(os.close, directory)
-        for component in resolved.parts[1:-1]:
-            directory = os.open(component, directory_flags, dir_fd=directory)
-            stack.callback(os.close, directory)
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        fd = os.open(resolved.name, flags, dir_fd=directory)
-        with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError()
-            meta = {'name': raw.name, 'size': info.st_size}
-            header = stream.read(12)
-            mime = image_mime(header)
-            limit = IMAGE_LIMIT if mime else TEXT_LIMIT
-            if info.st_size > limit:
-                return dict(meta, kind='too-large', limit=limit)
-            data = header + stream.read(limit + 1 - len(header))
+        # Keep the verified checkout and all candidate roots open across lookup,
+        # authorization, and read. Path resolution never selects a replacement root.
+        origin = os.open('.', DIRECTORY_FLAGS)
+        stack.callback(os.close, origin)
+        if not raw.is_absolute():
+            raw = git_path(origin, '--show-toplevel') / raw
+        roots, common = allowed_roots(stack, origin, raw, request)
+        resolved = raw.resolve(strict=True)
+        stream, info = authorized_file(stack, raw, resolved, roots, common)
+        meta = {'name': raw.name, 'size': info.st_size}
+        header = stream.read(12)
+        mime = image_mime(header)
+        limit = IMAGE_LIMIT if mime else TEXT_LIMIT
+        if info.st_size > limit:
+            return dict(meta, kind='too-large', limit=limit)
+        data = header + stream.read(limit + 1 - len(header))
     if len(data) > limit:
         return dict(meta, kind='too-large', limit=limit, size=len(data))
     if mime:
@@ -181,7 +215,7 @@ def preview(cwd, request):
     return dict(meta, kind='metadata')
 
 try:
-    result = preview(os.getcwd(), json.load(sys.stdin))
+    result = preview(json.load(sys.stdin))
 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
     result = None
 print(json.dumps(result, ensure_ascii=False))

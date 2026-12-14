@@ -1,30 +1,63 @@
 export type BoardLinkPart = { text: string; path?: string; href?: string };
 
 function destination(text: string, url: string): BoardLinkPart {
-  if (/^file:\/\/\/(?!\/)/i.test(url)) {
-    try {
-      // Decode once without URL normalization so the host can reject traversal.
-      const path = decodeURIComponent(url.slice(7));
-      if (!/[?#]/.test(url) && !/[\p{Cc}\\]/u.test(path)) return { text, path };
-    } catch { /* Invalid percent escape. */ }
-  }
   if (/^https?:\/\//i.test(url) && !/[\s\p{Cc}\\]/u.test(url)) {
     try {
       const parsed = new URL(url);
       if (parsed.hostname && !parsed.username && !parsed.password) return { text, href: url };
     } catch { /* Invalid web URL. */ }
+    return { text };
   }
+  const fileUrl = /^file:\/\/\/(?!\/)/i.test(url);
+  const local = (fileUrl ? url.slice(7) : url).split("#", 1)[0].replace(/:\d+(?::\d+)?$/, "");
+  if (!fileUrl && (/^[a-z][a-z\d+.-]*:/i.test(local) || local.startsWith("//"))) return { text };
+  try {
+    // Decode once without URL normalization so the host can reject traversal.
+    const path = decodeURIComponent(local);
+    if (path && !path.startsWith("//") && !local.includes("?") && !/[\p{Cc}\\]/u.test(path)) return { text, path };
+  } catch { /* Invalid percent escape. */ }
   return { text };
+}
+
+function codeSpans(text: string) {
+  const tokens = /(^ {0,3}(`{3,}(?=[^`\r\n]*\r?$)|~{3,})[^\r\n]*\r?$)|(`+)/gm;
+  const spans: { start: number; end: number }[] = [];
+  for (let token = tokens.exec(text); token; token = tokens.exec(text)) {
+    const [, fence, delimiter, inline] = token;
+    const start = token.index;
+    if (fence) {
+      const closing = new RegExp(`^ {0,3}${delimiter[0]}{${delimiter.length},}[ \t]*\\r?$`, "gm");
+      closing.lastIndex = tokens.lastIndex + 1;
+      const end = closing.exec(text) ? closing.lastIndex : text.length;
+      spans.push({ start, end });
+      tokens.lastIndex = end;
+    } else if (inline && text[start - 1] !== "\\") {
+      const closing = /`+/g;
+      closing.lastIndex = tokens.lastIndex;
+      for (let run = closing.exec(text); run; run = closing.exec(text)) {
+        if (run[0].length === inline.length) {
+          spans.push({ start, end: closing.lastIndex });
+          tokens.lastIndex = closing.lastIndex;
+          break;
+        }
+      }
+    }
+  }
+  return spans;
 }
 
 // Inline links as written by board agents. Angle destinations support literal spaces;
 // parentheses inside bare destinations may be escaped or balanced.
 export function parseBoardLinks(value: string): BoardLinkPart[] {
   const pattern = /\[((?:\\[\[\]\\]|\\(?![\[\]\\])|[^\[\]\\\r\n])+)\]\((?:<([^<>\r\n]+)>|((?:\\[()]|\\(?![()])|\([^()\s]*\)|[^()\\\s])+))(?:[ \t]+"[^"\r\n]*")?\)/gu;
-  const parts: BoardLinkPart[] = [];
+  const spans = codeSpans(value);
+  let span = 0;
   let end = 0;
+  const parts: BoardLinkPart[] = [];
   for (const match of value.matchAll(pattern)) {
     if (match.index && /[!\\]/.test(value[match.index - 1])) continue;
+    while (spans[span] && spans[span].end <= match.index) span++;
+    if (spans[span]?.start <= match.index) continue;
     if (match.index > end) parts.push({ text: value.slice(end, match.index) });
     const label = match[1].replace(/\\([\[\]\\])/g, "$1");
     parts.push(destination(label, (match[2] ?? match[3]).replace(/\\([()])/g, "$1")));

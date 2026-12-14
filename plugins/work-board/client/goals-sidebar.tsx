@@ -65,7 +65,6 @@ function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
   const summary = pointer && !running ? pointer : statusLine(goal, now);
   const files = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
   const current = running ? goal.deliverables.find((item) => item.status === "in_progress") : undefined;
-  const titleLinks = hasLinks(goal.title);
   const next = current?.next;
   const nextLinks = next && hasLinks(next);
   const parked = goal.status === "idle" ? goal.parked?.reason : undefined;
@@ -82,7 +81,7 @@ function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
       })}
     >
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <RowText theme={theme} text={titleLinks ? "Open goal" : goal.title} muted={muted} lines={2} />
+        <RowText theme={theme} text={boardLinkLabels(goal.title)} muted={muted} lines={2} />
         <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 6 }}>
           {phase && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
             <RowText theme={theme} text={phase} small />
@@ -93,8 +92,7 @@ function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
       </View>
       <Text accessible={false} style={{ color: colors.foregroundMuted }}>›</Text>
     </Pressable>
-    {(titleLinks || nextLinks || parkedLinks) && <View style={{ paddingHorizontal: 10, paddingBottom: 6, gap: 2 }}>
-      {titleLinks && <RowText theme={theme} text={goal.title} target={files} muted={muted} lines={2} />}
+    {(nextLinks || parkedLinks) && <View style={{ paddingHorizontal: 10, paddingBottom: 6, gap: 2 }}>
       {nextLinks && current && <RowText theme={theme} text={next} target={itemFileTarget(current, scope)} small muted />}
       {parkedLinks && <RowText theme={theme} text={parked} target={files} small muted />}
     </View>}

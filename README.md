@@ -601,11 +601,12 @@ support queueing prompts from plugins, as supplied by the Work Board's Paseo
 Use Markdown links such as `[Design](file:///path/to/repository/DESIGN.md)`
 in Work Board text. Tap the label on desktop or mobile to read the host file
 in Paseo. HTTP and HTTPS links open externally. By default, the viewer can read
-the board item's Git worktrees and common directory and agent-kit's data and
-state directories. It renders UTF-8 text, Markdown and PNG, JPEG, WebP or GIF
-images. Files above 256 KiB for text or 4 MiB for images show metadata only,
-as do unsupported file types. For native clients, the Mac host converts WebP
-using its built-in image tools. Linux hosts can use FFmpeg for the same fallback.
+the board item's Git worktrees and common directory. Relative link destinations
+resolve from the item's worktree. The viewer renders UTF-8 text, Markdown,
+and PNG, JPEG or WebP images. Files above 256 KiB for text or 4 MiB for images
+show metadata only, as do unsupported file types. For native clients, the Mac
+host converts WebP using its built-in image tools. Linux hosts can use FFmpeg
+for the same fallback.
 Credential filenames and paths that resolve outside the allowed roots are blocked.
 
 For evidence stored elsewhere, add the project's evidence directories to the

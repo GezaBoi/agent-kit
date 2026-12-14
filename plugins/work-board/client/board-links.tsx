@@ -1,4 +1,4 @@
-import { openExternalUrl } from "@getpaseo/plugin/client";
+import { openExternalUrl, type PluginScreenParams } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import type { BoardItem, BoardScope } from "../shared/board";
@@ -10,12 +10,15 @@ export function itemFileTarget(item: BoardItem, scope: BoardScope = { kind: "glo
   return { scope, repositoryKey: item.repository_key, deliverable: item.deliverable };
 }
 
-function locationParams(target: FileTarget) {
-  if ("agentId" in target) return target;
-  const { scope, ...identity } = target;
-  if (scope.kind === "workspace") return { ...identity, scope: scope.kind, workspaceId: scope.workspaceId };
-  if (scope.kind === "project") return { ...identity, scope: scope.kind, projectId: scope.projectId };
-  return { ...identity, scope: scope.kind };
+function locationParams(target: FileTarget): PluginScreenParams {
+  if ("agentId" in target) return { agentId: target.agentId, requestId: target.requestId };
+  const { scope, repositoryKey } = target;
+  const params: PluginScreenParams = { scope: scope.kind, repositoryKey };
+  if ("deliverable" in target) params.deliverable = target.deliverable;
+  else params.goalId = target.goalId;
+  if (scope.kind === "workspace") params.workspaceId = scope.workspaceId;
+  if (scope.kind === "project") params.projectId = scope.projectId;
+  return params;
 }
 
 export function BoardLinks({ text, target }: { text: string; target?: FileTarget | null }) {

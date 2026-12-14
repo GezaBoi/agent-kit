@@ -17,15 +17,21 @@ export function Later({ rows, theme }: { rows: readonly Row[]; theme: PluginScre
       onPress={() => setExpanded(!expanded)} style={{ minHeight: 44, justifyContent: "center" }}>
       <Text style={{ color: colors.foreground, fontWeight: "700" }}>Later ({rows.length}) {expanded ? "⌄" : "›"}</Text>
     </Pressable>
-    {expanded && rows.map(({ key, title, text, label, open, target }) =>
-      <View key={key} style={{ gap: 4, padding: 8, backgroundColor: colors.surface1, borderRadius: 7 }}>
-        {title && (open
-          ? <Pressable accessibilityRole="link" onPress={open} style={{ minHeight: 36, justifyContent: "center" }}>
-            <Text style={{ color: colors.foreground, fontWeight: "600" }}>{boardLinkLabels(title)} ›</Text>
-          </Pressable>
-          : <Text style={{ color: colors.foreground, fontWeight: "600" }}><BoardLinks text={title} target={target} /></Text>)}
-        <Text style={{ color: colors.foreground }}><BoardLinks text={text} target={target} /></Text>
-        <Text style={{ color: colors.foregroundMuted }}>{label}</Text>
-      </View>)}
+    {expanded && rows.map((row) => <LaterRow key={row.key} row={row} theme={theme} />)}
+  </View>;
+}
+
+export function LaterRow({ row: { title, text, label, open, target }, theme }: {
+  row: Row; theme: PluginScreenProps["theme"];
+}) {
+  const { colors } = theme;
+  return <View style={{ gap: 4, padding: 8, backgroundColor: colors.surface1, borderRadius: 7 }}>
+    {title && (open
+      ? <Pressable accessibilityRole="link" onPress={open} style={{ minHeight: 36, justifyContent: "center" }}>
+        <Text style={{ color: colors.foreground, fontWeight: "600" }}>{boardLinkLabels(title)} ›</Text>
+      </Pressable>
+      : <Text style={{ color: colors.foreground, fontWeight: "600" }}><BoardLinks text={title} target={target} /></Text>)}
+    <Text style={{ color: colors.foreground }}><BoardLinks text={text} target={target} /></Text>
+    <Text style={{ color: colors.foregroundMuted }}>{label}</Text>
   </View>;
 }

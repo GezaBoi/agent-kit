@@ -167,21 +167,25 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       }
       return cli.filePreview(cwd, { repositoryKey, path: input.path, compatibleImages: input.compatibleImages });
     }
-    if ("deliverable" in input && input.scope.kind === "global") {
-      // The global board also shows repositories without a Paseo project. Use
-      // the board's checkout, then verify its Git identity at the file read.
-      const { repositories } = await cli.listAll(input.deliverable);
-      const repo = repositories.find(({ repository_key }) => repository_key === input.repositoryKey);
-      const item = repo?.items.find(({ deliverable }) => deliverable === input.deliverable);
-      if (!repo || !item) throw new Error("Could not read this deliverable.");
-      const checkouts = await cli.identities([...new Set([repo.cwd, item.worktree])]);
-      const cwd = [...checkouts].find(([, key]) => key === input.repositoryKey)?.[0];
+    if ("deliverable" in input) {
+      let checkouts: string[];
+      if (input.scope.kind === "global") {
+        // The global board also shows repositories without a Paseo project.
+        const { repositories } = await cli.listAll(input.deliverable);
+        const repo = repositories.find(({ repository_key }) => repository_key === input.repositoryKey);
+        const item = repo?.items.find(({ deliverable }) => deliverable === input.deliverable);
+        if (!repo || !item) throw new Error("Could not read this deliverable.");
+        checkouts = [item.worktree, repo.cwd];
+      } else {
+        const { location, item } = await readTarget(paseo, cli, input);
+        checkouts = [item.worktree, location.cwd];
+      }
+      // Relative references use the item's recorded checkout when it is still
+      // present. The verified board location covers archived or retired worktrees.
+      const identities = await cli.identities([...new Set(checkouts)], { requireCheckoutRoot: true });
+      const cwd = checkouts.find((directory) => identities.get(directory) === input.repositoryKey);
       if (!cwd) throw new Error("This board repository has no available Git checkout.");
       return cli.filePreview(cwd, input);
-    }
-    if ("deliverable" in input) {
-      const { location } = await readTarget(paseo, cli, input);
-      return cli.filePreview(location.cwd, input);
     }
     const location = input.scope.kind === "global" ? undefined : await resolveScope(paseo, input.scope);
     const repo = location ? await cli.goals(location.cwd)

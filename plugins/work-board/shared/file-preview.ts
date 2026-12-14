@@ -5,11 +5,11 @@ import { boardScope, repositoryKey, slug } from "./board";
 const options = { compatibleImages: z.boolean().optional() };
 const location = { scope: boardScope, repositoryKey, ...options };
 const liveId = z.string().min(1).max(256);
-const filePath = z.string().max(4096).refine((path) => path.startsWith("/") && !/[\p{Cc}\\]/u.test(path));
+const filePath = z.string().min(1).max(4096).refine((path) => !path.startsWith("//") && !/[\p{Cc}\\]/u.test(path));
 const metadata = { name: z.string(), size: z.number().int().nonnegative() };
 export const filePreviewResult = z.discriminatedUnion("kind", [
   z.object({ ...metadata, kind: z.enum(["text", "markdown"]), text: z.string() }),
-  z.object({ ...metadata, kind: z.literal("image"), mime: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]), data: z.string() }),
+  z.object({ ...metadata, kind: z.literal("image"), mime: z.enum(["image/png", "image/jpeg", "image/webp"]), data: z.string() }),
   z.object({ ...metadata, kind: z.literal("metadata") }),
   z.object({ ...metadata, kind: z.literal("too-large"), limit: z.number().int().positive() }),
 ]);

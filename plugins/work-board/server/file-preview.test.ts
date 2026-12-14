@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import { BoardCli } from "./cli";
+import { readFilePreview } from "./file-preview";
 
 test("board links preserve surrounding text, readable labels and encoded paths", () => {
   const text = "Review [Product](file:///project/draft%20one/PRODUCT.md) and [Design](<file:///project/draft two/DESIGN.md>).";
@@ -30,6 +31,33 @@ test("board links make unsupported and malformed destinations inert", () => {
 test("malformed escaped links remain plain text", () => {
   const damaged = "[" + "\\".repeat(16_384);
   assert.deepEqual(parseBoardLinks(damaged), [{ text: damaged }]);
+});
+
+test("file links accept relative destinations and discard location hints", () => {
+  assert.deepEqual(parseBoardLinks("[Draft](./docs/DESIGN.md:19:2#revision) [Code](file:///repo/main.ts#L42) [Note](/repo/note.txt:3)"), [
+    { text: "Draft", path: "./docs/DESIGN.md" }, { text: " " },
+    { text: "Code", path: "/repo/main.ts" }, { text: " " }, { text: "Note", path: "/repo/note.txt" },
+  ]);
+  assert.deepEqual(parseBoardLinks("[Literal](file:///repo/chapter%3A1.md) [External](https://example.org/path#section)"), [
+    { text: "Literal", path: "/repo/chapter:1.md" }, { text: " " },
+    { text: "External", href: "https://example.org/path#section" },
+  ]);
+});
+
+test("code examples in board text stay literal", () => {
+  const cases = [
+    "`[example](file:///repo/example.md)` [Open](README.md)",
+    "``show this ` [example](file:///repo/example.md)`` [Open](README.md)",
+    "```[example](file:///repo/example.md)```\n[Open](README.md)",
+    "```md\n[example](file:///repo/example.md)\n```\n[Open](README.md)",
+    "~~~md\n[example](file:///repo/example.md)\n~~~~\n[Open](README.md)",
+  ];
+  for (const text of cases) {
+    const parts = parseBoardLinks(text);
+    assert.deepEqual(parts.filter(({ path, href }) => path || href), [{ text: "Open", path: "README.md" }]);
+    assert.equal(boardLinkLabels(text), text.replace("[Open](README.md)", "Open"));
+  }
+  assert.equal(boardLinkLabels("```md\n[example](file:///repo/example.md)"), "```md\n[example](file:///repo/example.md)");
 });
 
 async function fixture(t: TestContext) {
@@ -56,7 +84,7 @@ async function fixture(t: TestContext) {
     await writeFile(path, content);
     return path;
   }
-  return { repo, worktree, outside, evidence, read, file };
+  return { repo, worktree, outside, evidence, read, file, key };
 }
 
 test("previews repository files, linked worktrees, Git drafts and scoped evidence", async (t) => {
@@ -66,6 +94,8 @@ test("previews repository files, linked worktrees, Git drafts and scoped evidenc
   assert.deepEqual(await read(draft, worktree), { kind: "markdown", name: "PRODUCT.md", size: 7, text: "# Draft" });
   const linked = await file(join(worktree, "review notes.txt"), "Review");
   assert.equal((await read(linked)).kind, "text");
+  assert.deepEqual(await read("review notes.txt", worktree), { kind: "text", name: "review notes.txt", size: 6, text: "Review" });
+  await assert.rejects(read("../repo-other/review.txt", worktree), /preview/i);
   assert.equal((await read(await file(join(evidence, "draft", "run", "note.txt"), "evidence"))).kind, "text");
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   const result = await read(await file(join(repo, "preview.png"), png));
@@ -85,6 +115,8 @@ test("previews repository files, linked worktrees, Git drafts and scoped evidenc
 
   assert.equal((await read(await file(join(repo, "source.ts"), "export const example = 1;"))).kind, "text");
   assert.equal((await read(await file(join(repo, "sample.svg"), "<svg/>"))).kind, "metadata");
+  const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+  assert.equal((await read(await file(join(repo, "sample.gif"), gif))).kind, "metadata");
   assert.equal((await read(await file(join(repo, "binary.txt"), Buffer.from([0, 255])))).kind, "metadata");
   assert.equal((await read(await file(join(repo, "large.txt"), "a".repeat(256 * 1024 + 1)))).kind, "too-large");
 });
@@ -96,17 +128,75 @@ test("rejects foreign roots, traversal, secrets, secret aliases and symlink esca
   const safe = await file(join(repo, "notes.txt"), "safe");
   await symlink(foreign, join(repo, "external.txt"));
   await symlink(secret, join(repo, "alias.txt"));
-  await symlink(safe, join(repo, "KEY-notes.txt"));
+  await symlink(safe, join(repo, "preview.key"));
   await symlink(outside, join(repo, "external-dir"));
   await symlink(safe, join(repo, "inside.txt"));
   await link(foreign, join(repo, "hardlink.txt"));
   assert.equal((await read(join(repo, "inside.txt"))).kind, "text");
+  for (const name of ["keyboard.ts", "monkey.txt", "donkey-notes.md", "docs/hosts.yml"]) {
+    assert.equal((await read(await file(join(repo, name), "safe"))).kind, name.endsWith(".md") ? "markdown" : "text");
+  }
   const otherEvidence = await file(join(evidence, "other-draft", "note.txt"), "outside");
   const invalidPaths = [foreign, `${repo}/../repo-other/private.txt`, secret, otherEvidence, repo,
     await file(join(evidence, "credentials", "notes", "fixture.txt"), "secret"),
-    join(repo, "hardlink.txt"), join(repo, "external.txt"), join(repo, "external-dir", "private.txt"), join(repo, "alias.txt"), join(repo, "KEY-notes.txt"),
+    join(repo, "hardlink.txt"), join(repo, "external.txt"), join(repo, "external-dir", "private.txt"), join(repo, "alias.txt"), join(repo, "preview.key"),
     await file(join(repo, "leaf.pem"), "secret"), await file(join(repo, "credentials", "notes.txt"), "secret"),
     await file(join(repo, ".ssh", "config"), "secret"), join(repo, ".git", "config")];
+  for (const name of ["auth.json", ".credentials.json", ".config/gh/hosts.yml", ".netrc", ".npmrc",
+    "id_ed25519.pub", "cert.p12", "Library/Keychains/login.keychain-db", "session.key"]) {
+    invalidPaths.push(await file(join(repo, name), "secret"));
+  }
   for (const path of invalidPaths) await assert.rejects(read(path), /preview/i, path);
   await assert.rejects(read(safe, repo, "a".repeat(64)), /preview/i);
+});
+
+function previewWithHook(cwd: string, key: string, path: string, hook: string): unknown {
+  const source = readFilePreview.replace("\ntry:\n    result = preview", `${hook}\ntry:\n    result = preview`);
+  assert.notEqual(source, readFilePreview);
+  return JSON.parse(execFileSync("python3", ["-I", "-B", "-c", source], {
+    cwd, input: JSON.stringify({ repositoryKey: key, path, extraRoots: [] }), encoding: "utf8",
+  }));
+}
+
+test("a worktree substituted immediately after Git verification grants no access", async (t) => {
+  const { repo, worktree, outside, key, file } = await fixture(t);
+  const path = await file(join(worktree, "review.txt"), "Original");
+  await file(join(outside, "review.txt"), "Foreign");
+  const hook = String.raw`
+original_git_path = git_path
+identity_reads = 0
+
+def git_path(directory, *args):
+    global identity_reads
+    result = original_git_path(directory, *args)
+    if args[-1] == '--git-common-dir':
+        identity_reads += 1
+        if identity_reads == 2:
+            worktree = Path(${JSON.stringify(worktree)})
+            worktree.rename(worktree.with_name('original-worktree'))
+            worktree.symlink_to(${JSON.stringify(outside)}, target_is_directory=True)
+    return result
+`;
+  assert.equal(previewWithHook(repo, key, path, hook), null);
+});
+
+test("a parent substituted between descriptor open and read fails closed", async (t) => {
+  const { repo, outside, key, file } = await fixture(t);
+  const parent = join(repo, "notes");
+  const path = await file(join(parent, "review.txt"), "Original");
+  await file(join(outside, "review.txt"), "Foreign");
+  const hook = String.raw`
+original_open = os.open
+
+def racing_open(path, flags, *args, **kwargs):
+    fd = original_open(path, flags, *args, **kwargs)
+    if path == 'review.txt' and 'dir_fd' in kwargs:
+        parent = Path(${JSON.stringify(parent)})
+        parent.rename(Path(${JSON.stringify(join(dirname(repo), "moved-notes"))}))
+        parent.symlink_to(${JSON.stringify(outside)}, target_is_directory=True)
+    return fd
+
+os.open = racing_open
+`;
+  assert.equal(previewWithHook(repo, key, path, hook), null);
 });

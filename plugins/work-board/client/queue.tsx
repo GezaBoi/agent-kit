@@ -192,7 +192,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
     </View>}
     {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
     {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
-    {currentGoal && <Copy tone="muted">{currentGoal.title} · {currentGoal.status}</Copy>}
+    {currentGoal && <Copy tone="muted"><BoardLinks text={currentGoal.title}
+      target={{ scope: globalScope, goalId: currentGoal.goalId, repositoryKey: currentGoal.repositoryKey }} /> · {currentGoal.status}</Copy>}
     {lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
     {card?.kind === "merge-approval" ? <ApproveMergeCard key={`${card.key}/${card.approval.revision}/${card.approval.approver}`}
       card={card} busy={pending} approve={() => approve(card)} skip={() => skip(card.key)} />

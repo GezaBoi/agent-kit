@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
 import type { ReactElement } from "react";
+import type { PluginScreenProps } from "@getpaseo/plugin/client";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
 const nativeMock = `
@@ -51,4 +52,22 @@ test("compact Queue renders one column with numbered choices and disables unavai
   assert.deepEqual(selected, ["Request changes"]);
   assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
     .every(({ props }) => Choice(props).props.disabled));
+});
+
+test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {
+  register("data:text/javascript," + encodeURIComponent(loader));
+  const { LaterRow } = await import("../client/later");
+  const { BoardLinks } = await import("../client/board-links");
+  const theme = { colors: { foreground: "#fff", foregroundMuted: "#ddd", surface1: "#111" } } as PluginScreenProps["theme"];
+  const row = { key: "work", title: "Review [Draft](draft.md)", text: "Question", label: "Later", at: "" };
+  let opens = 0;
+  const navigable = LaterRow({ row: { ...row, open: () => { opens++; } }, theme });
+  const button = navigable.props.children[0];
+  assert.equal(button.type, "Pressable");
+  assert.deepEqual(button.props.children.props.children, ["Review Draft", " ›"]);
+  button.props.onPress();
+  assert.equal(opens, 1);
+  const standalone = LaterRow({ row, theme }).props.children[0];
+  assert.equal(standalone.props.children.type, BoardLinks);
+  assert.equal(standalone.props.children.props.text, row.title);
 });

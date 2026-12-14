@@ -584,6 +584,14 @@ test("the viewer RPC binds the file request to the board item and keeps failures
   });
   const global = { ...f.target, scope: { kind: "global" } as const };
   assert.equal((await f.rpc(boardFileRpc, { ...global, path })).kind, "markdown");
+  await writeFile(join(f.repo, "README.md"), "# Main checkout");
+  await writeFile(join(f.linked, "README.md"), "# Item worktree");
+  for (const target of [f.target, global]) {
+    const relative = await f.rpc(boardFileRpc, { ...target, path: "README.md" });
+    assert.equal(relative.kind, "markdown");
+    assert.equal(relative.text, "# Item worktree");
+  }
+
   await assert.rejects(f.rpc(boardFileRpc, { ...f.target, deliverable: "missing", path }),
     /Could not read this deliverable/);
   await assert.rejects(f.rpc(boardFileRpc, { ...f.target, scope: { kind: "workspace", workspaceId: "foreign" }, path }),
@@ -596,14 +604,31 @@ test("the viewer RPC binds the file request to the board item and keeps failures
   await mkdir(data);
   const artifact = join(data, "report.md");
   await writeFile(artifact, "# Artifact");
-  assert.equal((await f.rpc(boardFileRpc, { ...f.target, path: artifact })).kind, "markdown");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: artifact }), /unavailable for Work Board preview/);
+  const foreign = boardRepository.parse(f.cli(f.foreign, "list"));
+  const foreignBoard = join(f.base, "state", "agent-kit", "board", `${foreign.repository_key}.json`);
+  assert.ok((await readFile(foreignBoard, "utf8")).includes("Foreign item"));
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: foreignBoard }), /unavailable for Work Board preview/);
   const external = join(f.base, "project-evidence");
   await mkdir(external);
   const externalFile = join(external, "report.md");
   await writeFile(externalFile, "# Evidence");
   await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: externalFile }), /unavailable for Work Board preview/);
-  await writeFile(f.machine, `[work_board.file_roots]\n"${f.target.repositoryKey}" = [${JSON.stringify(external)}]\n`);
+  const foreignEvidence = join(f.base, "foreign-evidence");
+  await mkdir(foreignEvidence);
+  const foreignFile = join(foreignEvidence, "report.md");
+  await writeFile(foreignFile, "# Other evidence");
+  await writeFile(f.machine, [
+    "[work_board.file_roots]",
+    `"${f.target.repositoryKey}" = [${JSON.stringify(external)}]`,
+    `"${foreign.repository_key}" = [${JSON.stringify(foreignEvidence)}]`,
+  ].join("\n"));
   assert.equal((await f.rpc(boardFileRpc, { ...f.target, path: externalFile })).kind, "markdown");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: foreignFile }), /unavailable for Work Board preview/);
+  assert.equal((await f.rpc(boardFileRpc, {
+    scope: { kind: "workspace", workspaceId: "foreign" },
+    repositoryKey: foreign.repository_key, deliverable: "work", path: foreignFile,
+  })).kind, "markdown");
 
   const reviewer = f.agents.get("reviewer")!;
   for (const provider of ["claude", "codex"] as const) {
@@ -1452,6 +1477,11 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   assert.equal(group.steps[0].deliverable, "second");
   const labels = goalLabelsByDeliverable(scoped.repositories);
   assert.deepEqual(labels.get(`${repositoryKey}/work`), labels.get(`${repositoryKey}/second`));
+  const goalLabel = labels.get(`${repositoryKey}/work`);
+  assert.equal(goalLabel?.title, group.title);
+  assert.equal(goalLabel?.goalId, group.id);
+  assert.equal(goalLabel?.repositoryKey, repositoryKey);
+  assert.match(goalLabel?.status ?? "", /^Scheduled/);
   const { repositories } = await f.rpc(boardListRpc, { scope });
   const queue = projectQueue(repositories, labels);
   assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));
