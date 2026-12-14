@@ -212,6 +212,7 @@ def parse_claude(files, metadata):
                                         "project":metadata.get(sid,{}).get("project", "unknown"),
                                         "role":metadata.get(sid,{}).get("role", "Claude Code User"), "model":"unknown"})
         tool_lookup={}; epoch=0
+        message_calls = {}
         try:
             for line in open(fn, encoding="utf-8"):
                 try: x=json.loads(line)
@@ -231,15 +232,26 @@ def parse_claude(files, metadata):
                 m=x.get("message") or {}; u=m.get("usage") or {}; model=m.get("model") or "unknown"
                 if not u: continue
                 call={"input":int(u.get("input_tokens",0) or 0), "cached":int(u.get("cache_read_input_tokens",0) or 0),
-                      "cacheCreate":int(u.get("cache_creation_input_tokens",0) or 0), "output":int(u.get("output_tokens",0) or 0), "model":model,"epoch":epoch}
-                rec["calls"].append(call); rec["model"]=model
+                      "cacheCreate":int(u.get("cache_creation_input_tokens",0) or 0), "output":int(u.get("output_tokens",0) or 0), "model":model}
+                message_id = m.get("id")
+                identity = (message_id, x.get("requestId") or None)
+                calls = rec["calls"]
+                call_index = len(calls)
+                if message_id:
+                    call_index = message_calls.setdefault(identity, call_index)
+                if call_index == len(calls):
+                    calls.append(dict(call, epoch=epoch))
+                else:
+                    # Keep the original position and replace usage with the final snapshot.
+                    calls[call_index].update(call)
+                rec["model"]=model
                 for b in m.get("content",[]) if isinstance(m.get("content"),list) else []:
                     if not isinstance(b,dict) or b.get("type")!="tool_use": continue
                     name=b.get("name", "unknown"); inp=b.get("input",{})
                     command=inp.get("command","") if isinstance(inp,dict) else ""
                     path_hint=inp.get("file_path") or inp.get("path") if isinstance(inp,dict) else None
                     # Tool-result blocks are correlated by tool_use_id in the next user record.
-                    t=safe_tool(name, command, "", path_hint); t["callIndex"]=len(rec["calls"])-1; t["epoch"]=epoch
+                    t=safe_tool(name, command, "", path_hint); t["callIndex"]=call_index; t["epoch"]=calls[call_index]["epoch"]
                     rec["tools"].append(t); tool_lookup[b.get("id")]=t
         except OSError: pass
     return sessions
@@ -254,6 +266,7 @@ def parse_codex(files, metadata):
         sid=Path(fn).stem
         rec={"provider":"codex", "calls":[], "tools":[], "compactions":0, "title":metadata.get(sid,{}).get("title","Codex session"), "project":metadata.get(sid,{}).get("project","unknown"), "role":metadata.get(sid,{}).get("role","unknown"), "model":"unknown"}
         tool_calls={}
+        seen_responses = set()
         previous_usage = None
         previous_total = None
         try:
@@ -281,6 +294,11 @@ def parse_codex(files, metadata):
                             continue
                         previous_total = total
                     previous_usage = counts if typ == 'token_usage_record' else None
+                    if typ == 'token_usage_record' and p.get('response_id'):
+                        identity = (p.get('thread_id') or sid, p['response_id'])
+                        if identity in seen_responses:
+                            continue
+                        seen_responses.add(identity)
                     uncached, cached, writes, output = counts
                     rec['calls'].append(dict(input=uncached, cached=cached, cacheCreate=writes,
                                              output=output, model=rec['model'], epoch=rec['compactions']))

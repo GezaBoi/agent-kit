@@ -1,3 +1,7 @@
+# Unreleased
+
+- Count each Claude Code assistant message and request once in context audits, using its final usage across content blocks. Repeated Codex usage records for the same response also count once. Call counts, costs, tool-output carry, and sample eligibility use the deduplicated calls.
+
 # 0.9.9
 
 - Add an opt-in merge train with pinned, isolated checks, exact-head approval, guarded publication, and operator guidance.

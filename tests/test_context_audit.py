@@ -21,7 +21,7 @@ RATES = {
 }
 
 
-def write_transcript(home, provider, models):
+def write_transcript(home, provider, models, *, claude_blocks=False, codex_duplicates=False):
     records = []
     timestamp = "2024-06-12T12:00:00Z"
     output = "x" * 80
@@ -36,6 +36,18 @@ def write_transcript(home, provider, models):
                 "usage": {"input_tokens": uncached, "cache_read_input_tokens": 40,
                           "cache_creation_input_tokens": 40, "output_tokens": generated},
             }})
+            if claude_blocks:
+                first = records[-1]
+                # Two requests share a message ID and have identical usage.
+                first["message"]["id"] = f"message-{1 if i == 2 else i}"
+                if i in (1, 2):
+                    first["requestId"] = f"request-{i}"
+                final = dict(first, message=dict(first["message"], content=[
+                    {"type": "text", "text": "Done"},
+                ]))
+                if i == 0:
+                    first["message"]["usage"] = dict(first["message"]["usage"], output_tokens=1)
+                records.append(final)
             if i == 0:
                 records.append({"type": "user", "message": {"content": [
                     {"type": "tool_result", "tool_use_id": "read", "content": output},
@@ -48,6 +60,10 @@ def write_transcript(home, provider, models):
                     "cache_write_input_tokens": 40, "output_tokens": generated,
                 }}},
             ])
+            if codex_duplicates:
+                usage = records[-1]
+                usage["payload"]["response_id"] = f"response-{i}"
+                records.append(usage)
             if i == 0:
                 records.extend([
                     {"type": "response_item", "payload": {
@@ -64,12 +80,13 @@ def write_transcript(home, provider, models):
 
 
 class ContextAuditTests(unittest.TestCase):
-    def run_audit(self, rates, **sessions):
+    def run_audit(self, rates, *, claude_blocks=False, codex_duplicates=False, **sessions):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name).resolve()
             home, paseo = root / "home", root / "paseo"
             for provider, models in sessions.items():
-                write_transcript(home, provider, models)
+                write_transcript(home, provider, models, claude_blocks=claude_blocks,
+                                 codex_duplicates=codex_duplicates)
             rate_file = paseo / "usage-limits/model-rates.json"
             rate_file.parent.mkdir(parents=True)
             rate_file.write_text(json.dumps({"rates": rates}), encoding="utf-8")
@@ -83,7 +100,34 @@ class ContextAuditTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(snapshot.read_text(encoding="utf-8")), markdown.read_text(encoding="utf-8")
 
-    def test_unpriced_claude_session_writes_both_reports(self):
+    def test_claude_counts_each_message_and_request_once_with_final_usage(self):
+        report, _ = self.run_audit(RATES, claude=["cheap"] * 30, claude_blocks=True)
+        session, = report["sessions"]
+        self.assertEqual(session["calls"], 30)
+        self.assertEqual(session["ownCost"], 3.30)
+        self.assertEqual([call["output"] for call in session["modelCalls"]], [12] + [10] * 29)
+
+    def test_claude_tool_carry_spans_deduplicated_calls(self):
+        report, _ = self.run_audit(RATES, claude=["cheap"] * 30, claude_blocks=True)
+        session, = report["sessions"]
+        tool, = session["tools"]
+        self.assertEqual(tool["attributedSize"], 20)
+        self.assertAlmostEqual(tool["carryCost"], 0.29)
+        self.assertEqual(session["carryCost"], 0.29)
+
+    def test_claude_sampling_threshold_uses_deduplicated_calls(self):
+        report, _ = self.run_audit(RATES, claude=["cheap"] * 15, claude_blocks=True)
+        self.assertEqual(len(report["sessions"]), 0)
+        self.assertEqual(report["selection"], {"top10": [], "random20": []})
+
+    def test_codex_counts_each_response_once_even_with_identical_usage(self):
+        report, _ = self.run_audit(RATES, codex=["cheap"] * 30, codex_duplicates=True)
+        session, = report["sessions"]
+        self.assertEqual(session["calls"], 30)
+        self.assertEqual(session["ownCost"], 3.30)
+        self.assertEqual(session["carryCost"], 0.29)
+
+    def test_unpriced_claude_session_without_message_ids_writes_both_reports(self):
         report, markdown = self.run_audit({}, claude=["unpriced"] * 30)
         session, = report["sessions"]
         self.assertEqual(session["calls"], 30)
