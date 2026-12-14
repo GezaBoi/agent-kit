@@ -1,3 +1,7 @@
+# Unreleased
+
+- Fix context audit cost and cache attribution for sessions that switch models. Both reports show pricing gaps and retain totals for priced calls when model rates are missing.
+
 # 0.9.8
 
 - Add opt-in instruction management for recurring project guidance, with role-specific proposal responsibilities, focused instruction sheets, provenance and owner review before changes are applied.

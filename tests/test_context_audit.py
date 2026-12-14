@@ -1,10 +1,129 @@
 #!/usr/bin/env python3
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from tools import context_audit as audit
 
 
+RATES = {
+    "cheap": {
+        "inputPerToken": 0.0002, "cacheReadPerToken": 0.0005,
+        "cacheWritePerToken": 0.001, "outputPerToken": 0.003,
+    },
+    "expensive": {
+        "inputPerToken": 0.002, "cacheReadPerToken": 0.005,
+        "cacheWritePerToken": 0.01, "outputPerToken": 0.03,
+    },
+}
+
+
+def write_transcript(home, provider, models):
+    records = []
+    timestamp = "2024-06-12T12:00:00Z"
+    output = "x" * 80
+    for i, model in enumerate(models):
+        # The first call costs the same as the others but leaves 30 tokens of
+        # context growth on the next call for the 20-token tool output.
+        uncached, generated = (70, 12) if i == 0 else (100, 10)
+        if provider == "claude":
+            content = [{"type": "tool_use", "name": "Read", "id": "read"}] if i == 0 else []
+            records.append({"type": "assistant", "message": {
+                "model": model, "content": content,
+                "usage": {"input_tokens": uncached, "cache_read_input_tokens": 40,
+                          "cache_creation_input_tokens": 40, "output_tokens": generated},
+            }})
+            if i == 0:
+                records.append({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "read", "content": output},
+                ]}})
+        else:
+            records.extend([
+                {"type": "turn_context", "payload": {"model": model}},
+                {"type": "token_usage_record", "payload": {"usage": {
+                    "input_tokens": uncached + 40, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 40, "output_tokens": generated,
+                }}},
+            ])
+            if i == 0:
+                records.extend([
+                    {"type": "response_item", "payload": {
+                        "type": "function_call", "name": "Read", "call_id": "read",
+                    }},
+                    {"type": "response_item", "payload": {
+                        "type": "function_call_output", "call_id": "read", "output": output,
+                    }},
+                ])
+    path = home / (".claude/projects/demo" if provider == "claude" else ".codex/sessions") / "session.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(dict(record, timestamp=timestamp)) + "\n" for record in records),
+                    encoding="utf-8")
+
+
 class ContextAuditTests(unittest.TestCase):
+    def run_audit(self, rates, **sessions):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            home, paseo = root / "home", root / "paseo"
+            for provider, models in sessions.items():
+                write_transcript(home, provider, models)
+            rate_file = paseo / "usage-limits/model-rates.json"
+            rate_file.parent.mkdir(parents=True)
+            rate_file.write_text(json.dumps({"rates": rates}), encoding="utf-8")
+            markdown, snapshot = root / "audit.md", root / "audit.json"
+            runner = Path(__file__).resolve().parents[1] / "sync.py"
+            result = subprocess.run([
+                sys.executable, str(runner), "usage", "context-audit",
+                "--home", str(home), "--paseo-home", str(paseo),
+                "--until", "2024-06-12", "--out-md", str(markdown), "--out-json", str(snapshot),
+            ], capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(snapshot.read_text(encoding="utf-8")), markdown.read_text(encoding="utf-8")
+
+    def test_unpriced_claude_session_writes_both_reports(self):
+        report, markdown = self.run_audit({}, claude=["unpriced"] * 30)
+        session, = report["sessions"]
+        self.assertEqual(session["calls"], 30)
+        self.assertEqual(session["unpricedCalls"], 30)
+        self.assertIsNone(session["ownCost"])
+        self.assertTrue(all(call["ownCost"] is None for call in session["modelCalls"]))
+        self.assertEqual(report["groups"]["top10"]["carryShareOfSessionCostPercent"], 0)
+        self.assertEqual(report["sampleToolCalls"]["total"], 1)
+        self.assertTrue(report["invariant"]["allSessionsPass"])
+        self.assertIn("Unknown", markdown)
+        self.assertIn("30 sampled calls with missing model rates", markdown)
+
+    def test_codex_prices_each_models_calls_and_tool_carry(self):
+        report, markdown = self.run_audit(RATES, codex=["cheap"] * 15 + ["expensive"] * 15)
+        session, = report["sessions"]
+        self.assertEqual(session["ownCost"], 18.15)
+        self.assertEqual(session["cachedInputCost"], 3.3)
+        self.assertEqual(session["carryCost"], 1.64)
+        self.assertEqual(session["baseContextCost"], 1.66)
+        self.assertAlmostEqual(session["tools"][0]["carryCost"], 1.64)
+        self.assertEqual([call["ownCost"] for call in session["modelCalls"]], [0.11] * 15 + [1.1] * 15)
+        self.assertTrue(report["invariant"]["allSessionsPass"])
+        self.assertIn("$18.1500", markdown)
+
+    def test_mixed_inventory_keeps_priced_calls_when_a_model_is_unpriced(self):
+        report, markdown = self.run_audit(RATES, claude=["cheap"] * 15 + ["unpriced"] * 15,
+                                          codex=["expensive"] * 30)
+        claude = next(session for session in report["sessions"] if session["title"] == "Claude Code session")
+        self.assertEqual(len(report["sessions"]), 2)
+        self.assertEqual(claude["unpricedCalls"], 15)
+        self.assertEqual(claude["ownCost"], 1.65)
+        self.assertEqual(claude["cachedInputCost"], 0.3)
+        self.assertEqual(claude["carryCost"], 0.14)
+        self.assertEqual([call["ownCost"] for call in claude["modelCalls"]], [0.11] * 15 + [None] * 15)
+        self.assertEqual(report["groups"]["top10"]["sessionCost"], 34.65)
+        self.assertEqual(report["groups"]["top10"]["unpricedCalls"], 15)
+        self.assertTrue(any("missing model rates" in note for note in report["limitations"]))
+        self.assertIn("$1.6500 (priced subtotal)", markdown)
+        self.assertIn("15 sampled calls with missing model rates", markdown)
+
     def test_category_classifier(self):
         self.assertEqual(audit.classify("shell","pytest -q"),"test:pytest")
         self.assertEqual(audit.classify("Bash","git diff --stat"),"git:diff")
@@ -29,7 +148,9 @@ class ContextAuditTests(unittest.TestCase):
             {"input":20,"cached":0,"cacheCreate":0,"epoch":1},
         ]
         tools=[{"callIndex":0,"epoch":0,"size":70,"category":"read:cat/sed"}]
-        carried,cached_cost=audit.attribute_carry(calls,tools,0.01)
+        for call in calls:
+            call["cacheReadRate"] = 0.01
+        carried,cached_cost=audit.attribute_carry(calls,tools)
         self.assertEqual(tools[0]["attributedSize"],40)
         self.assertAlmostEqual(carried,0.8)
         self.assertAlmostEqual(cached_cost,0.8)
