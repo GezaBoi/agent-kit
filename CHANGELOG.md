@@ -1,3 +1,7 @@
+# Unreleased
+
+- Orchestrator rule: every owner decision is filed as a board question before it is raised in chat, so the Work Board queue shows it.
+
 # 0.9.9
 
 - Add an opt-in merge train with pinned, isolated checks, exact-head approval, guarded publication, and operator guidance.
