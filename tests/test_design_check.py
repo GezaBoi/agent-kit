@@ -146,6 +146,30 @@ class DesignCheckTests(unittest.TestCase):
         self.assertIn(report['native_status'], diagnostic)
         self.assertEqual(json.loads(self.called.read_text())[4:], [str(self.repo/path) for path in report['paths']])
 
+    def test_native_defaults_scan_unambiguous_web_source(self):
+        web_paths = ['embedded/app.svelte', 'embedded/app.vue', 'embedded/index.html',
+                     'embedded/style.css', 'shared/Screen.web.tsx']
+        for path in [*web_paths, 'shared/Screen.tsx']:
+            self.changed(path)
+        for platform in ('ios', 'android', 'adaptive'):
+            with self.subTest(platform=platform):
+                status, report, _ = self.check([{'severity': 'error'}], 2, platform=platform)
+                self.assertEqual(status, 2)
+                self.assertEqual(report['paths'], web_paths)
+                self.assertEqual(report['native_paths'], ['shared/Screen.tsx'])
+
+    def test_native_asset_only_diff_requires_manual_audit_under_web_default(self):
+        assets = ['apps/android/res/drawable-hdpi/icon.webp', 'apps/android/res/values-night/themes.xml',
+                  'apps/android/res/values/colors.xml', 'apps/ios/Assets.xcassets/Tint.colorset/Contents.json']
+        for path in assets:
+            self.changed(path)
+        status, report, diagnostic = self.check([], 0)
+        self.assertEqual(status, 0)
+        self.assertEqual(report['paths'], [])
+        self.assertEqual(report['native_paths'], assets)
+        self.assertIn('not applicable (native: manual audit required)', diagnostic)
+        self.assertFalse(self.called.exists())
+
     def test_native_deletion_retains_manual_audit_status_in_sarif_mode(self):
         self.changed('Screen.dart')
         self.git('commit', '-qm', 'Native screen')

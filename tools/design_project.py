@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from tools import board_store, design_enrollment
 from tools.cli import ArgumentParser
+from tools.instructions_check import HEADING, markdown_lines
 from tools.machine import impeccable_policy, project_overlay_path
 from tools.registry_paths import checkout_identity
 
@@ -15,28 +16,33 @@ DOCUMENTS = ('PRODUCT.md', 'DESIGN.md')
 PLATFORMS = ('web', 'ios', 'android', 'adaptive')
 
 
-def product_platforms(text):
+def product_platforms(text, *, default='web'):
     """Read the skill's default platform and the kit's optional surface overrides."""
-    sections = re.split(r'^##[ \t]+', text, flags=re.MULTILINE)
     values = {}
-    for section in sections[1:]:
-        title, _, body = section.partition('\n')
-        title = title.strip()
-        if title in ('Platform', 'Surface Platforms'):
-            if title in values:
-                raise ValueError(f'PRODUCT.md has more than one ## {title} section')
-            values[title] = body.strip()
-    platform = values.get('Platform', 'web')
-    if platform not in PLATFORMS:
+    section = None
+    for _, line in markdown_lines(text):
+        if heading := HEADING.match(line):
+            section = None
+            title = heading[2]
+            if heading[1] == '##' and title in ('Platform', 'Surface Platforms'):
+                if title in values:
+                    raise ValueError(f'PRODUCT.md has more than one ## {title} section')
+                section = values[title] = []
+        elif section is not None:
+            section.append(line)
+    platform = '\n'.join(values['Platform']).strip() if 'Platform' in values else default
+    if platform is not None and platform not in PLATFORMS:
         raise ValueError('PRODUCT.md ## Platform must be web, ios, android, or adaptive')
     surfaces = {}
-    for line in values.get('Surface Platforms', '').splitlines():
+    for line in values.get('Surface Platforms', []):
         if not line.strip():
             continue
         match = re.fullmatch(r'- `([^`]+)`:[ \t]*(web|ios|android|adaptive)', line.strip())
         if not match:
             raise ValueError('PRODUCT.md ## Surface Platforms entries must use - `path`: platform')
         name, target = match.groups()
+        if any(character in name for character in '*?[]{}'):
+            raise ValueError('PRODUCT.md surface overrides require literal repository-relative paths, without globs')
         path = PurePosixPath(name)
         if (path.is_absolute() or '..' in path.parts or path.as_posix() != name
                 or name == '.' or name in surfaces):
@@ -196,10 +202,8 @@ def publish_documents(kit, root, common):
             text = source.read_text(encoding='utf-8')
             if not text.strip():
                 raise ValueError('design drafts must contain context')
-            if name == 'PRODUCT.md':
-                product_platforms(text)
-                if not re.search(r'^##[ \t]+Platform[ \t]*$', text, re.MULTILINE):
-                    text = text.rstrip()+'\n\n## Platform\n\nweb\n'
+            if name == 'PRODUCT.md' and product_platforms(text, default=None)['platform'] is None:
+                text = text.rstrip()+'\n\n## Platform\n\nweb\n'
             if context['mode'] == 'private':
                 private_directory(destination.parent, create=True)
             kit.atomic(destination, text, replace_file=os.link)

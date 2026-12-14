@@ -15,7 +15,7 @@ This flow adds an optional, owner-controlled design review path to Work Board. I
 
 During `init`, confirm the platform from project evidence and the owner's answers. Under `## Platform` in the effective PRODUCT.md, put one bare value: `web`, `ios`, `android`, or `adaptive`. Use `adaptive` for a native app that adapts to both OSes. Mobile websites and native shells that wrap a website use `web`. Keep the skill's product schema marker.
 
-For projects with more than one surface, record the default under `## Platform` and add a Markdown list of overrides keyed by repository-relative paths. Use the same format in shared and private context.
+For projects with more than one surface, record the default under `## Platform` and add a Markdown list of overrides keyed by literal repository-relative path prefixes. Glob patterns are rejected. Use the same format in shared and private context.
 
 ```markdown
 ## Platform
@@ -28,7 +28,7 @@ web
 - `apps/mobile/help-site`: web
 ```
 
-`agent-kit design context --json` reports `platform` and the `surface_platforms` map from the effective PRODUCT.md. The nearest matching path wins. Select the target surface when choosing a skill playbook. Impeccable's own loader reads the default, so load the correct surface guides explicitly when it differs. A missing platform defaults to `web`. For an existing PRODUCT.md, confirm any needed platform update and edit the effective file in place, preserving the rest. `--publish` promotes new documents only.
+`agent-kit design context --json` reports `platform` and the `surface_platforms` map from the effective PRODUCT.md. The longest matching literal path prefix wins. Select the target surface when choosing a skill playbook. Impeccable's own loader reads the default, so load the correct surface guides explicitly when it differs. A missing platform defaults to `web`. For an existing PRODUCT.md, confirm any needed platform update and edit the effective file in place, preserving the rest. `--publish` promotes new documents only.
 
 ## Web review
 
@@ -51,7 +51,7 @@ If live web review is unavailable, the Lead can offer static screenshots and rec
 ## Checks and reporting
 
 - Run `agent-kit design check --base REF` against the local review target. The gate passes explicit supported web paths from the merge base to the working checkout to the pinned detector, including committed changes and non-ignored untracked source. It uses the detector’s default rules without project detector overrides.
-- Native diffs report `not applicable (native: manual audit required)` on stderr and in the default JSON report under `native_status`, with the affected `native_paths`. The gate scans any web paths in the same diff. A native-only diff exits successfully for the detector step. Completion still requires recording the native audit. The gate recognizes native source suffixes and React Native platform-specific extensions. Declare surfaces for shared file types such as unqualified React Native JSX and TSX. Explicit `.web.*` script variants go to the web detector.
+- Native diffs report `not applicable (native: manual audit required)` on stderr and in the default JSON report under `native_status`, with the affected `native_paths`. A native-only diff exits successfully for the detector step. Completion still requires recording the native audit. The gate recognizes native source, iOS asset catalogs, Android resources, and React Native platform variants. Platform overrides route ambiguous JavaScript and TypeScript files. Unambiguous web formats such as HTML, CSS, Vue, and Svelte, plus explicit `.web.*` script variants, go to the web detector even under a native default.
 - The kit gate blocks on errors or operational failures. The pinned detector returns exit 2 for warnings as well as errors, so the kit classifies severity from its structured output. Review warnings and advisories manually, record which were adjudicated, and leave anything not inspected unclassified. Add `--sarif` for the upstream SARIF report.
 - Hook output is evidence only when the relevant provider hook is trusted and its execution is confirmed. When trust or execution is unverified, report that and use the explicit detector check as the default.
 - Do not add a CI workflow as part of this flow. Keep all preview/helper URLs loopback-only and use provider model transport as configured by the active session.

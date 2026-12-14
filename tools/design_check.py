@@ -9,11 +9,13 @@ from tools.pr_size import DEFAULT_PATTERNS, git, matches
 
 LAUNCHER = Path(__file__).resolve().parents[1]/'agent-kit'
 # Built-in source formats from pinned Impeccable's detect file-system module.
-SUFFIXES = ('.html', '.htm', '.css', '.scss', '.sass', '.less', '.jsx', '.tsx', '.js',
-            '.ts', '.mjs', '.cjs', '.vue', '.svelte', '.astro', '.blade.php')
+WEB_SUFFIXES = ('.html', '.htm', '.css', '.scss', '.sass', '.less', '.vue', '.svelte', '.astro', '.blade.php')
+SCRIPT_SUFFIXES = ('.jsx', '.tsx', '.js', '.ts', '.mjs', '.cjs')
+SUFFIXES = WEB_SUFFIXES + SCRIPT_SUFFIXES
 NATIVE_SUFFIXES = ('.swift', '.m', '.mm', '.storyboard', '.xib', '.kt', '.dart')
 NATIVE_SURFACE_SUFFIXES = ('.h', '.java', '.kts', '.xml', '.png', '.jpg', '.jpeg', '.svg', '.webp')
-SCRIPT_SUFFIXES = ('.jsx', '.tsx', '.js', '.ts', '.mjs', '.cjs')
+ANDROID_RESOURCE_DIRS = {'anim', 'animator', 'color', 'drawable', 'font', 'interpolator',
+                         'layout', 'menu', 'mipmap', 'navigation', 'raw', 'transition', 'values', 'xml'}
 NATIVE_VARIANTS = tuple(f'.{platform}{suffix}' for platform in ('ios', 'android', 'native')
                         for suffix in SCRIPT_SUFFIXES)
 WEB_VARIANTS = tuple('.web'+suffix for suffix in SCRIPT_SUFFIXES)
@@ -21,6 +23,12 @@ NATIVE_REQUIRED = 'not applicable (native: manual audit required)'
 GENERATED_DIRS = {'node_modules', 'generated', 'dist', 'build', 'out', '.next', '.cache',
                   'coverage', '.impeccable', '.agent-kit'}
 SEVERITIES = ('error', 'warning', 'advisory')
+
+
+def native_asset_directory(parents):
+    return (any(part.endswith('.xcassets') for part in parents)
+            or any(container == 'res' and directory.split('-', 1)[0] in ANDROID_RESOURCE_DIRS
+                   for container, directory in zip(parents, parents[1:])))
 
 
 def review_paths(root, base, platform, surface_platforms):
@@ -39,16 +47,18 @@ def review_paths(root, base, platform, surface_platforms):
     for field, status in sorted(statuses.items()):
         name = os.fsdecode(field)
         lower = name.lower()
+        parents = Path(lower).parts[:-1]
         if (matches(lower, DEFAULT_PATTERNS)
-                or GENERATED_DIRS.intersection(Path(lower).parts[:-1])
+                or GENERATED_DIRS.intersection(parents)
                 or lower.endswith('.d.ts') or '.generated.' in Path(lower).name):
             continue
         path = Path(name)
         target = next((surface_platforms[str(part)] for part in (path, *path.parents)
                        if str(part) in surface_platforms), platform)
-        if (lower.endswith(NATIVE_SUFFIXES + NATIVE_VARIANTS)
-                or (target != 'web' and lower.endswith(SUFFIXES + NATIVE_SURFACE_SUFFIXES)
-                    and not lower.endswith(WEB_VARIANTS))):
+        if not lower.endswith(WEB_SUFFIXES + WEB_VARIANTS) and (
+                lower.endswith(NATIVE_SUFFIXES + NATIVE_VARIANTS)
+                or native_asset_directory(parents)
+                or (target != 'web' and lower.endswith(SCRIPT_SUFFIXES + NATIVE_SURFACE_SUFFIXES))):
             native_paths.append(name)
             continue
         if status == b'D' or not lower.endswith(SUFFIXES):

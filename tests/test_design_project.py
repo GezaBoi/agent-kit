@@ -206,6 +206,38 @@ class DesignProjectTests(unittest.TestCase):
                 self.cli('design', 'context', '--publish', ok=False)
                 self.assertFalse((self.repo/'PRODUCT.md').exists())
 
+    def test_surface_overrides_reject_globs_on_publish_and_context(self):
+        self.enroll('shared', '[design]\nimpeccable = true')
+        draft = Path(self.context('--prepare')['draft_directory'])/'PRODUCT.md'
+        product = self.repo/'PRODUCT.md'
+        for path in ('apps/**/web', 'apps/site?/web', 'apps/[ab]/web', 'apps/{one,two}/web'):
+            with self.subTest(path=path):
+                content = f'## Platform\n\nadaptive\n\n## Surface Platforms\n\n- `{path}`: web\n'
+                draft.write_text(content)
+                result = self.cli('design', 'context', '--publish', ok=False)
+                self.assertIn('literal repository-relative paths', result.stderr)
+                self.assertFalse(product.exists())
+                product.write_text(content)
+                result = self.cli('design', 'context', '--json', ok=False)
+                self.assertIn('literal repository-relative paths', result.stderr)
+                product.unlink()
+
+    def test_platform_headings_inside_fences_are_ignored(self):
+        self.enroll('shared', '[design]\nimpeccable = true')
+        product = self.repo/'PRODUCT.md'
+        draft = Path(self.context('--prepare')['draft_directory'])/'PRODUCT.md'
+        example = ('# Product\n\n````markdown\n## Platform\n\nandroid\n```\n'
+                   '## Surface Platforms\n\n- `example/site`: web\n````\n\n'
+                   '~~~markdown\n## Platform\n\nadaptive\n~~~\n')
+        draft.write_text(example)
+        self.cli('design', 'context', '--publish')
+        self.assertEqual(product.read_text(), example+'\n## Platform\n\nweb\n')
+        self.assertEqual(self.context()['platform'], 'web')
+        product.write_text(example+'\n## Platform\n\nios\n\n## Surface Platforms\n\n- `apps/site`: web\n')
+        context = self.context()
+        self.assertEqual(context['platform'], 'ios')
+        self.assertEqual(context['surface_platforms'], {'apps/site': 'web'})
+
     def test_entirely_private_context_exposes_upstream_fallback(self):
         self.enroll('private', '[design]\nimpeccable = true')
         initial = self.context('--prepare')
