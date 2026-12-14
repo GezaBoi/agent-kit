@@ -624,8 +624,8 @@ def read_quota_history(path, start, end, diagnostics):
     return readings
 
 
-def read_codex(root, start, end, missing, diagnostics=None):
-    return codex_usage.read_codex(root, start, end, iso_day, missing, diagnostics)
+def read_codex(root, start, end, missing, diagnostics=None, *, cache_rows=None):
+    return codex_usage.read_codex(root, start, end, iso_day, missing, diagnostics, cache_rows=cache_rows)
 
 
 def _anonymous_claude_matches(groups):

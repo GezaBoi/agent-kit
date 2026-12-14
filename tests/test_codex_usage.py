@@ -3,11 +3,12 @@ import json
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import context_audit, usage_report
+from tools import codex_usage, context_audit, usage_report
 from tools.usage_records import ReadDiagnostics, transcript_streams
 
 
@@ -203,6 +204,135 @@ class CodexUsageTests(unittest.TestCase):
         self.write([direct("response-1"), direct("response-2"),
                     snapshot(10, 10, response_id="response-1"), snapshot(20, 10)])
         self.assert_counts([(0, 0, 0, 10)] * 2)
+
+    def test_rollup_reconciles_pending_sum_before_last_only_gap(self):
+        self.write([direct("response-1"), snapshot(10, 10),
+                    direct("response-2", thread_token_usage=dict(output_tokens=20)),
+                    direct("response-3", thread_token_usage=dict(output_tokens=30)),
+                    snapshot(30, 10)])
+        self.assert_counts([(0, 0, 0, 10)] * 3)
+        _, _, *notes = self.readers()
+        self.assertTrue(all(note.incomplete_codex == 0 for note in notes))
+
+    def test_rollup_response_id_marks_end_of_pending_sum(self):
+        self.write([snapshot(10, 10), direct("response-2"), direct("response-3"),
+                    snapshot(30, 10, response_id="response-3")])
+        self.assert_counts([(0, 0, 0, 10)] * 3)
+        _, _, *notes = self.readers()
+        self.assertTrue(all(note.incomplete_codex == 0 for note in notes))
+
+    def test_anonymous_mirror_can_precede_native_with_same_thread_total(self):
+        self.write([event("turn_context", turn_id="turn-1"), snapshot(10, 10),
+                    direct("response-1", thread_token_usage=dict(output_tokens=10))])
+        self.assert_counts([(0, 0, 0, 10)])
+
+    def test_rollup_bills_only_residual_validated_by_last_usage(self):
+        self.write([snapshot(10, 10), direct("response-2", thread_token_usage=dict(output_tokens=20)),
+                    snapshot(30, 10)])
+        self.assert_counts([(0, 0, 0, 10)] * 3)
+
+    def cache_row(self, source, timestamp=TIMESTAMP):
+        return dict(provider="codex", sid="session", source=str(self.root / source / "session.jsonl"),
+                    ts=timestamp, day=dt.date.fromisoformat(timestamp[:10]), tok=(0, 0, 0, 10),
+                    model="fixture", response_id="response-1")
+
+    def test_identified_cache_only_archive_copy_counts_once(self):
+        cache = [self.cache_row(folder) for folder in ("sessions", "archived_sessions")]
+        self.assertEqual(len(codex_usage.reconcile_cache([], cache)), 1)
+
+    def test_generic_cache_stem_does_not_prove_shared_session(self):
+        cache = [dict(self.cache_row(folder), cache_session_id=None)
+                 for folder in ("sessions", "archived_sessions")]
+        self.assertEqual(len(codex_usage.reconcile_cache([], cache)), 2)
+
+    def test_cache_only_copies_across_midnight_keep_first_day(self):
+        tomorrow = DAY + dt.timedelta(days=1)
+        cache = [self.cache_row("archived_sessions", "2026-01-03T00:01:00"),
+                 self.cache_row("sessions", "2026-01-02T23:59:00")]
+        for start, expected in ((DAY, [DAY]), (tomorrow, [])):
+            with self.subTest(start=start):
+                rows, _ = usage_report.read_codex(self.root, start, tomorrow, [], cache_rows=cache)
+                self.assertEqual([row["day"] for row in rows], expected)
+
+    def test_next_day_cache_reconciles_to_earlier_native_across_files(self):
+        tomorrow = DAY + dt.timedelta(days=1)
+        mirror_time = "2026-01-03T12:00:00"
+        self.write([event("session_meta", id="session"), direct("response-1", model="fixture")],
+                   "native", "archived_sessions")
+        self.write([event("session_meta", id="session"),
+                    snapshot(10, 10, mirror_time, response_id="response-1", model="fixture")])
+        for start, expected in ((DAY, [DAY]), (tomorrow, [])):
+            for response in ("response-1", None):
+                with self.subTest(start=start, response=response):
+                    cache = dict(self.cache_row("sessions", mirror_time), response_id=response)
+                    rows, _ = usage_report.read_codex(self.root, start, tomorrow, [], cache_rows=[cache])
+                    self.assertEqual([row["day"] for row in rows], expected)
+
+    def test_cache_candidate_loads_otherwise_inactive_native_session(self):
+        tomorrow = DAY + dt.timedelta(days=1)
+        mirror_time = "2026-01-03T12:00:00"
+        self.write([event("session_meta", id="session"), direct("response-1", model="fixture")],
+                   "native", "archived_sessions")
+        rows, _ = usage_report.read_codex(
+            self.root, tomorrow, tomorrow, [], cache_rows=[self.cache_row("sessions", mirror_time)])
+        self.assertEqual(rows, [])
+
+    def test_nested_fork_replay_resolves_original_legacy_snapshot(self):
+        records = [snapshot(10, 10)]
+        for sid, parent, folder in (("origin", None, "sessions"),
+                                    ("fork", "origin", "archived_sessions"),
+                                    ("nested", "fork", "sessions")):
+            self.write([event("session_meta", id=sid, forked_from_id=parent), *records], sid, folder)
+        rows, _, _, _ = self.readers()
+        self.assertEqual([row["sid"] for row in rows], ["origin"])
+
+    def test_cyclic_fork_metadata_does_not_establish_a_snapshot_owner(self):
+        for sid, parent in (("fork-a", "fork-b"), ("fork-b", "fork-a")):
+            self.write([event("session_meta", id=sid, forked_from_id=parent), snapshot(10, 10)], sid)
+        rows, _, _, _ = self.readers()
+        self.assertEqual([row["sid"] for row in rows], ["fork-a", "fork-b"])
+
+    def test_old_history_with_no_cache_candidate_has_bounded_memory(self):
+        old = "2026-01-01T12:00:00"
+        self.write((direct(f"response-{i}", timestamp=old) for i in range(20_000)), "historical")
+        self.write([direct("active-response")])
+        tracemalloc.start()
+        try:
+            rows, _ = usage_report.read_codex(self.root, DAY, DAY, [])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([row["response_id"] for row in rows], ["active-response"])
+        self.assertLess(peak, 5 * 1024 * 1024)
+
+    def test_only_dated_historical_invalid_counters_are_excluded_from_diagnostics(self):
+        invalid = dict(output_tokens="invalid")
+        self.write([direct("historical", invalid, "2026-01-01T12:00:00"),
+                    direct("undatable", invalid, "unknown"),
+                    direct("active", invalid)])
+        _, _, *notes = self.readers()
+        self.assertEqual([note.invalid_counters for note in notes], [2, 2])
+
+    def test_tool_receipt_order_compares_across_rollout_files(self):
+        invocation = "2026-01-02T12:00:00"
+        receipt = "2026-01-02T12:02:00"
+        meta = event("session_meta", id="session")
+        self.write([meta, event("response_item", invocation, type="function_call", call_id="tool",
+                                name="exec_command", response_id="origin"),
+                    direct("origin"), direct("before", timestamp="2026-01-02T12:01:00")], "a")
+        self.write([meta, event("response_item", receipt, type="function_call_output", call_id="tool",
+                                output="x" * 40),
+                    direct("after", timestamp=receipt)], "b")
+        decoded = codex_usage.decode(transcript_streams(self.root, "sessions"),
+                                     DAY, DAY, usage_report.iso_day, ReadDiagnostics(),
+                                     safe_tool=context_audit.safe_tool)
+        (origin, _, tool), = decoded.tools
+        self.assertEqual((tool["invocationTs"], tool["outputTs"]),
+                         tuple(dt.datetime.fromisoformat(value).timestamp() for value in (invocation, receipt)))
+        self.assertEqual(origin.event.response, "origin")
+        self.assertLess(tool["invocationOrder"], origin.event.sequence)
+        self.assertLess(decoded.calls[1].event.sequence, tool["outputOrder"])
+        self.assertLess(tool["outputOrder"], decoded.calls[2].event.sequence)
 
     def test_mixed_rollout_through_both_commands(self):
         runner = Path(__file__).resolve().parents[1] / "sync.py"
