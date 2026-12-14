@@ -3,7 +3,6 @@
 import argparse
 import datetime as dt
 import functools
-import glob
 import hashlib
 import json
 import os
@@ -23,7 +22,7 @@ from tools.usage_paths import provider_directories
 from tools.usage_pricing import (ReportCostBudget, coverage_status, covered_dollars,
                                  price_call, rate_table, reviewer_options)
 from tools.usage_records import (ReadDiagnostics, agent_profiles, as_object, decode_row, display_id,
-                                 jsonl_rows, object_row, regular_file, text, transcript_streams,
+                                 jsonl_rows, object_row, regular_file, regular_streams, text, transcript_streams,
                                  valid_counts)
 from tools.quota_log import history_path
 
@@ -32,7 +31,7 @@ def load(path, default=None):
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -97,7 +96,7 @@ def model_key(provider, model):
 
 
 def normalize_role(value, candidates=()):
-    compact = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+    compact = re.sub(r"[^a-z0-9]+", " ", text(value, "").casefold()).strip()
     candidates = set(candidates)
     direct = {
         "main orchestrator": "Main Orchestrator", "orchestrator": "Orchestrator", "project orchestrator": "Orchestrator",
@@ -145,18 +144,15 @@ def role(agent, profiles):
     if not agent:
         return "unknown"
     by_id, by_name, by_pair, by_triple, definitions = profiles
-    labels = agent.get("labels") or {}
-    cfg, runtime = agent.get("config") or {}, agent.get("runtimeInfo") or {}
-    provider = provider_family(runtime.get("provider") or agent.get("provider") or cfg.get("provider"))
-    model = model_key(provider, runtime.get("model") or cfg.get("model") or agent.get("model"))
+    labels = as_object(agent.get("labels"))
+    cfg, runtime = as_object(agent.get("config")), as_object(agent.get("runtimeInfo"))
+    provider = provider_family(text(runtime.get("provider")) or text(agent.get("provider"))
+                               or text(cfg.get("provider")))
+    model = model_key(provider, text(runtime.get("model")) or text(cfg.get("model")) or text(agent.get("model")))
     candidates = [name for name, p, m in definitions if p == provider and m == model] if model else []
-    label_role = labels.get("role")
-    if label_role:
-        normalized = normalize_role(label_role, candidates)
-        # Labels can cover legacy model IDs absent from today's profile list. In that
-        allowed = {name for name, p, _ in definitions if p == provider}
-        if normalized in allowed:
-            return normalized
+    label_role = explicit_role(agent, provider, candidates, definitions)
+    if label_role != "unknown":
+        return label_role
     for value in (labels.get("profile"), labels.get("profileId"), agent.get("profileId"), agent.get("profileName"), agent.get("profile"), cfg.get("profileId"), cfg.get("profileName"), runtime.get("profileId"), runtime.get("profileName")):
         if value:
             name = by_id.get(str(value), by_name.get(str(value).casefold()))
@@ -173,11 +169,21 @@ def role(agent, profiles):
     return title_role(agent, candidates, provider, model, definitions)
 
 
+def explicit_role(agent, provider, candidates, definitions):
+    normalized = normalize_role(as_object(agent.get("labels")).get("role"), candidates)
+    # A configured role can support multiple providers. An explicit label
+    # supplies the role for older records or installations lacking that profile.
+    providers = {p for name, p, _ in definitions if name == normalized}
+    if not providers or provider in providers or provider == "unknown":
+        return normalized
+    return "unknown"
+
+
 def title_role(agent, candidates=(), provider=None, model="", definitions=()):
     """Use established agent-title conventions only after profile metadata fails."""
-    title = str(agent.get("title", "")).strip()
+    title = text(agent.get("title"), "").strip()
     lower = title.casefold()
-    labels = agent.get("labels") or {}
+    labels = as_object(agent.get("labels"))
     for key in ("phase", "kind", "task-kind", "review-kind"):
         if "review" in str(labels.get(key, "")).casefold():
             inferred = normalize_role(labels[key], candidates)
@@ -218,53 +224,82 @@ def effort(agent):
 
 
 def parent_id(agent):
-    labels = agent.get("labels") or {}
-    return (labels.get("paseo.parent-agent-id") or labels.get("parent") or
-            agent.get("parentAgentId") or agent.get("ParentAgentId"))
+    labels = as_object(agent.get("labels"))
+    return (text(labels.get("paseo.parent-agent-id")) or text(labels.get("parent")) or
+            text(agent.get("parentAgentId")) or text(agent.get("ParentAgentId")))
+
+
+ORCHESTRATOR_ROLES = {"Orchestrator", "Main Orchestrator"}
 
 
 def deliverable_roots(agent_ids, profiles):
     """Map every agent ID to its deliverable lead, or None for orchestrators."""
-    def is_orchestrator(agent):
-        labels = agent.get("labels") or {}
-        label = str(labels.get("role", "")).casefold()
-        return label in ("orchestrator", "main orchestrator") or role(agent, profiles) in ("Orchestrator", "Main Orchestrator")
-
-    result = {}
-    for aid, agent in agent_ids.items():
-        if is_orchestrator(agent):
-            result[aid] = None
-            continue
-        chain, seen = [agent], {aid}
-        current = agent
-        while parent_id(current):
-            parent = agent_ids.get(str(parent_id(current)))
-            if not parent or str(parent.get("id")) in seen:
+    roots = {
+        aid: None for aid, agent in agent_ids.items()
+        if role(agent, profiles) in ORCHESTRATOR_ROLES
+    }
+    for aid in agent_ids:
+        current = aid
+        chain = {}
+        while current not in roots:
+            if current in chain:
+                # A parent cycle has no natural lead. Pick a stable member.
+                current = min(node for node, index in chain.items() if index >= chain[current])
                 break
-            if is_orchestrator(parent):
+            chain[current] = len(chain)
+            parent = parent_id(agent_ids[current])
+            if parent not in agent_ids or (parent in roots and roots[parent] is None):
                 break
-            seen.add(str(parent.get("id")))
-            chain.append(parent)
             current = parent
-        result[aid] = chain[-1]
-    return result
+        root = roots.get(current, agent_ids[current])
+        roots.update(dict.fromkeys(chain, root))
+    return roots
 
 
 def explicit_deliverable(agent):
-    return str((agent.get("labels") or {}).get("deliverable") or "").strip()
+    return text(as_object(agent.get("labels")).get("deliverable"), "").strip()
 
 
-def deliverable_key(project, lead, agent, lead_map):
-    root_id = str(lead.get("id") or agent.get("id") or "unknown")
-    label = explicit_deliverable(lead) or explicit_deliverable(agent)
-    predecessor = str((lead.get("labels") or {}).get("predecessor") or "")
-    predecessor_lead = lead_map.get(predecessor) if predecessor else None
-    if predecessor_lead:
-        predecessor_label = explicit_deliverable(predecessor_lead)
-        label = predecessor_label or label
-        if not label:
-            root_id = min(root_id, str(predecessor_lead.get("id") or root_id))
-    return (project, "label:" + label if label else "root:" + root_id), label
+def deliverable_groups(agent_ids, leads):
+    """Join predecessor edges between roots and assign a common key to each component."""
+    neighbors = {lead["id"]: set() for lead in leads.values() if lead is not None}
+    successors = set()
+    members = defaultdict(list)
+    for aid, lead in leads.items():
+        if lead is None:
+            continue
+        root_id = lead["id"]
+        members[root_id].append(aid)
+        predecessor = text(as_object(agent_ids[aid].get("labels")).get("predecessor"))
+        previous_lead = leads.get(predecessor)
+        if previous_lead is not None and previous_lead["id"] != root_id:
+            previous_id = previous_lead["id"]
+            neighbors[root_id].add(previous_id)
+            neighbors[previous_id].add(root_id)
+            successors.add(root_id)
+
+    groups = {}
+    for root_id in neighbors:
+        if root_id in groups:
+            continue
+        component, pending = {root_id}, [root_id]
+        while pending:
+            for neighbor in neighbors[pending.pop()] - component:
+                component.add(neighbor)
+                pending.append(neighbor)
+        # Prefer an explicit label from an original root. Break ties by ID,
+        # including cycles, and keep descendant labels as fallback evidence.
+        ordered = sorted(component, key=lambda aid: (aid in successors, aid))
+        descendants = sorted(aid for root in component for aid in members[root] if aid != root)
+        label = next((label for aid in (*ordered, *descendants)
+                      if (label := explicit_deliverable(agent_ids[aid]))), "")
+        key = f"label:{label}" if label else f"root:{min(component)}"
+        title = text(agent_ids[ordered[0]].get("title"), "(untitled)")
+        root_labeled = any(explicit_deliverable(agent_ids[aid])
+                           or text(as_object(agent_ids[aid].get("labels")).get("predecessor"))
+                           for aid in component)
+        groups.update(dict.fromkeys(component, (key, label or title, root_labeled)))
+    return groups
 
 
 def deliverable_coverage(stats):
@@ -273,8 +308,8 @@ def deliverable_coverage(stats):
     total_cost = sum(x["cost"] for x in stats)
     labeled_cost = sum(x["cost"] for x in stats if x.get("rootLabeled"))
     return {
-        "multiAgentDeliverables": {"count": len(multi), "cost": round(sum(x["cost"] for x in multi), 6)},
-        "singleAgentDeliverables": {"count": len(single), "cost": round(sum(x["cost"] for x in single), 6)},
+        "multiAgentDeliverables": {"count": len(multi), "cost": sum(x["cost"] for x in multi)},
+        "singleAgentDeliverables": {"count": len(single), "cost": sum(x["cost"] for x in single)},
         "explicitRootLabelCostPercent": round(100*(labeled_cost/total_cost), 3) if total_cost else 0,
     }
 
@@ -322,27 +357,32 @@ def profile_project_maps(home, paseo, benchmark_dir=None):
     managed_worktrees = Path(os.path.realpath(paseo / "worktrees"))
     pitems = load(paseo / "projects/projects.json", []) or []
     for item in pitems if isinstance(pitems, list) else []:
-        name = item.get("customName") or item.get("displayName") or item.get("name")
+        item = as_object(item)
+        name = text(item.get("customName")) or text(item.get("displayName")) or text(item.get("name"))
         if not name:
             continue
         name = str(name).split("/")[-1]
-        if item.get("projectId"):
-            project_names[item["projectId"]] = name
-        if item.get("rootPath"):
-            root = os.path.realpath(os.path.expanduser(item["rootPath"]))
-            key = item.get("projectKey")
+        project_id = text(item.get("projectId"))
+        if project_id:
+            project_names[project_id] = name
+        if path := text(item.get("rootPath")):
+            root = os.path.realpath(os.path.expanduser(path))
+            key = text(item.get("projectKey"))
             projects[root] = name
-            project_paths[item.get("projectId")] = root
+            if project_id:
+                project_paths[project_id] = root
             if key and not Path(root).is_relative_to(managed_worktrees):
                 primary_names[key].add(name)
     # Some duplicate Paseo registrations outlive the worktree and its workspace record.
     for item in pitems if isinstance(pitems, list) else []:
-        root = project_paths.get(item.get("projectId"))
-        names = primary_names.get(item.get("projectKey"), ())
+        item = as_object(item)
+        project_id = text(item.get("projectId"))
+        root = project_paths.get(project_id)
+        names = primary_names.get(text(item.get("projectKey")), ())
         if root and len(names) == 1 and Path(root).is_relative_to(managed_worktrees) and not os.path.isdir(root):
             name = next(iter(names))
             projects[root] = name
-            project_names[item["projectId"]] = name
+            project_names[project_id] = name
     git_roots = dict.fromkeys(projects)
     wdoc = load(paseo / "projects/workspaces.json", []) or []
     witems = wdoc.get("workspaces", []) if isinstance(wdoc, dict) else wdoc
@@ -351,22 +391,22 @@ def profile_project_maps(home, paseo, benchmark_dir=None):
     for item in witems if isinstance(witems, list) else []:
         if not isinstance(item, dict):
             continue
-        main = item.get("mainRepoRoot")
+        main = text(item.get("mainRepoRoot"))
         main = os.path.realpath(os.path.expanduser(main)) if main else None
         # A worktree may have been registered independently under its own slug.
-        project_id = item.get("projectId")
+        project_id = text(item.get("projectId"))
         known_name = project_names.get(project_id)
         if main and project_paths.get(project_id) not in (None, main):
             known_name = Path(main).name
-        name = (projects.get(main) or known_name or item.get("projectName") or
-                item.get("displayName") or item.get("name"))
+        name = (projects.get(main) or known_name or text(item.get("projectName")) or
+                text(item.get("displayName")) or text(item.get("name")))
         if not name:
             continue
         name = str(name).split("/")[-1]
         if main:
             projects.setdefault(main, name)
             git_roots[main] = None
-        for root in (item.get("worktreeRoot"), item.get("cwd")):
+        for root in (text(item.get("worktreeRoot")), text(item.get("cwd"))):
             if root:
                 root = os.path.realpath(os.path.expanduser(root))
                 if main:
@@ -388,18 +428,53 @@ def profile_project_maps(home, paseo, benchmark_dir=None):
     # Optional benchmark workspaces can exist outside the Paseo project index.
     benchmarks = benchmark_roots(benchmark_dir) if benchmark_dir else {}
     projects.update(benchmarks)
-    agents, by_id, by_session = {}, {}, {}
-    for p in glob.glob(str(paseo / "agents/**/*.json"), recursive=True):
-        a = load(p)
-        if not isinstance(a, dict):
+    by_id, current_sessions, legacy_sessions = {}, {}, {}
+    for _, stream in regular_streams(paseo, "agents", ".json"):
+        try:
+            agent = json.load(stream)
+        except (OSError, ValueError, RecursionError):
             continue
-        sid = (a.get("runtimeInfo") or {}).get("sessionId") or a.get("sessionId") or a.get("session_id")
+        if not isinstance(agent, dict):
+            continue
+        for key in ("labels", "config", "runtimeInfo"):
+            agent[key] = as_object(agent.get(key))
+        aid = text(agent.get("id"), "").strip()
+        agent["id"] = aid or None
+        if aid:
+            by_id[aid] = agent
+        sid = text(agent["runtimeInfo"].get("sessionId"))
         if sid:
-            agents[str(sid)] = a
-            by_session[str(sid)] = a
-        if a.get("id"):
-            by_id[str(a["id"])] = a
-    return profiles, projects, agents, by_id, by_session, git_projects, benchmarks
+            current_sessions[sid] = agent
+        elif sid := text(agent.get("sessionId")) or text(agent.get("session_id")):
+            legacy_sessions[sid] = agent
+    agents = legacy_sessions | current_sessions
+    return profiles, projects, agents, by_id, agents, git_projects, benchmarks
+
+
+def usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, benchmarks):
+    @functools.cache
+    def resolve_cwd(cwd):
+        return project_for_cwd(cwd, project_roots, git_projects, benchmarks)
+
+    def attribute(row):
+        agent = agents.get(row["sid"])
+        # A parent can supply project and deliverable context for its Claude
+        # Code subagent. Role attribution stays with the child.
+        role_name = role_for_usage(None if row.get("subagent") else agent, row, profiles)
+        project = resolve_cwd(text(row.get("cwd")))
+        current = agent
+        seen_agents = set()
+        while project == "unknown" and current and current.get("id") not in seen_agents:
+            project = resolve_cwd(text(current.get("cwd")))
+            if project == "unknown":
+                name = text(current.get("projectName")) or text(current.get("project"))
+                if name:
+                    project = Path(name).name or "unknown"
+            seen_agents.add(current.get("id"))
+            current = agent_ids.get(parent_id(current))
+        return agent, role_name, project
+
+    return attribute
 
 
 def git_identity(cwd):
@@ -597,6 +672,8 @@ def read_claude(root, start, end, rows, missing, diagnostics):
         stem, parent = claude_usage.transcript_location(path)
         digest = hashlib.sha256()
         file_rows = []
+        current_session = parent or stem
+        session_cwds = {}
         try:
             scanned.add(source)
             for item in claude_usage.transcript_rows(stream, diagnostics, digest):
@@ -606,6 +683,13 @@ def read_claude(root, start, end, rows, missing, diagnostics):
                     continue
                 if start <= day <= end:
                     disk_days.add(day)
+                subagent = claude_usage.is_sidechain(item, parent)
+                session = text(item.get("sessionId"), current_session)
+                if not subagent:
+                    current_session = session
+                attributed_session = parent or session
+                if cwd := text(item.get("cwd")):
+                    session_cwds[attributed_session] = cwd
                 message = as_object(item.get("message"))
                 if message.get("usage") is None:
                     continue
@@ -613,14 +697,12 @@ def read_claude(root, start, end, rows, missing, diagnostics):
                 if components is None:
                     continue
                 counts, long_ttl = components
-                session = text(item.get("sessionId"))
                 file_rows.append(dict(
                     provider="claude-code", model=text(message.get("model"), "unknown"), day=day,
-                    source=source, sid=parent or session or stem, ts=timestamp, tok=counts,
-                    cache_create_long=long_ttl, cwd=text(item.get("cwd"), ""),
-                    subagent=claude_usage.is_sidechain(item, parent),
-                    identity=claude_usage.message_identity(message, item),
-                    origin=session == (parent or stem), child_path=bool(parent), native=True,
+                    source=source, sid=attributed_session, ts=timestamp, tok=counts,
+                    cache_create_long=long_ttl, cwd=session_cwds.get(attributed_session, ""),
+                    subagent=subagent, identity=claude_usage.message_identity(message, item),
+                    origin=text(item.get("sessionId")) == (parent or stem), child_path=bool(parent), native=True,
                 ))
         except OSError:
             missing.append(source)
@@ -715,27 +797,24 @@ def build(args):
     readings = load(paseo / "usage-limits/last-readings.json")
     if readings is None:
         missing.append(str(paseo / "usage-limits/last-readings.json"))
-    profiles, project_roots, agents, agent_ids, agent_sessions, git_projects, benchmarks = profile_project_maps(home or Path.home(), paseo, getattr(args, "benchmarks", None))
-
-    @functools.cache
-    def resolve_cwd(cwd):
-        return project_for_cwd(cwd, project_roots, git_projects, benchmarks)
+    profiles, project_roots, agents, agent_ids, _, git_projects, benchmarks = profile_project_maps(
+        home or Path.home(), paseo, getattr(args, "benchmarks", None))
+    attribute = usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, benchmarks)
 
     def agent_title(aid):
         if private_metadata:
-            return agent_ids.get(aid, {}).get("title", "(untitled)")
+            agent = agent_ids.get(aid) or agents.get(aid) or {}
+            return text(agent.get("title"), "(untitled)")
         return display_id("agent", aid)
 
     deliverable_leads = deliverable_roots(agent_ids, profiles)
+    groups = deliverable_groups(agent_ids, deliverable_leads)
     reviewer = reviewer_options(load(paseo / "config.json", {}))
     start = dt.date.fromisoformat(args.since)
     end = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now().date()
-    rows, codex_coverage = read_codex(codex, start, end, missing, diagnostics)
+    native_codex, codex_coverage = read_codex(codex, start, end, missing, diagnostics)
     seen = set()
-    # A decoded native call establishes coverage for its source and session
-    # on that day. A header or an existing file alone provides no usage coverage.
-    direct_codex_sessions = {(row["sid"], row["day"]) for row in rows}
-    direct_codex_sources = {(row["source"], row["day"]) for row in rows}
+    codex_cache, other_cache = [], []
     for source, entry in as_object(as_object(cache).get("files")).items():
         if not text(source) or not isinstance(entry, dict) or not isinstance(entry.get("rows", []), list):
             diagnostics.malformed_rows += 1
@@ -753,53 +832,39 @@ def build(args):
             if not day:
                 continue
             key = text(r.get("dedupKey"))
-            sid = (suffix or stem) if family == "codex" else suffix
-            if family != "claude":
-                if not start <= day <= end or (key and (provider, key) in seen):
-                    continue
-                if family == "codex" and ((sid, day) in direct_codex_sessions or (source, day) in direct_codex_sources):
-                    continue
+            if family != "claude" and not start <= day <= end:
+                continue
+            if family not in ("claude", "codex") and key and (provider, key) in seen:
+                continue
             components = _cache_token_components(r, diagnostics)
             if components is None:
                 continue
             counts, long_ttl = components
             row = dict(provider=provider, model=text(r.get("model"), "unknown"), day=day,
-                       source=source, sid=sid, ts=timestamp, tok=counts, cache_create_long=long_ttl or 0)
+                       source=source, sid=suffix, ts=timestamp, tok=counts, cache_create_long=long_ttl or 0)
             if family == "claude":
                 row.update(
                     sid=parent or text(r.get("sessionId")) or stem, cache_create_long=long_ttl,
                     cwd=text(r.get("cwd"), ""), subagent=claude_usage.is_sidechain(r, parent),
                     child_path=bool(parent), identity=claude_usage.cache_identity(r), cache_key=key,
                 )
+            elif family == "codex":
+                row.update(sid=text(r.get("sessionId")) or suffix or stem,
+                           response_id=codex_usage.cache_response_id(r))
+                codex_cache.append(row)
+                continue
             elif key:
                 seen.add((provider, key))
-            rows.append(row)
+            other_cache.append(row)
 
+    rows = codex_usage.reconcile_cache(native_codex, codex_cache) + other_cache
     rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(claude, start, end, rows, missing, diagnostics)
     rows.extend(read_opencode(opencode_db, start, end, missing))
 
-    # Rows without usable cwd metadata can inherit project attribution from their agent chain.
-    def resolve_project(agent, row):
-        project = resolve_cwd(row.get("cwd"))
-        seen_agents = set()
-        while project == "unknown" and agent and agent.get("id") not in seen_agents:
-            project = resolve_cwd(agent.get("cwd"))
-            if project != "unknown":
-                break
-            seen_agents.add(agent.get("id"))
-            agent = agent_ids.get(str(parent_id(agent) or ""))
-        return project
-
-    def resolve_role(agent, row):
-        return role_for_usage(agent, row, profiles)
-
     totals = defaultdict(lambda: [0, 0, 0, 0, 0.0, 0])
-    role_totals = defaultdict(lambda: [0, 0, 0, 0.0])
     provider_role_costs = defaultdict(float)
+    labeled_role_providers = defaultdict(set)
     model_role_costs = defaultdict(float)
-    project_totals = defaultdict(lambda: [0, 0, 0, 0.0])
-    model_totals = defaultdict(lambda: [0, 0, 0, 0.0, 0])
-    daily = defaultdict(lambda: [0, 0, 0, 0.0])
     agent_stats = defaultdict(lambda: {"tok": [0, 0, 0, 0], "cost": 0., "calls": 0, "peak": 0, "inputs": [], "outputs": [], "contexts": [], "times": [], "waste": 0})
     unattributed, unpriced = Counter(), Counter()
     all_call_rows = []
@@ -808,19 +873,12 @@ def build(args):
     unpriced_components = Counter()
     ambiguous_calls = overflow_calls = 0
     deliverable_stats = {}
-    fact_stats = defaultdict(lambda: {"calls": 0, "tokens": 0, "cost": 0.0})
-    orchestrator_cost = 0.0
-    unattributed_cost = 0.0
+    fact_stats = defaultdict(Counter)
+    dimensions = {name: defaultdict(Counter) for name in ("models", "providers", "roles", "projects", "days")}
+    orchestrator_cost = missing_deliverable_cost = unattributed_cost = 0.0
+    missing_deliverable_calls = 0
     for r in rows:
-        a = agents.get(r["sid"])
-        if r.get("subagent"):
-            a = agent_sessions.get(r["sid"], a)
-        elif not a:
-            a = agent_sessions.get(r["sid"])
-        # Project context may flow from a parent, but a parent's role must never be
-        # assigned to a child session. Claude Code subagents have no Paseo role record.
-        role_agent = None if r.get("subagent") else a
-        ro, pr = resolve_role(role_agent, r), resolve_project(a, r)
+        a, ro, pr = attribute(r)
         model = r["model"]
         provider = r["provider"]
         u, c, cc, o = r["tok"]
@@ -841,30 +899,34 @@ def build(args):
             unpriced_components.update(price.missing_components)
         subscription = is_subscription(provider, model)
         t = totals[key]; t[0] += u; t[1] += c; t[2] += cc; t[3] += o; t[4] += cost; t[5] += 1
-        mt = model_totals[model]; mt[0] += u + c + cc; mt[1] += cost; mt[2] += 1; mt[3] += cost; mt[4] += cost
         if not a:
             unattributed[provider] += 1
-        for agg, k in ((role_totals, ro), (project_totals, pr)):
-            agg[k][0] += u; agg[k][1] += c; agg[k][2] += o; agg[k][3] += cost
+        if a and not r.get("subagent") and ro != "unknown" and normalize_role(a["labels"].get("role"), [ro]) == ro:
+            labeled_role_providers[ro].add(provider_family(provider))
         provider_role_costs[(provider, ro)] += cost
         model_role_costs[(model, ro)] += cost
-        d = daily[r["day"]]; d[0] += u; d[1] += c; d[2] += o; d[3] += cost
-        lead = deliverable_leads.get(str((a or {}).get("id"))) if a else None
-        is_orchestrator = bool(a and (role(a, profiles) in ("Orchestrator", "Main Orchestrator") or lead is None))
+        lead = deliverable_leads.get(a["id"]) if a else None
         deliverable_id, deliverable_name = None, None
-        if is_orchestrator:
+        if a and not r.get("subagent") and ro in ORCHESTRATOR_ROLES:
             orchestrator_cost += cost
-        elif not a:
-            unattributed_cost += cost
+        elif lead is None:
+            if a and ro != "unknown":
+                missing_deliverable_cost += cost
+                missing_deliverable_calls += 1
+            else:
+                unattributed_cost += cost
         else:
-            project = pr
-            key, group_label = deliverable_key(project, lead, a, deliverable_leads)
+            group_key, group_name, root_labeled = groups[lead["id"]]
+            key = pr, group_key
             if private_metadata:
-                deliverable_id = f"{key[0]}|{key[1]}"
-                deliverable_name = group_label or lead.get("title") or "(untitled)"
+                deliverable_id = f"{pr}|{group_key}"
+                deliverable_name = group_name
             else:
                 deliverable_id = deliverable_name = display_id("deliverable", key)
-            stat = deliverable_stats.setdefault(key, {"name": deliverable_name, "project": project, "agents": set(), "roles": Counter(), "cost": 0.0, "prs": set(), "times": [], "rootLabeled": bool(explicit_deliverable(lead) or (lead.get("labels") or {}).get("predecessor"))})
+            stat = deliverable_stats.setdefault(key, {
+                "name": deliverable_name, "project": pr, "agents": set(), "roles": Counter(),
+                "cost": 0.0, "prs": set(), "times": [], "rootLabeled": root_labeled,
+            })
             stat["agents"].add(str((a or {}).get("id") or r["sid"]))
             stat["roles"][ro] += cost; stat["cost"] += cost
             pr_label = (lead.get("labels") or {}).get("pr") or (a.get("labels") or {}).get("pr")
@@ -874,15 +936,18 @@ def build(args):
                     stat["prs"].add(pr_label)
             stat["times"].append(r["day"].isoformat())
         fact_key = (r["day"].isoformat(), pr, deliverable_id, deliverable_name, ro, provider, model)
-        fact = fact_stats[fact_key]
-        fact["calls"] += 1
-        fact["tokens"] += u + c + cc + o
-        fact["cost"] += cost
+        amounts = dict(input=u, cached=c, cacheCreate=cc, output=o, context=u+c+cc,
+                       totalTokens=u+c+cc+o, calls=1, cost=cost)
+        fact_stats[fact_key].update(amounts)
+        for dimension, name in (("models", model), ("providers", provider), ("roles", ro),
+                                ("projects", pr), ("days", r["day"].isoformat())):
+            dimensions[dimension][name].update(amounts)
         if a and not r.get("subagent"):
             ast = agent_stats[str(a.get("id") or r["sid"])]
             ast["tok"][0] += u; ast["tok"][1] += c; ast["tok"][2] += cc; ast["tok"][3] += o
             ast["cost"] += cost; ast["calls"] += 1; ast["peak"] = max(ast["peak"], u+c+cc); ast["inputs"].append(u); ast["outputs"].append(o)
             ast["contexts"].append(u+c+cc)
+            ast["project"] = pr
             stamp = epoch(r.get("ts"))
             ast["times"].append(stamp if stamp is not None else dt.datetime.combine(r["day"], dt.time()).timestamp())
         all_call_rows.append({"provider": provider, "model": model, "role": ro, "project": pr, "input": u, "cached": c, "cacheCreate": cc, "output": o, "cost": cost, "estimated": estimated, "subscription": subscription, "day": r["day"].isoformat()})
@@ -908,30 +973,31 @@ def build(args):
         out += [f"{overflow_calls} call subtotals exceeded the report's numeric range.", ""]
     out += ["## Current quota readings", ""]
     out.extend(quota_lines(readings, codex_coverage.get("weeklyQuota")))
-    out += ["", "## Provider and model", "", "| Provider | Model | Input | Cached | Cache create | Output | Cost | Spend share | Calls |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    out += ["", "## Provider and model", "", "| Provider | Model | Input | Cached | Cache create | Output | Total tokens | Cost | Spend share | Calls |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for (p, m), t in sorted(totals.items(), key=lambda x: -x[1][4]):
         component_coverage = model_pricing[p, m]
         tags = (" (subscription (list-price comparison))" if any(x["model"] == m and x["subscription"] for x in all_call_rows) else "")
         if component_coverage["estimated"]:
             tags += " (estimate)"
         model_cost = covered_dollars(t[4], coverage_status(component_coverage["known"], component_coverage["incomplete"]))
-        out.append(f"| {p} | {m}{tags} | {t[0]} | {t[1]} | {t[2]} | {t[3]} | {model_cost} | {100*(t[4]/total_cost) if total_cost else 0:.1f}% | {t[5]} |")
-    out += ["", "## By role", "", "| Role | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
-    for k, v in sorted(role_totals.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
-    out += ["", "## By project", "", "| Project | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
-    for k, v in sorted(project_totals.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
-    out += ["", "## By day", "", "| Day | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
-    for k, v in sorted(daily.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
+        out.append(f"| {p} | {m}{tags} | {t[0]} | {t[1]} | {t[2]} | {t[3]} | {sum(t[:4])} | {model_cost} | {100*(t[4]/total_cost) if total_cost else 0:.1f}% | {t[5]} |")
+    for label, dimension in (("Role", "roles"), ("Project", "projects"), ("Day", "days")):
+        out += ["", f"## By {label.lower()}", "",
+                f"| {label} | Input | Cached | Cache create | Output | Total tokens | Cost |",
+                "|---|---:|---:|---:|---:|---:|---:|"]
+        for name, usage in sorted(dimensions[dimension].items()):
+            out.append(f"| {name} | {usage['input']} | {usage['cached']} | {usage['cacheCreate']} "
+                       f"| {usage['output']} | {usage['totalTokens']} | ${usage['cost']:.2f} |")
     out += ["", "## Top 15 agents by own cost", "", "| Title | Project | Model | Effort | Calls | Duration | Peak input | Cost |", "|---|---|---|---|---:|---:|---:|---:|"]
     for sid, ast in sorted(agent_stats.items(), key=lambda x: -x[1]["cost"])[:15]:
         a = agent_ids.get(sid, {})
         duration = (max(ast['times'])-min(ast['times']))/3600 if ast['times'] else 0
         model = (a.get('config') or {}).get('model') or (a.get('runtimeInfo') or {}).get('model', 'unknown')
-        out.append(f"| {agent_title(sid)} | {resolve_cwd(a.get('cwd'))} | {model} | {effort(a)} | {ast['calls']} | {duration:.1f}h | {ast['peak']} | ${ast['cost']:.2f} |")
+        out.append(f"| {agent_title(sid)} | {ast['project']} | {model} | {effort(a)} | {ast['calls']} | {duration:.1f}h | {ast['peak']} | ${ast['cost']:.2f} |")
     deliverable_json = []
     for stat in sorted(deliverable_stats.values(), key=lambda x: -x["cost"]):
         deliverable_json.append({"name": stat["name"], "project": stat["project"], "agents": len(stat["agents"]),
-                                 "costByRole": {k: round(v, 6) for k, v in sorted(stat["roles"].items())}, "totalCost": round(stat["cost"], 6),
+                                 "costByRole": dict(sorted(stat["roles"].items())), "totalCost": stat["cost"],
                                  "pr": ", ".join(sorted(stat["prs"])) or None, "firstActivity": min(stat["times"]), "lastActivity": max(stat["times"])})
     out += ["", "## Deliverables (top 25 by cost)", "", "| Deliverable | Project | Agents | Cost by role | Total cost | PR | First activity | Last activity |", "|---|---|---:|---|---:|---|---|---|"]
     for d in deliverable_json[:25]:
@@ -957,8 +1023,8 @@ def build(args):
     out.append(f"- Cheap-tier spend: ${cheap:.2f} ({cheap_share:.1f}%); expensive/other: ${total_cost-cheap:.2f}.")
     # List-price rates are used for comparison even when OpenCode/Token Plan usage is subscription-covered.
     subscriptions = sum(x["cost"] for x in all_call_rows if x["subscription"])
-    # Profile definitions are the authority for which provider families can own a role.
-    allowed_role_providers = defaultdict(set)
+    # Explicit labels supplement the configured role/provider pairs.
+    allowed_role_providers = labeled_role_providers
     for name, p, _ in profiles[4]:
         allowed_role_providers[name].add(p)
     allowed_role_providers["Claude Code User"].add("claude")
@@ -978,7 +1044,7 @@ def build(args):
     parent_count = sum(bool(parent_id(a)) for a in agent_ids.values())
     multi = deliverable_split["multiAgentDeliverables"]
     single = deliverable_split["singleAgentDeliverables"]
-    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after Claude call reconciliation): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Missing component pricing by model and call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*(unknown_role/total_spend) if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*(unknown_project/total_spend) if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*(identified_cost/total_spend) if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
+    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after Claude call reconciliation): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Missing component pricing by model and call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*(unknown_role/total_spend) if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*(unknown_project/total_spend) if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*(identified_cost/total_spend) if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Known role without deliverable linkage: {missing_deliverable_calls} calls, ${missing_deliverable_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
     for p in sorted(set(model_costs_by_provider) | {p for p, _ in role_provider_totals}):
         role_sum = sum(cost for (provider, _), cost in role_provider_totals.items() if provider == p)
         model_sum = model_costs_by_provider[p]
@@ -1014,12 +1080,11 @@ def build(args):
         cost = sum(x["cost"] for x in all_call_rows if x["project"] == project)
         count = merged.get(project)
         out.append(f"| {project} | {count if count is not None else 'unavailable'} | ${cost:.2f} | {'$%.2f' % (cost/count) if count else 'n/a'} |")
-    snapshot = make_snapshot(start, end, totals, role_totals, project_totals, all_call_rows, waste_flags, cheap_share, qhistory, merged)
+    snapshot = make_snapshot(start, end, dimensions, all_call_rows, waste_flags, cheap_share, qhistory, merged)
     snapshot["deliverables"] = deliverable_json
     snapshot["facts"] = [dict(day=k[0], project=k[1], deliverable=k[2], deliverableName=k[3], role=k[4], provider=k[5], model=k[6],
-                              calls=v["calls"], tokens=v["tokens"], cost=v["cost"])
+                              tokens=v["totalTokens"], **v)
                           for k, v in sorted(fact_stats.items(), key=lambda item: tuple("" if x is None else x for x in item[0]))]
-    accounted_unattributed = round(total_spend, 6) - sum(d["totalCost"] for d in deliverable_json) - round(orchestrator_cost, 6)
     snapshot["agents"] = [dict(id=sid if private_metadata else display_id("agent", sid), title=agent_title(sid),
                                cost=round(ast['cost'], 6), calls=ast['calls'], peakContext=ast['peak'],
                                firstActivity=dt.datetime.fromtimestamp(min(ast['times']), dt.timezone.utc).isoformat(),
@@ -1035,7 +1100,9 @@ def build(args):
     snapshot["coverage"] = {"identifiedDeliverableCostPercent": round(100*(identified_cost/total_spend), 3) if total_spend else 0,
                             "explicitRoleAgentsPercent": round(100*explicit_role_count/len(agent_ids), 3) if agent_ids else 0,
                             "parentLinkedAgentsPercent": round(100*parent_count/len(agent_ids), 3) if agent_ids else 0,
-                            "orchestratorCost": round(orchestrator_cost, 6), "unattributedCost": round(accounted_unattributed, 6), **deliverable_split}
+                            "orchestratorCost": orchestrator_cost, "missingDeliverableCalls": missing_deliverable_calls,
+                            "missingDeliverableCost": missing_deliverable_cost,
+                            "unattributedCost": unattributed_cost, **deliverable_split}
     if args.compare:
         prev = load(args.compare)
         if prev:
@@ -1091,19 +1158,23 @@ def merged_pr_counts(roots, start, end, used_projects=None):
     return result
 
 
-def make_snapshot(start, end, totals, role_totals, project_totals, rows, waste, cheap_share, qhistory, merged):
-    def aggregate(values):
-        return {k: {"input": v[0], "cached": v[1], "output": v[2], "cost": round(v[3], 6)} for k, v in values.items()}
-    model = defaultdict(lambda: {"tokens": 0, "cost": 0., "calls": 0})
+def make_snapshot(start, end, dimensions, rows, waste, cheap_share, qhistory, merged):
     peaks = defaultdict(list)
-    for r in rows:
-        m = model[r["model"]]; m["tokens"] += r["input"] + r["cached"] + r["cacheCreate"]; m["cost"] += r["cost"]; m["calls"] += 1
-        peaks[r["role"]].append(r["input"])
-    return {"schemaVersion": 1, "since": start.isoformat(), "until": end.isoformat(), "models": {k: v for k, v in model.items()},
-            "roles": aggregate(role_totals), "projects": aggregate(project_totals), "totalCost": round(sum(r["cost"] for r in rows), 6),
-            "totalTokens": sum(r["input"]+r["cached"]+r["cacheCreate"]+r["output"] for r in rows), "cheapTierSharePercent": round(cheap_share, 3),
-            "wasteFlagCount": len(waste), "peakContextByRole": {k: {"p50": statistics.median(v), "p90": percentile(v, .9)} for k, v in peaks.items() if v},
-            "quota": quota_aggregates(qhistory), "mergedPrs": merged}
+    for row in rows:
+        peaks[row["role"]].append(row["input"] + row["cached"] + row["cacheCreate"])
+    # The legacy model field describes input context. All dimensions now
+    # expose totalTokens with a consistent input-plus-output definition.
+    for model in dimensions["models"].values():
+        model["tokens"] = model["context"]
+    return {
+        "schemaVersion": 1, "since": start.isoformat(), "until": end.isoformat(), **dimensions,
+        "totalCost": sum(r["cost"] for r in rows),
+        "totalTokens": sum(v["totalTokens"] for v in dimensions["models"].values()),
+        "cheapTierSharePercent": round(cheap_share, 3), "wasteFlagCount": len(waste),
+        "peakContextByRole": {k: {"p50": statistics.median(v), "p90": percentile(v, .9)}
+                              for k, v in peaks.items()},
+        "quota": quota_aggregates(qhistory), "mergedPrs": merged,
+    }
 
 
 def percentile(values, p):
@@ -1135,7 +1206,7 @@ def compare_snapshots(current, previous):
             ns, os = nc/current["totalCost"]*100 if current["totalCost"] else 0, oc/previous.get("totalCost", 0)*100 if previous.get("totalCost", 0) else 0
             movers.append((abs(nc-oc), dimension, name, ns, os, nc-oc))
     for _, dim, name, ns, os, change in sorted(movers, reverse=True)[:15]: lines.append(f"| {dim[:-1].title()} | {name} | {ns:.1f}% | {os:.1f}% | ${change:+.2f} |")
-    lines += ["", "Top movers are the largest absolute cost changes.", "", "| Role | Input tokens p50 / p90 | Previous p50 / p90 |", "|---|---:|---:|"]
+    lines += ["", "Top movers are the largest absolute cost changes.", "", "| Role | Context tokens p50 / p90 | Previous p50 / p90 |", "|---|---:|---:|"]
     pnow, pold = current.get("peakContextByRole", {}), previous.get("peakContextByRole", {})
     for k in sorted(set(pnow) | set(pold)):
         n, o = pnow.get(k, {}), pold.get(k, {})

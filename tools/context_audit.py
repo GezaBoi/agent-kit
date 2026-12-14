@@ -2,10 +2,10 @@
 """Privacy-preserving context cost audit for Codex and Claude Code transcripts."""
 import collections
 import datetime as dt
-import glob
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import shlex
@@ -14,7 +14,7 @@ import time
 from itertools import chain
 from pathlib import Path
 
-from tools import claude_usage, codex_usage
+from tools import claude_usage, codex_usage, usage_report
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.quota_log import state_directory
@@ -137,8 +137,11 @@ def attribute_carry(calls, tools, cost_budget=None):
         t.update(carryCost=0.0, attributedSize=0, pricedCarry=False, unpricedCarry=False)
         source = t.get("callIndex", -1)
         receipt = source + 1
-        if source >= 0 and receipt < len(calls):
-            by_call[receipt].append(t)
+        if 0 <= source < len(calls) - 1:
+            origin = calls[source].get("epoch")
+            if (calls[receipt].get("epoch") == origin
+                    and t.get("epoch", origin) == origin and t.get("outputEpoch", origin) == origin):
+                by_call[receipt].append(t)
     active = []
     total = cached_total = 0.0
     for i, call in enumerate(calls):
@@ -179,13 +182,6 @@ def attribute_carry(calls, tools, cost_budget=None):
     return min(total, cached_total), cached_total
 
 
-def load_json(path, default=None):
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
-
-
 def day(value):
     try:
         return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone().date()
@@ -201,7 +197,51 @@ def approx_size(value):
     return max(1, len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) // 4)
 
 
-def safe_tool(name, command, output, path_hint=None):
+def shell_read_paths(command):
+    """Recognize simple literal reads with an unambiguous file operand."""
+    command = text(command, "")
+    if re.search(r"[\n\r;&|<>$`*?\[\]{}~\\#]", command):
+        return ()
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return ()
+    if len(args) < 2:
+        return ()
+    exe, *operands = args
+    exe = Path(exe).name
+    if exe == "sed":
+        if operands and operands[0] == "-n":
+            operands.pop(0)
+        if not operands or not re.fullmatch(r"(?:[0-9]+(?:,[0-9]+)?)?p", operands.pop(0)):
+            return ()
+    elif exe in ("head", "tail"):
+        if len(operands) >= 2 and operands[0] in ("-n", "-c") and operands[1].isdigit():
+            del operands[:2]
+    elif exe != "cat":
+        return ()
+    if operands and operands[0] == "--":
+        operands.pop(0)
+    elif any(path.startswith("-") for path in operands):
+        return ()
+    return tuple(path for path in operands if path != "-")
+
+
+def read_hashes(paths, cwd, workdir):
+    cwd = text(cwd, "")
+    if workdir := text(workdir):
+        cwd = os.path.join(cwd, workdir)
+    hashes = set()
+    for path in paths:
+        path = text(path)
+        if not path or (not os.path.isabs(path) and not os.path.isabs(cwd)):
+            continue
+        resolved = os.path.normpath(os.path.join(cwd, path))
+        hashes.add(hashlib.sha256(resolved.encode("utf-8")).hexdigest())
+    return hashes
+
+
+def safe_tool(name, command, output, path_hint=None, *, cwd=None, workdir=None):
     tool = text(name, "").casefold()
     category = classify(tool, command)
     if tool in SHELL_TOOLS:
@@ -211,15 +251,12 @@ def safe_tool(name, command, output, path_hint=None):
     elif (tool not in NAMED_TOOLS and tool not in READ_TOOLS and tool not in WRITE_TOOLS
           and tool not in SEARCH_TOOLS and tool != "exec_command"):
         tool = "other"
-    if not path_hint and command:
-        try:
-            argv=shlex.split(str(command), posix=True)
-            exe=Path(argv[0]).name if argv else ""
-            if exe in ("cat","sed","head","tail") and len(argv)>1: path_hint=argv[-1]
-        except ValueError: pass
+    paths = ()
+    if category == "read:cat/sed":
+        paths = (path_hint,) if tool in READ_TOOLS else shell_read_paths(command)
     return {"name": tool, "category": category,
             "size": approx_size(output), "sizeBasis": "chars/4",
-            "fileHash": hashlib.sha256(str(path_hint).encode("utf-8", "surrogatepass")).hexdigest() if path_hint else None,
+            "fileHashes": read_hashes(paths, cwd, workdir),
             "explicitTruncationMarker": output_has_truncation_marker(output)}
 
 
@@ -229,7 +266,13 @@ def output_has_truncation_marker(value):
     return bool(re.search(r"(?:\[.{0,30}(?:truncated|output omitted|content omitted).{0,30}\]|(?:output|content) (?:was )?truncated|\.\.\.\s*\(truncated\))",value,re.I))
 
 
-def parse_claude(streams, metadata, diagnostics):
+def session_attribution(attribute, row):
+    if attribute:
+        return attribute(row)
+    return None, usage_report.role_for_usage(None, row, usage_report.profile_maps({})), "unknown"
+
+
+def parse_claude(streams, attribute, diagnostics):
     snapshots = []
     compactions = collections.Counter()
     copies = set()
@@ -239,22 +282,34 @@ def parse_claude(streams, metadata, diagnostics):
         file_snapshots = []
         pending_tools, tools_by_record = {}, {}
         file_compactions = collections.Counter()
+        file_epochs = collections.Counter()
+        session_cwds = {}
+        current_session = parent or stem
         try:
             for record in claude_usage.transcript_rows(stream, diagnostics, digest):
                 timestamp = record.get("timestamp")
                 record_day = day(timestamp)
+                kind = record.get("type")
+                subagent = claude_usage.is_sidechain(record, parent)
+                session = text(record.get("sessionId"), current_session)
+                if parent:
+                    sid = stem
+                elif subagent:
+                    sid = stem, text(record.get("agentId"))
+                else:
+                    current_session = sid = session
+                cwd = text(record.get("cwd"))
+                if cwd:
+                    session_cwds[sid] = cwd
+                in_window = record_day is not None and START <= record_day <= END
+                if kind == "system" and record.get("subtype") == "compact_boundary":
+                    file_epochs[sid] += 1
+                    file_compactions[sid] += in_window
                 if record_day is None:
                     continue
-                in_window = START <= record_day <= END
-                kind = record.get("type")
                 message = as_object(record.get("message"))
                 blocks = message.get("content")
                 blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
-                subagent = claude_usage.is_sidechain(record, parent)
-                sid = (stem, text(record.get("agentId"))) if subagent and not parent else stem
-                session = text(record.get("sessionId"), parent or stem)
-                if kind == "system" and record.get("subtype") == "compact_boundary" and in_window:
-                    file_compactions[sid] += 1
                 if kind == "user" and in_window:
                     for block in blocks:
                         tool_id = text(block.get("tool_use_id"))
@@ -269,7 +324,7 @@ def parse_claude(streams, metadata, diagnostics):
                         if snapshot is not None:
                             content = block.get("content")
                             snapshot["tool_results"][tool_id] = dict(
-                                size=approx_size(content), sizeBasis="chars/4",
+                                size=approx_size(content), sizeBasis="chars/4", outputEpoch=file_epochs[sid],
                                 explicitTruncationMarker=output_has_truncation_marker(content),
                             )
                 if kind != "assistant":
@@ -289,14 +344,17 @@ def parse_claude(streams, metadata, diagnostics):
                             tools.append((text(block.get("id")), safe_tool(
                                 block.get("name", "unknown"), inp.get("command", ""), "",
                                 inp.get("file_path") or inp.get("path"),
+                                cwd=session_cwds.get(sid),
+                                workdir=text(inp.get("workdir")) or text(inp.get("cwd")),
                             )))
                 snapshot = dict(
                     identity=identity, tok=counts,
                     cache_create_long=long_ttl, model=text(message.get("model"), "unknown"),
                     day=record_day, when=dt.datetime.fromisoformat(str(timestamp).replace("Z", "+00:00")).timestamp(),
-                    sid=sid, parent=parent or stem, subagent=subagent, child_path=bool(parent),
+                    sid=sid, attribution_sid=parent or session, cwd=session_cwds.get(sid),
+                    subagent=subagent, child_path=bool(parent),
                     origin=text(record.get("sessionId")) == (parent or stem), source=path,
-                    epoch=file_compactions[sid], tools=tools, tool_results={},
+                    epoch=file_epochs[sid], tools=tools, tool_results={},
                     order=len(snapshots) + len(file_snapshots),
                 )
                 file_snapshots.append(snapshot)
@@ -329,11 +387,13 @@ def parse_claude(streams, metadata, diagnostics):
     sessions = {}
     for owner, group, usage in sorted(owned, key=lambda item: item[0]["order"]):
         sid = owner["sid"]
-        project = metadata.get(sid, {}).get("project", metadata.get(owner["parent"], {}).get("project", "unknown"))
-        role = ("Claude Code Subagent (unlinked)" if owner["subagent"]
-                else metadata.get(sid, {}).get("role", "Claude Code User"))
+        agent, role, project = session_attribution(attribute, dict(
+            provider="claude-code", sid=owner["attribution_sid"], subagent=owner["subagent"],
+            cwd=owner["cwd"], model=owner["model"],
+        ))
         rec = sessions.setdefault(sid, dict(
-            provider="claude-code", calls=[], tools=[], compactions=compactions[sid], project=project, role=role,
+            provider="claude-code", calls=[], tools=[], compactions=compactions[sid], project=project,
+            role=role, metadataTitle=text((agent or {}).get("title")),
         ))
         selected, long_ttl = claude_usage.selected_usage(usage)
         call = dict(zip(("input", "cached", "cacheCreate", "output"), selected["tok"]),
@@ -353,24 +413,26 @@ def parse_claude(streams, metadata, diagnostics):
                     continue
                 if tool_id:
                     seen_tools.add(tool_id)
-                tool.update(results.get(tool_id, {}), callIndex=call_index, epoch=call["epoch"])
+                tool.update(results.get(tool_id, {}), callIndex=call_index, epoch=snapshot["epoch"])
                 rec["tools"].append(tool)
     return sessions
 
 
-def parse_codex(streams, metadata, diagnostics):
+def parse_codex(streams, attribute, diagnostics):
     decoded = codex_usage.decode(streams, START, END, day, diagnostics, safe_tool=safe_tool)
     sessions, indices = {}, {}
     for call in decoded.calls:
         event = call.event
-        meta = metadata.get(event.sid, {})
-        project = meta.get("project", "unknown")
-        if project == "unknown":
-            project = Path(event.cwd).name or "unknown"
-        session = sessions.setdefault(event.sid, {
-            "provider": "codex", "calls": [], "tools": [], "project": project,
-            "role": meta.get("role", "unknown"), "compactions": decoded.compactions[event.sid],
-        })
+        if event.sid not in sessions:
+            agent, role, project = session_attribution(attribute, dict(
+                provider="codex", sid=event.sid, cwd=event.cwd, model=call.model,
+            ))
+            sessions[event.sid] = {
+                "provider": "codex", "calls": [], "tools": [], "project": project,
+                "role": role, "compactions": decoded.compactions[event.sid],
+                "metadataTitle": text((agent or {}).get("title")),
+            }
+        session = sessions[event.sid]
         indices[call] = len(session["calls"])
         session["model"] = call.model
         keys = ("input", "cached", "cacheCreate", "output")
@@ -380,7 +442,7 @@ def parse_codex(streams, metadata, diagnostics):
             sid = call.event.sid
         index = indices.get(call, -1)
         if sid in sessions:
-            tool.update(callIndex=index, epoch=call.event.epoch if call is not None else 0)
+            tool["callIndex"] = index
             sessions[sid]["tools"].append(tool)
     return sessions
 
@@ -436,6 +498,7 @@ def main(argv=None):
     ap.add_argument('--out-json', type=Path, help='write detailed JSON to this file (default: local state)')
     ap.add_argument('--home', type=Path, help='user data directory (default: current home)')
     ap.add_argument('--paseo-home', type=Path, help='local Paseo data directory')
+    ap.add_argument("--private-metadata", action="store_true", help="include original agent titles")
     args = ap.parse_args(argv)
     START = args.since or args.until - dt.timedelta(days=6)
     END = args.until
@@ -449,27 +512,22 @@ def main(argv=None):
     out_md = args.out_md
     out_json = args.out_json or state / f'usage/context-audit-{END}.json'
     started = time.monotonic()
-    rates = rate_table(load_json(paseo / 'usage-limits/model-rates.json'))
-    reviewer = reviewer_options(load_json(paseo / "config.json", {}))
-    metadata={}
-    for ap in glob.glob(str(paseo/"agents/**/*.json"),recursive=True):
-        a=load_json(ap,{}) or {}
-        if not isinstance(a,dict): continue
-        sid=a.get("sessionId") or a.get("session_id")
-        sid=sid or (a.get("runtimeInfo") or {}).get("sessionId")
-        if sid:metadata[str(sid)]={"project":a.get("projectName",a.get("project","unknown")),"role":(a.get("labels") or {}).get("role","unknown")}
+    rates = rate_table(usage_report.load(paseo / 'usage-limits/model-rates.json'))
+    reviewer = reviewer_options(usage_report.load(paseo / "config.json", {}))
+    profiles, roots, agents, agent_ids, _, git_projects, benchmarks = usage_report.profile_project_maps(home, paseo)
+    attribute = usage_report.usage_attribution(profiles, roots, agents, agent_ids, git_projects, benchmarks)
     diagnostics = ReadDiagnostics()
-    claude = parse_claude(transcript_streams(claude_root, 'projects'), metadata, diagnostics)
+    claude = parse_claude(transcript_streams(claude_root, 'projects'), attribute, diagnostics)
     codex_streams = chain(transcript_streams(codex_root, 'archived_sessions', recursive=False),
                           transcript_streams(codex_root, 'sessions'))
-    codex = parse_codex(codex_streams, metadata, diagnostics)
+    codex = parse_codex(codex_streams, attribute, diagnostics)
     all_s = {(s['provider'], sid): s for sessions in (claude, codex) for sid, s in sessions.items()}
     # Distinct tool outputs are carried through calls until the next compaction. Transcript formats
     # do not expose per-item inclusion, so this is an upper-bound persistence estimate.
     eligible = [(identity, s) for identity, s in all_s.items() if len(s["calls"]) >= 30]
     own_budget, cached_budget = ReportCostBudget(), ReportCostBudget()
     for identity, s in eligible:
-        s["title"] = display_id("session", identity)
+        s["title"] = (s["metadataTitle"] if args.private_metadata else None) or display_id("session", identity)
         calls = s["calls"]
         price_calls(calls, s["provider"], rates, own_budget, reviewer)
         s["ownCost"] = sum(c["knownOwnCost"] for c in calls)
@@ -534,7 +592,7 @@ def main(argv=None):
             ],
             "tools": [
                 {**{k: v for k, v in t.items()
-                    if k not in ("fileHash", "callIndex", "epoch", "pricedCarry", "unpricedCarry")},
+                    if k not in ("fileHashes", "callIndex", "epoch", "outputEpoch", "pricedCarry", "unpricedCarry")},
                  "carryPricingCoverage": coverage_status(t["pricedCarry"], t["unpricedCarry"])}
                 for t in s["carry"]
             ],
@@ -542,14 +600,20 @@ def main(argv=None):
     for name,group in (("top10",top),("random20",chosen)):
         cats = collections.Counter()
         outputs = collections.Counter()
-        reread = collections.defaultdict(list)
+        reread_cost = 0.0
+        reread_files = 0
         for _, s in group:
+            seen, repeated = set(), set()
             for t in s["carry"]:
                 cats[t["category"]] += t["carryCost"]
                 outputs[(t["name"],t["category"])] += t["carryCost"]
-                if t.get("fileHash"):
-                    reread[t["fileHash"]].append(t["carryCost"])
-        reread_cost = sum(sum(vals) for vals in reread.values() if len(vals) > 1)
+                hashes = t["fileHashes"]
+                overlap = seen & hashes
+                if overlap:
+                    repeated.update(overlap)
+                    reread_cost += t["carryCost"]
+                seen.update(hashes)
+            reread_files += len(repeated)
         session_cost = sum(s["ownCost"] for _, s in group)
         cached_total = sum(s["cachedInputCost"] for _, s in group)
         totals = sum(s["carryCost"] for _, s in group)
@@ -571,7 +635,7 @@ def main(argv=None):
             ),
             "topOutputTypes": [{"tool": k[0], "category": k[1], "carryCost": round(v, 6)}
                                for k, v in outputs.most_common(10)],
-            "rereadCarryCost": round(reread_cost, 6), "rereadFiles": sum(len(v) > 1 for v in reread.values()),
+            "rereadCarryCost": round(reread_cost, 6), "rereadFiles": reread_files,
         }
     selected_tools=[t for _,s in selected for t in s["tools"]]
     distribution=collections.Counter(t["category"] for t in selected_tools)

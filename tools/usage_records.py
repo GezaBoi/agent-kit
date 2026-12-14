@@ -132,15 +132,15 @@ def regular_file(path):
             yield None
 
 
-def _walk_transcripts(path, directory_fd, recursive, missing):
+def _walk_files(path, directory_fd, suffix, recursive, missing):
     for name in sorted(os.listdir(directory_fd)):
         child = path / name
         try:
             mode = os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mode
             if recursive and stat.S_ISDIR(mode):
                 with _directory(name, dir_fd=directory_fd) as subdirectory_fd:
-                    yield from _walk_transcripts(child, subdirectory_fd, recursive, missing)
-            elif name.endswith(".jsonl") and stat.S_ISREG(mode):
+                    yield from _walk_files(child, subdirectory_fd, suffix, recursive, missing)
+            elif name.endswith(suffix) and stat.S_ISREG(mode):
                 with _regular_stream(name, directory_fd) as stream:
                     if stream is not None:
                         yield child, stream
@@ -149,13 +149,17 @@ def _walk_transcripts(path, directory_fd, recursive, missing):
                 missing.append(str(child))
 
 
-def transcript_streams(root, folder, *, recursive=True, missing=None):
-    """Walk a provider directory without following directory or file symlinks."""
+def regular_streams(root, folder, suffix, *, recursive=True, missing=None):
+    """Walk a directory without following directory or file symlinks."""
     try:
         with _directory(root) as root_fd, _directory(folder, dir_fd=root_fd) as directory_fd:
-            yield from _walk_transcripts(root / folder, directory_fd, recursive, missing)
+            yield from _walk_files(root / folder, directory_fd, suffix, recursive, missing)
     except FileNotFoundError:
         pass
     except OSError:
         if missing is not None:
             missing.append(str(root / folder))
+
+
+def transcript_streams(root, folder, *, recursive=True, missing=None):
+    return regular_streams(root, folder, ".jsonl", recursive=recursive, missing=missing)

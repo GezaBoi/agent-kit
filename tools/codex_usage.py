@@ -128,17 +128,16 @@ class Decoded:
     files_scanned: int = 0
 
 
-def tool_command(payload):
+def tool_arguments(payload):
     raw = payload.get('arguments', payload.get('input'))
     if payload.get('type') == 'custom_tool_call':
-        return text(raw, '')
+        return {'command': text(raw, '')}
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except (ValueError, RecursionError):
-            return ''
-    args = as_object(raw)
-    return text(args.get('cmd'), text(args.get('command'), ''))
+            return {}
+    return as_object(raw)
 
 
 def _read_rollout(path, stream, diagnostics, day_for, in_window, decoded, safe_tool):
@@ -219,11 +218,15 @@ def _read_rollout(path, stream, diagnostics, day_for, in_window, decoded, safe_t
             if not call_id:
                 continue
             if subtype in ('custom_tool_call', 'function_call'):
-                tool = safe_tool(payload.get('name'), tool_command(payload), '')
+                args = tool_arguments(payload)
+                command = text(args.get('cmd'), text(args.get('command'), ''))
+                workdir = text(args.get('workdir')) or text(args.get('cwd'))
+                tool = safe_tool(payload.get('name'), command, '', args.get('file_path') or args.get('path'),
+                                 cwd=rollout.cwd, workdir=workdir)
                 rollout.tools.append((sid, call_id, (response, turn_id, segment, order, tool), None))
             elif subtype in ('custom_tool_call_output', 'function_call_output'):
                 output = safe_tool('', '', payload.get('output', payload.get('content', '')))
-                rollout.tools.append((sid, call_id, None, (day, output)))
+                rollout.tools.append((sid, call_id, None, (day, order, output)))
     return rollout
 
 
@@ -412,7 +415,7 @@ def _merge_calls(calls, rollouts):
     return sorted(canonical.values(), key=lambda c: c.event.order)
 
 
-def _attach_tools(rollouts, calls, in_window):
+def _attach_tools(rollouts, calls, in_window, epochs):
     by_response, by_turn = defaultdict(set), defaultdict(set)
     by_segment = defaultdict(list)
     local_sid = {rollout.path: rollout.sid for rollout in rollouts}
@@ -442,11 +445,12 @@ def _attach_tools(rollouts, calls, in_window):
                 outputs.setdefault(key, output)
 
     emitted = set()
-    for (sid, call_id), (response, turn, segment, order, tool) in invocations.items():
+    for (sid, call_id), (response, turn, segment, order, tool) in sorted(
+            invocations.items(), key=lambda item: item[1][3]):
         key = sid, call_id
         if key not in outputs:
             continue
-        output_day, output = outputs[key]
+        output_day, output_order, output = outputs[key]
         local_events = by_segment[segment]
         if response:
             candidates = by_response[sid, response]
@@ -470,6 +474,8 @@ def _attach_tools(rollouts, calls, in_window):
             continue
         emitted.add(identity)
         tool.update({k: output[k] for k in ('size', 'sizeBasis', 'explicitTruncationMarker')})
+        tool['epoch'] = bisect_right(epochs[local_sid[segment[0]]], order)
+        tool['outputEpoch'] = bisect_right(epochs[local_sid[segment[0]]], output_order)
         yield call, identity[0], tool
 
 
@@ -501,15 +507,17 @@ def decode(streams, start, end, day_for, diagnostics, *, root=None, missing=None
         by_session[rollout.sid].append(rollout)
 
     calls = []
+    epochs = {}
     for sid, group in by_session.items():
         events = sorted(chain.from_iterable(r.usage for r in group), key=lambda e: e.order)
         compactions = sorted(chain.from_iterable(r.compactions for r in group))
         decoded.compactions[sid] = sum(in_window(day) for _, day in compactions)
-        calls.extend(_account(events, [order for order, _ in compactions], in_window, diagnostics))
+        epochs[sid] = [order for order, _ in compactions]
+        calls.extend(_account(events, epochs[sid], in_window, diagnostics))
     calls = _merge_calls(calls, rollouts)
     decoded.session_ids.update(call.event.sid for call in calls)
     if safe_tool:
-        decoded.tools = list(_attach_tools(rollouts, calls, in_window))
+        decoded.tools = list(_attach_tools(rollouts, calls, in_window, epochs))
     decoded.calls = [call for call in calls if in_window(call.event.day)]
     return decoded
 

@@ -369,11 +369,15 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(usage_report.explicit_deliverable({"labels": {"deliverable": "ship-widget"}}), "ship-widget")
         old = {"id": "old", "labels": {}}
         successor = {"id": "new", "labels": {"predecessor": "old"}}
-        merged_key, _ = usage_report.deliverable_key("repo", successor, successor, {"old": old})
-        self.assertEqual(merged_key, ("repo", "root:new"))
+        agents = {"old": old, "new": successor}
+        groups = usage_report.deliverable_groups(agents, agents)
+        self.assertEqual(groups["new"][0], "root:new")
+        self.assertEqual(groups["old"], groups["new"])
         shared_a = {"id": "a", "labels": {"deliverable": "ship-widget"}}
         shared_b = {"id": "b", "labels": {"deliverable": "ship-widget"}}
-        self.assertEqual(usage_report.deliverable_key("repo", shared_a, shared_a, {})[0], usage_report.deliverable_key("repo", shared_b, shared_b, {})[0])
+        agents = {"a": shared_a, "b": shared_b}
+        groups = usage_report.deliverable_groups(agents, agents)
+        self.assertEqual(groups["a"][0], groups["b"][0])
 
     def test_deliverable_coverage_splits_single_and_multi_agent(self):
         stats = [
