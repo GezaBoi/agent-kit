@@ -12,13 +12,15 @@ dispatch. Paseo exposes no plugin hook to filter these callbacks before the wake
 
 app friction `000000000001` concerns reviewer completion wakes and forwards
 through the Lead to the Orchestrator. The shared delivery rule avoids producing
-duplicate acknowledgments and unchanged interim forwards, while explicitly
-reporting questions, errors, permission needs, completions and material status
-changes from notification-only turns, including already-followed turns. Pure
-reports to a caller use `send_agent_prompt` with `notifyOnFinish:false` or
-`paseo send --no-wait CALLER_ID "REPORT"` when MCP is unavailable. Keep native callbacks enabled
-for delegated work. Fleet-watch-managed heartbeats still end blocked runs with one
-stable `BLOCKED: <description>` line, report first or changed status, and route
+duplicate acknowledgments and unchanged interim forwards. Keep routine progress
+and waiting status in the deliverable’s `board next` and `board log` entries.
+Supervisors read those entries at decision points. Send new or changed blockers,
+questions, permission needs, errors and completions promptly and once, including
+on already-followed turns. Pure reports to a caller use `send_agent_prompt`
+with `notifyOnFinish:false` or `paseo send --no-wait CALLER_ID "REPORT"` when
+MCP is unavailable. Keep native callbacks enabled for delegated work.
+Fleet-watch-managed heartbeats end blocked runs with one stable
+`BLOCKED: <description>` line, report new or changed blockers, and route
 human gates through the board.
 
 ## Heavy and PR watch outbox

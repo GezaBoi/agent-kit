@@ -182,8 +182,9 @@ class OrchestratorTests(unittest.TestCase):
                      'unenrolled', 'separate project change requiring explicit owner authorization',
                      'Discover repository instructions', 'route the merge to the owner', 'are authoritative',
                      'Lead profile', '`role=Lead`', 'Rediscover live Paseo profiles', 'agents archive <lead-id>',
-                     'agent-kit heavy <class> --background --notify', 'agent-kit pr-watch --repo',
-                     'wait for completion notifications', '`plan_id`', 'fresh approval', '`proposed_values`',
+                     'agent-kit heavy <class> --background --notify',
+                     '`agent-kit pr-watch --repo OWNER/REPO --pr NUMBER`',
+                     'end the turn while waiting for notifications', '`plan_id`', 'fresh approval', '`proposed_values`',
                      '`full-access`', '`PASEO_HOST`', str(Path(self.env['CODEX_HOME'])/'config.toml'),
                      str(Path(self.env['CLAUDE_CONFIG_DIR'])/'settings.json')):
             self.assertIn(text, out)

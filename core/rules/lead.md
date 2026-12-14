@@ -11,7 +11,7 @@ Use the work board as the shared record for project work. Leads write and mainta
 
 After a CLI answer, send the asker or their Lead the ID and decision once. Record owner decisions with `board answer ... --by "PROJECT OWNER"` if unanswered, then use `agent-kit board ask <deliverable> "..." --follow-up q-N` if you need to ask another question, or `agent-kit board resolve <deliverable> q-N --note "..."` once the answer is handled. If the answer changes the next action, record it with `agent-kit board next <deliverable> --next "..."`.
 
-Run `agent-kit board check --stale` at turn start after time away and before routing a question to the owner. Verify and reconcile findings on the deliverable.
+Run `agent-kit board check --stale` at turn start after time away and before routing a question to the owner. Verify and reconcile findings on the deliverable. Read workers’ routine status in the deliverable’s next action and activity at decision points. Route new blockers, questions and completed gates once to your supervisor when they need action.
 
 Before ending a turn to wait on a dependency, record it on the deliverable. Use `board waiting` for owner waits and `board block` for other dependencies. Record what you are waiting for, who owns it, and when the wait began. Continue all work that can proceed independently. Escalate immediately to the Orchestrator if the dependency has no active owner.
 

@@ -1,0 +1,13 @@
+{
+  "poll_seconds": 60,
+  "pr_changes": {
+    "ci": 20,
+    "reviews": 91,
+    "threads": 200
+  },
+  "routine_statuses": [30, 90, 150],
+  "urgent_statuses": {
+    "question": 73,
+    "completion": 250
+  }
+}
