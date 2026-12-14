@@ -80,7 +80,7 @@ import sys
                 sock.bind(('127.0.0.1', 0))
             port, other, live = (sock.getsockname()[1] for sock in (first, second, helper))
         self.set_shares((port, live), (other, live))
-        with subprocess.Popen([sys.executable, script, '--host', HOST, '--port', str(other)], env=self.env,
+        with subprocess.Popen([sys.executable, script, '--host', HOST, '--port', str(other), '--all'], env=self.env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as process:
             try:
                 browser = self.root / 'browser-url'
@@ -115,3 +115,27 @@ import sys
         self.assertEqual(result.returncode, 2)
         self.assertIn(f'Local port {port} is already in use', result.stderr)
         self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 1)
+
+    def test_default_does_not_forward_or_check_unselected_ports(self):
+        busy = socket.socket()
+        self.addCleanup(busy.close)
+        busy.bind(('127.0.0.1', 0))
+        busy.listen()
+        with closing(socket.socket()) as selected:
+            selected.bind(('127.0.0.1', 0))
+            port = selected.getsockname()[1]
+        self.set_shares((busy.getsockname()[1], None), (port, None))
+        with subprocess.Popen([CLI, 'preview', 'connect', '--host', HOST, '--port', str(port)],
+                              env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True) as process:
+            try:
+                deadline = time.monotonic() + 8
+                while not (self.root / 'browser-url').exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue((self.root / 'browser-url').exists())
+                calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
+                self.assertEqual(calls[-1].count('-L'), 1)
+                self.assertIn(f'localhost:{port}:127.0.0.1:{port}', calls[-1])
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)

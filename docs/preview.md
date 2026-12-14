@@ -1,0 +1,28 @@
+# Preview shares
+
+Run `agent-kit preview share --port 8401` from the host with a loopback HTTP preview. The command prints both the tailnet URL and the local URL, or explains why tailnet sharing is unavailable. Link an existing Board question with `--deliverable SLUG --question q-N` from its repository. For a new question, `board ask --preview-port PORT` creates the share and includes the links. Work Board checks the verified lease and current Serve route before displaying the HTTPS design link. If either is unavailable, the design link uses loopback and the card shows the reason.
+
+The host needs Tailscale Serve with HTTPS and access to `lsof` and `ps`. Sharing checks the local Tailscale status for a running client, one visible user and no shared devices. The local view reflects the users and devices visible under the tailnet policy. Use this on a personal tailnet where you control access. See [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+
+In `machine.toml`, the defaults are:
+
+```toml
+[preview]
+tailnet = "auto"  # Set to "off" to use loopback only.
+max_lifetime_hours = 24
+helper_port = 8400
+```
+
+Serve points to a separate kit-owned loopback proxy. It forwards GET and HEAD, rejects upgrades, and removes Impeccable’s injected live script and token from HTML. Port 8400, the configured helper port, and any explicitly supplied live helper port are reserved. A failed helper probe stops sharing.
+
+The worker stops at expiry, when the lease is revoked, or when the backend listener’s PID or process start time changes. The kit keeps its proxy port reserved while a stale route may still point to it. A host restart or forced termination of the port guard can release the reservation before a persisted Serve route is swept. `agent-kit preview list` shows lease age, expiry, and conflicts. Repeat `preview share` on the same port to renew it. `preview unshare --port PORT` revokes the lease and attempts to remove its route. Share, list, and Board stale checks sweep expired leases and closed or answered work. Board answer, resolve, and done also schedule cleanup.
+
+A mixed Serve configuration or Funnel on an owned port is a conflict. The kit revokes forwarding and keeps the ledger entry and reservation while a route to that proxy exists. Resolve the external conflict before retrying cleanup. Use serial changes on the same Serve port. The installed Tailscale CLI checks revisions during its own write, but its public node-level commands cannot apply the revision from the kit’s earlier inspection. The raw Serve LocalAPI offers conditional writes and is documented as unstable. The kit locks its own changes and checks before and after the CLI mutation. See [the LocalAPI client contract](https://github.com/tailscale/tailscale/blob/main/client/local/serve.go).
+
+## Live editing over SSH
+
+If the live script is injected only on a subpage, pass its `serverPort` with `board ask --preview-helper-port PORT` or `preview share --helper-port PORT`. The kit checks that the helper is active on loopback. HTTPS stays view only. When the host’s Remote Login is reachable over the tailnet, the question prints a client command and a manual SSH alternative. If Remote Login is unavailable, live editing is host-only.
+
+On the review device, run `agent-kit preview connect --host owner@host.example.ts.net`. Add `--port PORT` to choose a preview directly. The client discovers the active shares, forwards only the chosen preview and its helper, and opens `http://localhost:PORT/`. Use `--all` to forward every listed preview and helper. If you omit `--host`, the client uses `AGENT_KIT_PREVIEW_HOST` or prompts for the Remote Login account. It checks for local port conflicts and closes the tunnel on Ctrl-C.
+
+If the review device has Python 3 and SSH, copy [the standalone client](../tools/preview_connect.py) or fetch its source using the command in the Board question. Save it as `preview-connect.py` and run `python3 preview-connect.py --host owner@host.example.ts.net`. The client initiates SSH from the review device and binds the forwards to its loopback interface.

@@ -14,9 +14,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
-from . import board_store as store, machine, preview_connect, preview_live
+from . import board_store as store, machine, preview_connect, preview_lease, preview_live
 from .cli import ArgumentParser
 
 MIN_PORT = 8400
@@ -38,20 +39,24 @@ def https_url(host, port):
     return f'https://{host}' + (f':{port}' if port != 443 else '')
 
 
-def tailscale(*args):
+def tailscale(*args, timeout=8):
     executable = shutil.which('tailscale')
     if not executable:
         raise ValueError('Tailscale is not installed or is missing from PATH')
     try:
         return subprocess.run([executable, *args], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=8, check=True).stdout
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+                              capture_output=True, text=True, timeout=timeout, check=True).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and args[0] == 'serve':
+            diagnostic = (exc.stderr or '').lower()
+            if 'changing the serve config' in diagnostic or 'revision conflict' in diagnostic:
+                raise ValueError('Tailscale Serve revision conflict; retry after checking the route') from None
         action = ' '.join(args[:2]) if args[0] == 'status' or args[1] == 'status' else 'Serve change'
         raise ValueError(f'Tailscale {action} failed; check the daemon and Serve permissions') from None
 
 
-def tailscale_json(*args):
-    raw = tailscale(*args)
+def tailscale_json(*args, timeout=8):
+    raw = tailscale(*args, timeout=timeout)
     try:
         return json.loads(raw)
     except ValueError:
@@ -103,8 +108,8 @@ def detect():
     return Tailnet(host, addresses=tuple(addresses) if isinstance(addresses, list) else ())
 
 
-def serve_config():
-    data = tailscale_json('serve', 'status', '--json')
+def serve_config(timeout=8):
+    data = tailscale_json('serve', 'status', '--json', timeout=timeout)
     if data is None:  # Tailscale prints JSON null when it has no Serve config.
         return {}
     if not isinstance(data, dict):
@@ -130,28 +135,60 @@ def port_entries(config, port):
     )
 
 
-def serve_entry(port, host):
-    """Identify a complete kit entry, a vacant port, or a foreign configuration."""
-    config = serve_config()
+def route_references(config, port):
+    """Keep the reservation until every reference to this proxy is gone."""
+    for key in ('Foreground', 'Services'):
+        for nested in config_map(config, key).values():
+            if not isinstance(nested, dict):
+                raise ValueError('Tailscale returned invalid nested Serve status')
+            if route_references(nested, port):
+                return True
+    targets = []
+    for server in config_map(config, 'Web').values():
+        if not isinstance(server, dict):
+            raise ValueError('Tailscale returned invalid Web status')
+        for handler in config_map(server, 'Handlers').values():
+            if not isinstance(handler, dict):
+                raise ValueError('Tailscale returned invalid handler status')
+            if isinstance(handler.get('Proxy'), str):
+                targets.append(handler['Proxy'])
+    for tcp in config_map(config, 'TCP').values():
+        if not isinstance(tcp, dict):
+            raise ValueError('Tailscale returned invalid TCP status')
+        if isinstance(tcp.get('TCPForward'), str):
+            targets.append('http://' + tcp['TCPForward'])
+    for target in targets:
+        try:
+            url = urlsplit(target)
+            if url.port == port and url.hostname in ('127.0.0.1', 'localhost', '::1'):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def serve_entry(config, port, host, proxy_port=None):
+    """Identify a complete owned handler, a vacant port, or a conflict."""
+    tcp, web, funnel = port_entries(config, port)
+    if any(funnel.values()):
+        return 'funnel'
     for nested in ('Foreground', 'Services'):
         for entry in config_map(config, nested).values():
             if not isinstance(entry, dict):
                 raise ValueError('Tailscale returned invalid Serve status')
             if any(port_entries(entry, port)):
                 return 'foreign'
-    tcp, web, funnel = port_entries(config, port)
-    if any(funnel.values()):
-        return 'funnel'
-    if tcp == {} and not web and not funnel:
+    if not tcp and not web and not funnel:
         return 'vacant'
-    expected = {f'{host}:{port}': {'Handlers': {'/': {'Proxy': local_url(port)}}}}
-    if tcp == {str(port): {'HTTPS': True}} and web == expected and not funnel:
-        return 'matching'
+    if proxy_port is not None:
+        expected = {f'{host}:{port}': {'Handlers': {'/': {'Proxy': local_url(proxy_port)}}}}
+        if tcp == {str(port): {'HTTPS': True}} and web == expected and not funnel:
+            return 'matching'
     return 'foreign'
 
 
-def start_serve(port):
-    tailscale('serve', '--bg', f'--https={port}', local_url(port))
+def start_serve(port, proxy_port):
+    tailscale('serve', '--bg', f'--https={port}', local_url(proxy_port))
 
 
 def stop_serve(port):
@@ -209,6 +246,10 @@ def read_ledger(path):
             raise ValueError('invalid preview repository key')
         if 'helper_port' in share and not preview_connect.valid_port(share['helper_port']):
             raise ValueError('invalid preview helper port')
+        if 'lease_id' in share and (
+                not isinstance(share['lease_id'], str) or not re.fullmatch(r'[0-9a-f]{32}', share['lease_id'])
+                or not preview_connect.valid_port(share.get('proxy_port'))):
+            raise ValueError('invalid preview lease')
     return entries
 
 
@@ -279,21 +320,34 @@ def validate_link(scope):
 
 
 def cleanup_reason(port, share, now, tailnet, enabled):
+    if share.get('revoked'):
+        return 'lease revoked'
     if datetime.fromisoformat(share['expires_at']) <= now:
         return 'expired'
     if not share['verified']:
         return 'HTTPS verification incomplete'
     if reason := board_reason(share):
         return reason
-    if not listening(port):
-        return 'loopback port closed'
-    if preview_live.is_helper(port):
-        return 'loopback port now hosts the Impeccable live helper'
     if not enabled:
         return 'preview.tailnet is off'
     if tailnet.host == share['host'] and tailnet.reason:
         return tailnet.reason
+    if not listening(port):
+        return 'loopback port closed'
+    if not preview_lease.ready(share):
+        return 'preview lease is no longer forwarding'
     return None
+
+
+def update_ledger(path, entries, key, share):
+    updated = entries.copy()
+    if share is None:
+        del updated[key]
+    else:
+        updated[key] = share
+    write_ledger(path, updated)
+    entries.clear()
+    entries.update(updated)
 
 
 def remove(path, entries, port, tailnet):
@@ -301,20 +355,29 @@ def remove(path, entries, port, tailnet):
     share = entries.get(key)
     if not share:
         return 'No kit share on this port'
+    if not share.get('revoked'):
+        share = {**share, 'revoked': True}
+        update_ledger(path, entries, key, share)
     if not tailnet.host or tailnet.host != share['host']:
         raise ValueError('cannot confirm the original Tailscale host; retry with that profile active')
-    state = serve_entry(port, tailnet.host)
-    notes = {'vacant': 'Serve entry already absent', 'matching': 'Share removed',
-             'funnel': 'Funnel entry left untouched', 'foreign': 'Changed Serve entry left untouched'}
+    config = serve_config()
+    proxy_port = share.get('proxy_port')
+    state = serve_entry(config, port, tailnet.host, proxy_port)
+    # Legacy records cannot authorize changing the former direct backend route.
+    references = route_references(config, proxy_port or port)
     if state == 'matching':
         stop_serve(port)
-        if serve_entry(port, tailnet.host) == 'matching':
-            raise ValueError('Tailscale still reports the share after removal')
-    updated = entries.copy()
-    del updated[key]
-    write_ledger(path, updated)
-    del entries[key]
-    return notes[state]
+        references = route_references(serve_config(), proxy_port)
+    if references:
+        reason = ('Tailscale Serve conflict: route to the kit proxy remains; lease revoked' if proxy_port
+                  else 'Tailscale Serve conflict: legacy direct route requires manual removal')
+        if share.get('conflict') != reason:
+            update_ledger(path, entries, key, {**share, 'conflict': reason})
+        return reason
+    update_ledger(path, entries, key, None)
+    if state in ('foreign', 'funnel'):
+        return 'Foreign Serve or Funnel entry left untouched'
+    return 'Share removed' if state == 'matching' else 'Serve entry already absent'
 
 
 def sweep_locked(path, entries, tailnet, enabled):
@@ -326,22 +389,22 @@ def sweep_locked(path, entries, tailnet, enabled):
         reachable = False
         try:
             reason = cleanup_reason(port, share, now, tailnet, enabled)
+            if not reason and tailnet.host == share['host']:
+                config = serve_config()
+                if serve_entry(config, port, share['host'], share.get('proxy_port')) != 'matching':
+                    reason = 'Tailscale Serve changed'
             if reason:
                 outcome = remove(path, entries, port, tailnet)
-                if outcome.endswith('left untouched'):
+                if outcome.startswith('Tailscale Serve conflict') or outcome.endswith('left untouched'):
                     warnings.append(f'port {port}: {outcome}')
+                if key in entries:
+                    retained[key] = outcome, False
                 continue
             if tailnet.host == share['host']:
-                state = serve_entry(port, share['host'])
-                if state != 'matching':
-                    outcome = remove(path, entries, port, tailnet)
-                    if outcome.endswith('left untouched'):
-                        warnings.append(f'port {port}: {outcome}')
-                    continue
                 reachable = not tailnet.reason
                 reason = ('linked question is open' if share.get('question') else
                           'linked deliverable is open' if share.get('deliverable') else
-                          'loopback port is listening')
+                          'preview lease is active')
             else:
                 reason = 'original Tailscale profile is unavailable'
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -358,7 +421,7 @@ def sweep():
     with ledger(path) as entries:
         if not entries:
             return []
-        enabled, _ = machine.preview_policy()
+        enabled, _, _ = machine.preview_policy()
         _, warnings = sweep_locked(path, entries, detect(), enabled)
         return warnings
 
@@ -378,10 +441,12 @@ def record_view(port, share, *, reachable=True):
 
 def share_locked(path, entries, port, scope, *, helper_hint=None, pending_question=False):
     key = str(port)
-    enabled, lifetime = machine.preview_policy()
+    enabled, lifetime, reserved_helper = machine.preview_policy()
     tailnet = detect() if enabled or entries else Tailnet()
     _, warnings = sweep_locked(path, entries, tailnet, enabled)
     previous = entries.get(key)
+    if port in (8400, reserved_helper, helper_hint):
+        raise ValueError('the Impeccable live helper port is reserved and cannot be shared')
     if port < MIN_PORT and not previous:
         raise ValueError(f'ports below {MIN_PORT} require an existing kit registration')
     if previous:
@@ -398,51 +463,73 @@ def share_locked(path, entries, port, scope, *, helper_hint=None, pending_questi
     helper = preview_live.live_helper(port, helper_hint)
 
     def finish(reason=None):
-        result.update(reason=reason, helper_port=helper, view_only=bool(helper and result['tailnet_url']),
+        result.update(reason=reason, helper_port=helper, view_only=bool(result['tailnet_url']),
                       live_editing=preview_live.editing_notes(port, helper,
                                                             tailnet.host if not tailnet.reason else '',
                                                             tailnet.addresses, shared=bool(result['tailnet_url'])))
         return result
 
+    if previous and previous.get('revoked'):
+        return finish(previous.get('conflict') or 'previous lease cleanup is pending')
     if not enabled:
         return finish('preview.tailnet is off')
     if tailnet.reason:
         return finish(tailnet.reason)
     if not listening(port):
         return finish('the loopback port is not listening')
-    if preview_live.is_helper(port):
-        return finish('the Impeccable live helper must remain on loopback')
+    health = preview_live.helper_status(port)
+    if health is not False:
+        return finish('the Impeccable live helper must remain on loopback' if health
+                      else 'could not rule out an Impeccable live helper on this port')
     if previous and previous['host'] != tailnet.host:
         return finish('the port belongs to a share on a different Tailscale profile')
+    identity = preview_lease.listener(port)
+    if not identity:
+        return finish('could not verify the preview listener with lsof and ps')
 
     try:
-        state = serve_entry(port, tailnet.host)
-        if state == 'funnel' or state == 'foreign' or (state == 'matching' and not previous):
+        config = serve_config()
+        proxy_port = previous.get('proxy_port') if previous else None
+        state = serve_entry(config, port, tailnet.host, proxy_port)
+        if state not in ('vacant', 'matching') or (previous and state != 'matching'):
             return finish('port occupied by a foreign Tailscale ' + ('Funnel entry' if state == 'funnel' else 'Serve entry'))
+        if previous and previous['backend_listener'] != identity:
+            return finish('the backend listener changed; unshare before creating a new lease')
         timestamp = store.now()
-        expires = store.iso(timestamp + timedelta(hours=lifetime))
-        share = {**scope, 'host': tailnet.host, 'expires_at': expires,
+        share = {**(previous or {}), **scope, 'host': tailnet.host, 'backend_listener': identity,
                  'created_at': previous['created_at'] if previous else store.iso(timestamp),
-                 'verified': False}
+                 'expires_at': store.iso(timestamp + timedelta(hours=lifetime)), 'verified': False}
+        if pending_question:
+            share['pending_board_until'] = store.iso(timestamp + timedelta(seconds=30))
         if helper_hint:
             share['helper_port'] = helper_hint
-        if state == 'vacant':
-            # Persist the intent before Serve. A later sweep can recover a
-            # committed CLI change even if this process stops before HEAD.
-            write_ledger(path, {**entries, key: share})
-            entries[key] = share
-            start_serve(port)
+        if not previous:
+            fd = preview_lease.reserve(share)
+            try:
+                # The worker reads the published lease and inherits the reserved port.
+                update_ledger(path, entries, key, share)
+                preview_lease.launch(fd, path, port, share)
+            finally:
+                os.close(fd)
+            deadline = time.monotonic() + 4
+            while not preview_lease.ready(share) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not preview_lease.ready(share):
+                raise ValueError('the preview lease proxy did not start')
+            if serve_entry(serve_config(), port, tailnet.host) != 'vacant':
+                raise ValueError('Tailscale Serve changed before the lease could be installed')
+            start_serve(port, share['proxy_port'])
         verify(https_url(tailnet.host, port))
-        if serve_entry(port, tailnet.host) != 'matching':
+        if (serve_entry(serve_config(), port, tailnet.host, share['proxy_port']) != 'matching'
+                or not preview_lease.ready(share)):
             raise ValueError('Tailscale did not install the expected private Serve entry')
         share = {**share, 'verified': True}
-        write_ledger(path, {**entries, key: share})
-        entries[key] = share
+        update_ledger(path, entries, key, share)
     except (OSError, ValueError) as exc:
         if key in entries:
             try:
                 outcome = remove(path, entries, port, tailnet)
-                if outcome.endswith('left untouched'):
+                if outcome.startswith('Tailscale Serve conflict') or outcome.endswith('left untouched'):
                     warnings.append(outcome)
             except (OSError, ValueError) as cleanup:
                 warnings.append(f'cleanup pending: {cleanup}')
@@ -465,43 +552,59 @@ def link_lines(result):
     return lines
 
 
-def review_registration(parsed, scope, timestamp):
+def review_registration(parsed, scope):
     try:
         port = parsed.port or 443
     except ValueError:
         return None
     share = read_ledger(directory()).get(str(port))
     if (share and share['verified'] and all(share.get(key) == value for key, value in scope.items())
-            and parsed.netloc == https_url(share['host'], port).removeprefix('https://')
-            and datetime.fromisoformat(share['expires_at']) > timestamp):
-        return port, share['host']
+            and parsed.netloc == https_url(share['host'], port).removeprefix('https://')):
+        return port, share
+    return None
+
+
+def review_status(port, share, timestamp):
+    if share.get('revoked') or datetime.fromisoformat(share['expires_at']) <= timestamp:
+        return share.get('conflict') or 'Preview lease ended'
+    config = serve_config(timeout=0.65)
+    if serve_entry(config, port, share['host'], share.get('proxy_port')) != 'matching':
+        return 'Tailscale Serve conflict or route unavailable'
+    if not preview_lease.ready(share):
+        return 'Preview lease ended'
     return None
 
 
 def require_review_url(url, scope):
-    registration = review_registration(urlsplit(url), scope, store.now())
+    registration = review_registration(urlsplit(url), scope)
     if not registration:
         raise ValueError('unsafe design URL: HTTPS requires an active kit preview share for this question')
-    port, host = registration
-    enabled, _ = machine.preview_policy()
+    port, share = registration
+    enabled, _, _ = machine.preview_policy()
     tailnet = detect() if enabled else Tailnet()
-    if (tailnet.reason or tailnet.host != host or not listening(port)
-            or serve_entry(port, host) != 'matching'):
+    if tailnet.reason or tailnet.host != share['host'] or review_status(port, share, store.now()):
         raise ValueError('unsafe design URL: the registered kit preview is unavailable')
 
 
 def project_review_url(url, scope, timestamp):
-    """Project a saved review without Tailscale calls on the Board read path."""
+    status = 'Tailnet preview unavailable'
     try:
         parsed = urlsplit(url)
-        enabled, _ = machine.preview_policy()
-        if enabled and review_registration(parsed, scope, timestamp):
-            return url
-        if parsed.port and parsed.port >= MIN_PORT:
-            return parsed._replace(scheme='http', netloc=f'127.0.0.1:{parsed.port}').geturl()
+        port = parsed.port
+    except ValueError:
+        return None, status
+    try:
+        enabled, _, _ = machine.preview_policy()
+        registration = review_registration(parsed, scope) if enabled else None
+        if registration:
+            status = review_status(*registration, timestamp)
+            if status is None:
+                return url, None
     except (OSError, ValueError):
         pass
-    return None
+    if port and port >= MIN_PORT:
+        return parsed._replace(scheme='http', netloc=f'127.0.0.1:{port}').geturl(), status
+    return None, status
 
 
 def slug(value):
@@ -511,6 +614,8 @@ def slug(value):
 
 
 def main(argv):
+    if len(argv) == 5 and argv[0] == '_lease':
+        return preview_lease.run(int(argv[1]), Path(argv[2]), int(argv[3]), argv[4])
     if argv == ['_sweep']:
         try:
             return 2 if sweep() else 0
@@ -547,7 +652,7 @@ def main(argv):
                     tailnet = detect() if str(args.port) in entries else Tailnet()
                     result = {'reason': remove(path, entries, args.port, tailnet)}
                 else:
-                    enabled, _ = machine.preview_policy()
+                    enabled, _, _ = machine.preview_policy()
                     now = store.now()
                     retained, warnings = sweep_locked(path, entries, detect() if entries else Tailnet(), enabled)
                     result = {'shares': [

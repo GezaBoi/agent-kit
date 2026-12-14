@@ -1,9 +1,11 @@
 """Public preview and board commands with isolated state and a fake Tailscale CLI."""
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,12 @@ elif args[:2] == ['serve', '--bg'] and args[2].startswith('--https='):
         del data['Web'][authority]
     else:
         assert len(args) == 4
+        if os.environ.get('PREVIEW_FOREIGN_ON_MUTATE'):
+            data.setdefault('TCP', {})[port] = {'HTTPS': True}
+            data.setdefault('Web', {})[authority] = {
+                'Handlers': {'/': {'Proxy': 'http://127.0.0.1:9999'}}}
+            config.write_text(json.dumps(data))
+            sys.exit('Serve revision conflict')
         data.setdefault('TCP', {})[port] = {'HTTPS': True}
         data.setdefault('Web', {})[authority] = {'Handlers': {'/': {'Proxy': args[-1]}}}
     config.write_text(json.dumps(data))
@@ -67,6 +75,11 @@ class Page(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(body.encode())
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.end_headers()
 
     def log_message(self, *_):
         pass
@@ -163,7 +176,9 @@ sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
         self.preview('unshare')
         self.preview('unshare')
         self.assertEqual(self.cli('preview', 'list')['shares'], [])
-        self.assertEqual([args[-1] for args in self.mutations()], [result['local_url'], 'off'])
+        self.assertNotEqual(result['proxy_port'], self.port)
+        self.assertEqual([args[-1] for args in self.mutations()],
+                         [f"http://127.0.0.1:{result['proxy_port']}", 'off'])
 
     def test_foreign_serve_and_funnel_are_untouched(self):
         port = str(self.port)
@@ -225,6 +240,12 @@ sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
         wait = self.cli('board', 'waiting', 'work', '--reason', 'Review', '--question', identifier,
                         '--design-url', self.url + '/mockup', '--design-workspace', 'workspace-local')
         self.assertEqual(wait['item']['owner_wait']['design_url'], self.url + '/mockup')
+        config = json.loads(self.serve.read_text())
+        self.serve.write_text(json.dumps({**config, 'AllowFunnel': {f'{HOST}:{self.port}': True}}))
+        projected = self.cli('board', 'show', 'work')['item']['owner_wait']
+        self.assertEqual(projected['design_url'], f'http://127.0.0.1:{self.port}/mockup')
+        self.assertIn('conflict', projected['design_preview_status'])
+        self.serve.write_text(json.dumps(config))
         self.preview('unshare')
         fallback = self.cli('board', 'show', 'work')['item']['owner_wait']['design_url']
         self.assertEqual(fallback, f'http://127.0.0.1:{self.port}/mockup')
@@ -277,8 +298,14 @@ sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
                 self.serve.write_text(json.dumps(data))
                 self.preview('unshare')
                 self.assertEqual(json.loads(self.serve.read_text()), data)
-                self.assertEqual(self.cli('preview', 'list')['shares'], [])
+                rows = self.cli('preview', 'list')['shares']
+                if changed:
+                    self.assertEqual(rows, [])
+                else:
+                    self.assertIn('conflict', rows[0]['reason'])
+                    self.assertIsNone(rows[0]['tailnet_url'])
                 self.serve.write_text('{}')
+        self.assertEqual(self.cli('preview', 'list')['shares'], [])
         self.assertNotIn('off', [args[-1] for args in self.mutations()])
 
     def test_share_recovers_when_serve_commits_before_cli_failure(self):
@@ -300,6 +327,128 @@ sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
         (self.repo / 'state' / 'agent-kit' / 'preview').mkdir(mode=0o700, parents=True)
         self.assertIn('outside Git', self.preview('share', success=False))
         self.assertEqual(self.mutations(), [])
+
+    def test_proxy_is_read_only_and_removes_live_script(self):
+        self.server.RequestHandlerClass = type('LivePage', (Page,), {
+            'script': '<script async src="http://localhost:8400/live.js?token=fixture"></script><p>Preview</p>',
+        })
+        result = self.preview('share')
+        proxy_port = result['proxy_port']
+        self.assertNotEqual(proxy_port, self.port)
+        connection = HTTPConnection('127.0.0.1', proxy_port, timeout=2)
+        try:
+            connection.request('GET', '/')
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            body = response.read()
+            self.assertIn(b'<p>Preview</p>', body)
+            self.assertNotIn(b'fixture', body)
+            for verb, headers in (('POST', {}), ('GET', {'Upgrade': 'websocket', 'Connection': 'Upgrade'})):
+                connection.request(verb, '/', headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 405)
+                response.read()
+        finally:
+            connection.close()
+        self.preview('unshare')
+
+    def test_reserved_and_unknown_helper_ports_are_refused(self):
+        self.assertIn('helper', self.cli('preview', 'share', '--port', 8400, success=False))
+        self.assertIn('helper', self.preview('share', '--helper-port', self.port, success=False))
+        class Unknown(Page):
+            def do_GET(self):
+                self.close_connection = True
+        self.server.RequestHandlerClass = Unknown
+        result = self.preview('share')
+        self.assertIsNone(result['tailnet_url'])
+        self.assertIn('helper', result['reason'])
+        self.assertEqual(self.mutations(), [])
+
+
+    def test_external_revision_conflict_preserves_foreign_route(self):
+        self.env['PREVIEW_FOREIGN_ON_MUTATE'] = '1'
+        result = self.preview('share')
+        self.assertIsNone(result['tailnet_url'])
+        self.assertIn('revision conflict', result['reason'])
+        self.assertEqual(json.loads(self.serve.read_text())['Web'][f'{HOST}:{self.port}']['Handlers']['/']['Proxy'],
+                         'http://127.0.0.1:9999')
+        self.assertNotIn('off', [args[-1] for args in self.mutations()])
+        self.assertEqual(self.cli('preview', 'list')['shares'], [])
+
+    def test_mixed_handlers_retain_lease_until_safe_cleanup(self):
+        result = self.preview('share')
+        self.assertIsNotNone(result['tailnet_url'])
+        config = json.loads(self.serve.read_text())
+        authority = f'{HOST}:{self.port}'
+        handlers = config['Web'][authority]['Handlers']
+        handlers['/foreign'] = {'Proxy': 'http://127.0.0.1:9999'}
+        self.serve.write_text(json.dumps(config))
+        result = self.preview('unshare')
+        self.assertIn('conflict', result['reason'])
+        self.assertEqual(json.loads(self.serve.read_text()), config)
+        self.assertIn('conflict', self.cli('preview', 'list')['shares'][0]['reason'])
+        del handlers['/foreign']
+        self.serve.write_text(json.dumps(config))
+        self.preview('unshare')
+        self.assertEqual(self.cli('preview', 'list')['shares'], [])
+        self.assertEqual([args[-1] for args in self.mutations()].count('off'), 1)
+
+    def assert_proxy_dead(self, port):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            conn = HTTPConnection('127.0.0.1', port, timeout=0.25)
+            try:
+                conn.request('GET', '/')
+                response = conn.getresponse()
+                self.assertNotIn(b'replacement', response.read())
+                self.assertGreaterEqual(response.status, 400)
+            except IncompleteRead as exc:
+                self.assertNotIn(b'replacement', exc.partial)
+            except OSError:
+                return
+            finally:
+                conn.close()
+            time.sleep(0.05)
+        self.fail('expired lease worker is still serving requests')
+
+    def test_expiry_stops_proxy_without_a_sweep_and_reserves_its_port(self):
+        result = self.preview('share')
+        ledger = self.base / 'state' / 'agent-kit' / 'preview' / 'shares.json'
+        entries = json.loads(ledger.read_text())
+        entries[str(self.port)]['expires_at'] = datetime.now(timezone.utc).isoformat()
+        temp = ledger.with_suffix('.tmp')
+        temp.write_text(json.dumps(entries))
+        temp.chmod(0o600)
+        temp.replace(ledger)
+        self.assert_proxy_dead(result['proxy_port'])
+        self.assertNotIn('off', [args[-1] for args in self.mutations()])
+        with socket.socket() as sock, self.assertRaises(OSError):
+            sock.bind(('127.0.0.1', result['proxy_port']))
+        self.preview('unshare')
+
+    def test_replacement_listener_is_never_forwarded(self):
+        result = self.preview('share')
+        self.server.shutdown()
+        self.server.server_close()
+        (self.repo / 'index.html').write_text('replacement')
+        with subprocess.Popen([sys.executable, '-m', 'http.server', str(self.port),
+                               '--bind', '127.0.0.1'], cwd=self.repo, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as replacement:
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection(('127.0.0.1', self.port), timeout=0.1):
+                            break
+                    except OSError:
+                        time.sleep(0.03)
+                else:
+                    self.fail('could not start replacement listener')
+                self.assert_proxy_dead(result['proxy_port'])
+            finally:
+                replacement.terminate()
+        self.preview('unshare')
+
 
 
 class PreviewProbeTest(unittest.TestCase):

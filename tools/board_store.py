@@ -527,7 +527,10 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         from .preview import project_review_url
         scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],
                  'question': review.get('question_id')}
-        if url := project_review_url(review['design_url'], scope, timestamp):
+        url, preview_status = project_review_url(review['design_url'], scope, timestamp)
+        if preview_status:
+            review['design_preview_status'] = preview_status
+        if url:
             review['design_url'] = url
         else:
             review.pop('design_url')

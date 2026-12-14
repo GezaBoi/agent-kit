@@ -122,6 +122,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='agent-kit preview connect', description=__doc__)
     parser.add_argument('--host', default=os.environ.get('AGENT_KIT_PREVIEW_HOST'), metavar='USER@HOST')
     parser.add_argument('--port', type=int, help='preview port to open')
+    parser.add_argument('--all', action='store_true', help='forward every shared preview and its helper')
     parser.add_argument('--script', action='store_true', help='print the standalone Python client')
     args = parser.parse_args(argv)
     if args.script:
@@ -135,7 +136,8 @@ def main(argv=None):
             raise ValueError('provide --host as user@host.example.ts.net')
         shares = shared_ports(host)
         port = choose(shares, args.port)
-        ports = sorted(set(shares) | {helper for helper in shares.values() if helper is not None})
+        selected = shares if args.all else {port: shares[port]}
+        ports = sorted(set(selected) | {helper for helper in selected.values() if helper is not None})
         connect(host, port, ports)
     except KeyboardInterrupt:
         return 0

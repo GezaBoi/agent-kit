@@ -13,7 +13,7 @@ This flow adds an optional, owner-controlled design review path to Work Board. I
 
 ## Web review
 
-1. The Lead uses the installed skill’s `shape` workflow and starts a scratch static web mockup on loopback. Keep helper and preview URLs on loopback ports at or above 8400. Do not expose the helper to the network or sign the user into Impeccable.
+1. The Lead uses the installed skill’s `shape` workflow and starts a scratch static web mockup on loopback. Use loopback port 8400 for the live helper and 8401 or higher for the preview. Keep configured helper ports separate from preview ports. Do not expose the helper to the network or sign the user into Impeccable.
 2. Ask with `agent-kit board ask SLUG "Approve this design for implementation?" --choice Accept --choice Revise --preview-port PORT`. The question includes the available tailnet link, the loopback link, and any live editing instructions. Tell the project Orchestrator the returned question ID. They route it with `agent-kit board with-owner SLUG q-N`. Attach the preview with `agent-kit board waiting SLUG --reason "Review design" --question q-N --design-url URL --design-workspace WORKSPACE_ID`. Use the question’s tailnet URL when available and the loopback URL otherwise. The client uses the linked workspace and host when opening the preview.
 3. Open the URL with Paseo's supported workspace navigation API, `navigation.openBrowser({ url, workspaceId, serverId? })`. The workspace must exist on the selected host. Do not add an automatic external-browser fallback. See [Paseo's browser contract](https://paseo.sh/docs/plugins/reference.md#open-a-workspace-browser).
 4. Keep the agent session active and poll Impeccable while live review is running. The owner may accept an upstream variant or discard it. An accepted variant changes only the mockup; it is a proposal, not implementation authorization. Discarding does not approve any work.
@@ -26,21 +26,8 @@ If live web review is unavailable, the Lead can offer static screenshots and rec
 
 Run `agent-kit preview share --port 8401` for other local HTTP previews you send to the owner. Include the HTTPS link and the loopback link, or include the reported reason when only loopback is available. Link an existing Board question with `--deliverable SLUG --question q-N` from its repository. For new questions, use `board ask --preview-port PORT` to create the share and include both links in the question automatically. An HTTPS design URL must match a verified, unexpired share linked to that exact question.
 
-The preview server binds to `127.0.0.1`. Tailscale Serve proxies it to a URL such as `https://host.example.ts.net:8401` on the owner’s tailnet. The kit checks Tailscale’s local view for a running client, one visible user and no visible shared devices. The local view reflects devices and users visible to this host under the tailnet policy. Configure this only on a personal tailnet where you control access. HTTPS must be available in Tailscale and the port must pass an HTTPS HEAD check before the kit publishes a link. The kit skips ports occupied by other Serve or Funnel entries. See [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+See [Preview shares](preview.md) for machine settings, lease behavior, cleanup, and the standalone SSH client.
 
-In `machine.toml`, the defaults are:
-
-```toml
-[preview]
-tailnet = "auto"  # Set to "off" to use loopback only.
-max_lifetime_hours = 24
-```
-
-Use `agent-kit preview list` for share age, expiry, and reason. Repeat `preview share` on the same port to renew it. Use `preview unshare --port PORT` to remove it early. The sweep runs on `preview share`, `preview list`, and `board check stale`. It removes kit shares on expiry, closed loopback ports, answered or resolved questions, and completed deliverables. Board answer, resolve, and done also trigger cleanup after saving the change. Sweep-based expiry is applied the next time a sweep runs. The kit leaves Serve entries it finds changed outside the kit alone. Avoid managing the same port concurrently with the Tailscale CLI, which applies changes separately from the kit’s ownership checks.
-
-For a page using Impeccable Live, the HTTPS link is **view only**. The browser’s live script points to a loopback helper that can write source. The kit keeps that helper out of Serve. The HTTPS proxy serves the preview HTML as generated, including Impeccable’s script tag and its token. Restrict the share to your own devices. If the live script is injected only on a subpage, pass the helper’s `serverPort` with `board ask --preview-helper-port PORT` or `preview share --helper-port PORT`. The kit checks the helper on loopback. If it detects an SSH listener on the host’s tailnet address, the question and share output include a command to forward both loopback ports over SSH. Run `agent-kit preview connect --host owner@host.example.ts.net` on your review device. It lists active shares over SSH, asks which preview to open when there are several, and starts one SSH tunnel with loopback forwards for all listed preview and helper ports. Use `--port PORT` to choose directly. It opens the local preview in your browser and closes the tunnel on Ctrl-C. It reports local port conflicts before opening the tunnel. It prompts for the Remote Login account if you omit `--host` and have no `AGENT_KIT_PREVIEW_HOST` setting.
-
-If the review device has Python 3 and SSH but lacks agent-kit, copy [the standalone client](../tools/preview_connect.py) or fetch its source from your host with the command in the question. Save it as `preview-connect.py` and run `python3 preview-connect.py --host owner@host.example.ts.net`. The client starts only when you run it and accepts connections only on your review device’s loopback interface. The question also includes a manual SSH command when Remote Login is reachable. If Remote Login is unavailable, live editing is host-only.
 
 ## Native interface review
 

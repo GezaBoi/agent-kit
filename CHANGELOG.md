@@ -1,6 +1,6 @@
 # Unreleased
 
-- Add expiring tailnet-only preview links, linked Work Board design reviews, and a client command and standalone script for Impeccable Live over SSH.
+- Add tailnet-only, read-only preview leases, verified Work Board design links, and a client command and standalone script for Impeccable Live over SSH.
 
 # 0.9.10
 

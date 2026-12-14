@@ -89,6 +89,7 @@ export const boardItem = z.object({
     pr_number: z.number().int().positive().optional(),
     ...schedule, for: z.string(), reason: z.string(), since: timestamp, question_id: slug.optional(),
     design_url: designReviewUrl.optional(), design_workspace: id.optional(),
+    design_preview_status: z.string().optional(),
   }).nullable(),
   blockers: z.array(z.object({ text: z.string(), severity: z.string(), since: timestamp })),
   checklist: z.array(z.object({

@@ -26,13 +26,37 @@ def local_body(port, path, limit):
             return b''
 
 
-def is_helper(port):
+def helper_status(port):
+    """Return True for Impeccable, False for a known HTTP response, or None."""
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=0.6)
+    with closing(connection):
+        try:
+            connection.request('GET', '/health')
+            response = connection.getresponse()
+            if response.status >= 500 or response.status < 200:
+                return None
+            if response.status != 200:
+                return False
+            body = response.read(4097)
+        except (OSError, http.client.HTTPException):
+            return None
     try:
-        info = json.loads(local_body(port, '/health', 4096))
-    except (ValueError, UnicodeError):
-        return False
-    return (isinstance(info, dict) and info.get('status') == 'ok'
-            and info.get('mode') == 'variant' and info.get('port') == port)
+        info = json.loads(body)
+    except ValueError:
+        return None if 'json' in response.getheader('Content-Type', '').lower() else False
+    return isinstance(info, dict) and info.get('mode') == 'variant'
+
+
+def live_script_port(tag, attrs):
+    if tag == 'script':
+        try:
+            url = urlsplit(dict(attrs).get('src') or '')
+            if (url.scheme in ('http', 'https', '') and url.hostname in ('localhost', '127.0.0.1', '::1')
+                    and url.path == '/live.js'):
+                return url.port or (443 if url.scheme == 'https' else 80)
+        except ValueError:
+            pass
+    return None
 
 
 class LiveScripts(HTMLParser):
@@ -41,19 +65,12 @@ class LiveScripts(HTMLParser):
         self.ports = set()
 
     def handle_starttag(self, tag, attrs):
-        if tag != 'script':
-            return
-        try:
-            url = urlsplit(dict(attrs).get('src') or '')
-            if (url.scheme == 'http' and url.hostname in ('localhost', '127.0.0.1')
-                    and url.path == '/live.js' and url.port):
-                self.ports.add(url.port)
-        except ValueError:
-            pass
+        if port := live_script_port(tag, attrs):
+            self.ports.add(port)
 
 
 def live_helper(port, hint=None):
-    if hint is not None and hint != port and is_helper(hint):
+    if hint is not None and hint != port and helper_status(hint) is True:
         return hint
     # The injected script associates this preview with its helper even when
     # the caller's repository differs from the scratch project's live root.
@@ -62,7 +79,7 @@ def live_helper(port, hint=None):
         parser.feed(local_body(port, '/', 512 * 1024).decode('utf-8', errors='replace'))
     except (AssertionError, ValueError):
         return None
-    return next((candidate for candidate in sorted(parser.ports) if is_helper(candidate)), None)
+    return next((candidate for candidate in sorted(parser.ports) if helper_status(candidate) is True), None)
 
 
 def remote_login(addresses):
