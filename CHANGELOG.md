@@ -2,6 +2,7 @@
 
 - Add an opt-in merge train with pinned, isolated checks, exact-head approval, guarded publication, and operator guidance.
 - Allow shared-mode upgrades from fresh Git worktrees by verifying existing generated files against the committed overlay and vendored release. Doctor recognizes matching shared worktrees before their first sync.
+- Fix context audit cost and cache attribution for sessions that switch models. Both reports show pricing gaps and retain totals for priced calls when model rates are missing.
 
 # 0.9.8
 

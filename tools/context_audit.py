@@ -123,7 +123,7 @@ def sharp_context_drop(previous, current):
     return previous >= 4096 and current < previous * 0.7 and previous-current >= 2048
 
 
-def attribute_carry(calls, tools, cached_rate):
+def attribute_carry(calls, tools):
     """Use measured context growth and cached-token budgets to bound carried output."""
     contexts=[context_size(c) for c in calls]
     by_call=collections.defaultdict(list)
@@ -132,9 +132,8 @@ def attribute_carry(calls, tools, cached_rate):
         source=t.get("callIndex", -1); receipt=source+1
         if source < 0 or receipt >= len(calls):
             t["attributedSize"]=0; t["carryCost"]=0.; continue
-        growth=max(0,contexts[receipt]-contexts[source])
         by_call[receipt].append(t)
-    active=[]; total=0.
+    active=[]; total=0.; cached_total=0.
     for i,call in enumerate(calls):
         if i and (call.get("epoch") != calls[i-1].get("epoch") or sharp_context_drop(contexts[i-1],contexts[i])):
             active=[]
@@ -146,13 +145,15 @@ def attribute_carry(calls, tools, cached_rate):
                 growth-=size
                 if size: active.append(t)
         budget=max(0,int(call.get("cached",0)))
+        cached_rate=call["cacheReadRate"]
+        cached_total+=budget*cached_rate
         for t in active:
             amount=min(int(t.get("attributedSize",0)),budget)
-            cost=amount*float(cached_rate or 0)
+            cost=amount*cached_rate
             t["carryCost"] = t.get("carryCost",0.) + cost
             total+=cost; budget-=amount
             if not budget: break
-    return total, sum(max(0,int(c.get("cached",0)))*float(cached_rate or 0) for c in calls)
+    return total, cached_total
 
 
 def load_json(path, default=None):
@@ -177,11 +178,6 @@ def approx_size(value):
     return max(1, len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) // 4)
 
 
-def rate_for(rates, model):
-    r = rates.get(model) or {}
-    return float(r.get("cacheReadPerToken") or 0), r
-
-
 def safe_tool(name, command, output, path_hint=None):
     if str(name).casefold() == "bash": name = "shell"
     if not path_hint and command:
@@ -203,7 +199,7 @@ def output_has_truncation_marker(value):
     return bool(re.search(r"(?:\[.{0,30}(?:truncated|output omitted|content omitted).{0,30}\]|(?:output|content) (?:was )?truncated|\.\.\.\s*\(truncated\))",value,re.I))
 
 
-def parse_claude(files, rates, metadata):
+def parse_claude(files, metadata):
     sessions = {}
     for fn in files:
         try:
@@ -234,7 +230,6 @@ def parse_claude(files, rates, metadata):
                 if x.get("type") != "assistant": continue
                 m=x.get("message") or {}; u=m.get("usage") or {}; model=m.get("model") or "unknown"
                 if not u: continue
-                cached, _=rate_for(rates, model)
                 call={"input":int(u.get("input_tokens",0) or 0), "cached":int(u.get("cache_read_input_tokens",0) or 0),
                       "cacheCreate":int(u.get("cache_creation_input_tokens",0) or 0), "output":int(u.get("output_tokens",0) or 0), "model":model,"epoch":epoch}
                 rec["calls"].append(call); rec["model"]=model
@@ -250,7 +245,7 @@ def parse_claude(files, rates, metadata):
     return sessions
 
 
-def parse_codex(files, rates, metadata):
+def parse_codex(files, metadata):
     sessions={}
     for fn in files:
         try:
@@ -309,8 +304,16 @@ def parse_codex(files, rates, metadata):
     return sessions
 
 
-def merge_cost(s):
-    return sum(c["input"]*(s.get("inputRate",0)) + c["cached"]*(s.get("cacheRate",0)) + c["cacheCreate"]*(s.get("writeRate",0)) + c["output"]*(s.get("outputRate",0)) for c in s["calls"])
+def price_calls(calls, rates):
+    for call in calls:
+        rate = rates.get(call["model"]) or {}
+        call["cacheReadRate"] = float(rate.get("cacheReadPerToken") or 0)
+        call["ownCost"] = (
+            call["input"] * (rate.get("inputPerToken") or 0)
+            + call["cached"] * call["cacheReadRate"]
+            + call["cacheCreate"] * (rate.get("cacheWritePerToken") or 0)
+            + call["output"] * (rate.get("outputPerToken") or 0)
+        ) if rate else None
 
 
 def main(argv=None):
@@ -350,17 +353,19 @@ def main(argv=None):
         sid=a.get("sessionId") or a.get("session_id")
         sid=sid or (a.get("runtimeInfo") or {}).get("sessionId")
         if sid:metadata[str(sid)]={"title":a.get("title","unknown"),"project":a.get("projectName",a.get("project","unknown")),"role":(a.get("labels") or {}).get("role","unknown")}
-    claude = parse_claude((claude_root / 'projects').rglob('*.jsonl'), rates, metadata)
+    claude = parse_claude((claude_root / 'projects').rglob('*.jsonl'), metadata)
     codex_files = sorted((codex_root / 'archived_sessions').glob('*.jsonl')) + sorted((codex_root / 'sessions').rglob('*.jsonl'))
-    codex = parse_codex(codex_files, rates, metadata)
+    codex = parse_codex(codex_files, metadata)
     all_s = {(s['provider'], sid): s for sessions in (claude, codex) for sid, s in sessions.items()}
     # Distinct tool outputs are carried through calls until the next compaction. Transcript formats
     # do not expose per-item inclusion, so this is an upper-bound persistence estimate.
-    for sid,s in all_s.items():
-        model=s.get("model","unknown"); cr,rr=rate_for(rates,model)
-        s.update({"inputRate":rr.get("inputPerToken") or 0,"cacheRate":cr,"writeRate":rr.get("cacheWritePerToken") or 0,"outputRate":rr.get("outputPerToken") or 0})
-        s["ownCost"]=merge_cost(s); s["peakContext"]=max((context_size(c) for c in s["calls"]),default=0)
-        s["carryCost"],s["cachedInputCost"]=attribute_carry(s["calls"],s["tools"],cr)
+    for s in all_s.values():
+        calls = s["calls"]
+        price_calls(calls, rates)
+        s["ownCost"] = sum(c["ownCost"] for c in calls if c["ownCost"] is not None)
+        s["unpricedCalls"] = sum(c["ownCost"] is None for c in calls)
+        s["peakContext"] = max((context_size(c) for c in calls), default=0)
+        s["carryCost"], s["cachedInputCost"] = attribute_carry(calls, s["tools"])
         s["baseContextCost"]=max(0.,s["cachedInputCost"]-s["carryCost"])
         assert s["carryCost"] <= s["cachedInputCost"] + 1e-9
         n=len(s["calls"]); carry=s["tools"]
@@ -370,8 +375,26 @@ def main(argv=None):
     top=ranked[:10]; rest=ranked[10:]; rng=random.Random(seed); chosen=rng.sample(rest,min(20,len(rest)))
     selected=top+chosen
     out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth between a tool call and the next model call, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project/role/title as unknown."]}
-    for sid,s in selected:
-        out["sessions"].append({"title":s["title"],"project":s["project"],"role":s["role"],"model":s["model"],"calls":s["callsCount"],"peakContext":s["peakContext"],"ownCost":round(s["ownCost"],6),"cachedInputCost":round(s["cachedInputCost"],6),"carryCost":round(s["carryCost"],6),"baseContextCost":round(s["baseContextCost"],6),"compactions":s["compactions"],"modelCalls":[{"input":c["input"],"cachedInput":c["cached"],"output":c["output"],"context":context_size(c)} for c in s["calls"]],"tools":[{k:v for k,v in t.items() if k not in ("fileHash","callIndex","epoch")} for t in s["carry"]]})
+    unpriced = sum(s["unpricedCalls"] for _, s in selected)
+    if unpriced:
+        pricing_note = f"Cost figures and cost rankings exclude {unpriced} sampled calls with missing model rates."
+        out["limitations"].append(pricing_note)
+    for _, s in selected:
+        out["sessions"].append({
+            "title": s["title"], "project": s["project"], "role": s["role"], "model": s["model"],
+            "calls": s["callsCount"], "unpricedCalls": s["unpricedCalls"], "peakContext": s["peakContext"],
+            "ownCost": round(s["ownCost"], 6) if s["unpricedCalls"] < s["callsCount"] else None,
+            "cachedInputCost": round(s["cachedInputCost"], 6), "carryCost": round(s["carryCost"], 6),
+            "baseContextCost": round(s["baseContextCost"], 6), "compactions": s["compactions"],
+            "modelCalls": [
+                {"model": c["model"], "input": c["input"], "cachedInput": c["cached"],
+                 "output": c["output"], "context": context_size(c),
+                 "ownCost": round(c["ownCost"], 6) if c["ownCost"] is not None else None}
+                for c in s["calls"]
+            ],
+            "tools": [{k: v for k, v in t.items() if k not in ("fileHash", "callIndex", "epoch")}
+                      for t in s["carry"]],
+        })
     for name,group in (("top10",top),("random20",chosen)):
         cats=collections.Counter(); totals=0; outputs=collections.Counter(); reread=collections.defaultdict(list); cached_total=0
         for _,s in group:
@@ -380,7 +403,19 @@ def main(argv=None):
                 cats[t["category"]]+=t["carryCost"]; totals+=t["carryCost"]; outputs[(t["name"],t["category"])]+=t["carryCost"]
                 if t.get("fileHash"): reread[(t["fileHash"],t.get("extension"))].append(t["carryCost"])
         reread_cost=sum(sum(vals) for vals in reread.values() if len(vals)>1)
-        out["groups"][name]={"sessionCost":round(sum(s["ownCost"] for _,s in group),6),"cachedInputCost":round(cached_total,6),"carryCost":round(totals,6),"baseContextCost":round(max(0,cached_total-totals),6),"carryInvariantPass":totals<=cached_total+1e-9,"carryByCategory":{k:round(v,6) for k,v in cats.items()},"carryShareOfCachedInputCostPercent":round(100*totals/cached_total,2) if cached_total else 0,"carryShareOfSessionCostPercent":round(100*totals/sum(s["ownCost"] for _,s in group),2) if group else 0,"topOutputTypes":[{"tool":k[0],"category":k[1],"carryCost":round(v,6)} for k,v in outputs.most_common(10)],"rereadCarryCost":round(reread_cost,6),"rereadFiles":sum(len(v)>1 for v in reread.values())}
+        session_cost = sum(s["ownCost"] for _, s in group)
+        out["groups"][name] = {
+            "sessionCost": round(session_cost, 6), "cachedInputCost": round(cached_total, 6),
+            "unpricedCalls": sum(s["unpricedCalls"] for _, s in group),
+            "carryCost": round(totals, 6), "baseContextCost": round(max(0, cached_total - totals), 6),
+            "carryInvariantPass": totals <= cached_total + 1e-9,
+            "carryByCategory": {k: round(v, 6) for k, v in cats.items()},
+            "carryShareOfCachedInputCostPercent": round(100 * totals / cached_total, 2) if cached_total else 0,
+            "carryShareOfSessionCostPercent": round(100 * totals / session_cost, 2) if session_cost else 0,
+            "topOutputTypes": [{"tool": k[0], "category": k[1], "carryCost": round(v, 6)}
+                               for k, v in outputs.most_common(10)],
+            "rereadCarryCost": round(reread_cost, 6), "rereadFiles": sum(len(v) > 1 for v in reread.values()),
+        }
     selected_tools=[t for _,s in selected for t in s["tools"]]
     distribution=collections.Counter(t["category"] for t in selected_tools)
     size_stats={}
@@ -394,8 +429,18 @@ def main(argv=None):
     out["invariant"]={"sessionsChecked":len(selected),"allSessionsPass":all(s["carryCost"]<=s["cachedInputCost"]+1e-9 for _,s in selected),"definition":"Each call's carried tool-output tokens are budgeted against that call's cached input tokens."}
     out["runtimeSeconds"]=round(time.monotonic()-started,3)
     atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2) + '\n').encode(), 0o600))
-    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: 10 highest own-cost sessions plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.","","| Title | Project | Role | Model | Calls | Peak context | Own cost |","|---|---|---|---|---:|---:|---:|"]
-    for x in out["sessions"]:md.append(f"| {x['title']} | {x['project']} | {x['role']} | {x['model']} | {x['calls']} | {x['peakContext']:,} | ${x['ownCost']:.4f} |")
+    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: 10 highest own-cost sessions plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
+    if unpriced:
+        md += [pricing_note, ""]
+    md += ["| Title | Project | Role | Model | Calls | Peak context | Own cost |",
+           "|---|---|---|---|---:|---:|---:|"]
+    for x in out["sessions"]:
+        cost = "Unknown"
+        if x["ownCost"] is not None:
+            cost = f"${x['ownCost']:.4f}"
+            if x["unpricedCalls"]:
+                cost += " (priced subtotal)"
+        md.append(f"| {x['title']} | {x['project']} | {x['role']} | {x['model']} | {x['calls']} | {x['peakContext']:,} | {cost} |")
     md += ["","## Carry cost and re-reads",""]
     for g in ("top10","random20"):
         x=out["groups"][g]
