@@ -509,8 +509,8 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(quota_log.changed_rows(rows, {"codex": "2026-11-06T09:55:00Z"}), [])
         self.assertEqual(quota_log.changed_rows(rows, {}), rows)
         self.assertTrue(usage_report.is_subscription("opencode_go", "example-model"))
-        self.assertTrue(usage_report.is_subscription("opencode", "token-plan-model"))
-        self.assertTrue(usage_report.is_subscription("opencode/minimax", "MiniMax-M3.1-Flash"))
+        self.assertTrue(usage_report.is_subscription("opencode", "minimax-token-plan/example-model"))
+        self.assertFalse(usage_report.is_subscription("opencode/minimax", "MiniMax-M3.1-Flash"))
 
     def test_tokens(self):
         row = {"breakdown": {"uncachedInputTokens": 100, "cachedInputTokens": 200, "cacheCreationTokens": 50, "outputTokens": 10}}

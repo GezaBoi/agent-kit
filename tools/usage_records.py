@@ -1,4 +1,5 @@
 """Shared input validation and transcript access for local usage reporting."""
+import errno
 import hashlib
 import json
 import os
@@ -130,6 +131,24 @@ def regular_file(path):
                 yield stream
         else:
             yield None
+
+
+def open_regular_fd(path, flags=os.O_RDONLY, *, mode=0o600):
+    """Open a regular file for a caller that owns the descriptor and locking."""
+    with _directory(path.parent) as directory_fd:
+        try:
+            fd = os.open(path.name, flags | os.O_NONBLOCK | os.O_NOFOLLOW, mode, dir_fd=directory_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"{path.name} must be a regular file") from exc
+            raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path.name} must be a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _walk_files(path, directory_fd, suffix, recursive, missing):

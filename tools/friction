@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from machine import project_context, registered_project
-from friction_store import (ESTIMATE_FIELDS, Store, digest, import_json, import_md, project_file,
+from friction_store import (ESTIMATE_FIELDS, Store, digest, first_event_line, import_json, import_md, project_file,
                             safe_directory, validate_config, known_directories, directory_items, json_payload)
 
 
@@ -24,6 +24,11 @@ def markdown(items, detailed=False):
     fields=('id','project','what','lost_minutes','estimated_tokens','estimated_usd','count','kind','state','owner','fix_idea')
     def cell(value):
         return ('unknown' if value is None else str(value)).replace('|','\\|').replace('\n','<br>')
+    def field_value(item, key):
+        value = item.get(key, '')
+        if key == 'lost_minutes' and value is not None and item.get('unknown_lost_minutes_occurrences'):
+            return f'{value:g} (known subtotal)'
+        return value
     if detailed:
         sections=[]
         for item in items:
@@ -36,7 +41,7 @@ def markdown(items, detailed=False):
             sections.append('\n'.join(lines))
         return '\n'.join(sections)
     return '| '+' | '.join(fields)+' |\n| '+' | '.join('---' for _ in fields)+' |\n'+''.join(
-        '| '+' | '.join(cell(item.get(key,'')) for key in fields)+' |\n' for item in items)
+        '| '+' | '.join(cell(field_value(item, key)) for key in fields)+' |\n' for item in items)
 
 
 class Parser(argparse.ArgumentParser):
@@ -95,21 +100,21 @@ def main():
     directory=safe_directory(os.environ.get('AGENT_KIT_FRICTION_DIR') or config.get('storage_dir') or
                   default_root)
     path=project_file(directory,project)
-    if path.exists() and not project.isdecimal():
+    all_projects = a.action == 'digest' and a.all_projects
+    stored = None
+    if not all_projects and not project.isdecimal():
         # Case-insensitive filesystems map Project-c.jsonl and project-c.jsonl to one history; adopt its spelling.
-        with path.open() as stream:
-            line=stream.readline()
-        try: stored=json.loads(line)['item']['project'] if line else None
-        except (ValueError,KeyError,TypeError): stored=None
+        try:
+            line = first_event_line(path)
+        except FileNotFoundError:
+            line = ''
+        if line:
+            stored = json.loads(line)['item']['project']
         if isinstance(stored,str) and stored!=project and stored.casefold()==project.casefold(): project=stored
-    if not (a.action=='digest' and a.all_projects) and not chosen.new_project:
-        known=registered_project(project)
-        if path.exists() and not project.isdecimal():
-            with path.open() as stream:
-                line=stream.readline()
-                if line: known=known or json.loads(line)['item']['project']==project
+    if not all_projects and not chosen.new_project:
+        known = registered_project(project) or stored == project
         if not known: raise ValueError('unrecognized/numeric project '+repr(project)+'; use --new-project explicitly or sync a matching registry overlay')
-    directories=[] if getattr(a,'dry_run',False) else known_directories(default_root,directory)
+    directories = [] if getattr(a, 'dry_run', False) else known_directories(default_root, directory, include_new=not all_projects)
     store=Store(path,project,config)
     if a.action=='add':
         data={key:getattr(a,key) for key in ('id','what','cause','confidence','kind','scope','fix_idea','owner',

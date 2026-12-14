@@ -108,10 +108,31 @@ def summary(start, end, usage, friction, audit):
     status = pricing.get('status', coverage_status(calls > incomplete or subtotal > 0, incomplete))
     cost = covered_dollars(subtotal, status)
     cost_text = 'list-price equivalents unavailable' if status == 'unavailable' else f'{cost} at list-price equivalents'
+    source_coverage = snapshot.get('usageSourceCoverage', {})
+    source_issues = []
+    for key, singular, plural in (
+        ('unavailableSources', 'source unavailable or degraded', 'sources unavailable or degraded'),
+        ('malformedRows', 'malformed row skipped during scanning', 'malformed rows skipped during scanning'),
+        ('invalidCounterRows', 'invalid token counter row skipped during scanning', 'invalid token counter rows skipped during scanning'),
+        ('incompleteCodexObservations', 'incomplete Codex counter observation', 'incomplete Codex counter observations'),
+        ('ambiguousClaudeSnapshots', 'ambiguous Claude cache snapshot', 'ambiguous Claude cache snapshots'),
+        ('ambiguousOpenCodeCalls', 'OpenCode call with ambiguous reasoning counters', 'OpenCode calls with ambiguous reasoning counters'),
+        ('zeroRowProviderDays', 'provider-day with session files and zero recorded calls',
+         'provider-days with session files and zero recorded calls'),
+    ):
+        issues = count(source_coverage.get(key, 0))
+        if issues:
+            source_issues.append(f'{issues:,} {singular if issues == 1 else plural}')
+    usage_line = f'Usage: {calls:,} calls and {cost_text}.'
+    if source_issues:
+        usage_line = (f'Usage: {calls:,} recorded calls and {cost_text}.'
+                      if calls else 'Usage: 0 recorded calls. List-price equivalents unavailable for skipped usage.')
     lines = [
         f'Weekly efficiency summary for {start} through {end}',
-        f'Usage: {calls:,} calls and {cost_text}.',
+        usage_line,
     ]
+    if source_issues:
+        lines.append('Usage-source coverage is incomplete (' + ', '.join(source_issues) + ').')
     if incomplete:
         lines.append(f'Usage pricing is incomplete for {incomplete:,} of {calls:,} calls.')
     if estimated:
@@ -121,7 +142,11 @@ def summary(start, end, usage, friction, audit):
         repeat = count(item['count'])
         interruptions = count(item['human_interruptions'])
         minutes = item.get('lost_minutes')
+        unknown = count(item.get('unknown_lost_minutes_occurrences', 0))
         duration = f'{nonnegative_number(minutes):g} minutes lost' if minutes is not None else 'time lost unavailable'
+        if minutes is not None and unknown:
+            occurrence = 'occurrence' if unknown == 1 else 'occurrences'
+            duration = f'{minutes:g} known minutes lost (duration missing for {unknown:,} {occurrence})'
         key = item.get('id')
         reference = f' ({key})' if isinstance(key, str) and re.fullmatch(r'[0-9a-f]{12}', key) else ''
         lines.append(f'  Ranked item {rank}{reference}: {repeat} occurrences, {interruptions} human interruptions, {duration}.')

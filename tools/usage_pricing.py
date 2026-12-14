@@ -26,6 +26,7 @@ _MINIMAX_COMPARISONS = {
     "minimax-m3": (.30e-6, .06e-6, 1.20e-6),
     "minimax-m3.1-flash": (.15e-6, .015e-6, .60e-6),
 }
+_CLAUDE_PROVIDERS = ("claude", "claude-code", "anthropic")
 
 
 @dataclass(frozen=True)
@@ -58,15 +59,27 @@ class PricingResult:
 def _configured_rates(provider, model, rates):
     backend = provider.rsplit("/", 1)[-1]
     bare_model = model.rsplit("/", 1)[-1]
-    keys = [f"{provider}/{model}", f"{backend}/{model}", model]
+    qualifiers = [provider, backend, None]
     if provider.startswith("opencode"):
-        keys.append(f"opencode/{model}")
+        qualifiers.append("opencode")
+    keys = [(f"{qualifier}/{model}", model) if qualifier is not None else (model, None)
+            for qualifier in qualifiers]
     if bare_model != model:
-        keys.append(bare_model)
+        keys.append((bare_model, None))
+    if backend.casefold() in _CLAUDE_PROVIDERS:
+        keys.extend((f"{alias}/{model}", model) for alias in _CLAUDE_PROVIDERS if alias != backend.casefold())
 
     resolved = {}
-    for key in dict.fromkeys(keys):
+    for key, qualified_model in dict.fromkeys(keys):
         entry = rates.get(key)
+        if entry is None and qualified_model is not None:
+            folded_key = key.casefold()
+            suffix = f"/{qualified_model}"
+            matches = [candidate for candidate in rates if isinstance(candidate, str)
+                       and candidate.endswith(suffix) and candidate.casefold() == folded_key]
+            if len(matches) == 1:
+                key, = matches
+                entry = rates[key]
         if not isinstance(entry, Mapping):
             continue
         for component, field in _RATE_KEYS.items():

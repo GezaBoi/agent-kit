@@ -185,7 +185,7 @@ def attribute_carry(calls, tools, cost_budget=None):
 def day(value):
     try:
         return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone().date()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OSError, OverflowError):
         return None
 
 

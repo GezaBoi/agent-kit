@@ -29,8 +29,8 @@ from tools.quota_log import history_path
 
 def load(path, default=None):
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        with regular_file(Path(path).expanduser().absolute()) as stream:
+            return json.load(stream) if stream is not None else default
     except (OSError, ValueError, RecursionError):
         return default
 
@@ -95,7 +95,7 @@ def model_key(provider, model):
     return value.rsplit("/", 1)[-1] if provider_family(provider) == "opencode" else value
 
 
-def normalize_role(value, candidates=()):
+def normalize_role(value, candidates=(), *, review_aliases=True):
     compact = re.sub(r"[^a-z0-9]+", " ", text(value, "").casefold()).strip()
     candidates = set(candidates)
     direct = {
@@ -108,9 +108,9 @@ def normalize_role(value, candidates=()):
     }
     if compact in direct:
         return direct[compact]
-    if "review" in compact or "reviewer" in compact:
-        # Astra's configured profile is semantically distinct; the model column keeps
-        # Sol and Astra reviews visible independently even when a generic label says Reviewer.
+    if compact == "code reviewer" and not review_aliases:
+        return "Code Reviewer"
+    if review_aliases and "review" in compact:
         if "Risk Reviewer" in candidates and "Code Reviewer" not in candidates:
             return "Risk Reviewer"
         return "Code Reviewer"
@@ -123,7 +123,8 @@ def profile_maps(config):
         name = text(p.get("name"))
         if not name:
             continue
-        name = normalize_role(name) if normalize_role(name) != "unknown" else name
+        canonical = normalize_role(name, review_aliases=False)
+        name = canonical if canonical != "unknown" else name
         by_name[name.casefold()] = name
         if profile_id := text(p.get("id")):
             by_id[profile_id] = name
@@ -170,7 +171,17 @@ def role(agent, profiles):
 
 
 def explicit_role(agent, provider, candidates, definitions):
-    normalized = normalize_role(as_object(agent.get("labels")).get("role"), candidates)
+    label = text(as_object(agent.get("labels")).get("role"), "").strip()
+    if not label:
+        return "unknown"
+    configured = next((name for name, _, _ in definitions if name.casefold() == label.casefold()), None)
+    normalized = normalize_role(label, candidates, review_aliases=False)
+    if configured:
+        normalized = configured
+    elif re.fullmatch(r"(?:code[ -])?review(?:er)?", label, re.I):
+        normalized = normalize_role(label, candidates)
+    elif normalized == "unknown":
+        normalized = label
     # A configured role can support multiple providers. An explicit label
     # supplies the role for older records or installations lacking that profile.
     providers = {p for name, p, _ in definitions if name == normalized}
@@ -315,9 +326,12 @@ def deliverable_coverage(stats):
 
 
 def is_subscription(provider, model):
-    model = str(model).casefold()
-    provider = str(provider).casefold()
-    return "opencode_go" in provider or "token-plan" in model or "token_plan" in model or model in ("minimax-m3", "minimax-m3.1-flash")
+    plans = {"opencode-go", "minimax-token-plan", "minimax-coding-plan"}
+    backend = provider.casefold().replace("_", "-").rsplit("/", 1)[-1]
+    if backend in plans:
+        return True
+    model_backend, separator, _ = model.casefold().replace("_", "-").partition("/")
+    return backend == "opencode" and bool(separator) and model_backend in plans
 
 
 def benchmark_roots(benchmark_dir, temp_root=None):
@@ -451,7 +465,7 @@ def profile_project_maps(home, paseo, benchmark_dir=None):
     return profiles, projects, agents, by_id, agents, git_projects, benchmarks
 
 
-def usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, benchmarks):
+def usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, benchmarks, *, private_metadata=False):
     @functools.cache
     def resolve_cwd(cwd):
         return project_for_cwd(cwd, project_roots, git_projects, benchmarks)
@@ -461,6 +475,8 @@ def usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, 
         # A parent can supply project and deliverable context for its Claude
         # Code subagent. Role attribution stays with the child.
         role_name = role_for_usage(None if row.get("subagent") else agent, row, profiles)
+        if not private_metadata:
+            role_name = normalize_role(role_name)
         project = resolve_cwd(text(row.get("cwd")))
         current = agent
         seen_agents = set()
@@ -748,30 +764,57 @@ def read_claude(root, start, end, rows, missing, diagnostics):
     return merged, added, scanned, disk_days
 
 
+_UNAVAILABLE_QUOTA = object()
+
+
 def quota_lines(readings, codex_weekly):
     lines = []
     weekly_seen = False
-    for provider, data in (readings or {}).get("providers", {}).items():
-        for item in data.get("readings", []):
+    providers = as_object(readings).get("providers")
+    unavailable = not isinstance(providers, dict)
+    rejected = int(unavailable and readings is not _UNAVAILABLE_QUOTA)
+    for provider, data in as_object(providers).items():
+        items = as_object(data).get("readings", [])
+        if not text(provider) or not isinstance(data, dict) or not isinstance(items, list):
+            rejected += 1
+            continue
+        for item in items:
+            if not isinstance(item, dict) or not text(item.get("kind")):
+                rejected += 1
+                continue
             if item.get("kind") != "quota":
                 continue
-            label, percent = item.get("label") or item.get("id"), item.get("percent")
-            if provider == "codex" and (item.get("id") == "weekly" or str(label).lower() == "weekly"):
+            label, reading_id, percent = item.get("label"), item.get("id"), item.get("percent")
+            window = item.get("window")
+            reset = as_object(window).get("resetsAt")
+            if ((percent is not None and (type(percent) not in (int, float) or not 0 <= percent <= 100))
+                    or (window is not None and not isinstance(window, dict))
+                    or (label not in (None, "") and not text(label))
+                    or (reading_id not in (None, "") and not text(reading_id))
+                    or (reset is not None and (type(reset) not in (int, float, str) or iso_day(reset) is None))
+                    or not (label or reading_id)):
+                rejected += 1
+                continue
+            label = label or reading_id
+            if provider == "codex" and (reading_id == "weekly" or label.casefold() == "weekly"):
                 weekly_seen = True
                 if percent is None:
                     lines.append(codex_weekly_line(codex_weekly, "Paseo supplied no percentage"))
                     continue
-            if (provider == "codex" and (item.get("id") == "session" or str(label).lower() == "session")
+            if (provider == "codex" and (reading_id == "session" or label.casefold() == "session")
                     and codex_weekly and codex_weekly["primaryOnly"]):
-                session_reset = epoch((item.get("window") or {}).get("resetsAt"))
+                session_reset = epoch(reset)
                 if session_reset is not None and session_reset == epoch(codex_weekly.get("resetsAt")):
                     lines.append(f"- codex {label}: unavailable (Paseo labeled the weekly reading as Session)")
                     continue
             value = f"{percent}%" if percent is not None else "unavailable (Paseo supplied no percentage)"
             lines.append(f"- {provider} {label}: {value}")
     if not weekly_seen:
-        reason = "Paseo quota cache unavailable" if readings is None else "Paseo supplied no Codex weekly reading"
+        reason = ("Paseo quota cache unavailable" if unavailable
+                  else "Paseo supplied no Codex weekly reading")
         lines.append(codex_weekly_line(codex_weekly, reason))
+    if rejected:
+        lines.append(f"- Malformed current quota entries skipped: {rejected}.")
     return lines
 
 
@@ -787,19 +830,25 @@ def build(args):
     paseo = Path(getattr(args, "paseo_home", None) or (home / ".paseo" if home else local_paseo_home())).expanduser()
     opencode_db = opencode / "opencode.db"
     missing = []
+    missing_usage = []
     diagnostics = ReadDiagnostics()
     private_metadata = getattr(args, "private_metadata", False)
     cache_path = paseo / "usage-limits/scan-cache.json"
     cache = load(cache_path)
     if cache is None:
         missing.append(str(cache_path))
+        if os.path.lexists(cache_path):
+            missing_usage.append(str(cache_path))
+    elif not isinstance(cache, dict) or not isinstance(cache.get("files", {}), dict):
+        diagnostics.malformed_rows += 1
     rates = rate_table(load(paseo / "usage-limits/model-rates.json"))
-    readings = load(paseo / "usage-limits/last-readings.json")
-    if readings is None:
+    readings = load(paseo / "usage-limits/last-readings.json", _UNAVAILABLE_QUOTA)
+    if readings is _UNAVAILABLE_QUOTA:
         missing.append(str(paseo / "usage-limits/last-readings.json"))
     profiles, project_roots, agents, agent_ids, _, git_projects, benchmarks = profile_project_maps(
         home or Path.home(), paseo, getattr(args, "benchmarks", None))
-    attribute = usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, benchmarks)
+    attribute = usage_attribution(profiles, project_roots, agents, agent_ids, git_projects, benchmarks,
+                                  private_metadata=private_metadata)
 
     def agent_title(aid):
         if private_metadata:
@@ -812,9 +861,9 @@ def build(args):
     reviewer = reviewer_options(load(paseo / "config.json", {}))
     start = dt.date.fromisoformat(args.since)
     end = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now().date()
-    native_codex, codex_coverage = read_codex(codex, start, end, missing, diagnostics)
     seen = set()
     codex_cache, other_cache = [], []
+    historical_diagnostics = ReadDiagnostics()
     for source, entry in as_object(as_object(cache).get("files")).items():
         if not text(source) or not isinstance(entry, dict) or not isinstance(entry.get("rows", []), list):
             diagnostics.malformed_rows += 1
@@ -830,13 +879,15 @@ def build(args):
             timestamp = r.get("timestampMs", r.get("timestamp"))
             day = iso_day(timestamp)
             if not day:
+                diagnostics.malformed_rows += 1
                 continue
             key = text(r.get("dedupKey"))
-            if family != "claude" and not start <= day <= end:
+            in_window = start <= day <= end
+            if family not in ("claude", "codex") and not in_window:
                 continue
             if family not in ("claude", "codex") and key and (provider, key) in seen:
                 continue
-            components = _cache_token_components(r, diagnostics)
+            components = _cache_token_components(r, diagnostics if in_window else historical_diagnostics)
             if components is None:
                 continue
             counts, long_ttl = components
@@ -849,7 +900,8 @@ def build(args):
                     child_path=bool(parent), identity=claude_usage.cache_identity(r), cache_key=key,
                 )
             elif family == "codex":
-                row.update(sid=text(r.get("sessionId")) or suffix or stem,
+                cache_session_id = text(r.get("sessionId")) or suffix
+                row.update(sid=cache_session_id or stem, cache_session_id=cache_session_id,
                            response_id=codex_usage.cache_response_id(r))
                 codex_cache.append(row)
                 continue
@@ -857,9 +909,10 @@ def build(args):
                 seen.add((provider, key))
             other_cache.append(row)
 
-    rows = codex_usage.reconcile_cache(native_codex, codex_cache) + other_cache
-    rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(claude, start, end, rows, missing, diagnostics)
-    rows.extend(read_opencode(opencode_db, start, end, missing))
+    rows, codex_coverage = read_codex(codex, start, end, missing_usage, diagnostics, cache_rows=codex_cache)
+    rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(
+        claude, start, end, rows + other_cache, missing_usage, diagnostics)
+    rows.extend(read_opencode(opencode_db, start, end, missing_usage))
 
     totals = defaultdict(lambda: [0, 0, 0, 0, 0.0, 0])
     provider_role_costs = defaultdict(float)
@@ -901,8 +954,10 @@ def build(args):
         t = totals[key]; t[0] += u; t[1] += c; t[2] += cc; t[3] += o; t[4] += cost; t[5] += 1
         if not a:
             unattributed[provider] += 1
-        if a and not r.get("subagent") and ro != "unknown" and normalize_role(a["labels"].get("role"), [ro]) == ro:
-            labeled_role_providers[ro].add(provider_family(provider))
+        if a and not r.get("subagent") and ro != "unknown":
+            labeled_role = explicit_role(a, provider_family(provider), [ro], profiles[4])
+            if ro == (labeled_role if private_metadata else normalize_role(labeled_role)):
+                labeled_role_providers[ro].add(provider_family(provider))
         provider_role_costs[(provider, ro)] += cost
         model_role_costs[(model, ro)] += cost
         lead = deliverable_leads.get(a["id"]) if a else None
@@ -976,7 +1031,7 @@ def build(args):
     out += ["", "## Provider and model", "", "| Provider | Model | Input | Cached | Cache create | Output | Total tokens | Cost | Spend share | Calls |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for (p, m), t in sorted(totals.items(), key=lambda x: -x[1][4]):
         component_coverage = model_pricing[p, m]
-        tags = (" (subscription (list-price comparison))" if any(x["model"] == m and x["subscription"] for x in all_call_rows) else "")
+        tags = " (subscription (list-price comparison))" if is_subscription(p, m) else ""
         if component_coverage["estimated"]:
             tags += " (estimate)"
         model_cost = covered_dollars(t[4], coverage_status(component_coverage["known"], component_coverage["incomplete"]))
@@ -1026,6 +1081,8 @@ def build(args):
     # Explicit labels supplement the configured role/provider pairs.
     allowed_role_providers = labeled_role_providers
     for name, p, _ in profiles[4]:
+        if not private_metadata:
+            name = normalize_role(name)
         allowed_role_providers[name].add(p)
     allowed_role_providers["Claude Code User"].add("claude")
     allowed_role_providers["Claude Code Subagent (unlinked)"].add("claude")
@@ -1053,7 +1110,7 @@ def build(args):
             delta = 0.0
         out.append(f"  - {p}: ${role_sum:.2f} / ${model_sum:.2f}; delta ${delta:+.6f}.")
     out.append("- Impossible role/provider pairs: " + (", ".join(f"{r}/{p} ${cost:.2f}" for p, r, cost in impossible) if impossible else "none" ) + ".")
-    out.append(f"- Missing or unreadable source files: {len(missing)}.")
+    out.append(f"- Missing or unreadable source files: {len(set(missing + missing_usage))}.")
     data_coverage = {}
     for provider in sorted({provider_family(r['provider']) for r in rows} | {'codex', 'claude', 'opencode'}):
         subset = [r for r in rows if provider_family(r['provider']) == provider]
@@ -1064,6 +1121,15 @@ def build(args):
         gaps = sorted(str(d) for d in disk_days if d and start <= d <= end and d not in days)
         data_coverage[provider] = dict(filesScanned=files, daysWithData=len(days), zeroRowDays=gaps)
         out.append(f"- Data coverage — {provider}: {files} files scanned; {len(days)} days with data." + (f" **WARNING: session files but ZERO rows on {', '.join(gaps)}.**" if gaps else ''))
+    usage_source_coverage = {
+        "unavailableSources": len(set(missing_usage)),
+        "malformedRows": diagnostics.malformed_rows,
+        "invalidCounterRows": diagnostics.invalid_counters,
+        "incompleteCodexObservations": diagnostics.incomplete_codex,
+        "ambiguousClaudeSnapshots": getattr(diagnostics, "ambiguous_claude", 0),
+        "ambiguousOpenCodeCalls": ambiguous_calls,
+        "zeroRowProviderDays": sum(len(coverage["zeroRowDays"]) for coverage in data_coverage.values()),
+    }
     qhistory = read_quota_history(history_path(home, getattr(args, "state_dir", None)), start, end, diagnostics)
     out.extend(f"- {line}" for line in diagnostics.summary())
     out += ["", "## Quota history (window)", ""]
@@ -1082,7 +1148,7 @@ def build(args):
         out.append(f"| {project} | {count if count is not None else 'unavailable'} | ${cost:.2f} | {'$%.2f' % (cost/count) if count else 'n/a'} |")
     snapshot = make_snapshot(start, end, dimensions, all_call_rows, waste_flags, cheap_share, qhistory, merged)
     snapshot["deliverables"] = deliverable_json
-    snapshot["facts"] = [dict(day=k[0], project=k[1], deliverable=k[2], deliverableName=k[3], role=k[4], provider=k[5], model=k[6],
+    snapshot["facts"] = [dict(day=k[0], project=k[1], deliverable=k[2], deliverableName=k[3], role=k[4], roleCategory=normalize_role(k[4]), provider=k[5], model=k[6],
                               tokens=v["totalTokens"], **v)
                           for k, v in sorted(fact_stats.items(), key=lambda item: tuple("" if x is None else x for x in item[0]))]
     snapshot["agents"] = [dict(id=sid if private_metadata else display_id("agent", sid), title=agent_title(sid),
@@ -1091,6 +1157,7 @@ def build(args):
                                lastActivity=dt.datetime.fromtimestamp(max(ast['times']), dt.timezone.utc).isoformat())
                           for sid, ast in sorted(agent_stats.items(), key=lambda item: -item[1]['cost']) if ast['times']]
     snapshot["dataCoverage"] = data_coverage
+    snapshot["usageSourceCoverage"] = usage_source_coverage
     snapshot["unpricedModelCalls"] = sum(unpriced.values())
     snapshot["pricingCoverage"] = {
         "status": status, "incompleteCalls": pricing["incomplete"], "estimatedCalls": pricing["estimated"],
@@ -1104,7 +1171,7 @@ def build(args):
                             "missingDeliverableCost": missing_deliverable_cost,
                             "unattributedCost": unattributed_cost, **deliverable_split}
     if args.compare:
-        prev = load(args.compare)
+        prev = as_object(load(args.compare))
         if prev:
             out += ["", "## Week over week", ""] + compare_snapshots(snapshot, prev)
     data = {"agent_stats": agent_stats, "agent_ids": agent_ids, "profiles": profiles, "totals": totals, "rows": rows, "claude_log_rows": claude_log_rows, "snapshot": snapshot, "unknown_role_share": 100*(unknown_role/total_spend) if total_spend else 0,
