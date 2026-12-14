@@ -1,0 +1,234 @@
+import datetime as dt
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from tools import context_audit, usage_report
+from tools.usage_records import ReadDiagnostics, transcript_streams
+
+
+DAY = dt.date(2026, 1, 2)
+TIMESTAMP = "2026-01-02T12:00:00"
+
+
+def event(kind, timestamp=TIMESTAMP, **payload):
+    return dict(type=kind, timestamp=timestamp, payload=payload)
+
+
+def direct(response, usage=None, timestamp=TIMESTAMP, **payload):
+    return event("token_usage_record", timestamp, response_id=response,
+                 usage=usage if usage is not None else dict(output_tokens=10), **payload)
+
+
+def snapshot(total, last=None, timestamp=TIMESTAMP, **payload):
+    def usage(counts):
+        return dict(output_tokens=counts) if isinstance(counts, int) else counts
+
+    return event("event_msg", timestamp, type="token_count",
+                 info=dict(total_token_usage=usage(total), last_token_usage=usage(last)), **payload)
+
+
+class CodexUsageTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def write(self, records, name="session", folder="sessions"):
+        path = self.root / folder / f"{name}.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    def readers(self, start=DAY, end=DAY):
+        report_notes, audit_notes = ReadDiagnostics(), ReadDiagnostics()
+        rows, _ = usage_report.read_codex(self.root, start, end, [], report_notes)
+        with patch.multiple(context_audit, START=start, END=end):
+            streams = (stream for folder in ("archived_sessions", "sessions")
+                       for stream in transcript_streams(self.root, folder))
+            sessions = context_audit.parse_codex(streams, {}, audit_notes)
+        return rows, sessions, report_notes, audit_notes
+
+    def assert_counts(self, expected, **window):
+        rows, sessions, _, _ = self.readers(**window)
+        with self.subTest(reader="report"):
+            self.assertEqual([row["tok"] for row in rows], expected)
+        with self.subTest(reader="audit"):
+            self.assertEqual([tuple(call[key] for key in ("input", "cached", "cacheCreate", "output"))
+                              for session in sessions.values() for call in session["calls"]], expected)
+
+    def test_cache_reads_and_writes_partition_input(self):
+        self.write([direct("response-1", dict(input_tokens=100, cached_input_tokens=40,
+                                             cache_write_input_tokens=60, output_tokens=10,
+                                             total_tokens=110))])
+        self.assert_counts([(0, 40, 60, 10)])
+
+    def test_delayed_mirror_and_repeated_snapshot(self):
+        self.write([direct("response-1"), snapshot(10, 10, "2026-01-02T12:01:01"),
+                    snapshot(10, 10, "2026-01-02T12:02:00")])
+        self.assert_counts([(0, 0, 0, 10)])
+
+    def test_equal_usage_with_distinct_response_ids_counts_both(self):
+        self.write([direct("response-1"), snapshot(10, 10, "2026-01-02T13:00:00",
+                                                    response_id="response-2")])
+        self.assert_counts([(0, 0, 0, 10)] * 2)
+
+    def test_response_id_joins_mirror_logged_before_direct(self):
+        self.write([snapshot(10, 10, response_id="response-1"),
+                    direct("response-1", timestamp="2026-01-02T13:00:00", model="explicit")])
+        self.assert_counts([(0, 0, 0, 10)])
+        rows, sessions, _, _ = self.readers()
+        self.assertEqual(rows[0]["model"], "explicit")
+        self.assertEqual(sessions["session"]["calls"][0]["model"], "explicit")
+
+    def test_equal_usage_in_different_turns_counts_both(self):
+        self.write([event("turn_context", turn_id="turn-1"), direct("response-1"),
+                    event("turn_context", turn_id="turn-2"),
+                    snapshot(10, 10, "2026-01-02T12:00:01", turn_id="turn-2")])
+        self.assert_counts([(0, 0, 0, 10)] * 2)
+
+    def test_next_day_quota_repeat_uses_prior_snapshot(self):
+        tomorrow = DAY + dt.timedelta(days=1)
+        self.write([snapshot(10, 10), snapshot(10, 10, "2026-01-03T12:00:00",
+                    rate_limits=dict(primary=dict(window_minutes=10080, used_percent=25)))])
+        self.assert_counts([], start=tomorrow, end=tomorrow)
+        self.assert_counts([(0, 0, 0, 10)], end=tomorrow)
+        _, coverage = usage_report.read_codex(self.root, tomorrow, tomorrow, [])
+        self.assertEqual(coverage["weeklyQuota"]["percent"], 25)
+
+    def test_counter_reset_starts_new_epoch(self):
+        self.write([snapshot(10, 10), snapshot(20, 10), event("compacted"), snapshot(10, 10)])
+        self.assert_counts([(0, 0, 0, 10)] * 3)
+
+    def test_cumulative_only_uses_deltas(self):
+        self.write([snapshot(10), snapshot(20), snapshot(20)])
+        self.assert_counts([(0, 0, 0, 10)] * 2)
+
+    def test_incomplete_cumulative_coverage_is_reported(self):
+        self.write([snapshot(dict(input_tokens=20, output_tokens=10)),
+                    snapshot(dict(input_tokens=10, output_tokens=20))])
+        rows, _, *notes = self.readers()
+        self.assertEqual([row["tok"] for row in rows], [(20, 0, 0, 10)])
+        for diagnostics in notes:
+            self.assertTrue(any("Codex usage coverage is incomplete" in note
+                                for note in diagnostics.summary()))
+
+    def test_disjoint_files_for_same_session(self):
+        self.write([event("session_meta", id="origin"), snapshot(10)], "part-1", "archived_sessions")
+        self.write([event("session_meta", id="origin"), snapshot(20, timestamp="2026-01-02T13:00:00")],
+                   "part-2")
+        self.assert_counts([(0, 0, 0, 10)] * 2)
+        _, sessions, _, _ = self.readers()
+        self.assertEqual(list(sessions), ["origin"])
+
+    def test_replay_preserves_origin_and_fork_continuation(self):
+        records = [direct("response-1", thread_id="origin"), snapshot(10, 10),
+                   snapshot(20, 10, "2026-01-02T12:01:00")]
+        self.write([event("session_meta", id="origin", cwd="/origin")] + records,
+                   "origin", "archived_sessions")
+        self.write([event("session_meta", id="fork", cwd="/fork")] + records +
+                   [snapshot(30, 10, "2026-01-02T13:00:00")], "fork")
+        rows, sessions, _, _ = self.readers()
+        self.assertEqual([(row["sid"], row["cwd"]) for row in rows],
+                         [("origin", "/origin"), ("origin", "/origin"), ("fork", "/fork")])
+        self.assertEqual({sid: len(rec["calls"]) for sid, rec in sessions.items()},
+                         {"origin": 2, "fork": 1})
+
+    def test_explicit_model_precedes_turn_context(self):
+        self.write([direct("response-1", model="native"),
+                    event("turn_context", model="stale"),
+                    snapshot(10, 10, model="legacy", response_id="response-2")])
+        rows, sessions, _, _ = self.readers()
+        self.assertEqual([row["model"] for row in rows], ["native", "legacy"])
+        self.assertEqual([c["model"] for c in sessions["session"]["calls"]], ["native", "legacy"])
+
+    def test_native_tool_origin_resolved_independently_of_output_order(self):
+        self.write([event("turn_context", turn_id="turn-1"),
+                    event("response_item", type="function_call_output", call_id="tool-1", output="x" * 80),
+                    event("response_item", type="function_call", call_id="tool-1",
+                          name="exec_command", arguments='{"cmd":"pytest -q"}', response_id="response-1"),
+                    event("response_item", type="function_call", call_id="tool-2",
+                          name="exec_command", arguments='{"cmd":"pytest -q"}', turn_id="turn-1"),
+                    direct("response-1", turn_id="turn-1"),
+                    event("turn_context", turn_id="turn-2"),
+                    snapshot(20, 10, response_id="response-2", turn_id="turn-2"),
+                    event("response_item", type="function_call_output", call_id="tool-2", output="x" * 40)])
+        _, sessions, _, _ = self.readers()
+        tools = sessions["session"]["tools"]
+        self.assertCountEqual([(t["category"], t["callIndex"], t["size"]) for t in tools],
+                              [("test:pytest", 0, 20), ("test:pytest", 0, 10)])
+
+    def test_native_tool_with_multiple_responses_in_one_turn(self):
+        self.write([event("turn_context", turn_id="turn-1"),
+                    event("response_item", type="function_call", call_id="tool-1",
+                          name="exec_command", arguments='{"cmd":"pytest -q"}'),
+                    direct("response-1", turn_id="turn-1"),
+                    direct("response-2", turn_id="turn-1"),
+                    event("response_item", type="function_call_output", call_id="tool-1", output="x" * 80)])
+        _, sessions, _, _ = self.readers()
+        tool, = sessions["session"]["tools"]
+        self.assertEqual((tool["category"], tool["callIndex"], tool["size"]), ("test:pytest", 0, 20))
+
+    def test_native_turn_id_can_match_snapshot_with_no_turn_id(self):
+        self.write([event("turn_context", model="fixture"), direct("response-1", turn_id="turn-1"),
+                    snapshot(10, 10, "2026-01-02T12:02:00")])
+        self.assert_counts([(0, 0, 0, 10)])
+
+    def test_compaction_without_counter_reset_keeps_pending_usage(self):
+        self.write([snapshot(10, 10), direct("response-2"), event("compacted"), snapshot(20, 10)])
+        self.assert_counts([(0, 0, 0, 10)] * 2)
+
+    def test_origin_metadata_wins_when_fork_is_archived(self):
+        records = [snapshot(10, 10), snapshot(20, 10, "2026-01-02T12:01:00")]
+        self.write([event("session_meta", id="origin", cwd="/origin")] + records, "origin")
+        self.write([event("session_meta", id="fork", cwd="/fork", forked_from_id="origin")] + records,
+                   "fork", "archived_sessions")
+        rows, sessions, _, _ = self.readers()
+        self.assertEqual([(row["sid"], row["cwd"]) for row in rows], [("origin", "/origin")] * 2)
+        self.assertEqual({sid: len(rec["calls"]) for sid, rec in sessions.items()}, {"origin": 2})
+
+    def test_fork_without_origin_log_keeps_its_continuation(self):
+        self.write([event("session_meta", id="fork", cwd="/fork"),
+                    direct("response-1", thread_id="origin"), snapshot(10, 10),
+                    direct("response-2", thread_id="fork", timestamp="2026-01-02T13:00:00"),
+                    snapshot(20, 10, "2026-01-02T13:00:00")], "fork")
+        rows, sessions, _, _ = self.readers()
+        self.assertEqual([(row["sid"], row["cwd"]) for row in rows], [("origin", ""), ("fork", "/fork")])
+        self.assertEqual({sid: len(rec["calls"]) for sid, rec in sessions.items()}, {"origin": 1, "fork": 1})
+
+    def test_explicit_mirror_keeps_other_pending_native_response(self):
+        self.write([direct("response-1"), direct("response-2"),
+                    snapshot(10, 10, response_id="response-1"), snapshot(20, 10)])
+        self.assert_counts([(0, 0, 0, 10)] * 2)
+
+    def test_mixed_rollout_through_both_commands(self):
+        runner = Path(__file__).resolve().parents[1] / "sync.py"
+        home = self.root
+        self.root = home / ".codex"
+        self.root.mkdir()
+        usage = dict(input_tokens=100, cached_input_tokens=40, cache_write_input_tokens=60, output_tokens=10)
+        records = [event("turn_context", model="fixture"), direct("response-1", usage),
+                   snapshot(usage, usage, "2026-01-02T12:02:00"),
+                   snapshot(usage, usage, "2026-01-02T12:03:00")]
+        records.extend(snapshot(dict(usage, output_tokens=10 * count), timestamp="2026-01-02T12:04:00")
+                       for count in range(2, 31))
+        self.write(records)
+
+        common = ["--home", str(home), "--since", str(DAY), "--until", str(DAY)]
+        report = subprocess.run([sys.executable, str(runner), "usage", "report", *common, "--format", "json"],
+                                capture_output=True, text=True, timeout=15, check=True)
+        report = json.loads(report.stdout)
+        self.assertEqual(report["calls"], 30)
+        self.assertEqual(report["snapshot"]["totalTokens"], 400)
+        audit_file = home / "audit.json"
+        audited = subprocess.run([sys.executable, str(runner), "usage", "context-audit", *common,
+                                  "--out-json", str(audit_file)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(audited.returncode, 0, audited.stderr)
+        audit = json.loads(audit_file.read_text())
+        session, = audit["sessions"]
+        self.assertEqual(session["calls"], 30)
+        self.assertEqual(sum(call["context"] + call["output"] for call in session["modelCalls"]), 400)
+        self.assertTrue(any("cumulative advances as mirrors" in note for note in audit["limitations"]))

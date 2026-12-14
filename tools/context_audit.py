@@ -13,8 +13,7 @@ import time
 from itertools import chain
 from pathlib import Path
 
-from tools import claude_usage
-from tools.codex_usage import session_uuid, token_counts
+from tools import claude_usage, codex_usage
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.quota_log import state_directory
@@ -76,7 +75,7 @@ def classify(name, command=""):
         return "patch"
     if n in SEARCH_TOOLS:
         return "search:rg"
-    if n in SHELL_TOOLS:
+    if n in SHELL_TOOLS or n == "exec_command":
         fallback=None
         for a in command_parts(command):
             while a and Path(a[0]).name in ("env", "command", "sudo"):
@@ -278,84 +277,29 @@ def parse_claude(streams, metadata, diagnostics):
 
 
 def parse_codex(streams, metadata, diagnostics):
-    sessions={}
-    for fn, stream in streams:
-        stem = Path(fn).stem
-        sid = session_uuid(stem) or stem
-        rec = {"provider": "codex", "calls": [], "tools": [], "compactions": 0, "model": "unknown"}
-        project = "unknown"
-        tool_calls={}
-        seen_responses = set()
-        previous_usage = None
-        previous_total = None
-        try:
-            for x in jsonl_rows(stream, diagnostics):
-                typ = x.get("type")
-                p = x.get("payload", {})
-                if not isinstance(p, dict):
-                    diagnostics.malformed_rows += 1
-                    continue
-                d=day(x.get("timestamp"))
-                if typ=="session_meta":
-                    sid = text(p.get("id"), sid)
-                    if project == "unknown":
-                        project = Path(text(p.get("cwd"), "unknown")).name or "unknown"
-                if typ=="turn_context": rec["model"]=text(p.get("model"), rec["model"])
-                if not d or not START <= d <= END: continue
-                if typ=="compacted" or (typ=="response_item" and p.get("type")=="compaction"):
-                    rec["compactions"]+=1; tool_calls.clear()
-                elif typ == 'token_usage_record' or (typ == 'event_msg' and p.get('type') == 'token_count'):
-                    info = as_object(p.get('info'))
-                    usage = p.get('usage')
-                    if usage is None or usage == {}:
-                        usage = p.get('turn_token_usage')
-                    if usage is None or usage == {}:
-                        usage = info.get('last_token_usage')
-                    if usage is None:
-                        continue
-                    counts = token_counts(usage, diagnostics)
-                    if not counts or not any(counts):
-                        continue
-                    total = info.get('total_token_usage')
-                    if total is not None and token_counts(total, diagnostics) is None:
-                        continue
-                    if typ == 'event_msg':
-                        if (total and total == previous_total) or counts == previous_usage:
-                            previous_usage = None
-                            continue
-                        previous_total = total
-                    previous_usage = counts if typ == 'token_usage_record' else None
-                    if typ == 'token_usage_record' and text(p.get('response_id')):
-                        identity = (text(p.get('thread_id'), sid), p['response_id'])
-                        if identity in seen_responses:
-                            continue
-                        seen_responses.add(identity)
-                    uncached, cached, writes, output = counts
-                    rec['calls'].append(dict(input=uncached, cached=cached, cacheCreate=writes,
-                                             output=output, model=rec['model'], epoch=rec['compactions']))
-                elif typ=="response_item" and p.get("type") in ("custom_tool_call","function_call"):
-                    kind=p.get("type"); name=p.get("name", "unknown")
-                    raw=p.get("input",p.get("arguments",""))
-                    command=""
-                    if kind=="custom_tool_call" and name in ("exec", "shell", "Bash"): command=raw
-                    elif kind=="function_call" and isinstance(raw,str):
-                        try:
-                            args=json.loads(raw)
-                            command=args.get("command","") if isinstance(args,dict) else ""
-                        except (ValueError, RecursionError): pass
-                    tool_calls[text(p.get("call_id"))]=safe_tool(name,command,"")
-                elif typ=="response_item" and p.get("type") in ("custom_tool_call_output","function_call_output"):
-                    t=tool_calls.pop(text(p.get("call_id")),None)
-                    if t:
-                        output=p.get("output",p.get("content","")); t["size"]=approx_size(output); t["explicitTruncationMarker"]=output_has_truncation_marker(output); t["callIndex"]=len(rec["calls"])-1; t["epoch"]=rec["compactions"]; rec["tools"].append(t)
-        except OSError: pass
-        if rec["calls"]:
-            meta = metadata.get(sid, {})
-            rec.update(project=meta.get("project", "unknown"),
-                       role=meta.get("role", "unknown"))
-            if rec["project"] == "unknown":
-                rec["project"] = project
-            sessions[sid] = rec
+    decoded = codex_usage.decode(streams, START, END, day, diagnostics, safe_tool=safe_tool)
+    sessions, indices = {}, {}
+    for call in decoded.calls:
+        event = call.event
+        meta = metadata.get(event.sid, {})
+        project = meta.get("project", "unknown")
+        if project == "unknown":
+            project = Path(event.cwd).name or "unknown"
+        session = sessions.setdefault(event.sid, {
+            "provider": "codex", "calls": [], "tools": [], "project": project,
+            "role": meta.get("role", "unknown"), "compactions": decoded.compactions[event.sid],
+        })
+        indices[call] = len(session["calls"])
+        session["model"] = call.model
+        keys = ("input", "cached", "cacheCreate", "output")
+        session["calls"].append(dict(zip(keys, call.tokens), model=call.model, epoch=event.epoch))
+    for call, sid, tool in decoded.tools:
+        if call is not None:
+            sid = call.event.sid
+        index = indices.get(call, -1)
+        if sid in sessions:
+            tool.update(callIndex=index, epoch=call.event.epoch if call is not None else 0)
+            sessions[sid]["tools"].append(tool)
     return sessions
 
 

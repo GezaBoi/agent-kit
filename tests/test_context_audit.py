@@ -60,7 +60,7 @@ def write_transcript(home, provider, models, *, claude_blocks=False, codex_dupli
             records.extend([
                 {"type": "turn_context", "payload": {"model": model}},
                 {"type": "token_usage_record", "payload": {"usage": {
-                    "input_tokens": uncached + 40, "cached_input_tokens": 40,
+                    "input_tokens": uncached + 80, "cached_input_tokens": 40,
                     "cache_write_input_tokens": 40, "output_tokens": generated,
                 }}},
             ])

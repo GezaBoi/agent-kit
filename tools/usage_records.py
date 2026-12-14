@@ -11,14 +11,22 @@ from dataclasses import dataclass
 class ReadDiagnostics:
     malformed_rows: int = 0
     invalid_counters: int = 0
+    incomplete_codex: int = 0
+    inferred_codex_mirrors: int = 0
 
     def summary(self):
-        return [
+        notes = [
             f"{label} skipped: {count}."
             for label, count in (("Malformed rows", self.malformed_rows),
                                  ("Invalid token counters", self.invalid_counters))
             if count
         ]
+        if self.incomplete_codex:
+            notes.append(f"Codex usage coverage is incomplete for {self.incomplete_codex} counter observations.")
+        if self.inferred_codex_mirrors:
+            notes.append(f"Counted {self.inferred_codex_mirrors} Codex cumulative advances as mirrors "
+                         "of recorded responses based on the counter history, without shared response IDs.")
+        return notes
 
 
 def as_object(value):

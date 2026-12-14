@@ -548,7 +548,7 @@ def read_quota_history(path, start, end, diagnostics):
 
 
 def read_codex(root, start, end, missing, diagnostics=None):
-    return codex_usage.read_codex(root, start, end, iso_day, epoch, missing, diagnostics)
+    return codex_usage.read_codex(root, start, end, iso_day, missing, diagnostics)
 
 
 def claim_cached_claude(cached, key, timestamp):

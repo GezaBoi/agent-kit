@@ -29,17 +29,17 @@ class UsageReportTest(unittest.TestCase):
                      event('compacted', dict(replacement_history=[event('token_usage_record', dict(usage=u))])),
                      event('event_msg', dict(type='token_count', info=dict(last_token_usage=u, total_token_usage=dict(input_tokens=200))), '2026-11-06T12:01:00Z')]
             text = ''.join(json.dumps(x)+'\n' for x in items)
-            (directory / 'original.jsonl').write_text(text)
             archive = home / '.codex/archived_sessions'
             archive.mkdir(parents=True)
+            (archive / 'original.jsonl').write_text(text)
             fork_items = [dict(items[0], payload=dict(id='fork', cwd='/other-project'))] + items[1:]
-            (archive / 'fork.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in fork_items))
+            (directory / 'fork.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in fork_items))
             rows, coverage = usage_report.read_codex(home / '.codex', dt.date(2026,11,6), dt.date(2026,11,6), [])
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[0]['tok'], (40,60,0,5))
             self.assertEqual(rows[0]['model'], 'gpt-6.1-sol')
             self.assertTrue(all(row['sid'] == 'original' for row in rows))
-            self.assertNotEqual(rows[0]['cwd'], '/other-project')
+            self.assertTrue(all(row['cwd'] == '/project' for row in rows))
             self.assertEqual(coverage['filesScanned'], 2)
 
     def test_codex_weekly_quota_uses_window_duration_and_observation_time(self):
