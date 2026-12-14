@@ -5,6 +5,7 @@ import sys
 import tempfile
 import tracemalloc
 import unittest
+from itertools import chain
 from pathlib import Path
 from unittest.mock import patch
 
@@ -285,6 +286,11 @@ class CodexUsageTests(unittest.TestCase):
             self.write([event("session_meta", id=sid, forked_from_id=parent), *records], sid, folder)
         rows, _, _, _ = self.readers()
         self.assertEqual([row["sid"] for row in rows], ["origin"])
+        tomorrow = DAY + dt.timedelta(days=1)
+        self.write([event("session_meta", id="nested", forked_from_id="fork"), *records,
+                    snapshot(16, timestamp="2026-01-03T12:00:00")], "nested")
+        rows, _, _, _ = self.readers(start=tomorrow, end=tomorrow)
+        self.assertEqual([(row["sid"], row["tok"]) for row in rows], [("nested", (0, 0, 0, 6))])
 
     def test_cyclic_fork_metadata_does_not_establish_a_snapshot_owner(self):
         for sid, parent in (("fork-a", "fork-b"), ("fork-b", "fork-a")):
@@ -304,6 +310,90 @@ class CodexUsageTests(unittest.TestCase):
             tracemalloc.stop()
         self.assertEqual([row["response_id"] for row in rows], ["active-response"])
         self.assertLess(peak, 5 * 1024 * 1024)
+
+    def assert_active_history_peak(self, history, active, expected, *, cache_rows=None):
+        self.write(chain(history, active))
+        tracemalloc.start()
+        try:
+            rows, _ = usage_report.read_codex(self.root, DAY, DAY, [], cache_rows=cache_rows)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([(row["response_id"], row["tok"]) for row in rows], expected)
+        self.assertLess(peak, 5 * 1024 * 1024, f"{peak / 1024**2:.2f} MiB peak")
+
+    def test_active_native_history_has_bounded_memory(self):
+        old = "2026-01-01T12:00:00"
+        self.assert_active_history_peak(
+            (direct(f"response-{i}", timestamp=old) for i in range(20_000)),
+            [direct("active-response")], [("active-response", (0, 0, 0, 10))])
+
+    def test_active_history_with_cumulative_baseline_has_bounded_memory(self):
+        old = "2026-01-01T12:00:00"
+        history = chain([snapshot(100, timestamp=old)],
+                        (direct(f"response-{i}", timestamp=old, turn_id="previous-turn",
+                                thread_token_usage=dict(output_tokens=110 + 10 * i))
+                         for i in range(20_000)))
+        self.assert_active_history_peak(
+            history, [event("turn_context", turn_id="active-turn"), snapshot(106)],
+            [(None, (0, 0, 0, 6))])
+
+    def test_active_legacy_only_history_has_bounded_memory(self):
+        old = "2026-01-01T12:00:00"
+        reset = "2026-01-01T12:01:00"
+        history = chain((snapshot(10 * i, 10, timestamp=old) for i in range(1, 20_001)),
+                        [event("compacted", reset), snapshot(10, 10, reset, model="fixture")])
+        cache = [dict(self.cache_row("sessions", reset), response_id=None),
+                 dict(self.cache_row("sessions"), sid="cache-only-session",
+                      source=str(self.root / "sessions" / "cache-only.jsonl"), response_id="cache-only-response")]
+        self.assert_active_history_peak(
+            history, [snapshot(16)], [(None, (0, 0, 0, 6)), ("cache-only-response", (0, 0, 0, 10))],
+            cache_rows=cache)
+
+    def test_active_native_replay_uses_pre_window_response(self):
+        old = "2026-01-01T12:00:00"
+        self.write([direct("copied", timestamp=old, model="original"),
+                    direct("copied", model="replay"), direct("active-response")])
+        rows, _, _, _ = self.readers()
+        self.assertEqual([row["response_id"] for row in rows], ["active-response"])
+
+    def test_active_tool_receipts_keep_historical_origin_with_bounded_memory(self):
+        old = "2026-01-01T12:00:00"
+
+        def invocation(call_id, timestamp, response):
+            return event("response_item", timestamp, type="function_call", call_id=call_id,
+                         name="exec_command", response_id=response)
+
+        def output(call_id, timestamp):
+            return event("response_item", timestamp, type="function_call_output", call_id=call_id,
+                         output="x" * 40)
+
+        def history():
+            for i in range(20_000):
+                response, call_id = f"response-{i}", f"tool-{i}"
+                yield invocation(call_id, old, response)
+                yield direct(response, timestamp=old)
+                if i:
+                    yield output(call_id, old)
+
+        self.write(chain(history(), [output("tool-0", TIMESTAMP),
+                                     invocation("active-tool", TIMESTAMP, "active-response"),
+                                     direct("active-response"), output("active-tool", TIMESTAMP)]))
+        tracemalloc.start()
+        try:
+            decoded = codex_usage.decode(transcript_streams(self.root, "sessions"),
+                                         DAY, DAY, usage_report.iso_day, ReadDiagnostics(),
+                                         safe_tool=context_audit.safe_tool)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        call, = decoded.calls
+        (origin, _, receipt), = decoded.tools
+        self.assertIs(origin, call)
+        self.assertEqual(origin.event.response, "active-response")
+        self.assertLess(receipt["invocationOrder"], origin.event.sequence)
+        self.assertLess(origin.event.sequence, receipt["outputOrder"])
+        self.assertLess(peak, 5 * 1024 * 1024, f"{peak / 1024**2:.2f} MiB peak")
 
     def test_only_dated_historical_invalid_counters_are_excluded_from_diagnostics(self):
         invalid = dict(output_tokens="invalid")

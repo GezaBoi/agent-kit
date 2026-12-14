@@ -120,6 +120,7 @@ class Rollout:
     usage_sids: set = field(default_factory=set)
     tool_sids: set = field(default_factory=set)
     relevant: bool = False
+    has_native_or_response: bool = False
     usage: list = field(default_factory=list)
     compactions: list = field(default_factory=list)
     tools: list = field(default_factory=list)
@@ -223,6 +224,7 @@ def _read_rollout(path, stream, diagnostics, day_for, in_window, decoded, safe_t
             pickle.dump(('usage', usage_event), spool, protocol=pickle.HIGHEST_PROTOCOL)
             rollout.usage_sids.add(sid)
             rollout.relevant |= in_window(day)
+            rollout.has_native_or_response |= native or bool(response)
         elif safe_tool and kind == 'response_item':
             call_id = text(payload.get('call_id'))
             if not call_id:
@@ -297,19 +299,20 @@ def _direct_prefix(previous, matching):
     return True
 
 
-def _account(events, compactions, in_window, diagnostics):
+def _account(events, compactions, in_window, diagnostics, *, keep_legacy=None):
     native = {}
-    for event in events:
-        if event.native and event.response_key and event.last and any(event.last):
-            native.setdefault(event.response_key, event)
-    masks = {tuple(value is not None for value in event.total)
-             for event in events if event.total is not None and not event.response}
     ending_totals = defaultdict(list)
-    for event in native.values():
-        if event.thread_total is not None:
-            for mask in masks:
-                total = tuple(value if include else None for include, value in zip(mask, event.thread_total))
-                ending_totals[event.sid, total, event.last].append(event)
+    if keep_legacy is None:
+        for event in events:
+            if event.native and event.response_key and event.last and any(event.last):
+                native.setdefault(event.response_key, event)
+        masks = {tuple(value is not None for value in event.total)
+                 for event in events if event.total is not None and not event.response}
+        for event in native.values():
+            if event.thread_total is not None:
+                for mask in masks:
+                    total = tuple(value if include else None for include, value in zip(mask, event.thread_total))
+                    ending_totals[event.sid, total, event.last].append(event)
 
     previous, previous_epoch = None, 0
     pending, consumed, calls = [], set(), []
@@ -319,10 +322,16 @@ def _account(events, compactions, in_window, diagnostics):
     mark = next(marks, None)
     epoch = 0
     for event in events:
-        while mark is not None and mark < event.order:
-            epoch += 1
-            mark = next(marks, None)
-        event.epoch = epoch
+        if keep_legacy is not None:
+            # Within one file each occurrence has its own copy key. There
+            # are no response IDs, mirrors, or upstream snapshots to look up.
+            event.copy_key = None
+            epoch = event.epoch
+        else:
+            while mark is not None and mark < event.order:
+                epoch += 1
+                mark = next(marks, None)
+            event.epoch = epoch
         if event.copy_key and event.copy_key in copies:
             members = copies[event.copy_key]
             if members is not None:
@@ -365,7 +374,7 @@ def _account(events, compactions, in_window, diagnostics):
                             residual = difference
                 if not matching and not event.response and not gap:
                     later = list(islice((
-                        direct for direct in ending_totals[event.sid, event.total, counts]
+                        direct for direct in ending_totals.get((event.sid, event.total, counts), ())
                         if direct.order > event.order and direct not in consumed
                         and _same_turn(event, direct)
                         and (mark is None or direct.order < mark)
@@ -434,11 +443,12 @@ def _account(events, compactions, in_window, diagnostics):
                 pending.append(event)
             continue
 
-        snapshot_key = (event.copy_key, counts) if event.copy_key else None
-        call = Call(event, partition(counts), snapshot_key=snapshot_key)
-        calls.append(call)
-        if event.copy_key:
-            copies[event.copy_key] = call.members
+        if keep_legacy is None or keep_legacy(event, counts):
+            snapshot_key = (event.copy_key, counts) if event.copy_key else None
+            call = Call(event, partition(counts), snapshot_key=snapshot_key)
+            calls.append(call)
+            if event.copy_key:
+                copies[event.copy_key] = call.members
         if event.total is not None:
             pending.clear()
 
@@ -577,14 +587,19 @@ def _attach_tools(rollouts, calls, in_window, epochs):
         yield call, identity[0], tool, order, output_order
 
 
+def _rollout_ids(rollout):
+    ids = rollout.usage_sids | rollout.tool_sids | {rollout.sid}
+    ids.update(sid for sid in (rollout.forked_from, session_uuid(rollout.path.stem)) if sid)
+    return ids
+
+
 def _relevant_rollouts(rollouts, cache_candidates):
     """Keep complete connected sessions, including earlier baselines and fork origins."""
     by_id = defaultdict(list)
     identities = []
     pending = []
     for index, rollout in enumerate(rollouts):
-        ids = rollout.usage_sids | rollout.tool_sids | {rollout.sid}
-        ids.update(sid for sid in (rollout.forked_from, session_uuid(rollout.path.stem)) if sid)
+        ids = _rollout_ids(rollout)
         identities.append(ids)
         for sid in ids:
             by_id[sid].append(index)
@@ -601,17 +616,155 @@ def _relevant_rollouts(rollouts, cache_candidates):
     return (rollout for index, rollout in enumerate(rollouts) if index in retained)
 
 
-def _load_rollout(rollout, spool):
+def _spooled(rollout, spool):
     spool.seek(rollout.spool_start)
-    occurrences = Counter()
     while spool.tell() < rollout.spool_end:
-        kind, record = pickle.load(spool)
-        if kind == 'usage' and record.copy_key:
+        yield pickle.load(spool)
+
+
+def _load_usage(rollout, spool, in_window, cache_responses, cache_times):
+    occurrences = Counter()
+    has_history = False
+    for kind, record in _spooled(rollout, spool):
+        if kind == 'compactions':
+            rollout.compactions.append(record)
+            continue
+        if kind != 'usage':
+            continue
+        if (record.native and not in_window(record.day) and record.response not in cache_responses
+                and not (cache_times and _matches_cache_time(record, record.last, cache_times))):
+            has_history = True
+            continue
+        if record.copy_key:
             # Preserve a second identical snapshot at the same instant, for
             # example after a reset, while still identifying cross-file copies.
             occurrences[record.copy_key] += 1
             record.copy_key = (*record.copy_key, occurrences[record.copy_key])
-        getattr(rollout, kind).append(record)
+        rollout.usage.append(record)
+    return has_history
+
+
+def _matches_cache_time(event, counts, cache_times):
+    # The canonical model can come from another member of the call.
+    tokens = partition(counts)
+    times = _cache_times(event.timestamp)
+    return any((location, precision, when, tokens) in cache_times
+               for location in _native_cache_locations(str(event.path), event.sid)
+               for precision, when in enumerate(times))
+
+
+def _stream_legacy(rollout, spool, in_window, decoded):
+    epoch = 0
+    decoded.compactions[rollout.sid] = 0
+    for kind, record in _spooled(rollout, spool):
+        if kind == 'compactions':
+            epoch += 1
+            decoded.compactions[rollout.sid] += in_window(record[1])
+        elif kind == 'usage':
+            record.epoch = epoch
+            yield record
+
+
+def _native_history(rollouts, history, spool, matches):
+    """Hydrate matching direct events, including any earlier canonical copies."""
+    responses = {event.response_key for rollout in rollouts for event in rollout.usage if event.response}
+    new_responses = set()
+    for rollout in history:
+        loaded = {event.order for event in rollout.usage}
+        for kind, event in _spooled(rollout, spool):
+            if kind == 'usage' and event.native and event.order not in loaded:
+                if event.response_key in responses or matches(rollout, event):
+                    rollout.usage.append(event)
+                    if event.response and event.response_key not in responses:
+                        new_responses.add(event.response_key)
+
+    if new_responses:
+        for rollout in history:
+            loaded = {event.order for event in rollout.usage}
+            rollout.usage.extend(event for kind, event in _spooled(rollout, spool)
+                                 if kind == 'usage' and event.native and event.order not in loaded
+                                 and event.response_key in new_responses)
+
+
+def _snapshot_candidates(rollouts):
+    """Identify native events that could enter a cumulative snapshot's reconciliation."""
+    last_snapshot = {}
+    totals = defaultdict(lambda: defaultdict(set))
+    for rollout in rollouts:
+        for snapshot in rollout.usage:
+            if snapshot.total is None:
+                continue
+            for scope in (snapshot.segment, snapshot.turn):
+                if scope is not None:
+                    key = rollout.sid, scope
+                    last_snapshot[key] = max(last_snapshot.get(key, snapshot.order), snapshot.order)
+            mask = tuple(counter is not None for counter in snapshot.total)
+            totals[rollout.sid, snapshot.sid][mask].add(snapshot.total)
+
+    def matches(rollout, direct):
+        # A pending response may contribute to a later snapshot in the same
+        # segment/turn. Keep all candidates when a precise turn is unavailable.
+        if any(last_snapshot.get((rollout.sid, scope), direct.order) > direct.order
+               for scope in (direct.segment, direct.turn)):
+            return True
+        # A thread total can link a direct response from a different segment
+        # or one written after the snapshot. Partial totals compare by mask.
+        if direct.thread_total is not None:
+            return any(tuple(value if include else None
+                             for include, value in zip(mask, direct.thread_total)) in candidates
+                       for mask, candidates in totals.get((rollout.sid, direct.sid), {}).items())
+        return False
+
+    return matches
+
+
+def _invocation_scope(invocation):
+    response, turn, segment, *_ = invocation
+    if response:
+        return 'response', response
+    if turn:
+        return 'turn', turn
+    return 'segment', segment
+
+
+def _usage_scopes(event):
+    if event.response:
+        yield 'response', event.response
+    if event.turn:
+        yield 'turn', event.turn
+    yield 'segment', event.segment
+
+
+def _load_tools(rollouts, history, spool, in_window):
+    # Keep receipts that could attach to a retained response, or be emitted
+    # on their own date. Pull in both legs and all candidate completions so
+    # ambiguous and pre-window origins still resolve against the full turn.
+    tool_rollouts = [rollout for rollout in rollouts if rollout.tool_sids]
+    if not tool_rollouts:
+        return
+    scopes = {scope for rollout in rollouts for event in rollout.usage for scope in _usage_scopes(event)}
+    selected = set()
+    for rollout in tool_rollouts:
+        for kind, record in _spooled(rollout, spool):
+            if kind == 'tools':
+                sid, call_id, invocation, output = record
+                if (invocation and _invocation_scope(invocation) in scopes) or (output and in_window(output[0])):
+                    selected.add((sid, call_id))
+    if not selected:
+        return
+
+    invoked = set()
+    for rollout in tool_rollouts:
+        for kind, record in _spooled(rollout, spool):
+            if kind == 'tools':
+                sid, call_id, invocation, _ = record
+                if (sid, call_id) in selected:
+                    rollout.tools.append(record)
+                    if invocation:
+                        invoked.add(_invocation_scope(invocation))
+    if history and invoked:
+        _native_history(rollouts, history, spool,
+                        lambda _, event: any(scope in invoked for scope in _usage_scopes(event)))
 
 
 def decode(streams, start, end, day_for, diagnostics, *, root=None, missing=None, safe_tool=None, cache_rows=()):
@@ -625,6 +778,15 @@ def decode(streams, start, end, day_for, diagnostics, *, root=None, missing=None
 
     cache_candidates = {location for row in cache_rows if in_window(row['day'])
                         for location in _cache_row_locations(row)}
+    cache_responses = {row['response_id'] for row in cache_rows if row.get('response_id')}
+    cache_times = {(location, precision, when, tokens) for row in cache_rows
+                   for location, precision, (when, _), tokens in _cache_signature_keys(row)}
+
+    def keep_legacy(event, counts):
+        return in_window(event.day) or (cache_times and _matches_cache_time(event, counts, cache_times))
+
+    calls = []
+    epochs = {}
     # Only this decoder writes to this temporary stream. The records contain
     # validated usage data or sanitized tools, and are discarded on close.
     with TemporaryFile() as spool:
@@ -646,18 +808,36 @@ def decode(streams, start, end, day_for, diagnostics, *, root=None, missing=None
             decoded.session_ids.update(rollout.usage_sids)
             rollouts.append(rollout)
         rollouts = list(_relevant_rollouts(rollouts, cache_candidates))
+        connections = Counter(sid for rollout in rollouts for sid in _rollout_ids(rollout))
+        isolated = set()
+        history = []
         for rollout in rollouts:
-            _load_rollout(rollout, spool)
             by_session[rollout.sid].append(rollout)
+            # An isolated anonymous legacy file has no exact replay or tool
+            # candidates to compare. Stream its baseline through every row.
+            # Otherwise keep cumulative observations for replay detection,
+            # mixed-counter reconciliation, and tool attribution.
+            if (not rollout.has_native_or_response and not rollout.tool_sids
+                    and all(connections[sid] == 1 for sid in _rollout_ids(rollout))):
+                isolated.add(rollout.sid)
+                continue
+            if _load_usage(rollout, spool, in_window, cache_responses, cache_times):
+                history.append(rollout)
+        if history:
+            _native_history(rollouts, history, spool, _snapshot_candidates(rollouts))
+        if safe_tool:
+            _load_tools(rollouts, history, spool, in_window)
 
-    calls = []
-    epochs = {}
-    for sid, group in by_session.items():
-        events = sorted(chain.from_iterable(r.usage for r in group), key=lambda e: e.order)
-        compactions = sorted(chain.from_iterable(r.compactions for r in group))
-        decoded.compactions[sid] = sum(in_window(day) for _, day in compactions)
-        epochs[sid] = [order for order, _ in compactions]
-        calls.extend(_account(events, epochs[sid], in_window, diagnostics))
+        for sid, group in by_session.items():
+            if sid in isolated:
+                events = _stream_legacy(group[0], spool, in_window, decoded)
+                calls.extend(_account(events, (), in_window, diagnostics, keep_legacy=keep_legacy))
+                continue
+            events = sorted(chain.from_iterable(r.usage for r in group), key=lambda e: e.order)
+            compactions = sorted(chain.from_iterable(r.compactions for r in group))
+            decoded.compactions[sid] = sum(in_window(day) for _, day in compactions)
+            epochs[sid] = [order for order, _ in compactions]
+            calls.extend(_account(events, epochs[sid], in_window, diagnostics))
     calls = _merge_calls(calls, rollouts)
     decoded.session_ids.update(call.event.sid for call in calls)
     decoded.calls = [call for call in calls if in_window(call.event.day)]
@@ -728,13 +908,28 @@ def _cache_row_locations(row):
     return _cache_locations(row['source'], row.get('cache_session_id', row['sid']))
 
 
-def _cache_signatures(timestamp, model):
+def _native_cache_locations(source, sid):
+    yield from _cache_locations(source, sid)
+    # The filename UUID survives a move into the archive even when the
+    # decoded event has a different thread ID.
+    suffix = session_uuid(Path(source).stem) if source else None
+    if suffix and suffix != sid:
+        yield 'session', suffix
+
+
+def _cache_times(timestamp):
     seconds = timestamp_order(timestamp)
-    if seconds is not None and model and model != 'unknown':
+    if seconds is not None:
         milliseconds = seconds * 1000
         if math.isfinite(milliseconds):
-            return (seconds, model), (math.floor(milliseconds), model)
+            return seconds, math.floor(milliseconds)
     return None, None
+
+
+def _cache_signatures(timestamp, model):
+    if not model or model == 'unknown':
+        return None, None
+    return tuple((value, model) if value is not None else None for value in _cache_times(timestamp))
 
 
 _AMBIGUOUS = -1
@@ -789,13 +984,7 @@ def reconcile_cache(native_rows, cache_rows):
         primary = row['source'], row['sid'], row['ts'], row['model']
         for source, sid, timestamp, model in (primary, *row.get('cache_aliases', ())):
             signatures = _cache_signatures(timestamp, model)
-            locations = list(_cache_locations(source, sid))
-            # The filename UUID survives a move into the archive even when
-            # the decoded event has a different thread ID.
-            suffix = session_uuid(Path(source).stem) if source else None
-            if suffix and suffix != sid:
-                locations.append(('session', suffix))
-            for location in locations:
+            for location in _native_cache_locations(source, sid):
                 if location not in locations_needed:
                     continue
                 if response:
