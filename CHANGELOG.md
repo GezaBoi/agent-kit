@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.11
 
 - Work Board renders Markdown file links in questions, deliverables, goals and history as tappable links that open a read-only in-board viewer for text and images (PNG, JPEG, WebP), limited to the item's own repository and configured per-repository roots; secret stores and Git internals stay blocked.
 - Agents are notified of PR, CI and board changes instead of polling: pr-watch events are delivered to the subscribing agent (queued, not steering), and `agent-kit board check stale --polling` flags agents that still poll.
