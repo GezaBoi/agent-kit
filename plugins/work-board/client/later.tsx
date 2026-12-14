@@ -1,9 +1,12 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { boardLinkLabels } from "../shared/board-links";
+import type { FileTarget } from "../shared/file-preview";
+import { BoardLinks } from "./board-links";
 import type { laterRows } from "./view-data";
 
-type Row = ReturnType<typeof laterRows>[number] & { title?: string; open?: () => void };
+type Row = ReturnType<typeof laterRows>[number] & { title?: string; target?: FileTarget; open?: () => void };
 
 export function Later({ rows, theme }: { rows: readonly Row[]; theme: PluginScreenProps["theme"] }) {
   const [expanded, setExpanded] = useState(false);
@@ -14,16 +17,15 @@ export function Later({ rows, theme }: { rows: readonly Row[]; theme: PluginScre
       onPress={() => setExpanded(!expanded)} style={{ minHeight: 44, justifyContent: "center" }}>
       <Text style={{ color: colors.foreground, fontWeight: "700" }}>Later ({rows.length}) {expanded ? "⌄" : "›"}</Text>
     </Pressable>
-    {expanded && rows.map(({ key, title, text, label, open }) => {
-      const content = <>
-        {title && <Text style={{ color: colors.foreground, fontWeight: "600" }}>{title}</Text>}
-        <Text style={{ color: colors.foreground }}>{text}</Text>
+    {expanded && rows.map(({ key, title, text, label, open, target }) =>
+      <View key={key} style={{ gap: 4, padding: 8, backgroundColor: colors.surface1, borderRadius: 7 }}>
+        {title && (open
+          ? <Pressable accessibilityRole="link" onPress={open} style={{ minHeight: 36, justifyContent: "center" }}>
+            <Text style={{ color: colors.foreground, fontWeight: "600" }}>{boardLinkLabels(title)} ›</Text>
+          </Pressable>
+          : <Text style={{ color: colors.foreground, fontWeight: "600" }}><BoardLinks text={title} target={target} /></Text>)}
+        <Text style={{ color: colors.foreground }}><BoardLinks text={text} target={target} /></Text>
         <Text style={{ color: colors.foregroundMuted }}>{label}</Text>
-      </>;
-      const style = { gap: 4, padding: 8, backgroundColor: colors.surface1, borderRadius: 7 };
-      return open
-        ? <Pressable key={key} accessibilityRole="link" onPress={open} style={style}>{content}</Pressable>
-        : <View key={key} style={style}>{content}</View>;
-    })}
+      </View>)}
   </View>;
 }

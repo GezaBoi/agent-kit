@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { View } from "react-native";
+import { BoardLinks, itemFileTarget } from "./board-links";
 import type { MergeApprovalCard } from "./queue-data";
 import { Button, Card, Copy, styles } from "./ui";
 
@@ -12,10 +13,11 @@ export function ApproveMergeCard({ card, busy, approve, skip }: {
   const [confirming, setConfirming] = useState(false);
   const { repository, number, head, approver } = card.approval;
 
+  const files = itemFileTarget(card.item);
   return <Card>
-    <Copy tone="muted">{card.repo.project} · {card.item.title}</Copy>
+    <Copy tone="muted">{card.repo.project} · <BoardLinks text={card.item.title} target={files} /></Copy>
     <Copy heading="section">Approve merge</Copy>
-    <Copy>{card.wait.reason}</Copy>
+    <Copy><BoardLinks text={card.wait.reason} target={files} /></Copy>
     <Copy>{repository} #{number}</Copy>
     <Copy>Head commit {head}</Copy>
     {confirming && <Copy>Submit a GitHub approving review as @{approver} for this exact commit?</Copy>}

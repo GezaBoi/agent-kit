@@ -13,10 +13,10 @@ import { BoardAppearance, Button, Copy, Page, styles } from "./ui";
 import { useAgentBoardScope } from "./use-agent-board-scope";
 import { DeliverableView, Overview, ProjectView } from "./views";
 
-type SurfaceProps = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation">;
+type SurfaceProps = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "openScreen">;
 
-export function Surface({ theme, host, layout, navigation, children }: SurfaceProps & { children: ReactNode }) {
-  return <BoardAppearance.Provider value={{ theme, layout }}>
+export function Surface({ theme, host, layout, navigation, openScreen, children }: SurfaceProps & { children: ReactNode }) {
+  return <BoardAppearance.Provider value={{ theme, layout, openScreen }}>
     <BoardActions.Provider value={{ host, navigation }}>
       <Page>{children}</Page>
     </BoardActions.Provider>

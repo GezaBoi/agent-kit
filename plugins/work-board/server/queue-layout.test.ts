@@ -8,10 +8,17 @@ const nativeMock = `
   export const View = "View", Pressable = "Pressable", ScrollView = "ScrollView",
     Text = "Text", TextInput = "TextInput", StyleSheet = { create: (styles) => styles };
 `;
+const pluginMock = "export async function openExternalUrl() {}";
 const loader = `
   export function resolve(specifier, context, next) {
     if (specifier === "react-native") {
       return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativeMock))}, shortCircuit: true };
+    }
+    if (specifier === "@getpaseo/plugin/client") {
+      return {
+        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(pluginMock))},
+        shortCircuit: true,
+      };
     }
     return next(specifier, context);
   }
@@ -21,6 +28,7 @@ test("compact Queue renders one column with numbered choices and disables unavai
   register("data:text/javascript," + encodeURIComponent(loader));
   const { QueueChoices, QueueLayout } = await import("../client/queue-layout");
   const { Button } = await import("../client/ui");
+  const { Choice } = await import("../client/board-links");
   const selected: string[] = [];
   const renderChoices = (disabled: boolean) => QueueChoices({
     choices: ["Approve", "Request changes"],
@@ -33,12 +41,14 @@ test("compact Queue renders one column with numbered choices and disables unavai
   assert.equal(compact.type, "View");
   assert.deepEqual(compact.props.style, { width: "100%", maxWidth: 620, alignSelf: "center", gap: 12 });
   assert.equal(compact.props.children, choices);
-  type ButtonProps = Parameters<typeof Button>[0];
-  const options = choices.props.children as ReactElement<ButtonProps>[];
-  assert.deepEqual(options.map((option) => option.type), [Button, Button]);
-  assert.deepEqual(options.map(({ props }) => props.label), ["1. Approve", "2. Request changes"]);
-  options[1].props.press();
+  type ChoiceProps = Parameters<typeof Choice>[0];
+  const options = choices.props.children as ReactElement<ChoiceProps>[];
+  assert.deepEqual(options.map((option) => option.type), [Choice, Choice]);
+  const buttons = options.map(({ props }) => Choice(props));
+  assert.deepEqual(buttons.map(({ type }) => type), [Button, Button]);
+  assert.deepEqual(buttons.map(({ props }) => props.label), ["1. Approve", "2. Request changes"]);
+  buttons[1].props.press();
   assert.deepEqual(selected, ["Request changes"]);
-  assert.ok((renderChoices(true)!.props.children as ReactElement<ButtonProps>[])
-    .every(({ props }) => props.disabled));
+  assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
+    .every(({ props }) => Choice(props).props.disabled));
 });

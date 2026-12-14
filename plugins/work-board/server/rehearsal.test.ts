@@ -10,6 +10,7 @@ import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenIn
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
+import { boardFileRpc } from "../shared/file-preview";
 import { collectPages } from "../shared/pages";
 import {
   answerFeedback, hasCurrentWork, laterRows, ownerQuestions, overdueThreads, overviewAnswerMutationKey, projectItems,
@@ -374,6 +375,7 @@ type Agent = {
   status: "closed" | "idle";
   archivedAt: string | null;
   provider?: "claude" | "codex";
+  pendingPermissions?: { id: string; kind: string }[];
   labels: Record<string, string>;
 };
 
@@ -570,6 +572,49 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
+
+test("the viewer RPC binds the file request to the board item and keeps failures generic", async (t) => {
+  const f = await fixture(t, false);
+  const design = join(f.repo, ".git", "agent-kit-design", "draft-example");
+  await mkdir(design, { recursive: true });
+  const path = join(design, "DESIGN.md");
+  await writeFile(path, "# Example");
+  assert.deepEqual(await f.rpc(boardFileRpc, { ...f.target, path }), {
+    kind: "markdown", name: "DESIGN.md", size: 9, text: "# Example",
+  });
+  const global = { ...f.target, scope: { kind: "global" } as const };
+  assert.equal((await f.rpc(boardFileRpc, { ...global, path })).kind, "markdown");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, deliverable: "missing", path }),
+    /Could not read this deliverable/);
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, scope: { kind: "workspace", workspaceId: "foreign" }, path }),
+    /does not belong/);
+  const secret = join(f.linked, ".env");
+  await writeFile(secret, "private fixture contents");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: secret }),
+    { message: "This file is unavailable for Work Board preview." });
+  const data = join(f.base, "data");
+  await mkdir(data);
+  const artifact = join(data, "report.md");
+  await writeFile(artifact, "# Artifact");
+  assert.equal((await f.rpc(boardFileRpc, { ...f.target, path: artifact })).kind, "markdown");
+  const external = join(f.base, "project-evidence");
+  await mkdir(external);
+  const externalFile = join(external, "report.md");
+  await writeFile(externalFile, "# Evidence");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: externalFile }), /unavailable for Work Board preview/);
+  await writeFile(f.machine, `[work_board.file_roots]\n"${f.target.repositoryKey}" = [${JSON.stringify(external)}]\n`);
+  assert.equal((await f.rpc(boardFileRpc, { ...f.target, path: externalFile })).kind, "markdown");
+
+  const reviewer = f.agents.get("reviewer")!;
+  for (const provider of ["claude", "codex"] as const) {
+    reviewer.provider = provider;
+    reviewer.pendingPermissions = [{ id: "live-question", kind: "question" }];
+    assert.equal((await f.rpc(boardFileRpc, { agentId: reviewer.id, requestId: "live-question", path })).kind, "markdown");
+  }
+  await assert.rejects(f.rpc(boardFileRpc, { agentId: reviewer.id, requestId: "stale-question", path }),
+    /agent question is unavailable/);
+  assert.deepEqual(f.messages, []);
+});
 
 const sampleRepository = "example-org/example-repo";
 const pullNumber = 17;

@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
+import { BoardLinks, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
 import { linkedDesignReview, openDesignReview } from "./design-review";
 import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
@@ -216,9 +217,9 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
           press={() => setShowHistory(!showHistory)} />
       </View>
       {showHistory && projection.answers.slice(0, historyLimit).map((row) => <Card key={row.key} muted>
-        <Copy tone="muted">{queueItemSummary(row.repo, row.item, goalLabels)}</Copy>
-        <Copy>{row.question.text}</Copy>
-        <Copy tone="muted">{row.question.answer.text}</Copy>
+        <Copy tone="muted"><BoardLinks text={queueItemSummary(row.repo, row.item, goalLabels)} target={itemFileTarget(row.item)} /></Copy>
+        <Copy><BoardLinks text={row.question.text} target={itemFileTarget(row.item)} /></Copy>
+        <Copy tone="muted"><BoardLinks text={row.question.answer.text} target={itemFileTarget(row.item)} /></Copy>
         <AnswerStatus row={row} />
       </Card>)}
       {showHistory && projection.answers.length > historyLimit && <View style={styles.row}>
@@ -258,6 +259,7 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
   const question = card.kind === "question" ? card.question : null;
   const designReview = linkedDesignReview(question?.id ?? null, item.owner_wait);
   const target = scopedTarget(card.repo, item);
+  const files = itemFileTarget(item);
   const actionTarget = target && { ...target, revision: item.updated_at };
   const [draft, setDraft] = useState("");
   const [scheduling, setScheduling] = useState(false);
@@ -319,11 +321,11 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
 
   return <Card>
     <Copy tone="muted">{card.repo.project}</Copy>
-    <Copy heading="section">{item.title}</Copy>
+    <Copy heading="section"><BoardLinks text={item.title} target={files} /></Copy>
     {agentId ? <AskingAgent agentId={agentId} title={primary?.title}
       fallbackRole={agentId === item.owner ? item.role : null} /> : item.role && <Copy tone="muted">{item.role}</Copy>}
-    <Copy heading="item">{card.kind === "question" ? card.question.text : card.wait.reason}</Copy>
-    <Copy tone="muted" lines={1}>{context}</Copy>
+    <Copy heading="item"><BoardLinks text={card.kind === "question" ? card.question.text : card.wait.reason} target={files} /></Copy>
+    <Copy tone="muted"><BoardLinks text={context} target={files} /></Copy>
     {designReview && !navigation?.openBrowser &&
       <Copy tone="warning">Workspace browser is unavailable on this platform.</Copy>}
     {!target && <Copy tone="warning">Open this project in its Paseo workspace to act on this card.</Copy>}
@@ -333,7 +335,7 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
         id={choiceActions[index]} scope={scope} enabled={desktop && accept && !inputFocused} answer={() => answer(choice)} />)}
       {target && preview.isError ? <Copy tone="warning">{errorText(preview.error)}</Copy>
         : target && !recipients && <Copy tone="muted">Checking recipient…</Copy>}
-      <QueueChoices choices={question.choices} disabled={!accept} answer={answer} />
+      <QueueChoices choices={question.choices} target={files} disabled={!accept} answer={answer} />
       {question.free_text_allowed && <View style={styles.stack}>
         <Input label="Your answer" value={draft} change={setDraft} focus={setInputFocused} disabled={!accept} />
         <View style={styles.row}>

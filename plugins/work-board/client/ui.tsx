@@ -3,6 +3,7 @@ import { createContext, useContext, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 type Appearance = Pick<PluginScreenProps, "layout"> & {
+  openScreen?: PluginScreenProps["openScreen"];
   theme: PluginScreenProps["theme"] & { fontSize?: { sm?: number; base?: number; lg?: number; xl?: number } };
 };
 export const BoardAppearance = createContext<Appearance | null>(null);
@@ -54,8 +55,9 @@ export function Copy({ children, tone = "normal", heading, lines }: {
   </Text>;
 }
 
-export function Button({ label, press, disabled, selected, primary, radio }: {
+export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio }: {
   label: string;
+  accessibilityLabel?: string;
   press: () => void;
   disabled?: boolean;
   selected?: boolean;
@@ -64,6 +66,7 @@ export function Button({ label, press, disabled, selected, primary, radio }: {
 }) {
   const { colors, fontSize } = useAppearance().theme;
   return <Pressable
+    accessibilityLabel={accessibilityLabel}
     accessibilityRole={radio ? "radio" : "button"}
     accessibilityState={radio ? { checked: selected, disabled } : { disabled, selected }}
     disabled={disabled}

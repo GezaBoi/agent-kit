@@ -6,6 +6,8 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { filePreviewResult } from "../shared/file-preview";
+import { readFilePreview } from "./file-preview";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardAttentionCount, boardItem, boardRepository, goalRepository, repositoryKey, slug,
@@ -21,6 +23,7 @@ const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute
 const configResult = z.object({
   send: z.boolean().optional(), agent_kit: z.string().optional(), error: z.string().optional(), owner_timezone: z.unknown().optional(),
   merge_train_approver: z.unknown().optional(),
+  file_roots: z.record(repositoryKey, z.array(z.string())).optional(),
 });
 
 // Bootstrap before discovering agent-kit. Use the runner's Python TOML parser and
@@ -52,6 +55,13 @@ try:
         result = {key: settings[key] for key in ('send', 'agent_kit') if key in settings}
         approver = settings.get('merge_train_approver')
         result['merge_train_approver'] = approver if isinstance(approver, str) else None
+        roots = settings.get('file_roots', {})
+        result['file_roots'] = {}
+        if isinstance(roots, dict):
+            for key, values in roots.items():
+                if len(key) == 64 and all(char in '0123456789abcdef' for char in key) and isinstance(values, list):
+                    result['file_roots'][key] = [value for value in values if isinstance(value, str)
+                                                 and len(value) <= 4096 and '\0' not in value]
         zone = settings.get('owner_timezone', 'Europe/Berlin')
         result['owner_timezone'] = zone.strip() if isinstance(zone, str) else None
 except (OSError, RuntimeError, ValueError):
@@ -158,8 +168,8 @@ export const runBoardProcess = processGate(4);
 const gitConcurrency = 12;
 const runGitProcess = processGate(gitConcurrency);
 
-function readHostToml<Schema extends z.ZodType>(
-  directories: string[], script: string, schema: Schema, failure: string, cwd?: string,
+function readHostPython<Schema extends z.ZodType>(
+  directories: string[], script: string, schema: Schema, failure: string, cwd?: string, payload?: object,
 ) {
   const candidates = new Set([
     process.env.AGENT_KIT_PYTHON ?? "",
@@ -169,10 +179,15 @@ function readHostToml<Schema extends z.ZodType>(
   return runBoardProcess(async () => {
     for (const python of candidates) {
       try {
-        const { stdout } = await exec(python, ["-I", "-B", "-c", script], {
+        const result = exec(python, ["-I", "-B", "-c", script], {
           cwd, env: { ...process.env, PATH: directories.join(delimiter) },
-          shell: false, timeout: cwd ? 8_000 : 3_000, killSignal: "SIGKILL", maxBuffer: 512 * 1024,
+          shell: false, timeout: cwd ? 8_000 : 3_000, killSignal: "SIGKILL", maxBuffer: payload ? 6 * 1024 * 1024 : 512 * 1024,
         });
+        if (payload) {
+          result.child.stdin?.on("error", () => {});
+          result.child.stdin?.end(JSON.stringify(payload));
+        }
+        const { stdout } = await result;
         return schema.parse(JSON.parse(stdout)) as z.output<Schema>;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code as string | number | undefined;
@@ -223,12 +238,13 @@ export class BoardCli {
     readonly path: string,
     readonly ownerTimezone: string | null = null,
     readonly mergeTrainApprover: unknown = null,
+    readonly fileRoots: Record<string, string[]> = {},
   ) {}
 
   static async forRequest(legacySend?: boolean) {
     // Resolve before changing directories. Ignore relative PATH entries, even for nested CLI tools.
     const directories = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
-    const config = await readHostToml(directories, readMachineConfig, configResult, "Could not read work board settings from machine.toml.");
+    const config = await readHostPython(directories, readMachineConfig, configResult, "Could not read work board settings from machine.toml.");
     if (config.error) throw new Error(config.error);
     const path = directories.join(delimiter);
     if (config.agent_kit !== undefined && !await executableFile(config.agent_kit)) {
@@ -246,10 +262,10 @@ export class BoardCli {
         // Keep the board readable if the daily tally cannot use the configured zone.
       }
     }
-    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path, ownerTimezone, config.merge_train_approver);
+    if (config.agent_kit !== undefined) return new BoardCli(config.agent_kit, path, ownerTimezone, config.merge_train_approver, config.file_roots);
     for (const directory of directories) {
       const executable = join(directory, "agent-kit");
-      if (await executableFile(executable)) return new BoardCli(executable, path, ownerTimezone, config.merge_train_approver);
+      if (await executableFile(executable)) return new BoardCli(executable, path, ownerTimezone, config.merge_train_approver, config.file_roots);
     }
     throw new Error("Set machine.toml work_board.agent_kit or make agent-kit available on the Paseo daemon's PATH.");
   }
@@ -314,8 +330,17 @@ export class BoardCli {
     return this.run(cwd, ["show", deliverable], itemResult, "Could not read this deliverable.");
   }
 
+  async filePreview(cwd: string, input: { repositoryKey: string; path: string; compatibleImages?: boolean }) {
+    const failure = "This file is unavailable for Work Board preview.";
+    const preview = await readHostPython(this.path.split(delimiter).filter(isAbsolute), readFilePreview,
+      filePreviewResult.nullable(), failure, cwd, { repositoryKey: input.repositoryKey, path: input.path, compatibleImages: input.compatibleImages,
+        extraRoots: this.fileRoots[input.repositoryKey] ?? [] });
+    if (!preview) throw new Error(failure);
+    return preview;
+  }
+
   mergeTrainCheckout(cwd: string) {
-    return readHostToml(this.path.split(delimiter).filter(isAbsolute), readMergeTrainCheckout, checkoutResult,
+    return readHostPython(this.path.split(delimiter).filter(isAbsolute), readMergeTrainCheckout, checkoutResult,
       "Could not read merge train policy from the canonical checkout.", cwd);
   }
 

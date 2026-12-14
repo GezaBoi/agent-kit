@@ -3,6 +3,8 @@ import { useMutationState, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { View } from "react-native";
 import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
+import { boardLinkLabels } from "../shared/board-links";
+import { BoardLinks, itemFileTarget } from "./board-links";
 import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
 import { findGoal, goalAsks, goalProgress, goalStatusLabel } from "./goal-data";
@@ -12,7 +14,7 @@ import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useColors
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
 import { DeliverableView, scopedTarget, statusLabel } from "./views";
 
-type Props = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "params"> & {
+type Props = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "params" | "openScreen"> & {
   open: (params: PluginScreenParams) => void;
   projectOnly?: boolean;
   openDeliverables?: (params: PluginScreenParams) => void;
@@ -26,15 +28,12 @@ function goalScope(params: PluginScreenParams) {
 }
 
 export function GoalScreen(props: Props) {
-  if (!props.params.goalId) return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout }}>
-    <GoalsOverview {...props} scope={goalScope(props.params)}
-      repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
-      walkthrough={{ host: props.host, navigation: props.navigation }} />
-  </BoardAppearance.Provider>;
-  return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout }}>
-    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
+  return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen: props.openScreen }}>
+    {props.params.goalId ? <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
       <Page><GoalContent key={props.host.id} {...props} /></Page>
-    </BoardActions.Provider>
+    </BoardActions.Provider> : <GoalsOverview {...props} scope={goalScope(props.params)}
+      repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
+      walkthrough={{ host: props.host, navigation: props.navigation }} />}
   </BoardAppearance.Provider>;
 }
 
@@ -133,6 +132,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
     filters: { mutationKey: overviewAnswerMutationKey(hostId), status: "success" },
     select: (mutation) => mutation.options.mutationKey?.at(-1),
   }));
+  const goalFiles = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
   const actionScope = scope.kind === "workspace" ? scope : undefined;
   const resolved = goal.deliverables.flatMap((item) => item.repository_key === repo.repository_key
     ? item.questions.filter((q) => q.answer && (recent.has(questionKey(item, q.id))
@@ -147,9 +147,9 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         <Chip tone={status === "Waiting on you" ? "warning" : goal.status === "done" ? "success" : "muted"}>{status}</Chip>
         {asks.length > 0 && status !== "Waiting on you" && <Chip tone="warning">Waiting on you</Chip>}
       </View>
-      <Copy heading="page">{goal.title}</Copy>
+      <Copy heading="page"><BoardLinks text={goal.title} target={goalFiles} /></Copy>
       <Copy tone="muted">Created {age(goal.created_at, now)} · Updated {age(goal.updated_at, now)}</Copy>
-      {goal.parked && goal.status !== "done" && <Copy tone="muted">{goal.parked.reason}</Copy>}
+      {goal.parked && goal.status !== "done" && <Copy tone="muted"><BoardLinks text={goal.parked.reason} target={goalFiles} /></Copy>}
       <PhaseProgress steps={goal.steps} />
     </View>
     {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>
@@ -158,19 +158,20 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         <Copy tone={ask.aged ? "warning" : "muted"}>{sinceLabel(ask.since, now)}</Copy>
       </View>
       {ask.question ? <QuestionCard item={ask.item} question={ask.question}
-        target={scopedTarget(repo, ask.item, actionScope)} now={now} overview /> : <Copy>{ask.text}</Copy>}
-      <Button label={`Open ${ask.item.title} ›`} press={() => openItem(ask.item.deliverable)} />
+        target={scopedTarget(repo, ask.item, actionScope)} now={now} overview /> : <Copy><BoardLinks text={ask.text} target={itemFileTarget(ask.item, scope)} /></Copy>}
+      <Button label={`Open ${boardLinkLabels(ask.item.title)} ›`} press={() => openItem(ask.item.deliverable)} />
     </Card>)}
     {resolved.map(({ item, question }) => <QuestionCard key={questionKey(item, question.id)}
       item={item} question={question} target={scopedTarget(repo, item, actionScope)} now={now} overview />)}
     {focusItem && !focusedAsk && !resolved.some(({ item, question }) => item === focusItem && question.id === params.questionId) &&
-      <Button label={`Open ${focusItem.title} ›`} press={() => openItem(focusItem.deliverable)} />}
+      <Button label={`Open ${boardLinkLabels(focusItem.title)} ›`} press={() => openItem(focusItem.deliverable)} />}
     <View style={styles.stack}>
       <Copy heading="section">Remaining steps · {goal.remaining_steps.length} of {goal.steps.length}</Copy>
       {goal.remaining_steps.length === 0 && <Copy tone="muted">No remaining steps recorded.</Copy>}
       {goal.remaining_steps.length > 0 && <Card>
         {goal.remaining_steps.map((step) => <View key={step.id} style={styles.stack}>
-          <Copy>{step.text}</Copy>
+          <Copy><BoardLinks text={step.text} target={step.deliverable
+            ? { scope, repositoryKey: repo.repository_key, deliverable: step.deliverable } : goalFiles} /></Copy>
           {step.phase && <Copy tone="muted">{step.phase}</Copy>}
         </View>)}
       </Card>}
@@ -179,7 +180,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
       <Copy heading="section">Deliverables · {goal.deliverables.length}</Copy>
       {goal.deliverables.length === 0 && <Copy tone="muted">No deliverables attached.</Copy>}
       {goal.deliverables.filter((item) => item.repository_key === repo.repository_key).map((item) => <Card key={item.deliverable}>
-        <Button label={`${item.title} ›`} press={() => openItem(item.deliverable)} />
+        <Copy heading="item"><BoardLinks text={item.title} target={itemFileTarget(item, scope)} /></Copy>
+        <Button label="Open deliverable ›" press={() => openItem(item.deliverable)} />
         <View style={styles.row}>
           <Chip>{statusLabel(item)}</Chip>
           {item.derived.open_question_count > 0 && <Copy tone="muted">
