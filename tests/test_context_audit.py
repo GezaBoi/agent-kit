@@ -48,6 +48,10 @@ def write_transcript(home, provider, models, *, claude_blocks=False, codex_dupli
                 if i == 0:
                     first["message"]["usage"] = dict(first["message"]["usage"], output_tokens=1)
                 records.append(final)
+                if i == 0:
+                    records.append(dict(final, message=dict(final["message"], content=[], usage=dict(
+                        final["message"]["usage"], input_tokens=1))))
+                    records.append(dict(first, message=dict(first["message"], content=[])))
             if i == 0:
                 records.append({"type": "user", "message": {"content": [
                     {"type": "tool_result", "tool_use_id": "read", "content": output},
@@ -77,16 +81,30 @@ def write_transcript(home, provider, models, *, claude_blocks=False, codex_dupli
     path.parent.mkdir(parents=True)
     path.write_text("".join(json.dumps(dict(record, timestamp=timestamp)) + "\n" for record in records),
                     encoding="utf-8")
+    return path
 
 
 class ContextAuditTests(unittest.TestCase):
-    def run_audit(self, rates, *, claude_blocks=False, codex_duplicates=False, **sessions):
+    def run_audit(self, rates, *, claude_blocks=False, codex_duplicates=False,
+                  codex_session=None, **sessions):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name).resolve()
             home, paseo = root / "home", root / "paseo"
             for provider, models in sessions.items():
-                write_transcript(home, provider, models, claude_blocks=claude_blocks,
-                                 codex_duplicates=codex_duplicates)
+                path = write_transcript(home, provider, models, claude_blocks=claude_blocks,
+                                        codex_duplicates=codex_duplicates)
+                if provider == "codex" and codex_session:
+                    stem, payload, session_id = codex_session
+                    records = path.read_text(encoding="utf-8")
+                    header = json.dumps({"type": "session_meta", "payload": payload})
+                    path.unlink()
+                    path.with_stem(stem).write_text(header + "\n" + records, encoding="utf-8")
+                    agent = paseo / "agents/fixture.json"
+                    agent.parent.mkdir(parents=True)
+                    agent.write_text(json.dumps({
+                        "sessionId": session_id, "title": "Session title", "projectName": "Fixture project",
+                        "labels": {"role": "Implementer"},
+                    }), encoding="utf-8")
             rate_file = paseo / "usage-limits/model-rates.json"
             rate_file.parent.mkdir(parents=True)
             rate_file.write_text(json.dumps({"rates": rates}), encoding="utf-8")
@@ -100,7 +118,7 @@ class ContextAuditTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(snapshot.read_text(encoding="utf-8")), markdown.read_text(encoding="utf-8")
 
-    def test_claude_counts_each_message_and_request_once_with_final_usage(self):
+    def test_claude_counts_each_message_and_request_once_with_most_complete_usage(self):
         report, _ = self.run_audit(RATES, claude=["cheap"] * 30, claude_blocks=True)
         session, = report["sessions"]
         self.assertEqual(session["calls"], 30)
@@ -126,6 +144,25 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(session["calls"], 30)
         self.assertEqual(session["ownCost"], 3.30)
         self.assertEqual(session["carryCost"], 0.29)
+
+    def test_codex_rollout_uses_session_id_for_metadata(self):
+        suffix = "00000000-0000-4000-8000-000000000001"
+        rollout = f"rollout-2024-06-12T12-00-00-{suffix}"
+        payload_id = "00000000-0000-4000-8000-000000000002"
+        for stem, payload, session_id in (
+            (rollout, {"id": payload_id}, payload_id),
+            (rollout, {}, suffix),
+            ("session", {}, "session"),
+        ):
+            with self.subTest(stem=stem, payload=payload):
+                report, _ = self.run_audit(
+                    RATES, codex=["cheap"] * 30,
+                    codex_session=(stem, dict(payload, cwd="/fallback"), session_id),
+                )
+                session, = report["sessions"]
+                self.assertEqual(session["calls"], 30)
+                self.assertEqual((session["title"], session["project"], session["role"]),
+                                 ("Session title", "Fixture project", "Implementer"))
 
     def test_unpriced_claude_session_without_message_ids_writes_both_reports(self):
         report, markdown = self.run_audit({}, claude=["unpriced"] * 30)

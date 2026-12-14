@@ -2,6 +2,8 @@
 
 - Add platform-aware Impeccable enrollment, design review, and adaptation for native apps. The design check scans web changes in mixed diffs and flags native changes for manual audit. Native Board approvals use simulator or device screenshots, with optional Expo web approximations.
 - Add tailnet-only, read-only preview leases, Work Board design links that verify the shared page and sample its assets, and a client command and standalone script for Impeccable Live over SSH.
+- Count each Claude Code message and request once using its most complete usage snapshot in usage reports and context audits, including when a partial snapshot is replayed.
+- Match Codex context audits to Paseo session metadata using the session ID from the transcript or its filename.
 
 # 0.9.10
 
