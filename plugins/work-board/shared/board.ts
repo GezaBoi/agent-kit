@@ -6,15 +6,19 @@ export const repositoryKey = z.string().length(64).regex(/^[a-f0-9]+$/);
 const id = z.string().min(1).max(256);
 const timestamp = z.iso.datetime();
 const designReviewUrl = z.string().superRefine((value, ctx) => {
-  if (/[\u0000-\u0020\u007f\\]/u.test(value)) {
+  if (/[\s\u0000-\u0020\u007f\\]/u.test(value)) {
     ctx.addIssue({ code: "custom", message: "unsafe design URL" });
     return;
   }
-  const match = /^http:\/\/127\.0\.0\.1:([0-9]+)(?:[/?#].*)?$/u.exec(value);
-  const portText = match?.[1];
-  const port = portText ? Number(portText) : 0;
-  if (!match || !portText || portText.length > 5 || String(port) !== portText || port < 8400 || port > 65535) {
-    ctx.addIssue({ code: "custom", message: "expected an HTTP loopback URL on port 8400–65535" });
+  const loopback = /^http:\/\/127\.0\.0\.1:([0-9]+)(?:[/?#].*)?$/u.exec(value);
+  // Board CLI validates HTTPS ownership against the local kit share ledger.
+  const tailnet = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net(?::([0-9]+))?(?:[/?#].*)?$/u.exec(value);
+  const portText = loopback?.[1] ?? tailnet?.[1];
+  const port = portText === undefined ? 443 : Number(portText);
+  if ((!loopback && !tailnet) || (loopback && port < 8400)
+    || (portText !== undefined && (String(port) !== portText || port < 1 || port > 65535))
+    || (tailnet && portText === "443")) {
+    ctx.addIssue({ code: "custom", message: "expected a loopback or registered tailnet preview URL" });
   }
 });
 const actionText = z.string().trim()

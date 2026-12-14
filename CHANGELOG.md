@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add expiring tailnet-only preview links, linked Work Board design reviews, and a client command and standalone script for Impeccable Live over SSH.
+
 # 0.9.10
 
 - Orchestrator rule: every owner decision is filed as a board question before it is raised in chat, so the Work Board queue shows it.

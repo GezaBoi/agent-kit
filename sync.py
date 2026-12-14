@@ -463,6 +463,7 @@ def command_parser():
         sub.add_parser(name, help=description)
     sub.add_parser('instructions',help='scaffold and check repository instructions')
     sub.add_parser('board',help='machine-local work board; board --help for commands')
+    sub.add_parser('preview', help='share loopback previews over Tailscale')
     sub.add_parser('agents',help='safe Paseo children, reparent and archive; agents --help for commands')
     sub.add_parser('design',help='manage optional project design review; design --help for commands')
     sub.add_parser('evidence',help='print a durable evidence path; evidence --help')
@@ -564,6 +565,9 @@ def main(argv=None):
     if args[:1] == ['instructions']:
         from tools.instructions import main as instructions_main
         return instructions_main(args[1:])
+    if args[:1] == ['preview']:
+        from tools.preview import main as preview_main
+        return preview_main(args[1:])
     if args[:1] == ['board']:
         from tools.board import main as board_main
         return board_main(args[1:])

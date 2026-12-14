@@ -523,6 +523,15 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     if discover_design:
         refresh_design(item, repository)
     checkpoint_projection(item, saved, repository, repository_matches)
+    if (review := item['owner_wait']) and text(review.get('design_url')).startswith('https://'):
+        from .preview import project_review_url
+        scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],
+                 'question': review.get('question_id')}
+        if url := project_review_url(review['design_url'], scope, timestamp):
+            review['design_url'] = url
+        else:
+            review.pop('design_url')
+            review.pop('design_workspace', None)
     for check in item['checklist']:
         if check['status'] == 'flagged' and item['status'] != 'done':
             item['blockers'].append({'text': check['note'], 'severity': 'normal', 'since': check['since']})
