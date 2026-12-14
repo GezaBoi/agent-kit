@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 import functools
 import glob
+import hashlib
 import json
 import os
 import re
@@ -49,7 +50,7 @@ def iso_day(value):
         return None
 
 
-def tokens(row, diagnostics=None):
+def _cache_token_components(row, diagnostics=None):
     diagnostics = diagnostics if diagnostics is not None else ReadDiagnostics()
     b = row.get("breakdown", row.get("usage", row))
     if not isinstance(b, dict):
@@ -65,7 +66,14 @@ def tokens(row, diagnostics=None):
     if counts is None:
         return None
     uncached, cached, cache_create, cache_long, output = counts
-    return uncached, cached, cache_create + cache_long, output
+    return (uncached, cached, cache_create + cache_long, output), (
+        cache_long if "cacheCreationLongTtlTokens" in b else None
+    )
+
+
+def tokens(row, diagnostics=None):
+    components = _cache_token_components(row, diagnostics)
+    return components[0] if components else None
 
 
 def provider_family(provider):
@@ -551,90 +559,116 @@ def read_codex(root, start, end, missing, diagnostics=None):
     return codex_usage.read_codex(root, start, end, iso_day, missing, diagnostics)
 
 
-def claim_cached_claude(cached, key, timestamp):
-    candidates = cached.get(key, [])
-    closest = min(candidates, key=lambda pair: abs(pair[0] - timestamp), default=None)
-    if closest is not None and abs(closest[0] - timestamp) <= 300:
-        candidates.remove(closest)
-        return closest[1]
-    return None
+def _anonymous_claude_matches(groups):
+    # Older caches have no comparable Claude ID. Match a snapshot only when
+    # both the native call and cached call have exactly one possible partner.
+    cached = defaultdict(list)
+    for index, group in enumerate(groups):
+        if any(row.get("native") for row in group):
+            continue
+        for row in group:
+            key = row["source"], row["model"], row["tok"]
+            candidate = epoch(row["ts"]), index
+            cached[(key, False)].append(candidate)
+            if not row.get("identity"):
+                cached[(key, True)].append(candidate)
+
+    matches, reverse = defaultdict(set), defaultdict(set)
+    for index, group in enumerate(groups):
+        if not all(row.get("native") for row in group):
+            continue
+        identified = any(row.get("identity") for row in group)
+        for row in group:
+            key = row["source"], row["model"], row["tok"]
+            when = epoch(row["ts"])
+            for cache_time, candidate in cached.get((key, identified), ()):
+                if when is not None and cache_time is not None and abs(when - cache_time) <= 300:
+                    matches[index].add(candidate)
+                    reverse[candidate].add(index)
+
+    unique = {}
+    for index, candidates in matches.items():
+        if len(candidates) == 1:
+            candidate = next(iter(candidates))
+            if len(reverse[candidate]) == 1:
+                unique[index] = candidate
+    return unique
 
 
 def read_claude(root, start, end, rows, missing, diagnostics):
-    cached = defaultdict(list)
-    for index, row in enumerate(rows):
-        if str(row["provider"]).startswith("claude"):
-            timestamp = epoch(row["ts"])
-            if timestamp is not None:
-                cached[(Path(row["source"]).stem, row["tok"], row["model"])].append((timestamp, index))
-
-    calls = []
-    messages = {}
+    snapshots = []
     scanned, disk_days = set(), set()
     for path, stream in transcript_streams(root, "projects", missing=missing):
         source = str(path)
-        is_subagent = "subagents" in path.parts
-        sid = path.stem
-        parent_sid = path.parent.parent.name if is_subagent else sid
+        stem, parent = claude_usage.transcript_location(path)
+        digest = hashlib.sha256()
+        file_rows = []
         try:
             scanned.add(source)
-            for item in jsonl_rows(stream, diagnostics):
+            for item in claude_usage.transcript_rows(stream, diagnostics, digest):
                 timestamp = item.get("timestamp")
                 day = iso_day(timestamp)
                 if day is None:
                     continue
                 if start <= day <= end:
                     disk_days.add(day)
-                message = item.get("message")
-                if not isinstance(message, dict) or message.get("usage") is None:
+                message = as_object(item.get("message"))
+                if message.get("usage") is None:
                     continue
-                counts = claude_usage.token_counts(message["usage"], diagnostics)
-                if counts is None:
+                components = claude_usage.token_components(message["usage"], diagnostics)
+                if components is None:
                     continue
-                model = text(message.get("model"), "unknown")
-                identity = claude_usage.message_identity(message, item)
-                index = len(calls)
-                if identity is not None:
-                    index = messages.setdefault((sid, identity), index)
-                key = (sid, counts, model)
-                candidate = (key, epoch(timestamp)) if not is_subagent and key in cached else None
-                if index == len(calls):
-                    row = dict(provider="claude-code", model=model, day=day, source=source,
-                               sid=parent_sid, ts=timestamp, tok=counts, cwd=text(item.get("cwd"), ""),
-                               subagent=is_subagent)
-                    candidates = [candidate] if candidate is not None else []
-                    calls.append(dict(row=row, selected=candidate, candidates=candidates))
-                    continue
-                call = calls[index]
-                if candidate is not None:
-                    call["candidates"].append(candidate)
-                if claude_usage.snapshot_rank(counts) >= claude_usage.snapshot_rank(call["row"]["tok"]):
-                    call["row"].update(tok=counts, model=model)
-                    call["selected"] = candidate
+                counts, long_ttl = components
+                session = text(item.get("sessionId"))
+                file_rows.append(dict(
+                    provider="claude-code", model=text(message.get("model"), "unknown"), day=day,
+                    source=source, sid=parent or session or stem, ts=timestamp, tok=counts,
+                    cache_create_long=long_ttl, cwd=text(item.get("cwd"), ""),
+                    subagent=claude_usage.is_sidechain(item, parent),
+                    identity=claude_usage.message_identity(message, item),
+                    origin=session == (parent or stem), child_path=bool(parent), native=True,
+                ))
         except OSError:
             missing.append(source)
+        else:
+            copy = stem, parent, digest.digest()
+            for ordinal, row in enumerate(file_rows):
+                row["copy_key"] = copy, ordinal
+        snapshots.extend(file_rows)
 
-    # Match the most complete snapshots first. A stale cache entry can then
-    # match an earlier snapshot of a call that still has no cache match.
-    for call in calls:
-        selected = call["selected"]
-        call["cache_index"] = claim_cached_claude(cached, *selected) if selected else None
-    for call in calls:
-        if call["cache_index"] is None:
-            for candidate in call["candidates"]:
-                match = claim_cached_claude(cached, *candidate)
-                if match is not None:
-                    call["cache_index"] = match
-                    break
-
-    matched = {call["cache_index"] for call in calls}
-    merged = [row for index, row in enumerate(rows) if index not in matched]
-    added = 0
-    for call in calls:
-        row = call["row"]
-        if start <= row["day"] <= end:
+    merged = []
+    for row in rows:
+        if provider_family(row["provider"]) == "claude":
+            snapshots.append(row)
+        else:
             merged.append(row)
-            added += call["cache_index"] is None
+    groups = claude_usage.snapshot_groups(snapshots)
+    matches = _anonymous_claude_matches(groups)
+    absorbed = set(matches.values())
+    added = 0
+    for index, group in enumerate(groups):
+        if index in absorbed:
+            continue
+        anonymous = groups[matches[index]] if index in matches else []
+        # An anonymous cache match shadows a native snapshot. Keep the native
+        # call's counters and timestamp, even if the cached snapshot was partial.
+        selected, long_ttl = claude_usage.selected_usage(group, ttl_evidence=anonymous)
+        first = min(group, key=lambda row: epoch(row["ts"]))
+        if not start <= first["day"] <= end:
+            continue
+        evidence = group + anonymous
+        native = [row for row in group if row.get("native")]
+        owner = min(evidence, key=lambda row: (
+            not row.get("child_path"), not row.get("origin"), not row.get("native"), epoch(row["ts"]),
+        ))
+        subagent = any(row.get("subagent") for row in evidence)
+        merged.append(dict(
+            provider="claude-code" if native else owner["provider"], model=selected["model"],
+            day=first["day"], source=owner["source"], sid=owner["sid"], ts=first["ts"],
+            tok=selected["tok"], cache_create_long=long_ttl, cwd=owner.get("cwd", ""),
+            subagent=subagent,
+        ))
+        added += bool(native) and not any(not row.get("native") for row in evidence)
     return merged, added, scanned, disk_days
 
 
@@ -712,35 +746,48 @@ def build(args):
     end = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now().date()
     rows, codex_coverage = read_codex(codex, start, end, missing, diagnostics)
     seen = set()
-    direct_codex_sessions = {r["sid"] for r in rows} | set(codex_coverage.get("sessionIds", ()))
+    # A decoded native call establishes coverage for its source and session
+    # on that day. A header or an existing file alone provides no usage coverage.
+    direct_codex_sessions = {(row["sid"], row["day"]) for row in rows}
+    direct_codex_sources = {(row["source"], row["day"]) for row in rows}
     for source, entry in as_object(as_object(cache).get("files")).items():
         if not text(source) or not isinstance(entry, dict) or not isinstance(entry.get("rows", []), list):
             diagnostics.malformed_rows += 1
             continue
-        stem = Path(source).stem
+        stem, parent = claude_usage.transcript_location(source)
         suffix = codex_usage.session_uuid(stem)
         for raw in entry.get("rows", []):
             r = object_row(raw, diagnostics)
             if r is None:
                 continue
             provider = text(r.get("providerId"), "unknown")
-            is_codex = provider_family(provider) == "codex"
-            sid = (suffix or stem) if is_codex else suffix
-            if is_codex and (sid in direct_codex_sessions or (source not in missing and Path(source).exists())):
-                continue
+            family = provider_family(provider)
             timestamp = r.get("timestampMs", r.get("timestamp"))
             day = iso_day(timestamp)
-            if not day or not start <= day <= end:
+            if not day:
                 continue
-            key = (provider, text(r.get("dedupKey")))
-            if key[1] and key in seen:
+            key = text(r.get("dedupKey"))
+            sid = (suffix or stem) if family == "codex" else suffix
+            if family != "claude":
+                if not start <= day <= end or (key and (provider, key) in seen):
+                    continue
+                if family == "codex" and ((sid, day) in direct_codex_sessions or (source, day) in direct_codex_sources):
+                    continue
+            components = _cache_token_components(r, diagnostics)
+            if components is None:
                 continue
-            counts = tokens(r, diagnostics)
-            if counts is None:
-                continue
-            seen.add(key)
-            rows.append(dict(provider=provider, model=text(r.get("model"), "unknown"), day=day,
-                             source=source, sid=sid, ts=timestamp, tok=counts))
+            counts, long_ttl = components
+            row = dict(provider=provider, model=text(r.get("model"), "unknown"), day=day,
+                       source=source, sid=sid, ts=timestamp, tok=counts, cache_create_long=long_ttl or 0)
+            if family == "claude":
+                row.update(
+                    sid=parent or text(r.get("sessionId")) or stem, cache_create_long=long_ttl,
+                    cwd=text(r.get("cwd"), ""), subagent=claude_usage.is_sidechain(r, parent),
+                    child_path=bool(parent), identity=claude_usage.cache_identity(r), cache_key=key,
+                )
+            elif key:
+                seen.add((provider, key))
+            rows.append(row)
 
     rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(claude, start, end, rows, missing, diagnostics)
     rows.extend(read_opencode(opencode_db, start, end, missing))
@@ -929,7 +976,7 @@ def build(args):
     parent_count = sum(bool(parent_id(a)) for a in agent_ids.values())
     multi = deliverable_split["multiAgentDeliverables"]
     single = deliverable_split["singleAgentDeliverables"]
-    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after exact token/time/session dedupe): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Unpriced models by call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*unknown_role/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*unknown_project/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*identified_cost/total_spend if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
+    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after Claude call reconciliation): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Unpriced models by call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*unknown_role/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*unknown_project/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*identified_cost/total_spend if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
     for p in sorted(set(model_costs_by_provider) | {p for p, _ in role_provider_totals}):
         role_sum = sum(cost for (provider, _), cost in role_provider_totals.items() if provider == p)
         model_sum = model_costs_by_provider[p]
