@@ -111,9 +111,12 @@ def candidates(owners, deadline):
             parent = labels.get('paseo.parent-agent-id') or labels.get('parent')
         if not isinstance(parent, str) or not store.AGENT_ID.fullmatch(parent) or parent == identifier:
             continue
-        lanes = owners.get(identifier) or owners.get(parent)
-        if lanes:
-            yield identifier, parent, lanes
+        lanes = owners.get(identifier) or owners.get(parent, [])
+        label = labels.get('deliverable') if isinstance(labels, dict) else None
+        if isinstance(label, str):
+            lanes = [lane for lane in lanes if lane[1] == label]
+        if len(lanes) == 1:
+            yield identifier, parent, lanes[0]
 
 
 def findings(boards, timestamp):
@@ -130,7 +133,7 @@ def findings(boards, timestamp):
     since = (timestamp - timedelta(minutes=WINDOW_MINUTES)).isoformat()
     started = monotonic()
     deadline = started + REPORT_SECONDS
-    for index, (identifier, parent, lanes) in enumerate(candidates(owners, started + SCAN_SECONDS)):
+    for index, (identifier, parent, lane) in enumerate(candidates(owners, started + SCAN_SECONDS)):
         if index >= AGENT_LIMIT or monotonic() >= deadline:
             break
         detected = detect(identifier, since, deadline)
@@ -153,10 +156,10 @@ def findings(boards, timestamp):
             'heavy': 'agent-kit heavy CLASS --background --notify "$PASEO_AGENT_ID" -- COMMAND',
             'wait': 'agent-kit heavy CLASS --background --notify "$PASEO_AGENT_ID" -- COMMAND',
         }.get(kind)
-        for repository, deliverable in lanes:
-            result[repository].append(dict(code='agent_polling', deliverable=deliverable, agent=identifier,
-                                           supervisor=supervisor, window_minutes=WINDOW_MINUTES, kind=kind,
-                                           polling_calls=polling, sampled_calls=total, suggested_command=command,
-                                           suggested_action=('Use the delegated agent completion callback.'
-                                                             if kind == 'agent' else 'Register the notifier and end the turn.')))
+        repository, deliverable = lane
+        result[repository].append(dict(code='agent_polling', deliverable=deliverable, agent=identifier,
+                                       supervisor=supervisor, window_minutes=WINDOW_MINUTES, kind=kind,
+                                       polling_calls=polling, sampled_calls=total, suggested_command=command,
+                                       suggested_action=('Use the delegated agent completion callback.'
+                                                         if kind == 'agent' else 'Register the notifier and end the turn.')))
     return result

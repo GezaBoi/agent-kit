@@ -778,6 +778,7 @@ esac
 
     def test_polling_findings_are_bounded_and_routable_across_providers(self):
         self.board('add', 'Polling fixture', '--owner', 'lead-full')
+        self.board('add', 'Separate deliverable', '--deliverable', 'extra', '--owner', 'lead-full')
         (self.bin/'paseo').write_text('#!' + sys.executable + '''
 import json, sys
 verb, identifier, *args = sys.argv[1:]
@@ -814,11 +815,12 @@ elif verb == 'logs':
                 for identifier in ('worker', 'stale-worker', 'no-evidence', 'oversized', 'busy', 'duplicate', 'isolated'):
                     parent = 'another-project' if identifier == 'isolated' else 'lead-full'
                     paths.append(self.agent_record(identifier, worker, lastStatus='running',
-                                                   labels={'paseo.parent-agent-id': parent}))
+                                                   labels={'paseo.parent-agent-id': parent, 'deliverable': 'work'}))
                 result = self.board('check', '--stale', '--polling')
                 finding, = result['findings']
                 self.assertEqual((finding['code'], finding['agent'], finding['supervisor']),
                                  ('agent_polling', 'worker', 'lead-full'))
+                self.assertEqual(finding['deliverable'], 'work')
                 self.assertEqual((finding['polling_calls'], finding['sampled_calls']), (8, 10))
                 self.assertIn('agent-kit pr-watch', finding['suggested_command'])
                 self.assertNotIn('private-result', json.dumps(result))

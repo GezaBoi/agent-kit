@@ -144,6 +144,22 @@ class SupersededWorkflowTests(unittest.TestCase):
         self.assertIn('Overall: pass', report)
         self.assertNotIn('Failing check:', report)
 
+    def test_optional_cancelled_replacement_clears_after_required_ci_passes(self):
+        first = {**CANCELLED, 'event': 'pull_request_review', 'workflow_id': 7002}
+        second = {**first, 'id': 8003, 'run_number': 56, 'status': 'queued', 'conclusion': None}
+        refresh = {**OLD_CHECKS[0], 'name': 'Review metadata refresh'}
+        refreshed = {**refresh, 'link': refresh['link'].replace('/8001/', '/8003/')}
+        pending_qa = {**NEW_CHECKS[0], 'state': 'IN_PROGRESS', 'bucket': 'pending'}
+        polls = [
+            {'checks': [refresh, pending_qa], 'required_checks': [pending_qa], 'runs': [first, second]},
+            {'checks': [refreshed, *NEW_CHECKS], 'required_checks': NEW_CHECKS,
+             'runs': [REPLACEMENT, {**second, 'status': 'completed', 'conclusion': 'cancelled'}]},
+        ]
+        report, count = self.invoke(polls)
+        self.assertIn('cancelled run 8001 superseded by 8003', report)
+        self.assertIn('Overall: pass', report)
+        self.assertEqual(count, 2, report)
+
     def test_required_projection_can_contain_only_failed_summary_from_cancelled_run(self):
         report, count = self.invoke([poll(OLD_CHECKS[1:] + NEW_CHECKS)], required=True)
         self.assertEqual(count, 2, report)

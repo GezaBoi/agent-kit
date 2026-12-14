@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -46,7 +47,7 @@ def polling_baseline(fixture):
     return measure(actions, changes, waits, resumes)
 
 
-def callback_replay(fixture, provider, connector):
+def callback_replay(fixture, provider, connector, *, unavailable_threads=False):
     pr = fixture['pr_changes']
     clock = [0]
     sends = []
@@ -72,6 +73,8 @@ def callback_replay(fixture, provider, connector):
                 assert 'Codex review: clean' in body
         elif 'Exact-head review threads:' in body:
             category = 'threads'
+        elif 'review threads: gh api timed out' in body:
+            category = 'degraded'
         else:
             raise AssertionError(body)
         sends.append((category, clock[0]))
@@ -85,6 +88,11 @@ def callback_replay(fixture, provider, connector):
         verdict = 'clean' if connector and clock[0] >= pr['reviews'] else None
         return watch.policy.ReviewEvidence(formal_verdict=verdict)
 
+    def threads(*_):
+        if unavailable_threads:
+            raise subprocess.TimeoutExpired(['gh', 'api'], 30)
+        return {'threads': {'t': clock[0] >= pr['threads']}}
+
     with tempfile.TemporaryDirectory() as directory:
         identifier = 'a' * 32
         with patch.dict(os.environ, {'HEAVY_STATE_DIR': directory}), \
@@ -93,7 +101,7 @@ def callback_replay(fixture, provider, connector):
                 patch.object(watch, 'json_cmd', side_effect=lambda _: [PASS if clock[0] >= pr['ci'] else PENDING]), \
                 patch.object(watch, 'review_arrivals', side_effect=submitted), \
                 patch.object(watch.policy, 'review_evidence', side_effect=codex), \
-                patch.object(watch, 'thread_state', side_effect=lambda *_: {'threads': {'t': clock[0] >= pr['threads']}}), \
+                patch.object(watch, 'thread_state', side_effect=threads), \
                 patch.object(watch, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)), \
                 patch.object(watch.notifications, 'inspect', return_value={'status': 'idle'}), \
                 patch.object(watch.notifications.subprocess, 'run', side_effect=send), \
@@ -108,6 +116,8 @@ def callback_replay(fixture, provider, connector):
             if any(row['delivery'] != 'accepted' for row in receipts):
                 raise AssertionError('missing accepted callback')
     urgent = fixture['urgent_statuses']
+    if unavailable_threads:
+        return sends
     actions = {**dict(sends), **urgent}
     if set(actions) != {*pr, *urgent} or len(sends) != len(pr):
         raise AssertionError(f'missing or duplicate callback: {sends}')
@@ -115,6 +125,20 @@ def callback_replay(fixture, provider, connector):
 
 
 class NotifyReplayTest(unittest.TestCase):
+    def test_changed_codex_findings_notify_without_a_new_formal_review(self):
+        previous = {'codex': 'findings', 'codex_findings': [['file.py', 'P2']]}
+        current = {'codex': 'findings', 'codex_findings': [['file.py', 'P1']]}
+        (category, report), = watch.events.changes(previous, current)
+        self.assertEqual(category, 'reviews')
+        self.assertIn('file.py [P1]', report)
+        self.assertEqual(list(watch.events.changes(current, current)), [])
+
+    def test_unavailable_threads_do_not_stop_ci_and_review_delivery(self):
+        fixture = {'poll_seconds': 60, 'pr_changes': {'ci': 300, 'reviews': 360, 'threads': 380},
+                   'urgent_statuses': {}, 'routine_statuses': []}
+        sends = callback_replay(fixture, 'codex', 'mixed', unavailable_threads=True)
+        self.assertEqual(sends, [('degraded', 240), ('ci', 300), ('reviews', 360)])
+
     def test_wait_calls_resumes_and_latency_across_providers(self):
         fixture = json.loads(FIXTURE.read_text())
         baseline = polling_baseline(fixture)

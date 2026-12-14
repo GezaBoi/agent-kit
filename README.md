@@ -536,7 +536,8 @@ The `findings` list for each repository includes these checks:
   from the last 20 minutes and requires at least eight calls, at least 75%
   classified as waits or status checks, and at least three in one category.
   Findings contain the agent, supervisor, counts and suggested notifier.
-  Missing, oversized, or ambiguous evidence yields no finding. External
+  Missing, oversized, or ambiguous evidence yields no finding. A child’s
+  deliverable label selects its lane when its supervisor owns several. External
   supervisors can route the finding once per observed episode using the
   repository key, deliverable and agent as the deduplication key. The check
   sends no messages and never includes raw tool calls in its output.
@@ -826,7 +827,10 @@ project-orchestrator confirmation.
   the CI timeout (default 3h), or the review window after terminal CI (default
   30m). Optional Codex request and carry-over policy runs after green CI.
   Identical registrations for the same recipient and head share observations
-  and suppress duplicate notices. `--recover ID` reads the saved observations
+  and suppress duplicate notices. A conflicting request reports the running
+  registration and its recovery command. Five consecutive failures suspend the
+  affected observation and report it once. Healthy checks continue while the
+  head can be verified. `--recover ID` reads the saved observations
   and delivery receipts. `--snapshot --repo OWNER/REPO --pr 123 --head FULL_SHA`
   re-queries current state once without sending a notification or posting a
   review request. A snapshot of a superseded head exits with a nonzero status.

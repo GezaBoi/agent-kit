@@ -840,13 +840,13 @@ def stale_report(directory, args, timestamp, configured_owner):
         boards = [{**(data or {'version': 2, 'items': {}, 'goals': {}}), 'repository': repo}]
 
     activity = board_stale.owner_activity(boards)
-    deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
-    repository_matches = cache(lambda path, key: board_stale.LocalGit(
-        path, key, deadline).matches_repository())
     polling = {}
     if args.polling:
         from .board_polling import findings as polling_findings
         polling = polling_findings(boards, timestamp)
+    deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
+    repository_matches = cache(lambda path, key: board_stale.LocalGit(
+        path, key, deadline).matches_repository())
     repositories = []
     for data in boards:
         data = store.migrate(data)

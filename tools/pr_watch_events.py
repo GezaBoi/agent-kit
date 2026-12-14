@@ -48,12 +48,16 @@ def changes(previous, snapshot):
     reviews = snapshot.get('reviews', {})
     arrivals = sorted(reviews.keys() - previous.get('reviews', {}).keys())
     codex = snapshot.get('codex')
-    codex_changed = codex and codex != previous.get('codex')
+    codex_changed = codex and (codex != previous.get('codex')
+                              or snapshot.get('codex_findings') != previous.get('codex_findings'))
     if arrivals or codex_changed:
         lines = [f"New exact-head reviews: {len(arrivals)}"] if arrivals else []
         if codex_changed:
             lines.append('Codex review: ' + codex)
-            lines.extend(f'- {title[:180]} [{priority}]' for title, priority in snapshot.get('codex_findings', []))
+            findings = snapshot.get('codex_findings', [])
+            lines.extend(f'- {title[:180]} [{priority}]' for title, priority in findings[:12])
+            if len(findings) > 12:
+                lines.append(f'{len(findings) - 12} more findings in the saved observation.')
         yield 'reviews', '\n'.join(lines)
     old = previous.get('threads', {})
     threads = snapshot.get('threads', {})
@@ -62,6 +66,13 @@ def changes(previous, snapshot):
     if resolved or reopened:
         yield 'threads', (f'Exact-head review threads: {resolved} resolved, {reopened} reopened, '
                           f'{sum(not value for value in threads.values())} unresolved')
+    errors = snapshot.get('observation_errors', {})
+    degraded = errors.keys() - previous.get('observation_errors', {}).keys()
+    if ci == 'polling failed':
+        degraded.discard('CI')
+    if degraded:
+        yield 'observation_errors', ('Observation incomplete: ' +
+                                     '\n'.join(f'{name}: {errors[name]}' for name in sorted(degraded)))
     for key in ('watch', 'review_policy'):
         if (value := snapshot.get(key)) and value != previous.get(key):
             yield key, value

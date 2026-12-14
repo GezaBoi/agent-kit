@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -129,6 +130,26 @@ class EventWatchTests(unittest.TestCase):
             self.assertEqual(sent[0], 'agent-codex')
             self.assertIn('Overall: pass', sent[1])
             self.assertNotIn('Recovery:', result.stdout)
+
+    def test_running_watch_rejects_conflicting_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'agent-codex', 'paseo', False)
+            args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '10m')
+            started = self.cli(env, *args)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            fields = dict(line.split(': ', 1) for line in started.stdout.splitlines())
+            try:
+                again = self.cli(env, *args)
+                self.assertIn(f"PID: {fields['PID']}", again.stdout)
+                conflict = self.cli(env, *args, '--required-only', '--no-post')
+                self.assertNotEqual(conflict.returncode, 0)
+                self.assertIn('already running with different options', conflict.stderr)
+                self.assertIn(fields['Watch'], conflict.stderr)
+            finally:
+                try:
+                    os.kill(int(fields['PID']), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
 
 
 if __name__ == '__main__':
