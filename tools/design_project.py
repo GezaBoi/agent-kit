@@ -4,7 +4,7 @@ import os
 import re
 import stat
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from tools import board_store, design_enrollment
 from tools.cli import ArgumentParser
@@ -12,6 +12,37 @@ from tools.machine import impeccable_policy, project_overlay_path
 from tools.registry_paths import checkout_identity
 
 DOCUMENTS = ('PRODUCT.md', 'DESIGN.md')
+PLATFORMS = ('web', 'ios', 'android', 'adaptive')
+
+
+def product_platforms(text):
+    """Read the skill's default platform and the kit's optional surface overrides."""
+    sections = re.split(r'^##[ \t]+', text, flags=re.MULTILINE)
+    values = {}
+    for section in sections[1:]:
+        title, _, body = section.partition('\n')
+        title = title.strip()
+        if title in ('Platform', 'Surface Platforms'):
+            if title in values:
+                raise ValueError(f'PRODUCT.md has more than one ## {title} section')
+            values[title] = body.strip()
+    platform = values.get('Platform', 'web')
+    if platform not in PLATFORMS:
+        raise ValueError('PRODUCT.md ## Platform must be web, ios, android, or adaptive')
+    surfaces = {}
+    for line in values.get('Surface Platforms', '').splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r'- `([^`]+)`:[ \t]*(web|ios|android|adaptive)', line.strip())
+        if not match:
+            raise ValueError('PRODUCT.md ## Surface Platforms entries must use - `path`: platform')
+        name, target = match.groups()
+        path = PurePosixPath(name)
+        if (path.is_absolute() or '..' in path.parts or path.as_posix() != name
+                or name == '.' or name in surfaces):
+            raise ValueError('PRODUCT.md surface paths must be unique, normalized, and repository-relative')
+        surfaces[name] = target
+    return {'platform': platform, 'surface_platforms': surfaces}
 
 
 def enrolled_overlay(kit, root, common):
@@ -139,7 +170,9 @@ def design_context(kit, root, common, *, prepare=False):
         saved = regular_document(destination, root if mode == 'shared' else common)
         documents[name] = {'read': str(existing or destination), 'destination': str(destination),
                            'exists': existing is not None or saved}
-    return {'impeccable': enabled, 'mode': mode, 'draft_directory': str(drafts), 'documents': documents,
+    product = documents['PRODUCT.md']
+    platforms = product_platforms(Path(product['read']).read_text(encoding='utf-8') if product['exists'] else '')
+    return {'impeccable': enabled, 'mode': mode, 'draft_directory': str(drafts), 'documents': documents, **platforms,
             'impeccable_context_dir': str(private) if mode == 'private' and not has_local else None}
 
 
@@ -163,6 +196,10 @@ def publish_documents(kit, root, common):
             text = source.read_text(encoding='utf-8')
             if not text.strip():
                 raise ValueError('design drafts must contain context')
+            if name == 'PRODUCT.md':
+                product_platforms(text)
+                if not re.search(r'^##[ \t]+Platform[ \t]*$', text, re.MULTILINE):
+                    text = text.rstrip()+'\n\n## Platform\n\nweb\n'
             if context['mode'] == 'private':
                 private_directory(destination.parent, create=True)
             kit.atomic(destination, text, replace_file=os.link)
@@ -186,7 +223,13 @@ def main(argv, kit):
     root, common = board_store.identity(Path.cwd())
     if args.command == 'check':
         from tools.design_check import check
-        return check(root, args.base, sarif=args.sarif)
+        if kit.load_registry().get(str(common), {}).get('mode') in ('shared', 'private'):
+            context = design_context(kit, root, common)
+            platforms = {key: context[key] for key in ('platform', 'surface_platforms')}
+        else:
+            product = context_document(root, 'PRODUCT.md')
+            platforms = product_platforms(product.read_text(encoding='utf-8') if product else '')
+        return check(root, args.base, sarif=args.sarif, **platforms)
     if args.command == 'decide':
         print('design.impeccable = '+str(record_decision(kit, root, common)).lower())
     elif args.publish:
@@ -202,6 +245,9 @@ def main(argv, kit):
         else:
             policy = result['impeccable']
             print('Impeccable: '+('unasked' if policy is None else 'enabled' if policy else 'declined'))
+            print('Platform: '+result['platform'])
+            for path, platform in result['surface_platforms'].items():
+                print(f'  {path}: {platform}')
             for name, document in result['documents'].items():
                 print(name+': '+document['read']+('' if document['exists'] else ' (missing)'))
             print('Private draft directory: '+result['draft_directory'])

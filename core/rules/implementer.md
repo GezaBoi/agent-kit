@@ -19,7 +19,7 @@ Never write caches or virtualenvs into the evidence directory; keep `UV_CACHE_DI
 
 ## Impeccable design review
 
-For opted-in UI work, implement the Lead's owner-approved Board direction. Treat accepted live variants as scratch proposals until Board approval. Read the effective PRODUCT.md and DESIGN.md paths from `agent-kit design context --json`, preserve incumbent design, and keep preview helpers and scratch out of implementation commits. Gather rendered screenshots for native UI.
+For opted-in UI work, implement the Lead's owner-approved Board direction. Treat accepted live variants as scratch proposals until Board approval. Read the effective PRODUCT.md and DESIGN.md paths and surface platform from `agent-kit design context --json`. Preserve incumbent design and keep preview helpers and scratch out of commits. For native adaptations, use `reference/adapt.native.md` and the target platform guides. Capture simulator/device screenshots for native UI.
 
 Use the explicit `agent-kit design check --base REF` gate when hook trust or execution is unverified. Fix detector errors and report any scan failure to the Lead. Review warnings and advisories with evidence. Hook trust and tool approval are separate.
 

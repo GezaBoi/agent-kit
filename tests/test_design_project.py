@@ -138,16 +138,20 @@ class DesignProjectTests(unittest.TestCase):
         self.cli('design', 'decide', cwd=linked)
         self.assertIs(tomllib.loads(overlay.read_text())['design']['impeccable'], True)
         draft = Path(self.context('--prepare', cwd=linked)['draft_directory'])
-        (draft/'PRODUCT.md').write_text('Durable product\n')
+        product = ('# Product\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\n'
+                   'adaptive\n\n## Surface Platforms\n\n- `apps/web`: web\n')
+        (draft/'PRODUCT.md').write_text(product)
         (draft/'DESIGN.md').write_text('Do not replace design\n')
         (draft/'.impeccable').mkdir()
         (draft/'.impeccable'/'design.json').write_text('{}')
         result = json.loads(self.cli('design', 'context', '--publish', '--json', cwd=linked).stdout)
         [published] = result['published']
         self.assertTrue(Path(published).is_relative_to(self.repo/'.git'))
-        self.assertEqual(Path(published).read_text(), 'Durable product\n')
+        self.assertEqual(Path(published).read_text(), product)
         for checkout in (self.repo, linked):
             context = self.context(cwd=checkout)
+            self.assertEqual(context['platform'], 'adaptive')
+            self.assertEqual(context['surface_platforms'], {'apps/web': 'web'})
             self.assertEqual(context['documents']['PRODUCT.md']['read'], published)
             self.assertEqual(context['documents']['DESIGN.md']['read'], str(checkout/'DESIGN.md'))
             self.assertIsNone(context['impeccable_context_dir'])
@@ -155,6 +159,10 @@ class DesignProjectTests(unittest.TestCase):
             self.assertEqual(self.git('status', '--porcelain', cwd=checkout), '')
         self.assertFalse((self.repo/'agent-kit.toml').exists())
         self.assertTrue((draft/'.impeccable'/'design.json').is_file())
+        (linked/'Screen.tsx').write_text('Native source\n')
+        report = json.loads(self.cli('design', 'check', '--base', 'main', cwd=linked).stdout)
+        self.assertEqual(report['native_paths'], ['Screen.tsx'])
+        self.assertEqual(report['paths'], [])
 
     def test_shared_publish_only_promotes_the_two_new_markdown_files(self):
         self.enroll('shared', '[design]\nimpeccable = true')
@@ -165,11 +173,38 @@ class DesignProjectTests(unittest.TestCase):
         self.assertEqual([Path(path).name for path in result['published']], ['PRODUCT.md', 'DESIGN.md'])
         self.assertFalse((self.repo/'preview.html').exists())
         self.assertFalse((self.repo/'design.json').exists())
+        self.assertEqual((self.repo/'PRODUCT.md').read_text(), 'Proposed context\n\n## Platform\n\nweb\n')
+        self.assertEqual(self.context()['platform'], 'web')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
         (draft/'DESIGN.md').write_text('Different design\n')
         self.cli('design', 'context', '--publish')
         self.assertEqual((self.repo/'DESIGN.md').read_text(), 'Proposed context\n')
 
+    def test_platform_comes_from_incumbent_product_document(self):
+        self.enroll('shared', '[design]\nimpeccable = true')
+        (self.repo/'docs').mkdir()
+        product = self.repo/'docs'/'Product.md'
+        product.write_text('# Product\n\nLegacy context\n')
+        self.assertEqual(self.context()['platform'], 'web')
+        for platform in ('ios', 'android'):
+            with self.subTest(platform=platform):
+                product.write_text(f'# Product\n\n## Platform\n\n{platform}\n')
+                self.assertEqual(self.context()['platform'], platform)
+        draft = Path(self.context('--prepare')['draft_directory'])
+        (draft/'PRODUCT.md').write_text('## Platform\n\nweb\n')
+        self.cli('design', 'context', '--publish')
+        self.assertEqual(self.context()['platform'], 'android')
+        self.assertFalse((self.repo/'PRODUCT.md').exists())
+
+    def test_invalid_platform_draft_is_rejected(self):
+        self.enroll('shared', '[design]\nimpeccable = true')
+        draft = Path(self.context('--prepare')['draft_directory'])
+        for content in ('## Platform\n\nweb, ios\n',
+                        '## Platform\n\nweb\n\n## Surface Platforms\n\n- `../mobile`: ios\n'):
+            with self.subTest(content=content):
+                (draft/'PRODUCT.md').write_text(content)
+                self.cli('design', 'context', '--publish', ok=False)
+                self.assertFalse((self.repo/'PRODUCT.md').exists())
 
     def test_entirely_private_context_exposes_upstream_fallback(self):
         self.enroll('private', '[design]\nimpeccable = true')

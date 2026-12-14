@@ -11,6 +11,25 @@ This flow adds an optional, owner-controlled design review path to Work Board. I
 - The owner’s local Board confirmation is required for user-scope hooks in a shared project. A checked-in `impeccable = true` without that confirmation uses the manual detector by default. If the owner wants automatic checks, record their explicit local confirmation on the same enrollment question. An existing setting does not trigger a repeat prompt.
 - Effective opt-in for hooks combines the owner's project choice, any required local confirmation, and provider capability and trust. Run provider-specific hooks only when both permit it. Codex requires a trusted project and review of the exact non-managed hook through `/hooks`; tool approval alone is insufficient. If provider trust or runtime execution cannot be confirmed, explain the manual detector fallback and do not claim that automatic checks ran. See [Codex hooks](https://learn.chatgpt.com/docs/hooks) and [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
+## Record the platform
+
+During `init`, confirm the platform from project evidence and the owner's answers. Under `## Platform` in the effective PRODUCT.md, put one bare value: `web`, `ios`, `android`, or `adaptive`. Use `adaptive` for a native app that adapts to both OSes. Mobile websites and native shells that wrap a website use `web`. Keep the skill's product schema marker.
+
+For projects with more than one surface, record the default under `## Platform` and add a Markdown list of overrides keyed by repository-relative paths. Use the same format in shared and private context.
+
+```markdown
+## Platform
+
+web
+
+## Surface Platforms
+
+- `apps/mobile`: adaptive
+- `apps/mobile/help-site`: web
+```
+
+`agent-kit design context --json` reports `platform` and the `surface_platforms` map from the effective PRODUCT.md. The nearest matching path wins. Select the target surface when choosing a skill playbook. Impeccable's own loader reads the default, so load the correct surface guides explicitly when it differs. A missing platform defaults to `web`. For an existing PRODUCT.md, confirm any needed platform update and edit the effective file in place, preserving the rest. `--publish` promotes new documents only.
+
 ## Web review
 
 1. The Lead uses the installed skill’s `shape` workflow and starts a scratch static web mockup on loopback. Keep helper and preview URLs on loopback ports at or above 8400. Do not expose the helper to the network or sign the user into Impeccable.
@@ -24,11 +43,15 @@ If live web review is unavailable, the Lead can offer static screenshots and rec
 
 ## Native interface review
 
-For native UI, use screenshots or static visual exploration, then perform a manual visual audit. Run the detector only over supported source or assets. Do not inject a browser helper into a native app. Static source findings cannot establish rendered quality; device or simulator screenshots are required for that judgment.
+1. The Lead runs `shape` with the installed skill's `reference/ios.md` or `reference/android.md`. Load both for `adaptive`. Keep proposals in scratch until the owner approves them.
+2. Capture screenshots on a simulator, emulator, or device for each target platform. Label the device and appearance and save the captures with the deliverable's evidence. Serve a gallery containing the screenshots from a dedicated scratch directory on loopback at port 8400 or higher.
+3. Use the same **Accept** / **Revise** Board question and workspace browser flow as for web review. Link the gallery with `agent-kit board waiting SLUG --reason "Review native design" --question q-N --design-url URL --design-workspace WORKSPACE_ID`. Say in the question that approval uses the native captures. For Expo/React Native, the gallery may include a link labelled **Expo web preview (approximation)** to a loopback Expo web preview on the same workspace host. For other native stacks, show only the screenshots. Stop the review servers when the question is answered. Impeccable live mode applies to web work.
+4. Reviewers run `critique` on the rendered captures and `audit` using `reference/audit.native.md` for the native source. Implementers use `reference/adapt.native.md` when adapting native layouts and verify the result on the target devices.
 
 ## Checks and reporting
 
-- Reviewer's critique and audit should examine the changed interface. Run the installed skill’s critique and audit, then run `agent-kit design check --base REF` against the local review target. The gate passes explicit supported paths from the merge base to the working checkout to the pinned detector, including committed changes and non-ignored untracked source. It uses the detector’s default rules without project detector overrides.
+- Run `agent-kit design check --base REF` against the local review target. The gate passes explicit supported web paths from the merge base to the working checkout to the pinned detector, including committed changes and non-ignored untracked source. It uses the detector’s default rules without project detector overrides.
+- Native diffs report `not applicable (native: manual audit required)` on stderr and in the default JSON report under `native_status`, with the affected `native_paths`. The gate scans any web paths in the same diff. A native-only diff exits successfully for the detector step. Completion still requires recording the native audit. The gate recognizes native source suffixes and React Native platform-specific extensions. Declare surfaces for shared file types such as unqualified React Native JSX and TSX. Explicit `.web.*` script variants go to the web detector.
 - The kit gate blocks on errors or operational failures. The pinned detector returns exit 2 for warnings as well as errors, so the kit classifies severity from its structured output. Review warnings and advisories manually, record which were adjudicated, and leave anything not inspected unclassified. Add `--sarif` for the upstream SARIF report.
 - Hook output is evidence only when the relevant provider hook is trusted and its execution is confirmed. When trust or execution is unverified, report that and use the explicit detector check as the default.
 - Do not add a CI workflow as part of this flow. Keep all preview/helper URLs loopback-only and use provider model transport as configured by the active session.
