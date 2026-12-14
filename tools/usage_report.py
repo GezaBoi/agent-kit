@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Read-only AI token usage report from Paseo, Codex, Claude Code and OpenCode."""
 import argparse
+from bisect import bisect_left
 import datetime as dt
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -644,97 +646,151 @@ def read_codex(root, start, end, missing, diagnostics=None, *, cache_rows=None):
     return codex_usage.read_codex(root, start, end, iso_day, missing, diagnostics, cache_rows=cache_rows)
 
 
+CLAUDE_MATCH_SECONDS = 300
+
+
+def _claude_match_key(row):
+    return row["source"], row["model"], row["tok"]
+
+
+class _ClaudeMatchIndex:
+    def __init__(self, rows):
+        entries = defaultdict(list)
+        for group, identified, row in rows:
+            key = _claude_match_key(row)
+            entries[key, False].append((row["when"], group))
+            if not identified:
+                entries[key, True].append((row["when"], group))
+
+        self.entries = {}
+        for key, values in entries.items():
+            values.sort()
+            # A range has a unique group iff its first observation is in a
+            # same-group run that reaches the end of the range.
+            next_group = [len(values)] * len(values)
+            for i in range(len(values) - 2, -1, -1):
+                next_group[i] = next_group[i + 1] if values[i][1] == values[i + 1][1] else i + 1
+            self.entries[key] = values, next_group
+
+    def unique(self, identified, group):
+        match = None
+        for row in group:
+            data = self.entries.get((_claude_match_key(row), identified))
+            if not data:
+                continue
+            values, next_group = data
+            end = row["when"] + CLAUDE_MATCH_SECONDS
+            i = bisect_left(values, (row["when"] - CLAUDE_MATCH_SECONDS, -1))
+            if i == len(values) or values[i][0] > end:
+                continue
+            if (next_group[i] < len(values) and values[next_group[i]][0] <= end
+                    or match is not None and match != values[i][1]):
+                return None
+            match = values[i][1]
+        return match
+
+
 def _anonymous_claude_matches(groups):
-    # Older caches have no comparable Claude ID. Match a snapshot only when
-    # both the native call and cached call have exactly one possible partner.
-    cached = defaultdict(list)
-    for index, group in enumerate(groups):
-        if any(row.get("native") for row in group):
-            continue
-        for row in group:
-            key = row["source"], row["model"], row["tok"]
-            candidate = epoch(row["ts"]), index
-            cached[(key, False)].append(candidate)
-            if not row.get("identity"):
-                cached[(key, True)].append(candidate)
-
-    matches, reverse = defaultdict(set), defaultdict(set)
-    for index, group in enumerate(groups):
-        if not all(row.get("native") for row in group):
-            continue
+    native, cached = {}, {}
+    for i, group in enumerate(groups):
         identified = any(row.get("identity") for row in group)
-        for row in group:
-            key = row["source"], row["model"], row["tok"]
-            when = epoch(row["ts"])
-            for cache_time, candidate in cached.get((key, identified), ()):
-                if when is not None and cache_time is not None and abs(when - cache_time) <= 300:
-                    matches[index].add(candidate)
-                    reverse[candidate].add(index)
+        if all(row.get("native") for row in group):
+            native[i] = identified, group
+        elif not any(row.get("native") for row in group):
+            cached[i] = identified, group
 
-    unique = {}
-    for index, candidates in matches.items():
-        if len(candidates) == 1:
-            candidate = next(iter(candidates))
-            if len(reverse[candidate]) == 1:
-                unique[index] = candidate
-    return unique
+    def index(groups):
+        return _ClaudeMatchIndex((i, identified, row)
+                                 for i, (identified, group) in groups.items() for row in group)
+
+    native_index, cached_index = index(native), index(cached)
+    matches, reverse = {}, {}
+    for i, (identified, group) in native.items():
+        candidate = cached_index.unique(identified, group)
+        if candidate is not None:
+            if candidate not in reverse:
+                reverse[candidate] = native_index.unique(*cached[candidate])
+            if reverse[candidate] == i:
+                matches[i] = candidate
+    return matches
+
+
+def _claude_history_keys(row, start, end):
+    # Anonymous cache/native mirrors can straddle a day boundary. Keep the
+    # neighboring time buckets available without loading those rows in memory.
+    if not start.toordinal() - 1 <= row["day"].toordinal() <= end.toordinal() + 1:
+        return ()
+    bucket = int(row["when"] // CLAUDE_MATCH_SECONDS)
+    offsets = (-1, 0, 1) if row["in_window"] else (0,)
+    return tuple(("nearby", json.dumps((*_claude_match_key(row), bucket + offset))) for offset in offsets)
 
 
 def read_claude(root, start, end, rows, missing, diagnostics):
-    snapshots = []
-    scanned, disk_days = set(), set()
-    for path, stream in transcript_streams(root, "projects", missing=missing):
-        source = str(path)
-        stem, parent = claude_usage.transcript_location(path)
-        digest = hashlib.sha256()
-        file_rows = []
-        current_session = parent or stem
-        session_cwds = {}
-        try:
-            scanned.add(source)
-            for item in claude_usage.transcript_rows(stream, diagnostics, digest):
-                timestamp = item.get("timestamp")
-                day = iso_day(timestamp)
-                if day is None:
-                    continue
-                if start <= day <= end:
-                    disk_days.add(day)
-                subagent = claude_usage.is_sidechain(item, parent)
-                session = text(item.get("sessionId"), current_session)
-                if not subagent:
-                    current_session = session
-                attributed_session = parent or session
-                if cwd := text(item.get("cwd")):
-                    session_cwds[attributed_session] = cwd
-                message = as_object(item.get("message"))
-                if message.get("usage") is None:
-                    continue
-                components = claude_usage.token_components(message["usage"], diagnostics)
-                if components is None:
-                    continue
-                counts, long_ttl = components
-                file_rows.append(dict(
-                    provider="claude-code", model=text(message.get("model"), "unknown"), day=day,
-                    source=source, sid=attributed_session, ts=timestamp, tok=counts,
-                    cache_create_long=long_ttl, cwd=session_cwds.get(attributed_session, ""),
-                    subagent=subagent, identity=claude_usage.message_identity(message, item),
-                    origin=text(item.get("sessionId")) == (parent or stem), child_path=bool(parent), native=True,
-                ))
-        except OSError:
-            missing.append(source)
-        else:
-            copy = stem, parent, digest.digest()
-            for ordinal, row in enumerate(file_rows):
-                row["copy_key"] = copy, ordinal
-        snapshots.extend(file_rows)
-
+    scanned, disk_days, digests = set(), set(), {}
     merged = []
-    for row in rows:
-        if provider_family(row["provider"]) == "claude":
-            snapshots.append(row)
-        else:
-            merged.append(row)
-    groups = claude_usage.snapshot_groups(snapshots)
+    position = 0
+    outside_diagnostics = ReadDiagnostics()
+    with claude_usage.window_snapshots() as snapshots:
+        for path, stream in transcript_streams(root, "projects", missing=missing):
+            source = str(path)
+            stem, parent = claude_usage.transcript_location(path)
+            digest = hashlib.sha256()
+            current_session = parent or stem
+            snapshots.begin_transcript()
+            has_anonymous = False
+            try:
+                scanned.add(source)
+                for ordinal, item in enumerate(claude_usage.transcript_rows(stream, diagnostics, digest)):
+                    timestamp = item.get("timestamp")
+                    day = iso_day(timestamp)
+                    if day is None:
+                        continue
+                    in_window = start <= day <= end
+                    if in_window:
+                        disk_days.add(day)
+                    session_key, sid, subagent, origin = claude_usage.record_owner(
+                        item, stem, parent, current_session)
+                    if not subagent:
+                        current_session = sid
+                    cwd = snapshots.cwd(session_key, text(item.get("cwd")))
+                    message = claude_usage.assistant_message(item)
+                    components = claude_usage.assistant_usage(
+                        message, diagnostics if in_window else outside_diagnostics)
+                    if components is None:
+                        continue
+                    counts, long_ttl, present = components
+                    row = dict(
+                        provider="claude-code", model=text(message.get("model"), "unknown"), day=day,
+                        source=source, sid=sid, session_key=session_key, ts=timestamp, when=epoch(timestamp),
+                        tok=counts, cache_create_long=long_ttl, present=present,
+                        cwd=cwd or "", subagent=subagent,
+                        identity=claude_usage.message_identity(message, item), uuid=text(item.get("uuid")),
+                        origin=origin, child_path=bool(parent), replay=bool(parent and not subagent), native=True,
+                        in_window=in_window, ordinal=ordinal, position=position,
+                    )
+                    position += 1
+                    extra_keys = _claude_history_keys(row, start, end)
+                    has_anonymous |= bool(extra_keys) and not (row["identity"] or row["uuid"])
+                    snapshots.add(row, extra_keys)
+            except OSError:
+                missing.append(source)
+            else:
+                if has_anonymous:
+                    digests[source] = digest.digest()
+
+        for row in rows:
+            if provider_family(row["provider"]) != "claude":
+                merged.append(row)
+                continue
+            when = epoch(row["ts"])
+            if when is None or not math.isfinite(when) or (row["model"] == "<synthetic>" and not any(row["tok"])):
+                continue
+            row = dict(row, when=when, position=position, in_window=start <= row["day"] <= end)
+            position += 1
+            snapshots.add(row, _claude_history_keys(row, start, end))
+
+        groups = claude_usage.snapshot_groups(snapshots.matching(), digests, diagnostics)
+
     matches = _anonymous_claude_matches(groups)
     absorbed = set(matches.values())
     added = 0
@@ -745,15 +801,13 @@ def read_claude(root, start, end, rows, missing, diagnostics):
         # An anonymous cache match shadows a native snapshot. Keep the native
         # call's counters and timestamp, even if the cached snapshot was partial.
         selected, long_ttl = claude_usage.selected_usage(group, ttl_evidence=anonymous)
-        first = min(group, key=lambda row: epoch(row["ts"]))
-        if not start <= first["day"] <= end:
+        first = min(group, key=lambda row: row["when"])
+        if not first["in_window"]:
             continue
         evidence = group + anonymous
         native = [row for row in group if row.get("native")]
-        owner = min(evidence, key=lambda row: (
-            not row.get("child_path"), not row.get("origin"), not row.get("native"), epoch(row["ts"]),
-        ))
-        subagent = any(row.get("subagent") for row in evidence)
+        owner = claude_usage.snapshot_owner(evidence)
+        subagent = owner["subagent"] if owner.get("origin") else any(row.get("subagent") for row in evidence)
         merged.append(dict(
             provider="claude-code" if native else owner["provider"], model=selected["model"],
             day=first["day"], source=owner["source"], sid=owner["sid"], ts=first["ts"],

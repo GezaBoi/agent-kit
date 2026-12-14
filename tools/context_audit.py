@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Privacy-preserving context cost audit for Codex and Claude Code transcripts."""
+from bisect import bisect_right
 import collections
 import datetime as dt
 import hashlib
@@ -21,7 +22,7 @@ from tools.quota_log import state_directory
 from tools.usage_paths import provider_directories
 from tools.usage_pricing import (ReportCostBudget, coverage_status, covered_dollars,
                                  price_call, rate_table, reviewer_options, token_cost)
-from tools.usage_records import ReadDiagnostics, as_object, display_id, jsonl_rows, text, transcript_streams
+from tools.usage_records import ReadDiagnostics, as_object, display_id, text, transcript_streams
 
 START = END = dt.date.today()
 
@@ -133,15 +134,20 @@ def attribute_carry(calls, tools, cost_budget=None):
     cost_budget = cost_budget if cost_budget is not None else ReportCostBudget()
     contexts = [context_size(c) for c in calls]
     by_call = collections.defaultdict(list)
+    call_orders = [call.get("order") for call in calls]
     for t in tools:
         t.update(carryCost=0.0, attributedSize=0, pricedCarry=False, unpricedCarry=False)
         source = t.get("callIndex", -1)
+        if not 0 <= source < len(calls) - 1:
+            continue
         receipt = source + 1
-        if 0 <= source < len(calls) - 1:
-            origin = calls[source].get("epoch")
-            if (calls[receipt].get("epoch") == origin
-                    and t.get("epoch", origin) == origin and t.get("outputEpoch", origin) == origin):
-                by_call[receipt].append(t)
+        output_order = t.get("outputOrder")
+        if output_order is not None and call_orders[source] is not None:
+            receipt = bisect_right(call_orders, output_order, lo=receipt)
+        origin = calls[source].get("epoch")
+        if (receipt < len(calls) and calls[receipt].get("epoch") == origin
+                and t.get("epoch", origin) == origin and t.get("outputEpoch", origin) == origin):
+            by_call[receipt].append(t)
     active = []
     total = cached_total = 0.0
     for i, call in enumerate(calls):
@@ -224,7 +230,7 @@ def shell_read_paths(command):
         operands.pop(0)
     elif any(path.startswith("-") for path in operands):
         return ()
-    return tuple(path for path in operands if path != "-")
+    return tuple(operands) if "-" not in operands else ()
 
 
 def read_hashes(paths, cwd, workdir):
@@ -235,7 +241,7 @@ def read_hashes(paths, cwd, workdir):
     for path in paths:
         path = text(path)
         if not path or (not os.path.isabs(path) and not os.path.isabs(cwd)):
-            continue
+            return set()
         resolved = os.path.normpath(os.path.join(cwd, path))
         hashes.add(hashlib.sha256(resolved.encode("utf-8")).hexdigest())
     return hashes
@@ -272,149 +278,176 @@ def session_attribution(attribute, row):
     return None, usage_report.role_for_usage(None, row, usage_report.profile_maps({})), "unknown"
 
 
+def _claude_tool_key(sid, tool_id):
+    return "tool_result", json.dumps((sid, tool_id))
+
+
+def _read_claude_audit_events(streams, diagnostics):
+    bounds, digests = [], {}
+    position = 0
+    outside_diagnostics = ReadDiagnostics()
+    with claude_usage.window_snapshots() as history:
+        for path, stream in streams:
+            source = str(path)
+            stem, parent = claude_usage.transcript_location(path)
+            digest = hashlib.sha256()
+            history.begin_transcript()
+            current_session = parent or stem
+            needs_digest = False
+            try:
+                for ordinal, record in enumerate(claude_usage.transcript_rows(stream, diagnostics, digest)):
+                    timestamp = record.get("timestamp")
+                    record_day = day(timestamp)
+                    when = usage_report.epoch(timestamp)
+                    if record_day is None or when is None:
+                        continue
+                    kind = record.get("type")
+                    sid, attribution_sid, subagent, origin = claude_usage.record_owner(
+                        record, stem, parent, current_session)
+                    if not subagent:
+                        current_session = attribution_sid
+                    cwd = history.cwd(sid, text(record.get("cwd")))
+                    in_window = START <= record_day <= END
+                    order = (when, source, ordinal)
+                    uuid = text(record.get("uuid"))
+                    if kind == "system" and record.get("subtype") == "compact_boundary" and in_window:
+                        bounds.append((sid, uuid, order))
+                        needs_digest |= uuid is None
+
+                    message = as_object(record.get("message"))
+                    blocks = message.get("content")
+                    blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
+                    if kind == "user":
+                        for block in blocks:
+                            tool_id = text(block.get("tool_use_id"))
+                            if block.get("type") == "tool_result" and tool_id:
+                                content = block.get("content")
+                                history.add(dict(
+                                    result=True, position=position, in_window=in_window, sid=sid, order=order,
+                                    tool_id=tool_id, source_uuid=text(record.get("sourceToolAssistantUUID")),
+                                    size=approx_size(content), explicitTruncationMarker=output_has_truncation_marker(content),
+                                ), (_claude_tool_key(sid, tool_id),))
+                                position += 1
+                        continue
+
+                    message = claude_usage.assistant_message(record)
+                    if not message:
+                        continue
+                    identity = claude_usage.message_identity(message, record)
+                    components = claude_usage.assistant_usage(
+                        message, diagnostics if in_window else outside_diagnostics)
+                    if components is None and (not (identity and in_window and blocks)
+                                               or message.get("model") == "<synthetic>"):
+                        continue
+                    counts, long_ttl, present = components or (None, None, ())
+                    tools = []
+                    if in_window:
+                        for block in blocks:
+                            if block.get("type") == "tool_use":
+                                inp = as_object(block.get("input"))
+                                tools.append((text(block.get("id")), safe_tool(
+                                    block.get("name", "unknown"), inp.get("command", ""), "",
+                                    inp.get("file_path") or inp.get("path"), cwd=cwd,
+                                    workdir=text(inp.get("workdir")) or text(inp.get("cwd")),
+                                )))
+                    history.add(dict(
+                        identity=identity, uuid=uuid, tok=counts, cache_create_long=long_ttl, present=present,
+                        model=text(message.get("model"), "unknown"), when=when, order=order, ordinal=ordinal,
+                        sid=sid, session_key=sid, attribution_sid=attribution_sid, cwd=cwd,
+                        subagent=subagent, child_path=bool(parent), replay=bool(parent and not subagent),
+                        origin=origin, source=source,
+                        tools=tools, position=position, in_window=in_window, native=True,
+                    ), tuple(_claude_tool_key(sid, tool_id) for tool_id, _ in tools if tool_id))
+                    position += 1
+                    needs_digest |= in_window and not (identity or uuid)
+            except OSError:
+                pass
+            else:
+                if needs_digest:
+                    digests[source] = digest.digest()
+
+        events = history.matching()
+
+    boundaries = collections.defaultdict(list)
+    seen_boundaries = set()
+    for sid, uuid, order in sorted(bounds, key=lambda event: event[2]):
+        _, source, ordinal = order
+        key = sid, uuid or (digests.get(source, source), ordinal)
+        if key not in seen_boundaries:
+            seen_boundaries.add(key)
+            boundaries[sid].append(order)
+    snapshots = [event for event in events if not event.get("result")]
+    results = [event for event in events if event.get("result")]
+    return claude_usage.snapshot_groups(snapshots, digests, diagnostics), results, boundaries
+
+
+def _match_claude_tool_results(invocations, results, boundaries):
+    pending, by_record = {}, {}
+    timeline = [(order, (sid, tool_id, uuid, tool), None) for order, sid, tool_id, uuid, tool in invocations]
+    timeline.extend((result["order"], None, result) for result in results)
+    for order, invocation, result in sorted(timeline, key=lambda event: event[0]):
+        if invocation:
+            sid, tool_id, uuid, tool = invocation
+            if tool["invocationOrder"] == order:
+                pending[sid, tool_id] = tool
+            if uuid:
+                by_record[sid, tool_id, uuid] = tool
+            continue
+        sid, tool_id, uuid = result["sid"], result["tool_id"], result["source_uuid"]
+        tool = by_record.get((sid, tool_id, uuid)) if uuid else pending.get((sid, tool_id))
+        if tool is not None and "outputOrder" not in tool:
+            tool.update(size=result["size"], explicitTruncationMarker=result["explicitTruncationMarker"],
+                        outputOrder=order, outputEpoch=bisect_right(boundaries[sid], order))
+
+
 def parse_claude(streams, attribute, diagnostics):
-    snapshots = []
-    compactions = collections.Counter()
-    copies = set()
-    for path, stream in streams:
-        stem, parent = claude_usage.transcript_location(path)
-        digest = hashlib.sha256()
-        file_snapshots = []
-        pending_tools, tools_by_record = {}, {}
-        file_compactions = collections.Counter()
-        file_epochs = collections.Counter()
-        session_cwds = {}
-        current_session = parent or stem
-        try:
-            for record in claude_usage.transcript_rows(stream, diagnostics, digest):
-                timestamp = record.get("timestamp")
-                record_day = day(timestamp)
-                kind = record.get("type")
-                subagent = claude_usage.is_sidechain(record, parent)
-                session = text(record.get("sessionId"), current_session)
-                if parent:
-                    sid = stem
-                elif subagent:
-                    sid = stem, text(record.get("agentId"))
-                else:
-                    current_session = sid = session
-                cwd = text(record.get("cwd"))
-                if cwd:
-                    session_cwds[sid] = cwd
-                in_window = record_day is not None and START <= record_day <= END
-                if kind == "system" and record.get("subtype") == "compact_boundary":
-                    file_epochs[sid] += 1
-                    file_compactions[sid] += in_window
-                if record_day is None:
-                    continue
-                message = as_object(record.get("message"))
-                blocks = message.get("content")
-                blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
-                if kind == "user" and in_window:
-                    for block in blocks:
-                        tool_id = text(block.get("tool_use_id"))
-                        if block.get("type") != "tool_result" or not tool_id:
-                            continue
-                        # Explicit assistant links can disambiguate reused IDs.
-                        source_uuid = text(record.get("sourceToolAssistantUUID"))
-                        if source_uuid:
-                            snapshot = tools_by_record.get((sid, tool_id, source_uuid))
-                        else:
-                            snapshot = pending_tools.get((sid, session, tool_id))
-                        if snapshot is not None:
-                            content = block.get("content")
-                            snapshot["tool_results"][tool_id] = dict(
-                                size=approx_size(content), sizeBasis="chars/4", outputEpoch=file_epochs[sid],
-                                explicitTruncationMarker=output_has_truncation_marker(content),
-                            )
-                if kind != "assistant":
-                    continue
-                identity = claude_usage.message_identity(message, record)
-                raw_usage = message.get("usage")
-                components = (claude_usage.token_components(raw_usage, diagnostics)
-                              if raw_usage not in (None, {}) else None)
-                if components is None and not (identity and in_window and blocks):
-                    continue
-                counts, long_ttl = components or (None, None)
-                tools = []
-                if in_window:
-                    for block in blocks:
-                        if block.get("type") == "tool_use":
-                            inp = as_object(block.get("input"))
-                            tools.append((text(block.get("id")), safe_tool(
-                                block.get("name", "unknown"), inp.get("command", ""), "",
-                                inp.get("file_path") or inp.get("path"),
-                                cwd=session_cwds.get(sid),
-                                workdir=text(inp.get("workdir")) or text(inp.get("cwd")),
-                            )))
-                snapshot = dict(
-                    identity=identity, tok=counts,
-                    cache_create_long=long_ttl, model=text(message.get("model"), "unknown"),
-                    day=record_day, when=dt.datetime.fromisoformat(str(timestamp).replace("Z", "+00:00")).timestamp(),
-                    sid=sid, attribution_sid=parent or session, cwd=session_cwds.get(sid),
-                    subagent=subagent, child_path=bool(parent),
-                    origin=text(record.get("sessionId")) == (parent or stem), source=path,
-                    epoch=file_epochs[sid], tools=tools, tool_results={},
-                    order=len(snapshots) + len(file_snapshots),
-                )
-                file_snapshots.append(snapshot)
-                record_uuid = text(record.get("uuid"))
-                for tool_id, _ in tools:
-                    if tool_id:
-                        pending_tools[(sid, session, tool_id)] = snapshot
-                        if record_uuid:
-                            tools_by_record[(sid, tool_id, record_uuid)] = snapshot
-        except OSError:
-            pass
-        else:
-            copy = stem, parent, digest.digest()
-            if copy in copies:
-                continue
-            copies.add(copy)
-        snapshots.extend(file_snapshots)
-        compactions.update(file_compactions)
-
+    groups, results, boundaries = _read_claude_audit_events(streams, diagnostics)
     owned = []
-    for group in claude_usage.snapshot_groups(snapshots):
+    for group in groups:
         usage = [snapshot for snapshot in group if snapshot["tok"] is not None]
-        first = min(usage, key=lambda row: row["when"], default=None)
-        if first and START <= first["day"] <= END:
-            owner = min(usage, key=lambda row: (
-                not row["child_path"], not row["subagent"], not row["origin"], row["when"],
-            ))
-            owned.append((owner, group, usage))
+        first = min(usage, key=lambda row: row["order"], default=None)
+        if first and first["in_window"]:
+            owner = claude_usage.snapshot_owner(usage)
+            # A replay can provide a final counter or content block. Place
+            # the call on its owner's timeline using that session's first observation.
+            first = min((row for row in usage if row["sid"] == owner["sid"]), key=lambda row: row["order"])
+            owned.append((first["order"], owner, group, usage))
 
-    sessions = {}
-    for owner, group, usage in sorted(owned, key=lambda item: item[0]["order"]):
+    sessions, invocations = {}, []
+    for order, owner, group, usage in sorted(owned, key=lambda item: item[0]):
         sid = owner["sid"]
-        agent, role, project = session_attribution(attribute, dict(
-            provider="claude-code", sid=owner["attribution_sid"], subagent=owner["subagent"],
-            cwd=owner["cwd"], model=owner["model"],
-        ))
-        rec = sessions.setdefault(sid, dict(
-            provider="claude-code", calls=[], tools=[], compactions=compactions[sid], project=project,
-            role=role, metadataTitle=text((agent or {}).get("title")),
-        ))
         selected, long_ttl = claude_usage.selected_usage(usage)
+        if sid not in sessions:
+            agent, role, project = session_attribution(attribute, dict(
+                provider="claude-code", sid=owner["attribution_sid"], subagent=owner["subagent"],
+                cwd=owner["cwd"], model=selected["model"],
+            ))
+            sessions[sid] = dict(
+                provider="claude-code", calls=[], tools=[], compactions=len(boundaries[sid]), project=project,
+                role=role, metadataTitle=text((agent or {}).get("title")),
+            )
+        rec = sessions[sid]
         call = dict(zip(("input", "cached", "cacheCreate", "output"), selected["tok"]),
-                    model=selected["model"], epoch=owner["epoch"], cacheCreateLong=long_ttl)
+                    model=selected["model"], epoch=bisect_right(boundaries[sid], order),
+                    cacheCreateLong=long_ttl, order=order)
         call_index = len(rec["calls"])
         rec["calls"].append(call)
         rec["model"] = call["model"]
-        seen_tools = set()
-        results = {}
-        for snapshot in group:
-            for tool_id, result in snapshot["tool_results"].items():
-                if tool_id not in results or snapshot["source"] == owner["source"]:
-                    results[tool_id] = result
-        for snapshot in group:
+        seen_tools = {}
+        for snapshot in sorted(group, key=lambda row: row["order"]):
+            if snapshot["sid"] != sid:
+                continue
             for tool_id, tool in snapshot["tools"]:
-                if tool_id and tool_id in seen_tools:
-                    continue
+                if tool_id in seen_tools:
+                    tool = seen_tools[tool_id]
+                else:
+                    tool.update(callIndex=call_index, invocationOrder=snapshot["order"],
+                                epoch=bisect_right(boundaries[sid], snapshot["order"]))
+                    rec["tools"].append(tool)
                 if tool_id:
-                    seen_tools.add(tool_id)
-                tool.update(results.get(tool_id, {}), callIndex=call_index, epoch=snapshot["epoch"])
-                rec["tools"].append(tool)
+                    seen_tools[tool_id] = tool
+                    invocations.append((snapshot["order"], sid, tool_id, snapshot["uuid"], tool))
+    _match_claude_tool_results(invocations, results, boundaries)
     return sessions
 
 
@@ -436,7 +469,8 @@ def parse_codex(streams, attribute, diagnostics):
         indices[call] = len(session["calls"])
         session["model"] = call.model
         keys = ("input", "cached", "cacheCreate", "output")
-        session["calls"].append(dict(zip(keys, call.tokens), model=call.model, epoch=event.epoch))
+        session["calls"].append(dict(zip(keys, call.tokens), model=call.model, epoch=event.epoch,
+                                     order=getattr(event, "sequence", None)))
     for call, sid, tool in decoded.tools:
         if call is not None:
             sid = call.event.sid
@@ -515,7 +549,9 @@ def main(argv=None):
     rates = rate_table(usage_report.load(paseo / 'usage-limits/model-rates.json'))
     reviewer = reviewer_options(usage_report.load(paseo / "config.json", {}))
     profiles, roots, agents, agent_ids, _, git_projects, benchmarks = usage_report.profile_project_maps(home, paseo)
-    attribute = usage_report.usage_attribution(profiles, roots, agents, agent_ids, git_projects, benchmarks)
+    attribute = usage_report.usage_attribution(
+        profiles, roots, agents, agent_ids, git_projects, benchmarks, private_metadata=args.private_metadata,
+    )
     diagnostics = ReadDiagnostics()
     claude = parse_claude(transcript_streams(claude_root, 'projects'), attribute, diagnostics)
     codex_streams = chain(transcript_streams(codex_root, 'archived_sessions', recursive=False),
@@ -546,7 +582,7 @@ def main(argv=None):
     ranked = sorted(eligible, key=rank_key)
     top=ranked[:10]; rest=ranked[10:]; rng=random.Random(seed); chosen=rng.sample(rest,min(20,len(rest)))
     selected=top+chosen
-    out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth between a tool call and the next model call, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project or role unknown."]}
+    out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth at the first model call after a tool result, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project or role unknown."]}
     read_notes = diagnostics.summary()
     out["limitations"].extend(read_notes)
     eligible_pricing = sum((s["pricing"] for _, s in eligible), collections.Counter())
@@ -592,7 +628,8 @@ def main(argv=None):
             ],
             "tools": [
                 {**{k: v for k, v in t.items()
-                    if k not in ("fileHashes", "callIndex", "epoch", "outputEpoch", "pricedCarry", "unpricedCarry")},
+                    if k not in ("fileHashes", "callIndex", "epoch", "outputEpoch", "pricedCarry", "unpricedCarry",
+                                 "invocationOrder", "outputOrder", "invocationTs", "outputTs")},
                  "carryPricingCoverage": coverage_status(t["pricedCarry"], t["unpricedCarry"])}
                 for t in s["carry"]
             ],
@@ -604,13 +641,14 @@ def main(argv=None):
         reread_files = 0
         for _, s in group:
             seen, repeated = set(), set()
-            for t in s["carry"]:
+            for t in sorted(s["carry"], key=lambda tool: (tool.get("invocationOrder") is None,
+                                                          tool.get("invocationOrder"))):
                 cats[t["category"]] += t["carryCost"]
                 outputs[(t["name"],t["category"])] += t["carryCost"]
                 hashes = t["fileHashes"]
                 overlap = seen & hashes
-                if overlap:
-                    repeated.update(overlap)
+                repeated.update(overlap)
+                if hashes and hashes <= seen:
                     reread_cost += t["carryCost"]
                 seen.update(hashes)
             reread_files += len(repeated)
@@ -650,7 +688,7 @@ def main(argv=None):
     out["invariant"]={"sessionsChecked":len(selected),"allSessionsPass":all(s["carryCost"] <= s["cachedInputCost"] for _, s in selected),"definition":"Each call's carried tool-output tokens are budgeted against that call's cached input tokens."}
     out["runtimeSeconds"]=round(time.monotonic()-started,3)
     atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2, allow_nan=False) + '\n').encode(), 0o600))
-    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: up to 10 sessions ranked by available own cost plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
+    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: up to 10 sessions ranked by available own cost plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth on the first model call after the result (or the next call after invocation when receipt order is unavailable). It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
     if read_notes:
         md += read_notes + [""]
     if pricing_notes:

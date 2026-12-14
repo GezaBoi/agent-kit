@@ -14,6 +14,7 @@ class ReadDiagnostics:
     invalid_counters: int = 0
     incomplete_codex: int = 0
     inferred_codex_mirrors: int = 0
+    ambiguous_claude: int = 0
 
     def summary(self):
         notes = [
@@ -27,6 +28,8 @@ class ReadDiagnostics:
         if self.inferred_codex_mirrors:
             notes.append(f"Counted {self.inferred_codex_mirrors} Codex cumulative advances as mirrors "
                          "of recorded responses based on the counter history, without shared response IDs.")
+        if self.ambiguous_claude:
+            notes.append(f"Skipped {self.ambiguous_claude} ambiguous Claude cache snapshots with incomplete response IDs.")
         return notes
 
 

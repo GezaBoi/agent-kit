@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -69,6 +70,195 @@ class ClaudeReconciliationTests(unittest.TestCase):
             return context_audit.parse_claude(
                 transcript_streams(self.project.parent.parent, "projects"), {}, ReadDiagnostics(),
             )
+
+    def run_context_report(self):
+        audit_file = self.home / "audit.json"
+        runner = Path(__file__).resolve().parents[1] / "sync.py"
+        self.write_json("usage-limits/model-rates.json", {"rates": {
+            "sonnet": {"inputPerToken": 1, "cacheReadPerToken": 1,
+                       "cacheWritePerToken": 1, "outputPerToken": 1},
+        }})
+        result = subprocess.run([
+            sys.executable, str(runner), "usage", "context-audit", "--home", str(self.home),
+            "--since", self.args.since, "--until", self.args.until, "--out-json", str(audit_file),
+        ], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(audit_file.read_text(encoding="utf-8"))
+
+    def test_sparse_final_inherits_missing_components_and_model_but_keeps_zero(self):
+        first = assistant("response", 1, usage={
+            "input_tokens": 100, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 30,
+            "cache_creation": {"ephemeral_5m_input_tokens": 20, "ephemeral_1h_input_tokens": 10},
+        })
+        final = assistant("response", 9, timestamp="2024-06-13T12:00:00Z",
+                          usage={"cache_read_input_tokens": 0})
+        del final["message"]["model"]
+        self.claude("session.jsonl", first, final)
+        row, = self.report()["rows"]
+        self.assertEqual((row["tok"], row["model"], row["cache_create_long"]),
+                         ((100, 0, 30, 9), "sonnet", 10))
+        call, = self.audit()["session"]["calls"]
+        self.assertEqual(list(call[k] for k in ("input", "cached", "cacheCreate", "output", "model")),
+                         [100, 0, 30, 9, "sonnet"])
+
+    def test_partial_cache_identity_matches_counter_evidence_or_reports_ambiguity(self):
+        path = self.claude("session.jsonl", assistant("message", 2, request="first"),
+                           assistant("message", 4, request="second"))
+        self.cache({path: [cached("message:message", 4)]})
+        report, data = usage_report.build(self.args)
+        self.assertEqual([row["tok"][3] for row in data["rows"]], [2, 4])
+        self.assertNotIn("ambiguous Claude", report)
+        self.cache({path: [cached("message:message", 6)]})
+        report, data = usage_report.build(self.args)
+        self.assertEqual([row["tok"][3] for row in data["rows"]], [2, 4])
+        self.assertIn("ambiguous Claude", report)
+
+    def test_renamed_anonymous_copy_and_explicit_replay_keep_original_owner(self):
+        original_cwd = self.home / "origin"
+        clone_cwd = self.home / "clone"
+        record = assistant(None, 3, uuid="original-record", sessionId="parent", cwd=str(original_cwd))
+        anonymous = assistant(None, 4, sessionId="parent", cwd=str(original_cwd))
+        self.claude("parent.jsonl", record, anonymous)
+        self.claude("renamed.jsonl", record, anonymous)
+        self.claude("child/subagents/agent-copy.jsonl", dict(record, cwd=str(clone_cwd)))
+        rows = self.report()["rows"]
+        self.assertEqual([(r["tok"][3], r["sid"], r["cwd"], r["subagent"]) for r in rows],
+                         [(3, "parent", str(original_cwd), False), (4, "parent", str(original_cwd), False)])
+        self.assertEqual({sid: [call["output"] for call in group["calls"]]
+                          for sid, group in self.audit().items()}, {"parent": [3, 4]})
+
+    def test_metadata_empty_and_synthetic_rows_do_not_count_toward_sample(self):
+        user = dict(assistant("user", 9), type="user")
+        role_user = assistant("role-user", 9)
+        role_user["message"]["role"] = "user"
+        empty = assistant("empty", 0)
+        empty["message"]["usage"] = {}
+        synthetic = assistant("synthetic", 0, usage={"input_tokens": 0})
+        synthetic["message"]["model"] = "<synthetic>"
+        self.claude("session.jsonl", user, role_user, empty, synthetic,
+                    *(assistant(f"message-{i}", 1) for i in range(29)))
+        self.assertEqual(len(self.report()["rows"]), 29)
+        self.assertEqual(self.run_context_report()["sessions"], [])
+
+    def test_partial_sidechain_file_and_inline_calls_meet_sample_threshold(self):
+        rows = [assistant(f"message-{i}", 1, sessionId="parent", agentId="branch", isSidechain=True)
+                for i in range(30)]
+        self.claude("parent.jsonl", *rows)
+        self.claude("parent/subagents/agent-branch.jsonl", *rows[:15])
+        sessions = self.run_context_report()["sessions"]
+        self.assertEqual([session["calls"] for session in sessions], [30])
+
+    def test_cross_file_chronology_and_replayed_compaction_bound_carry(self):
+        start = assistant("source", 1, sessionId="session", timestamp="2024-06-12T10:00:00Z",
+                          content=[{"type": "tool_use", "name": "Read", "id": "tool"}])
+        result = {"type": "user", "sessionId": "session", "timestamp": "2024-06-12T10:30:00Z",
+                  "message": {"content": [{"type": "tool_result", "tool_use_id": "tool", "content": "x" * 40}]}}
+        boundary = {"type": "system", "sessionId": "session", "subtype": "compact_boundary",
+                    "timestamp": "2024-06-12T12:00:00Z", "uuid": "boundary"}
+        later = assistant("carry", 2, sessionId="session", timestamp="2024-06-12T11:00:00Z",
+                          usage={"cache_read_input_tokens": 10})
+        other = [assistant(f"message-{i}", 3, sessionId="session") for i in range(28)]
+        self.claude("a.jsonl", later, boundary, *other)
+        self.claude("z.jsonl", start, result, boundary)
+        session, = self.run_context_report()["sessions"]
+        with self.subTest("chronology"):
+            self.assertEqual([call["output"] for call in session["modelCalls"][:2]], [1, 2])
+            self.assertEqual(session["carryCost"], 10)
+        with self.subTest("replayed boundary"):
+            self.assertEqual(session["compactions"], 1)
+
+    def test_delayed_claude_result_starts_carry_on_next_call(self):
+        def message(name, minute, tokens, **fields):
+            return assistant(name, 1, timestamp=f"2024-06-12T12:{minute:02}:00Z",
+                             usage={"cache_read_input_tokens": tokens}, **fields)
+
+        source = message("source", 0, 0, content=[{"type": "tool_use", "name": "Read", "id": "tool"}])
+        receipt = {"type": "user", "timestamp": "2024-06-12T12:02:00Z",
+                   "message": {"content": [{"type": "tool_result", "tool_use_id": "tool", "content": "x" * 40}]}}
+        # Place later calls beyond an epoch boundary so the oracle isolates the delayed result.
+        boundary = {"type": "system", "subtype": "compact_boundary", "timestamp": "2024-06-12T12:04:00Z"}
+        self.claude("session.jsonl", source, message("before", 1, 10), receipt, message("after", 3, 20),
+                    boundary, *(message(f"filler-{i}", 5, 20) for i in range(27)))
+        session, = self.run_context_report()["sessions"]
+        self.assertEqual(session["carryCost"], 10)
+        tool, = session["tools"]
+        self.assertFalse({"invocationOrder", "outputOrder", "invocationTs", "outputTs"} & tool.keys())
+
+    def test_delayed_codex_result_starts_carry_on_next_call(self):
+        def record(kind, minute, payload):
+            return dict(type=kind, timestamp=f"2024-06-12T12:{minute:02}:00Z", payload=payload)
+
+        def call(name, minute, tokens):
+            return record("token_usage_record", minute, {
+                "response_id": name, "model": "sonnet",
+                "usage": {"cached_input_tokens": tokens, "input_tokens": tokens, "output_tokens": 1},
+            })
+
+        invocation = record("response_item", 0, {
+            "type": "function_call", "name": "Read", "call_id": "tool", "response_id": "source",
+        })
+        receipt = record("response_item", 2, {"type": "function_call_output", "call_id": "tool", "output": "x" * 40})
+        self.transcript(".codex/sessions/session.jsonl", call("source", 0, 0), invocation, call("before", 1, 10),
+                        receipt, call("after", 3, 20), record("compacted", 4, {}),
+                        *(call(f"filler-{i}", 5, 20) for i in range(27)))
+        session, = self.run_context_report()["sessions"]
+        self.assertEqual(session["carryCost"], 10)
+        tool, = session["tools"]
+        self.assertFalse({"invocationOrder", "outputOrder", "invocationTs", "outputTs"} & tool.keys())
+
+    def test_mixed_read_output_does_not_count_as_reread(self):
+        def read(name, command, size, tokens):
+            return (
+                assistant(name, 1, cwd=str(self.home), usage={"cache_read_input_tokens": tokens},
+                          content=[{"type": "tool_use", "id": name, "name": "Bash", "input": {"command": command}}]),
+                {"type": "user", "timestamp": STAMP, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": name, "content": "x" * size},
+                ]}},
+            )
+
+        self.claude("session.jsonl", *read("first", "cat a.txt", 0, 0),
+                    *read("second", "cat a.txt b.txt", 400, 0),
+                    *(assistant(f"after-{i}", 1, usage={"cache_read_input_tokens": 100}) for i in range(28)))
+        group = self.run_context_report()["groups"]["top10"]
+        self.assertGreater(group["carryCost"], 0)
+        self.assertEqual(group["rereadCarryCost"], 0)
+
+    def test_large_ambiguous_anonymous_match_has_bounded_memory_and_preserves_unique_match(self):
+        count = 800
+        path = self.claude("session.jsonl", *(assistant(None, 7) for _ in range(count)),
+                           assistant(None, 11))
+        self.cache({path: [cached(f"cache-{i}", 7) for i in range(count)] + [cached("unique", 11)]})
+        tracemalloc.start()
+        try:
+            rows = self.report()["rows"]
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(rows), 2 * count + 1)
+        self.assertLess(peak, 12 * 1024**2)
+
+    def test_large_external_history_bounds_memory_and_keeps_predecessor_evidence(self):
+        old = "2024-06-01T12:00:00Z"
+        self.claude("session.jsonl", *(assistant(f"old-{i}", 1, timestamp=old) for i in range(15000)))
+        tracemalloc.start()
+        try:
+            self.assertEqual(self.audit(), {})
+            _, audit_peak = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            self.assertEqual(self.report()["rows"], [])
+            _, report_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        with self.subTest("context audit"):
+            self.assertLess(audit_peak, 6 * 1024**2)
+        with self.subTest("usage report"):
+            self.assertLess(report_peak, 6 * 1024**2)
+
+        self.claude("parent.jsonl", {"type": "user", "timestamp": old, "sessionId": "parent",
+                                    "cwd": str(self.home)}, assistant("old-1", 5), assistant("active", 5))
+        self.assertEqual(self.audit().keys(), {"parent"})
+        row, = self.report()["rows"]
+        self.assertEqual((row["tok"][3], row["cwd"]), (5, str(self.home)))
 
     def test_codex_header_only_and_mixed_usage_preserves_cached_output(self):
         path = self.transcript(".codex/sessions/rollout.jsonl", {
