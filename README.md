@@ -358,8 +358,9 @@ a daemon.
 
 Digests default to three actionable records (`--limit 5` selects five), ranked
 by human interruptions, occurrences,
-lost time, then estimated cost. `--week` selects the current UTC ISO week; an
-explicit `--week YYYY-Www` is supported. `--all-projects --format json` is the Dev
+lost time, then estimated cost. `--week` selects the current ISO week, and
+`--week YYYY-Www` selects a specific week. Week selection defaults to UTC and accepts
+`--timezone` with an IANA timezone. `--all-projects --format json` is the Dev
 weekly usage-report hook, including agent ids and episode cost provenance. A local
 index discovers previously used override storage roots. The CLI prints reports;
 it never publishes messages, schedules work, or invents a punctual supervision

@@ -155,7 +155,7 @@ def run(home, expected, timezone, paseo, *, clock=dt.datetime.now):
         work = Path(name)
         usage = data_command([*runner, 'usage', 'report', *dates, '--format', 'json'], 'usage report', env)
         friction = data_command([*runner, 'friction', 'digest', '--all-projects', '--week', week,
-                                 '--format', 'json'], 'friction digest', env)
+                                 '--timezone', tz.key, '--format', 'json'], 'friction digest', env)
         audit_file = work / 'audit.json'
         bounded_paseo([*runner, 'usage', 'context-audit', *dates, '--out-md', str(work / 'audit.md'),
                        '--out-json', str(audit_file)], 'context audit', timeout=120, env=env)

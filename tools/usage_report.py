@@ -910,11 +910,16 @@ def build(args):
 def merged_pr_counts(roots, start, end, used_projects=None):
     result = {}
     try:
+        first = dt.datetime.combine(start, dt.time.min).astimezone(dt.timezone.utc)
+        next_day = dt.datetime.combine(end + dt.timedelta(days=1), dt.time.min).astimezone(dt.timezone.utc)
         status = subprocess.run(["gh", "api", "rate_limit", "--jq", ".rate.remaining"], capture_output=True, text=True, timeout=3)
         if status.returncode != 0:
             return result
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, OverflowError, subprocess.SubprocessError):
         return result
+    # GitHub's search range includes both endpoints and has second precision.
+    last = next_day - dt.timedelta(seconds=1)
+    window = f"{first.isoformat()}..{last.isoformat()}"
     seen_repos = set()
     for root, project in roots.items():
         if used_projects is not None and project not in used_projects:
@@ -930,10 +935,17 @@ def merged_pr_counts(roots, start, end, used_projects=None):
             if repo.lower() in seen_repos:
                 continue
             seen_repos.add(repo.lower())
-            res = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "merged", "--search", f"merged:>={start}", "--limit", "1000", "--json", "mergedAt"], capture_output=True, text=True, timeout=5)
+            search = f"repo:{repo} is:pr is:merged merged:{window}"
+            # The total count covers all matches even when the API caps the item listing.
+            res = subprocess.run(["gh", "api", "search/issues", "--method", "GET",
+                                  "-f", f"q={search}", "-F", "per_page=1"],
+                                 capture_output=True, text=True, timeout=5)
             if res.returncode == 0:
-                vals = json.loads(res.stdout)
-                result[project] = sum(1 for x in vals if (iso_day(x.get("mergedAt")) or start) <= end)
+                response = json.loads(res.stdout)
+                if isinstance(response, dict) and response.get("incomplete_results") is False:
+                    count = response.get("total_count")
+                    if type(count) is int and count >= 0:
+                        result[project] = count
         except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return result

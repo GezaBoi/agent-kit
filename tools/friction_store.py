@@ -266,7 +266,7 @@ class Store:
             return copy.deepcopy(item)
 
 
-def digest(items, week=None, limit=3):
+def digest(items, week=None, limit=3, *, tz=timezone.utc):
     if type(limit) is not int or limit < 1: raise ValueError("digest limit must be a positive integer")
     selected=[]
     for original in items:
@@ -274,7 +274,7 @@ def digest(items, week=None, limit=3):
         item=copy.deepcopy(original)
         episodes=item['occurrences']
         if week:
-            episodes=[x for x in episodes if timestamp(x['at']).strftime('%G-W%V')==week]
+            episodes=[x for x in episodes if timestamp(x['at']).astimezone(tz).strftime('%G-W%V')==week]
             if not episodes: continue
             item['lifetime_count']=item['count']
             item['occurrences']=episodes

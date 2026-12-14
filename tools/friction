@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from machine import project_context, registered_project
 from friction_store import (ESTIMATE_FIELDS, Store, digest, import_json, import_md, project_file,
                             safe_directory, validate_config, known_directories, directory_items, json_payload)
@@ -77,6 +78,7 @@ def main():
     state=sub.add_parser('set-state'); state.add_argument('id'); state.add_argument('state',choices=('open','fix-agreed','solved','archived'))
     state.add_argument('--evidence',default=''); state.add_argument('--owner')
     weekly=sub.add_parser('digest'); weekly.add_argument('--week',nargs='?',const='current')
+    weekly.add_argument('--timezone', help='IANA timezone for --week (default: UTC)')
     weekly.add_argument('--limit',type=int,default=3); weekly.add_argument('--all-projects',action='store_true'); weekly.add_argument('--format',choices=('json','md'),default='md')
     export=sub.add_parser('export'); export.add_argument('--format',choices=('md','json'),required=True)
     for name in ('import-md','import-json'):
@@ -137,14 +139,22 @@ def main():
         print(json.dumps(store.set_state(a.id,a.state,a.evidence,a.owner),ensure_ascii=False,indent=2))
     elif a.action=='digest':
         week=a.week
-        if week=='current': week=datetime.now(timezone.utc).strftime('%G-W%V')
+        tz = timezone.utc
+        if a.timezone is not None:
+            if not week:
+                raise ValueError('--timezone requires --week')
+            try:
+                tz = ZoneInfo(a.timezone)
+            except ZoneInfoNotFoundError as exc:
+                raise ValueError('--timezone must be an IANA timezone') from exc
+        if week=='current': week=datetime.now(tz).strftime('%G-W%V')
         if week:
             if not re.fullmatch(r'\d{4}-W\d{2}',week): raise ValueError('week must be ISO YYYY-Www')
             datetime.fromisocalendar(int(week[:4]),int(week[6:]),1)
         if a.all_projects:
             items=directory_items(directories,config)
         else: items=store.items()
-        report=digest(items,week,a.limit)
+        report=digest(items,week,a.limit,tz=tz)
         print(json.dumps(report,ensure_ascii=False,indent=2) if a.format=='json' else markdown(report['top']))
     elif a.action=='import-json':
         report=import_json(store,a.file,dry_run=a.dry_run,payload=payload)
