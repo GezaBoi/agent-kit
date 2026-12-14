@@ -575,7 +575,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
 
 test("the viewer RPC binds the file request to the board item and keeps failures generic", async (t) => {
   const f = await fixture(t, false);
-  const design = join(f.repo, ".git", "agent-kit-design", "draft-example");
+  const draft = join(".git", "agent-kit-design", `draft-${"c".repeat(24)}`);
+  const design = join(f.repo, draft);
   await mkdir(design, { recursive: true });
   const path = join(design, "DESIGN.md");
   await writeFile(path, "# Example");
@@ -584,6 +585,11 @@ test("the viewer RPC binds the file request to the board item and keeps failures
   });
   const global = { ...f.target, scope: { kind: "global" } as const };
   assert.equal((await f.rpc(boardFileRpc, { ...global, path })).kind, "markdown");
+  const foreignDesign = join(f.foreign, draft);
+  await mkdir(foreignDesign, { recursive: true });
+  const foreignDraft = join(foreignDesign, "DESIGN.md");
+  await writeFile(foreignDraft, "# Foreign design draft");
+  await assert.rejects(f.rpc(boardFileRpc, { ...f.target, path: foreignDraft }), /unavailable for Work Board preview/);
   await writeFile(join(f.repo, "README.md"), "# Main checkout");
   await writeFile(join(f.linked, "README.md"), "# Item worktree");
   for (const target of [f.target, global]) {

@@ -606,8 +606,9 @@ resolve from the item's worktree. The viewer renders UTF-8 text, Markdown,
 and PNG, JPEG or WebP images. Files above 256 KiB for text or 4 MiB for images
 show metadata only, as do unsupported file types. For native clients, the Mac
 host converts WebP using its built-in image tools. Linux hosts can use FFmpeg
-for the same fallback.
-Credential filenames and paths that resolve outside the allowed roots are blocked.
+for the same fallback. The viewer blocks credential filenames and paths outside
+the allowed roots. The Git common directory exposes only agent-kit's generated
+draft `PRODUCT.md` and `DESIGN.md` files at their direct paths.
 
 For evidence stored elsewhere, add the project's evidence directories to the
 daemon's `machine.toml`. Use the repository key from `agent-kit board identity --json`.

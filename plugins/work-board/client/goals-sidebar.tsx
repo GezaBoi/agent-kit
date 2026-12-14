@@ -53,8 +53,8 @@ function statusLine(goal: BoardGoal, now: number) {
   return label;
 }
 
-function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
-  theme: Theme; repo: GoalRepository; goal: BoardGoal; asks: GoalAsk[]; scope: BoardScope;
+export function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
+  theme: Theme; repo: Pick<GoalRepository, "repository_key">; goal: BoardGoal; asks: GoalAsk[]; scope: BoardScope;
   now: number; open: OpenGoal;
 }) {
   const { colors } = theme;
@@ -64,12 +64,16 @@ function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
   const running = goal.status === "active";
   const summary = pointer && !running ? pointer : statusLine(goal, now);
   const files = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
+  const titleLinks = hasLinks(goal.title);
   const current = running ? goal.deliverables.find((item) => item.status === "in_progress") : undefined;
   const next = current?.next;
   const nextLinks = next && hasLinks(next);
   const parked = goal.status === "idle" ? goal.parked?.reason : undefined;
   const parkedLinks = parked && hasLinks(parked);
   return <View style={{ borderWidth: 1, borderRadius: 6, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+    {titleLinks && <View style={{ paddingHorizontal: 10, paddingTop: 6 }}>
+      <RowText theme={theme} text={goal.title} target={files} muted={muted} lines={2} />
+    </View>}
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`${boardLinkLabels(goal.title)}, ${summary}${pointer && running ? `, ${pointer}` : ""}${phase ? `, ${phase}` : ""}`}
@@ -81,7 +85,7 @@ function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
       })}
     >
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <RowText theme={theme} text={boardLinkLabels(goal.title)} muted={muted} lines={2} />
+        {!titleLinks && <RowText theme={theme} text={boardLinkLabels(goal.title)} muted={muted} lines={2} />}
         <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 6 }}>
           {phase && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
             <RowText theme={theme} text={phase} small />

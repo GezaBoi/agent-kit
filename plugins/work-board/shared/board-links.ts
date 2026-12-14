@@ -19,6 +19,12 @@ function destination(text: string, url: string): BoardLinkPart {
   return { text };
 }
 
+function isEscaped(text: string, index: number) {
+  let start = index;
+  while (start > 0 && text[start - 1] === "\\") start--;
+  return (index - start) % 2 === 1;
+}
+
 function codeSpans(text: string) {
   const tokens = /(^ {0,3}(`{3,}(?=[^`\r\n]*\r?$)|~{3,})[^\r\n]*\r?$)|(`+)/gm;
   const spans: { start: number; end: number }[] = [];
@@ -31,7 +37,7 @@ function codeSpans(text: string) {
       const end = closing.exec(text) ? closing.lastIndex : text.length;
       spans.push({ start, end });
       tokens.lastIndex = end;
-    } else if (inline && text[start - 1] !== "\\") {
+    } else if (inline && !isEscaped(text, start)) {
       const closing = /`+/g;
       closing.lastIndex = tokens.lastIndex;
       for (let run = closing.exec(text); run; run = closing.exec(text)) {

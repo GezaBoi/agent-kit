@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
 import type { ReactElement } from "react";
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
+import type { BoardGoal } from "../shared/board";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
 const nativeMock = `
   export const View = "View", Pressable = "Pressable", ScrollView = "ScrollView",
     Text = "Text", TextInput = "TextInput", StyleSheet = { create: (styles) => styles };
 `;
-const pluginMock = "export async function openExternalUrl() {}";
+const pluginMock = "export async function openExternalUrl() {} export function useRpc() {} export function usePaseo() {}";
 const loader = `
   export function resolve(specifier, context, next) {
     if (specifier === "react-native") {
@@ -70,4 +71,38 @@ test("Later navigation has a plain title while non-navigable titles keep their f
   const standalone = LaterRow({ row, theme }).props.children[0];
   assert.equal(standalone.props.children.type, BoardLinks);
   assert.equal(standalone.props.children.props.text, row.title);
+});
+
+test("Goal overview title links are siblings of the goal navigation control", async () => {
+  register("data:text/javascript," + encodeURIComponent(loader));
+  const { GoalRow } = await import("../client/goals-sidebar");
+  const { BoardLinks } = await import("../client/board-links");
+  const stamp = "2026-01-01T00:00:00Z";
+  const goal: BoardGoal = {
+    id: "review", title: "Review [Draft](draft.md)", implicit: false, status: "active",
+    created_at: stamp, updated_at: stamp, done_at: null, steps: [], remaining_steps: [],
+    activation_at: null, idle_hours: null, deliverables: [], owner_waits: [], wait_since: null,
+    closure: null, prior_closures: [], parked: null,
+  };
+  const theme = { colors: { foreground: "#fff", foregroundMuted: "#ddd", surface1: "#111" } } as PluginScreenProps["theme"];
+  const scope = { kind: "global" } as const;
+  const repositoryKey = "a".repeat(64);
+  const opened: PluginScreenParams[] = [];
+  const props = { theme, scope, repo: { repository_key: repositoryKey }, asks: [], now: Date.parse(stamp),
+    open: (params: PluginScreenParams) => opened.push(params) };
+  const [title, button] = GoalRow({ ...props, goal }).props.children;
+  const rowText = title.props.children;
+  const titleLink = rowText.type(rowText.props).props.children;
+  assert.equal(titleLink.type, BoardLinks);
+  assert.equal(titleLink.props.text, goal.title);
+  assert.deepEqual(titleLink.props.target, { scope, repositoryKey, goalId: goal.id });
+  assert.equal(button.type, "Pressable");
+  assert.equal(button.props.accessibilityLabel, "Review Draft, Active");
+  assert.equal(button.props.children[0].props.children[0], false);
+  button.props.onPress();
+  assert.deepEqual(opened, [{ repositoryKey, goalId: goal.id }]);
+
+  const [plainTitle, plainButton] = GoalRow({ ...props, goal: { ...goal, title: "Review Draft" } }).props.children;
+  assert.equal(plainTitle, false);
+  assert.equal(plainButton.props.children[0].props.children[0].props.text, "Review Draft");
 });

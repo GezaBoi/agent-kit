@@ -60,6 +60,18 @@ test("code examples in board text stay literal", () => {
   assert.equal(boardLinkLabels("```md\n[example](file:///repo/example.md)"), "```md\n[example](file:///repo/example.md)");
 });
 
+test("only an odd backslash run escapes an opening code delimiter", () => {
+  const example = "`[Code example](example.md)`";
+  for (const count of [0, 2, 4]) {
+    const text = "\\".repeat(count) + example;
+    assert.deepEqual(parseBoardLinks(text), [{ text }]);
+  }
+  for (const count of [1, 3]) {
+    const text = "\\".repeat(count) + example;
+    assert.deepEqual(parseBoardLinks(text).filter(({ path }) => path), [{ text: "Code example", path: "example.md" }]);
+  }
+});
+
 async function fixture(t: TestContext) {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "board-preview-")));
   t.after(() => rm(temp, { recursive: true, force: true }));
@@ -89,9 +101,12 @@ async function fixture(t: TestContext) {
 
 test("previews repository files, linked worktrees, Git drafts and scoped evidence", async (t) => {
   const { repo, worktree, evidence, read, file } = await fixture(t);
-  const draft = await file(join(repo, ".git", "agent-kit-design", "draft-one", "PRODUCT.md"), "# Draft");
-  assert.deepEqual(parseBoardLinks(`[Draft](${pathToFileURL(draft).href})`), [{ text: "Draft", path: draft }]);
-  assert.deepEqual(await read(draft, worktree), { kind: "markdown", name: "PRODUCT.md", size: 7, text: "# Draft" });
+  const designDir = join(repo, ".git", "agent-kit-design", `draft-${"a".repeat(24)}`);
+  for (const name of ["PRODUCT.md", "DESIGN.md"]) {
+    const draft = await file(join(designDir, name), "# Draft");
+    assert.deepEqual(parseBoardLinks(`[Draft](${pathToFileURL(draft).href})`), [{ text: "Draft", path: draft }]);
+    assert.deepEqual(await read(draft, worktree), { kind: "markdown", name, size: 7, text: "# Draft" });
+  }
   const linked = await file(join(worktree, "review notes.txt"), "Review");
   assert.equal((await read(linked)).kind, "text");
   assert.deepEqual(await read("review notes.txt", worktree), { kind: "text", name: "review notes.txt", size: 6, text: "Review" });
@@ -148,6 +163,29 @@ test("rejects foreign roots, traversal, secrets, secret aliases and symlink esca
   }
   for (const path of invalidPaths) await assert.rejects(read(path), /preview/i, path);
   await assert.rejects(read(safe, repo, "a".repeat(64)), /preview/i);
+});
+
+test("Git internals are unavailable except direct paths to the two exact draft files", async (t) => {
+  const { repo, worktree, read, file } = await fixture(t);
+  const gitDir = join(repo, ".git");
+  const drafts = join(gitDir, "agent-kit-design");
+  const approved = await file(join(drafts, `draft-${"a".repeat(24)}`, "PRODUCT.md"), "# Product");
+  const linkedDraft = join(drafts, `draft-${"b".repeat(24)}`);
+  await mkdir(linkedDraft);
+  await symlink(approved, join(linkedDraft, "PRODUCT.md"));
+  await symlink(approved, join(repo, "draft-alias.md"));
+  const nestedRepo = join(repo, "nested");
+  const denied = [join(gitDir, "config"), join(worktree, ".git"), join(repo, "draft-alias.md"),
+    join(linkedDraft, "PRODUCT.md"),
+    await file(join(gitDir, "modules", "x", "config"), "nested module config"),
+    await file(join(gitDir, "worktrees", "x", "config"), "worktree config"),
+    await file(join(drafts, `draft-${"a".repeat(24)}`, "NOTES.md"), "sibling notes"),
+    await file(join(drafts, `draft-${"g".repeat(24)}`, "DESIGN.md"), "non-hex draft"),
+    await file(join(drafts, `draft-${"a".repeat(23)}`, "DESIGN.md"), "short draft"),
+    await file(join(drafts, `draft-${"B".repeat(24)}`, "DESIGN.md"), "uppercase draft"),
+    await file(join(nestedRepo, ".git", "agent-kit-design", `draft-${"a".repeat(24)}`, "DESIGN.md"), "other draft")];
+  execFileSync("git", ["-C", nestedRepo, "init", "-q"], { stdio: "pipe" });
+  for (const path of denied) await assert.rejects(read(path), /preview/i, path);
 });
 
 function previewWithHook(cwd: string, key: string, path: string, hook: string): unknown {

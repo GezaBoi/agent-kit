@@ -14,6 +14,7 @@ SECRET_BASENAME = re.compile(
     r'\.(?:ssh|gnupg|aws|kube|docker|netrc|npmrc|pypirc|git-credentials)|'
     r'id_(?:rsa|ed25519)(?:[._-].*)?|.*\.(?:pem|p12|pfx|key|keychain(?:-db)?)|'
     r'keychains|machine\.toml|config\.worktree)', re.I)
+DRAFT_DIRECTORY = re.compile(r'draft-[0-9a-f]{24}')
 TEXT = set('txt text log md markdown mdx rst adoc csv tsv json jsonl yaml yml toml ini cfg conf '
            'xml html css scss js jsx ts tsx py sh bash zsh go rs rb php java kt swift c h cpp cs '
            'sql diff patch'.split())
@@ -65,7 +66,7 @@ def allowed_roots(stack, origin, raw, request):
     common_fd = open_directory(stack, common)
     if descriptor_path(common_fd) != common:
         raise ValueError()
-    roots = [(common, common_fd)]
+    roots = []
     home = Path.home().resolve()
     for field in git(origin, 'worktree', 'list', '--porcelain', '-z').split(b'\0'):
         if not field.startswith(b'worktree '):
@@ -87,7 +88,7 @@ def allowed_roots(stack, origin, raw, request):
         path = Path(path).expanduser()
         anchor = home if path.is_relative_to(home) else Path('/')
         if (not path.is_absolute() or '..' in path.parts or path in (Path('/'), home)
-                or not raw.is_relative_to(path) or forbidden(path, anchor, common)):
+                or not raw.is_relative_to(path) or git_internal(path, common) or forbidden(path, anchor)):
             continue
         try:
             fd = open_directory(stack, path)
@@ -95,16 +96,24 @@ def allowed_roots(stack, origin, raw, request):
                 roots.append((path, fd))
         except OSError:
             continue
-    return roots, common
+    return roots, common, common_fd
 
-def forbidden(path, root, common):
+def git_internal(path, common):
+    return path.is_relative_to(common) or any(part.casefold() == '.git' for part in path.parts)
+
+def design_draft(path, common):
+    if not path.is_relative_to(common):
+        return False
+    parts = path.relative_to(common).parts
+    return (len(parts) == 3 and parts[0] == 'agent-kit-design' and DRAFT_DIRECTORY.fullmatch(parts[1])
+            and parts[2] in ('PRODUCT.md', 'DESIGN.md'))
+
+def forbidden(path, root):
     parts = tuple(part.casefold() for part in path.relative_to(root).parts)
     if any(SECRET_BASENAME.fullmatch(part) for part in parts):
         return True
     full = tuple(part.casefold() for part in path.parts)
-    if full[-2:] in (('.git', 'config'), ('gh', 'hosts.yml'), ('gh', 'hosts.yaml')):
-        return True
-    return path.is_relative_to(common) and tuple(part.casefold() for part in path.relative_to(common).parts[:1]) == ('config',)
+    return full[-2:] in (('gh', 'hosts.yml'), ('gh', 'hosts.yaml'))
 
 def image_mime(data):
     if data.startswith(b'\x89PNG\r\n\x1a\n'):
@@ -142,27 +151,35 @@ def native_webp(data):
         pass
     return None
 
-def authorized_file(stack, raw, resolved, roots, common):
-    home = Path.home().resolve()
-    for path in (raw, resolved):
-        if path.is_relative_to(home):
-            first = path.relative_to(home).parts[:1]
-            if first and first[0].casefold() in ('.ssh', '.gnupg', '.aws', '.kube'):
-                raise ValueError()
+def allowed_file_root(raw, resolved, roots):
     # Check every containing boundary. An overlapping root must not hide a
     # secret directory component from a broader approved root.
     approved = None
     for root, fd in roots:
         spelled_inside = raw.is_relative_to(root)
         resolved_inside = resolved.is_relative_to(root)
-        if ((spelled_inside and forbidden(raw, root, common))
-                or (resolved_inside and forbidden(resolved, root, common))):
+        if ((spelled_inside and forbidden(raw, root)) or (resolved_inside and forbidden(resolved, root))):
             raise ValueError()
         if spelled_inside and resolved_inside:
             approved = root, fd
     if not approved:
         raise ValueError()
-    root, root_fd = approved
+    return approved
+
+def authorized_file(stack, raw, resolved, roots, common, common_fd):
+    home = Path.home().resolve()
+    for path in (raw, resolved):
+        if path.is_relative_to(home):
+            first = path.relative_to(home).parts[:1]
+            if first and first[0].casefold() in ('.ssh', '.gnupg', '.aws', '.kube'):
+                raise ValueError()
+    if git_internal(raw, common) or git_internal(resolved, common):
+        # A draft must use its direct path under this repo's pinned Git directory.
+        if raw != resolved or not design_draft(resolved, common):
+            raise ValueError()
+        root, root_fd = common, common_fd
+    else:
+        root, root_fd = allowed_file_root(raw, resolved, roots)
     relative = resolved.relative_to(root)
     if not relative.parts or descriptor_path(root_fd) != root:
         raise ValueError()
@@ -186,9 +203,9 @@ def preview(request):
         stack.callback(os.close, origin)
         if not raw.is_absolute():
             raw = git_path(origin, '--show-toplevel') / raw
-        roots, common = allowed_roots(stack, origin, raw, request)
+        roots, common, common_fd = allowed_roots(stack, origin, raw, request)
         resolved = raw.resolve(strict=True)
-        stream, info = authorized_file(stack, raw, resolved, roots, common)
+        stream, info = authorized_file(stack, raw, resolved, roots, common, common_fd)
         meta = {'name': raw.name, 'size': info.st_size}
         header = stream.read(12)
         mime = image_mime(header)
