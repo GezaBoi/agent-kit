@@ -504,6 +504,17 @@ class KitTests(unittest.TestCase):
                         for phrase in phrases:
                             self.assertIn(phrase, generated[path])
 
+    def test_lead_live_polling_is_scoped_to_web_in_generated_adapters(self):
+        generated = generate.outputs(self.repo, ROOT, ROOT/'core/templates/agent-kit.toml', False)
+        adapters = [generate.skill_path(tool, 'lead') for tool in generate.SKILL_DIRS]
+        adapters.append('.claude/commands/agent-kit-lead.md')
+        for path in adapters:
+            with self.subTest(path=path):
+                rule = generated[path].split('## Impeccable design review\n', 1)[1].split('\n## ', 1)[0]
+                self.assertIn('For web live review, serve the session and poll Impeccable until review ends.', rule)
+                self.assertNotIn('Keep serving the live session and polling Impeccable', rule)
+                self.assertIn('For native approval, link a loopback gallery of simulator/device screenshots', rule)
+
     def test_section_preserves_surrounding_content(self):
         old='before\n'+generate.BEGIN+'\nold\n'+generate.END+'\nafter\n'
         self.assertEqual(generate.section(old,'new'),'before\n'+generate.BEGIN+'\nnew\n'+generate.END+'\nafter\n')

@@ -47,12 +47,12 @@ class DesignCheckTests(unittest.TestCase):
         file.write_text('Source for review\n')
         self.git('add', '--', path)
 
-    def check(self, findings, upstream, *, sarif=False):
+    def check(self, findings, upstream, **options):
         self.payload.write_text(json.dumps(findings) if findings is not None else '')
         self.status.write_text(str(upstream))
         out, diagnostics = io.StringIO(), io.StringIO()
         with patch.object(design_check, 'LAUNCHER', self.wrapper), redirect_stdout(out), redirect_stderr(diagnostics):
-            status = design_check.check(self.repo, 'main', sarif=sarif)
+            status = design_check.check(self.repo, 'main', **options)
         return status, json.loads(out.getvalue()) if out.getvalue() else None, diagnostics.getvalue()
 
     def test_scopes_to_merge_base_and_passes_review_paths_explicitly(self):
@@ -86,6 +86,7 @@ class DesignCheckTests(unittest.TestCase):
         status, report, _ = self.check([{'severity': 'error', 'snippet': 'unneeded'}], 2)
         self.assertEqual(status, 2)
         self.assertEqual(report['findings'], [{'severity': 'error'}])
+        self.assertNotIn('native_status', report)
         self.assertEqual(self.check([{'severity': 'advisory'}], 0)[0], 0)
 
     def test_partial_scan_keeps_upstream_failure_even_with_findings(self):
@@ -118,13 +119,66 @@ class DesignCheckTests(unittest.TestCase):
         sarif['runs'][0]['invocations'][0]['executionSuccessful'] = False
         self.assertEqual(self.check(sarif, 1, sarif=True)[0], 1)
 
-    def test_empty_scope_through_cli_requires_no_installation(self):
+    def test_native_scope_through_cli_reports_manual_audit_without_installation(self):
         self.changed('Screen.swift')
+        self.changed('Screen.android.tsx')
         response = subprocess.run([ROOT/'agent-kit', 'design', 'check', '--base', 'main'],
                                   cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(response.returncode, 0, response.stderr)
-        self.assertEqual(json.loads(response.stdout)['paths'], [])
-        self.assertIn('No supported source files', response.stderr)
+        report = json.loads(response.stdout)
+        self.assertEqual(report['paths'], [])
+        self.assertEqual(report['native_paths'], ['Screen.android.tsx', 'Screen.swift'])
+        self.assertEqual(report['native_status'], 'not applicable (native: manual audit required)')
+        self.assertIn(report['native_status'], response.stderr)
+        self.assertFalse(self.called.exists())
+
+    def test_mixed_diff_scans_web_and_reports_native_paths(self):
+        for path in ('apps/mobile/Screen.tsx', 'apps/mobile/Screen.web.tsx',
+                     'apps/mobile/help-site/App.tsx', 'apps/mobile-kit/App.tsx', 'site/index.html'):
+            self.changed(path)
+        status, report, diagnostic = self.check([{'severity': 'error'}], 2, surface_platforms={
+            'apps/mobile': 'adaptive', 'apps/mobile/help-site': 'web',
+        })
+        self.assertEqual(status, 2)
+        self.assertEqual(report['paths'], ['apps/mobile-kit/App.tsx', 'apps/mobile/Screen.web.tsx',
+                                           'apps/mobile/help-site/App.tsx', 'site/index.html'])
+        self.assertEqual(report['native_paths'], ['apps/mobile/Screen.tsx'])
+        self.assertIn(report['native_status'], diagnostic)
+        self.assertEqual(json.loads(self.called.read_text())[4:], [str(self.repo/path) for path in report['paths']])
+
+    def test_native_defaults_scan_unambiguous_web_source(self):
+        web_paths = ['embedded/app.svelte', 'embedded/app.vue', 'embedded/index.html',
+                     'embedded/style.css', 'shared/Screen.web.tsx']
+        for path in [*web_paths, 'shared/Screen.tsx']:
+            self.changed(path)
+        for platform in ('ios', 'android', 'adaptive'):
+            with self.subTest(platform=platform):
+                status, report, _ = self.check([{'severity': 'error'}], 2, platform=platform)
+                self.assertEqual(status, 2)
+                self.assertEqual(report['paths'], web_paths)
+                self.assertEqual(report['native_paths'], ['shared/Screen.tsx'])
+
+    def test_native_asset_only_diff_requires_manual_audit_under_web_default(self):
+        assets = ['apps/android/res/drawable-hdpi/icon.webp', 'apps/android/res/values-night/themes.xml',
+                  'apps/android/res/values/colors.xml', 'apps/ios/Assets.xcassets/Tint.colorset/Contents.json']
+        for path in assets:
+            self.changed(path)
+        status, report, diagnostic = self.check([], 0)
+        self.assertEqual(status, 0)
+        self.assertEqual(report['paths'], [])
+        self.assertEqual(report['native_paths'], assets)
+        self.assertIn('not applicable (native: manual audit required)', diagnostic)
+        self.assertFalse(self.called.exists())
+
+    def test_native_deletion_retains_manual_audit_status_in_sarif_mode(self):
+        self.changed('Screen.dart')
+        self.git('commit', '-qm', 'Native screen')
+        self.git('branch', '-f', 'main')
+        self.git('rm', 'Screen.dart')
+        status, report, diagnostic = self.check([], 0, sarif=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(report, {'version': '2.1.0', 'runs': []})
+        self.assertIn('not applicable (native: manual audit required)', diagnostic)
         self.assertFalse(self.called.exists())
 
     def test_symlink_source_fails_before_running_detector(self):

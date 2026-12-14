@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add platform-aware Impeccable enrollment, design review, and adaptation for native apps. The design check scans web changes in mixed diffs and flags native changes for manual audit. Native Board approvals use simulator or device screenshots, with optional Expo web approximations.
+
 # 0.9.10
 
 - Orchestrator rule: every owner decision is filed as a board question before it is raised in chat, so the Work Board queue shows it.
