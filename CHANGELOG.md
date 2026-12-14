@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.9
 
 - Add an opt-in merge train with pinned, isolated checks, exact-head approval, guarded publication, and operator guidance.
 - Allow shared-mode upgrades from fresh Git worktrees by verifying existing generated files against the committed overlay and vendored release. Doctor recognizes matching shared worktrees before their first sync.
