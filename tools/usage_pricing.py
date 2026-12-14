@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from math import isfinite
 from sys import float_info
 
 
@@ -99,12 +100,17 @@ def _model_rates(provider, model, rates, input_length):
             input_rate.per_token, "minimax-write-estimate", input_rate.reference, True,
         ))
     elif "input" in resolved and _is_claude(provider, model):
-        # Claude Platform pricing bases both TTL rates on uncached input.
+        # With no configured write rates, assume standard Claude Platform
+        # multipliers on uncached input.
         input_rate = resolved["input"]
         for component, multiplier in (("cache_write", 1.25), ("cache_write_long", 2)):
-            resolved.setdefault(component, ComponentRate(
-                input_rate.per_token * multiplier, "claude-write-multiplier", input_rate.reference,
-            ))
+            if component in resolved:
+                continue
+            write_rate = input_rate.per_token * multiplier
+            if isfinite(write_rate):
+                resolved[component] = ComponentRate(
+                    write_rate, "claude-write-multiplier", input_rate.reference, True,
+                )
     return resolved
 
 
@@ -138,10 +144,11 @@ def price_call(provider, model, counts, rates, *, long_write=None,
     supply reviewer_model and reviewer_provider for an auto-review estimate.
 
     known_subtotal includes every priced component, including estimates.
-    total is None if any positive count has no rate. component_rates includes
-    rates resolved for zero counts, so the cache-read rate is available for
-    carry independently of the call's coverage. estimated describes the
-    rates used in the subtotal.
+    total is None if any positive count has no rate or its cost cannot be
+    included in a finite subtotal. component_rates includes rates resolved
+    for zero counts, so the cache-read rate is available for carry
+    independently of the call's coverage. estimated describes the rates
+    used in the subtotal.
     """
     uncached, cached, writes, output = counts
     long_write = 0 if long_write is None else long_write
@@ -173,7 +180,16 @@ def price_call(provider, model, counts, rates, *, long_write=None,
         rate = resolved.get(component)
         if rate is None:
             missing.append(component)
-        else:
-            subtotal += count * rate.per_token
-            estimated |= rate.estimated
+            continue
+        try:
+            cost = count * rate.per_token if rate.per_token else 0.0
+        except OverflowError:
+            missing.append(component)
+            continue
+        next_subtotal = subtotal + cost
+        if not isfinite(next_subtotal):
+            missing.append(component)
+            continue
+        subtotal = next_subtotal
+        estimated |= rate.estimated
     return PricingResult(subtotal, None if missing else subtotal, tuple(missing), resolved, estimated)

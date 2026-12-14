@@ -48,7 +48,9 @@ class UsagePricingTests(unittest.TestCase):
         result = price_call("claude-code", "example-model", (0, 0, 10, 0), rates, long_write=3)
         self.assertEqual(result.total, 7 * 5 + 3 * 8)
         self.assertEqual(result.component_rates["cache_write_long"].source, "claude-write-multiplier")
-        self.assertFalse(result.estimated)
+        self.assertTrue(result.component_rates["cache_write"].estimated)
+        self.assertTrue(result.component_rates["cache_write_long"].estimated)
+        self.assertTrue(result.estimated)
         self.assertEqual(price_call("claude", "example-model", (0, 0, 10, 0), rates).total, 50.0)
 
     def test_claude_ttl_explicit_rates_override_multipliers(self):
@@ -58,6 +60,38 @@ class UsagePricingTests(unittest.TestCase):
         result = price_call("anthropic", "example-model", (0, 0, 10, 0), rates, long_write=3)
         self.assertEqual(result.total, 42.0)
         self.assertEqual(result.component_rates["cache_write_long"].source, "configured")
+        self.assertFalse(result.estimated)
+
+    def test_overflowing_claude_write_rate_is_unavailable(self):
+        rates = {"example-model": {"inputPerToken": 1.5e308, "cacheReadPerToken": 0.5}}
+        result = price_call("claude-code", "example-model", (0, 2, 2, 0), rates, long_write=1)
+        self.assertEqual(result.known_subtotal, 1.0)
+        self.assertIsNone(result.total)
+        self.assertEqual(result.missing_components, ("cache_write", "cache_write_long"))
+        self.assertNotIn("cache_write", result.component_rates)
+        self.assertNotIn("cache_write_long", result.component_rates)
+        self.assertEqual(result.cache_read_rate, 0.5)
+
+    def test_overflowing_component_product_keeps_finite_subtotal(self):
+        rates = {"example-model": {"inputPerToken": 1e308, "cacheReadPerToken": 0.5}}
+        result = price_call("codex", "example-model", (2, 4, 0, 0), rates)
+        self.assertEqual(result.known_subtotal, 2.0)
+        self.assertIsNone(result.total)
+        self.assertEqual(result.missing_components, ("input",))
+
+    def test_subtotal_overflow_marks_component_unavailable(self):
+        rates = {"example-model": {"inputPerToken": 1e308, "outputPerToken": 1e308}}
+        result = price_call("codex", "example-model", (1, 0, 0, 1), rates)
+        self.assertEqual(result.known_subtotal, 1e308)
+        self.assertIsNone(result.total)
+        self.assertEqual(result.missing_components, ("output",))
+
+    def test_unrepresentable_token_count_preserves_explicit_zero(self):
+        rates = {"example-model": {"inputPerToken": 1.0, "outputPerToken": 0.0}}
+        result = price_call("codex", "example-model", (10**400, 0, 0, 10**400), rates)
+        self.assertEqual(result.known_subtotal, 0.0)
+        self.assertIsNone(result.total)
+        self.assertEqual(result.missing_components, ("input",))
 
     def test_claude_short_rate_alone_does_not_determine_long_rate(self):
         rates = {"example-model": {"cacheWritePerToken": 6.0}}
