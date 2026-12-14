@@ -13,7 +13,8 @@ import statistics
 import time
 from pathlib import Path
 
-from tools.codex_usage import as_object, token_counts
+from tools import claude_usage
+from tools.codex_usage import as_object, session_uuid, token_counts
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.quota_log import state_directory
@@ -218,9 +219,10 @@ def parse_claude(files, metadata):
                 try: x=json.loads(line)
                 except ValueError: continue
                 d=day(x.get("timestamp"))
-                if not d or not START <= d <= END: continue
-                if x.get("type") == "system" and x.get("subtype") == "compact_boundary": rec["compactions"] += 1; epoch+=1
-                if x.get("type") == "user":
+                if not d: continue
+                in_window = START <= d <= END
+                if in_window and x.get("type") == "system" and x.get("subtype") == "compact_boundary": rec["compactions"] += 1; epoch+=1
+                if in_window and x.get("type") == "user":
                     for b in (x.get("message") or {}).get("content",[]) if isinstance((x.get("message") or {}).get("content"),list) else []:
                         if isinstance(b,dict) and b.get("type")=="tool_result":
                             t=tool_lookup.get(b.get("tool_use_id"))
@@ -231,20 +233,24 @@ def parse_claude(files, metadata):
                 if x.get("type") != "assistant": continue
                 m=x.get("message") or {}; u=m.get("usage") or {}; model=m.get("model") or "unknown"
                 if not u: continue
-                call={"input":int(u.get("input_tokens",0) or 0), "cached":int(u.get("cache_read_input_tokens",0) or 0),
-                      "cacheCreate":int(u.get("cache_creation_input_tokens",0) or 0), "output":int(u.get("output_tokens",0) or 0), "model":model}
-                message_id = m.get("id")
-                identity = (message_id, x.get("requestId") or None)
+                identity = claude_usage.message_identity(m, x)
                 calls = rec["calls"]
-                call_index = len(calls)
-                if message_id:
+                call_index = len(calls) if in_window else None
+                if identity is not None:
                     call_index = message_calls.setdefault(identity, call_index)
+                if call_index is None:
+                    continue
+                counts = claude_usage.token_counts(u)
+                keys = ("input", "cached", "cacheCreate", "output")
+                call = dict(zip(keys, counts), model=model)
                 if call_index == len(calls):
                     calls.append(dict(call, epoch=epoch))
                 else:
-                    # Keep the original position and replace usage with the final snapshot.
-                    calls[call_index].update(call)
-                rec["model"]=model
+                    original = calls[call_index]
+                    if claude_usage.snapshot_rank(counts) >= claude_usage.snapshot_rank(tuple(original[k] for k in keys)):
+                        original.update(call)
+                if not in_window:
+                    continue
                 for b in m.get("content",[]) if isinstance(m.get("content"),list) else []:
                     if not isinstance(b,dict) or b.get("type")!="tool_use": continue
                     name=b.get("name", "unknown"); inp=b.get("input",{})
@@ -254,6 +260,8 @@ def parse_claude(files, metadata):
                     t=safe_tool(name, command, "", path_hint); t["callIndex"]=call_index; t["epoch"]=calls[call_index]["epoch"]
                     rec["tools"].append(t); tool_lookup[b.get("id")]=t
         except OSError: pass
+        if rec["calls"]:
+            rec["model"] = rec["calls"][-1]["model"]
     return sessions
 
 
@@ -263,8 +271,10 @@ def parse_codex(files, metadata):
         try:
             if dt.datetime.fromtimestamp(os.stat(fn).st_mtime).date() < START: continue
         except OSError: continue
-        sid=Path(fn).stem
-        rec={"provider":"codex", "calls":[], "tools":[], "compactions":0, "title":metadata.get(sid,{}).get("title","Codex session"), "project":metadata.get(sid,{}).get("project","unknown"), "role":metadata.get(sid,{}).get("role","unknown"), "model":"unknown"}
+        stem = Path(fn).stem
+        sid = session_uuid(stem) or stem
+        rec = {"provider": "codex", "calls": [], "tools": [], "compactions": 0, "model": "unknown"}
+        project = "unknown"
         tool_calls={}
         seen_responses = set()
         previous_usage = None
@@ -276,7 +286,9 @@ def parse_codex(files, metadata):
                 typ=x.get("type"); p=x.get("payload") or {}
                 d=day(x.get("timestamp"))
                 if typ=="session_meta":
-                    if rec["project"]=="unknown": rec["project"]=Path(p.get("cwd") or "unknown").name or "unknown"
+                    sid = str(p.get("id") or sid)
+                    if project == "unknown":
+                        project = Path(p.get("cwd") or "unknown").name or "unknown"
                 if typ=="turn_context" and p.get("model"): rec["model"]=p["model"]
                 if not d or not START <= d <= END: continue
                 if typ=="compacted" or (typ=="response_item" and p.get("type")=="compaction"):
@@ -318,7 +330,13 @@ def parse_codex(files, metadata):
                     if t:
                         output=p.get("output",p.get("content","")); t["size"]=approx_size(output); t["explicitTruncationMarker"]=output_has_truncation_marker(output); t["callIndex"]=len(rec["calls"])-1; t["epoch"]=rec["compactions"]; rec["tools"].append(t)
         except OSError: pass
-        if rec["calls"]: sessions[sid]=rec
+        if rec["calls"]:
+            meta = metadata.get(sid, {})
+            rec.update(title=meta.get("title", "Codex session"), project=meta.get("project", "unknown"),
+                       role=meta.get("role", "unknown"))
+            if rec["project"] == "unknown":
+                rec["project"] = project
+            sessions[sid] = rec
     return sessions
 
 

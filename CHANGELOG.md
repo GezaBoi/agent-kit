@@ -1,3 +1,8 @@
+# Unreleased
+
+- Count each Claude Code message and request once using its most complete usage snapshot in usage reports and context audits, including when a partial snapshot is replayed.
+- Match Codex context audits to Paseo session metadata using the session ID from the transcript or its filename.
+
 # 0.9.10
 
 - Orchestrator rule: every owner decision is filed as a board question before it is raised in chat, so the Work Board queue shows it.

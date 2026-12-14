@@ -8,6 +8,11 @@ import re
 SESSION_SUFFIX = re.compile(r'([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$', re.I)
 
 
+def session_uuid(stem):
+    match = SESSION_SUFFIX.search(stem)
+    return match[1] if match else None
+
+
 def as_object(value):
     return value if isinstance(value, dict) else {}
 
@@ -44,9 +49,9 @@ def read_codex(root, start, end, day_for, epoch, missing):
                 continue
             with path.open(encoding='utf-8', errors='replace') as stream:
                 files_scanned += 1
-                match = SESSION_SUFFIX.search(path.stem)
-                sid = match[1] if match else path.stem
-                if match:
+                suffix = session_uuid(path.stem)
+                sid = suffix or path.stem
+                if suffix:
                     session_ids.add(sid)
                 relative = path.relative_to(root).parts
                 if relative[0] == 'sessions' and len(relative) >= 5:

@@ -14,7 +14,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
-from tools import codex_usage
+from tools import claude_usage, codex_usage
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.usage_paths import provider_directories
@@ -379,7 +379,7 @@ def profile_project_maps(home, paseo, benchmark_dir=None):
         a = load(p)
         if not isinstance(a, dict):
             continue
-        sid = (a.get("runtimeInfo") or {}).get("sessionId")
+        sid = (a.get("runtimeInfo") or {}).get("sessionId") or a.get("sessionId") or a.get("session_id")
         if sid:
             agents[str(sid)] = a
             by_session[str(sid)] = a
@@ -485,6 +485,98 @@ def read_codex(root, start, end, missing):
     return codex_usage.read_codex(root, start, end, iso_day, epoch, missing)
 
 
+def claim_cached_claude(cached, key, timestamp):
+    candidates = cached.get(key, [])
+    closest = min(candidates, key=lambda pair: abs(pair[0] - timestamp), default=None)
+    if closest is not None and abs(closest[0] - timestamp) <= 300:
+        candidates.remove(closest)
+        return closest[1]
+    return None
+
+
+def read_claude(root, start, end, rows, missing):
+    cached = defaultdict(list)
+    for index, row in enumerate(rows):
+        if str(row["provider"]).startswith("claude"):
+            timestamp = epoch(row["ts"])
+            if timestamp is not None:
+                cached[(Path(row["source"]).stem, row["tok"], row["model"])].append((timestamp, index))
+
+    calls = []
+    messages = {}
+    scanned, disk_days = set(), set()
+    for source in glob.glob(str(root / "projects/**/*.jsonl"), recursive=True):
+        path = Path(source)
+        is_subagent = "subagents" in path.parts
+        sid = path.stem
+        parent_sid = path.parent.parent.name if is_subagent else sid
+        try:
+            if dt.datetime.fromtimestamp(path.stat().st_mtime).date() < start:
+                continue
+            with path.open(encoding="utf-8") as stream:
+                scanned.add(source)
+                for line in stream:
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    timestamp = item.get("timestamp")
+                    day = iso_day(timestamp)
+                    if day is None:
+                        continue
+                    if start <= day <= end:
+                        disk_days.add(day)
+                    message = item.get("message")
+                    if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+                        continue
+                    counts = claude_usage.token_counts(message["usage"])
+                    model = message.get("model", "unknown")
+                    identity = claude_usage.message_identity(message, item)
+                    index = len(calls)
+                    if identity is not None:
+                        index = messages.setdefault((sid, identity), index)
+                    key = (sid, counts, model)
+                    candidate = (key, epoch(timestamp)) if not is_subagent and key in cached else None
+                    if index == len(calls):
+                        row = dict(provider="claude-code", model=model, day=day, source=source,
+                                   sid=parent_sid, ts=timestamp, tok=counts, cwd=item.get("cwd") or "",
+                                   subagent=is_subagent)
+                        candidates = [candidate] if candidate is not None else []
+                        calls.append(dict(row=row, selected=candidate, candidates=candidates))
+                        continue
+                    call = calls[index]
+                    if candidate is not None:
+                        call["candidates"].append(candidate)
+                    if claude_usage.snapshot_rank(counts) >= claude_usage.snapshot_rank(call["row"]["tok"]):
+                        call["row"].update(tok=counts, model=model)
+                        call["selected"] = candidate
+        except OSError:
+            missing.append(source)
+
+    # Match the most complete snapshots first. A stale cache entry can then
+    # match an earlier snapshot of a call that still has no cache match.
+    for call in calls:
+        selected = call["selected"]
+        call["cache_index"] = claim_cached_claude(cached, *selected) if selected else None
+    for call in calls:
+        if call["cache_index"] is None:
+            for candidate in call["candidates"]:
+                match = claim_cached_claude(cached, *candidate)
+                if match is not None:
+                    call["cache_index"] = match
+                    break
+
+    matched = {call["cache_index"] for call in calls}
+    merged = [row for index, row in enumerate(rows) if index not in matched]
+    added = 0
+    for call in calls:
+        row = call["row"]
+        if start <= row["day"] <= end:
+            merged.append(row)
+            added += call["cache_index"] is None
+    return merged, added, scanned, disk_days
+
+
 def quota_lines(readings, codex_weekly):
     lines = []
     weekly_seen = False
@@ -554,10 +646,13 @@ def build(args):
     seen = set()
     direct_codex_sessions = {r["sid"] for r in rows} | set(codex_coverage.get("sessionIds", ()))
     for source, entry in ((cache or {}).get("files", {}) or {}).items():
-        sidmatch = re.search(r"([0-9a-f]{8}-[0-9a-f-]{27,})", os.path.basename(source), re.I)
-        sid = sidmatch.group(1) if sidmatch else None
+        stem = Path(source).stem
+        suffix = codex_usage.session_uuid(stem)
         for r in entry.get("rows", []):
-            if provider_family(r.get("providerId", "")) == "codex" and (sid in direct_codex_sessions or (source not in missing and Path(source).exists())):
+            provider = r.get("providerId", "unknown")
+            is_codex = provider_family(provider) == "codex"
+            sid = (suffix or stem) if is_codex else suffix
+            if is_codex and (sid in direct_codex_sessions or (source not in missing and Path(source).exists())):
                 continue
             day = iso_day(r.get("timestampMs", r.get("timestamp")))
             if not day or not start <= day <= end:
@@ -566,63 +661,9 @@ def build(args):
             if key[1] and key in seen:
                 continue
             seen.add(key)
-            rows.append(dict(provider=r.get("providerId", "unknown"), model=r.get("model", "unknown"), day=day, source=source, sid=sid, ts=r.get("timestampMs", r.get("timestamp")), tok=tokens(r)))
+            rows.append(dict(provider=provider, model=r.get("model", "unknown"), day=day, source=source, sid=sid, ts=r.get("timestampMs", r.get("timestamp")), tok=tokens(r)))
 
-    claude_files = glob.glob(str(claude / "projects/**/*.jsonl"), recursive=True)
-    claude_log_rows = 0
-    claude_scanned, claude_disk_days = set(), set()
-    cached_claude = defaultdict(list)
-    for row in rows:
-        if str(row["provider"]).startswith("claude"):
-            timestamp = epoch(row["ts"])
-            if timestamp is not None:
-                cached_claude[(Path(row["source"]).stem, row["tok"], row["model"])].append(timestamp)
-    native_messages = set()
-    for source in claude_files:
-        path = Path(source)
-        is_subagent = "subagents" in path.parts
-        sid = path.stem
-        parent_sid = path.parent.parent.name if is_subagent else sid
-        try:
-            if dt.datetime.fromtimestamp(os.stat(source).st_mtime).date() < start:
-                continue
-            with open(source, encoding="utf-8") as f:
-                claude_scanned.add(source)
-                for line in f:
-                    try:
-                        item = json.loads(line)
-                    except ValueError:
-                        continue
-                    file_day = iso_day(item.get("timestamp"))
-                    if file_day and start <= file_day <= end:
-                        claude_disk_days.add(file_day)
-                    msg = item.get("message")
-                    if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
-                        continue
-                    usage = msg["usage"]
-                    day = iso_day(item.get("timestamp"))
-                    if not day or not start <= day <= end:
-                        continue
-                    tup = (int(usage.get("input_tokens", 0) or 0), int(usage.get("cache_read_input_tokens", 0) or 0), int(usage.get("cache_creation_input_tokens", 0) or 0), int(usage.get("output_tokens", 0) or 0))
-                    model = msg.get("model", "unknown")
-                    message_id = msg.get("id")
-                    if isinstance(message_id, str) and message_id:
-                        marker = (sid, message_id)
-                        if marker in native_messages:
-                            continue
-                        native_messages.add(marker)
-                    msg_time = epoch(item.get("timestamp"))
-                    if not is_subagent and msg_time is not None:
-                        candidates = cached_claude.get((sid, tup, model), [])
-                        closest = min(candidates, key=lambda stamp: abs(stamp - msg_time), default=None)
-                        if closest is not None and abs(closest - msg_time) <= 300:
-                            candidates.remove(closest)
-                            continue
-                    rows.append(dict(provider="claude-code", model=model, day=day, source=source, sid=parent_sid, ts=item.get("timestamp"), tok=tup,
-                                     cwd=item.get("cwd") or "", subagent=is_subagent))
-                    claude_log_rows += 1
-        except OSError:
-            missing.append(source)
+    rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(claude, start, end, rows, missing)
     rows.extend(read_opencode(opencode_db, start, end, missing))
 
     # Rows without usable cwd metadata can inherit project attribution from their agent chain.

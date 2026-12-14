@@ -182,6 +182,88 @@ class UsageReportTest(unittest.TestCase):
             self.assertEqual(len(data["rows"]), 2)
             self.assertEqual(data["claude_log_rows"], 2)
 
+    def test_claude_keeps_most_complete_snapshot_per_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.setup_home(home)
+            source = home / ".claude/projects/proj/session.jsonl"
+
+            def event(request, timestamp, output, input_tokens=10):
+                return {"type": "assistant", "requestId": request, "timestamp": timestamp,
+                        "message": {"id": "message", "model": "sonnet", "usage": {
+                            "input_tokens": input_tokens, "output_tokens": output}}}
+
+            partial = event("first", "2026-11-06T22:00:00", 1, input_tokens=5000)
+            final = event("first", "2026-11-07T12:00:00", 1000)
+            second = event("second", "2026-11-06T23:00:00", 1000)
+            smaller_tie = event("first", "2026-11-07T12:00:01", 1000, input_tokens=5)
+            entries = [partial, second, final, smaller_tie, partial]
+            source.write_text("".join(json.dumps(item) + "\n" for item in entries))
+
+            cache_path = home / ".paseo/usage-limits/scan-cache.json"
+            for cache_case, cached in (("empty", None), ("complete", final), ("partial", partial)):
+                with self.subTest(cache=cache_case):
+                    cache_rows = []
+                    if cached:
+                        usage = cached["message"]["usage"]
+                        cache_rows.append({
+                            "providerId": "claude-code", "model": "sonnet",
+                            "timestamp": cached["timestamp"], "dedupKey": "cached-call",
+                            "breakdown": {"uncachedInputTokens": usage["input_tokens"],
+                                          "outputTokens": usage["output_tokens"]},
+                        })
+                    cache_path.write_text(json.dumps({"files": {str(source): {"rows": cache_rows}}}))
+                    args = self.args(home)
+                    args.until = "2026-11-07"
+                    _, data = usage_report.build(args)
+                    self.assertEqual([row["tok"] for row in data["rows"]], [(10, 0, 0, 1000)] * 2)
+                    self.assertEqual([row["ts"] for row in data["rows"]],
+                                     [partial["timestamp"], second["timestamp"]])
+                    self.assertEqual([row["day"] for row in data["rows"]], [dt.date(2026, 11, 6)] * 2)
+                    self.assertEqual(data["claude_log_rows"], 1 if cached else 2)
+                    self.assertAlmostEqual(data["snapshot"]["totalCost"], 0.00402)
+
+                    _, first_day = usage_report.build(self.args(home))
+                    self.assertEqual([row["tok"] for row in first_day["rows"]], [(10, 0, 0, 1000)] * 2)
+                    args.since = "2026-11-07"
+                    _, second_day = usage_report.build(args)
+                    self.assertEqual(second_day["rows"], [])
+
+    def test_codex_usage_attribution_uses_session_meta_or_cached_filename(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.setup_home(home)
+            suffix = "00000000-0000-4000-8000-000000000001"
+            source = home / ".codex/sessions" / f"rollout-2026-11-06T12-00-00-{suffix}.jsonl"
+            source.parent.mkdir(parents=True)
+            records = [
+                {"type": "session_meta", "payload": {"id": "fixture-session"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.1-sol"}},
+                {"type": "token_usage_record", "timestamp": "2026-11-06T12:00:00",
+                 "payload": {"usage": {"output_tokens": 10}}},
+            ]
+            source.write_text("".join(json.dumps(record) + "\n" for record in records))
+            agent = {"provider": "codex", "sessionId": "fixture-session", "cwd": str(home / "repo"),
+                     "labels": {"role": "implementer"}}
+            agents = home / ".paseo/agents"
+            (agents / "native.json").write_text(json.dumps(agent))
+            (agents / "cached.json").write_text(json.dumps(dict(agent, sessionId=suffix)))
+            cache = {"files": {str(source): {"rows": [{
+                "providerId": "codex", "model": "gpt-6.1-sol", "timestamp": "2026-11-06T12:00:00",
+                "breakdown": {"outputTokens": 10},
+            }]}}}
+            (home / ".paseo/usage-limits/scan-cache.json").write_text(json.dumps(cache))
+            with patch.object(usage_report, "merged_pr_counts", return_value={}):
+                _, native = usage_report.build(self.args(home))
+                source.unlink()
+                _, cached = usage_report.build(self.args(home))
+            self.assertEqual(set(native["snapshot"]["roles"]), {"Implementer"})
+            self.assertEqual(set(cached["snapshot"]["roles"]), {"Implementer"})
+            self.assertEqual(set(native["snapshot"]["projects"]), {"Fixture Project"})
+            self.assertEqual(set(cached["snapshot"]["projects"]), {"Fixture Project"})
+            self.assertEqual([row["sid"] for row in native["rows"]], ["fixture-session"])
+            self.assertEqual([row["sid"] for row in cached["rows"]], [suffix])
+
     def test_role_from_profile_labels_and_project_index(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td); self.setup_home(home); self.write_agent(home)
