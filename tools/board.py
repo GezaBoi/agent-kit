@@ -354,7 +354,7 @@ def ask(item, args, stamp, by):
                                      {'repository': args.preview_repository,
                                       'deliverable': item['deliverable'], 'question': identifier},
                                      helper_hint=helper_port, pending_question=True)
-        question['preview'] = {'port': preview_port, 'reason': share['reason'], 'helper_port': share['helper_port']}
+        question['preview'] = {'port': preview_port, 'reason': share['reason']}
         for warning in share['warnings']:
             print(f'agent-kit preview: {warning}', file=sys.stderr)
         extras['preview'] = share

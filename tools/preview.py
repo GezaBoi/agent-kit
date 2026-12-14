@@ -23,7 +23,7 @@ from .cli import ArgumentParser
 
 MIN_PORT = 8400
 DNS_NAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net')
-VERIFICATION = 'page-and-asset-types'
+VERIFICATION = 'page-and-asset-types-v2'
 
 
 def port_number(value):
@@ -510,8 +510,10 @@ def share_locked(path, entries, port, scope, *, helper_hint=None, pending_questi
             share['pending_board_until'] = store.iso(timestamp + timedelta(seconds=30))
         if helper:
             share['helper_port'] = helper
+            share['helper_listener'] = preview_lease.listener(helper)
         else:
             share.pop('helper_port', None)
+            share.pop('helper_listener', None)
         if not previous:
             fd = preview_lease.reserve(share)
             try:
@@ -587,15 +589,12 @@ def project_question_preview(reference, scope, timestamp, review):
     local = local_url(port)
     url = None
     reason = reference.get('reason') or 'Tailnet preview unavailable'
-    helper = reference.get('helper_port')
-    tailnet = Tailnet()
+    notes = None
     try:
         enabled, _, _ = machine.preview_policy()
         share = read_ledger(directory()).get(str(port)) if enabled else None
         if share and not all(share.get(key) == value for key, value in scope.items()):
             share = None
-        if share:
-            helper = share.get('helper_port') or helper
         if review and review.get('question_id') == scope['question'] and review.get('design_url'):
             parsed = urlsplit(review['design_url'])
             if parsed.scheme == 'https':
@@ -604,22 +603,32 @@ def project_question_preview(reference, scope, timestamp, review):
             else:
                 local = review['design_url']
                 reason = review.get('design_preview_status') or reason
-                if parsed.port != port:
-                    helper = None
         elif not enabled:
             reason = 'preview.tailnet is off'
         elif share:
             reason = review_status(port, share, timestamp)
             if reason is None:
                 url = https_url(share['host'], port)
-        if enabled and helper:
-            tailnet = detect(timeout=0.65)
+        if url and share and (urlsplit(url).port or 443) == port:
+            notes = question_editing_notes(port, share)
     except (OSError, ValueError):
         pass
-    notes = preview_live.editing_notes(port, helper, tailnet.host if not tailnet.reason else '',
-                                       tailnet.addresses, shared=bool(url))
     return {'port': port, 'local_url': local, 'tailnet_url': url, 'view_only': bool(url),
             'reason': reason, 'live_editing': notes}
+
+
+def question_editing_notes(port, share):
+    helper = share.get('helper_port')
+    helper_listener = share.get('helper_listener')
+    if not helper or not helper_listener or not preview_lease.ready(share):
+        return None
+    backend = share.get('backend_listener')
+    if (not backend or preview_lease.listener(port) != backend or preview_live.helper_status(helper) is not True
+            or preview_lease.listener(helper) != helper_listener):
+        return None
+    tailnet = detect(timeout=0.65)
+    host = tailnet.host if not tailnet.reason and tailnet.host == share['host'] else ''
+    return preview_live.editing_notes(port, helper, host, tailnet.addresses, shared=True)
 
 
 def review_registration(parsed, scope):

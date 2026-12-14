@@ -113,15 +113,15 @@ def verify(url, identifier):
     assets = {}
     for source, kind in parser.assets:
         if target := same_origin_url(source, base, origin):
-            assets.setdefault(target, kind)
-    paths = [urlsplit(target).path for target in assets]
+            assets[(target, kind)] = None
+    paths = [urlsplit(target).path for target, _ in assets]
     if any('/_next/' in path for path in paths):
         hint = f' For Next.js, add {origin.hostname} to allowedDevOrigins in next.config.'
     elif any(path.endswith('/@vite/client') for path in paths):
         hint = f' For Vite, add {origin.hostname} to server.allowedHosts.'
     else:
         hint = ''
-    for target, kind in list(assets.items())[:MAX_ASSETS]:
+    for target, kind in list(assets)[:MAX_ASSETS]:
         path = urlsplit(target).path.encode('unicode_escape').decode('ascii')[:200]
         request_headers = {**headers, 'Origin': origin_url, 'Referer': page, 'Sec-Fetch-Site': 'same-origin',
                            'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': kind}

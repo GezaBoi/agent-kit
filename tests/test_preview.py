@@ -1,8 +1,9 @@
 """Public preview and board commands with isolated state and a fake Tailscale CLI."""
-from contextlib import closing
+from contextlib import chdir, closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tools import preview, preview_live
+from tools import board, preview, preview_live
 
 CLI = Path(__file__).resolve().parents[1] / 'agent-kit'
 HOST = 'host.example.ts.net'
@@ -154,8 +155,8 @@ class PreviewTest(unittest.TestCase):
         binary.write_text(f'#!{sys.executable}\n' + script)
         binary.chmod(0o700)
 
-    def listen(self, handler):
-        server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    def listen(self, handler, port=0):
+        server = ThreadingHTTPServer(('127.0.0.1', port), handler)
         Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -314,6 +315,43 @@ class PreviewTest(unittest.TestCase):
         self.assertTrue(result['view_only'])
         self.assertIn('host-only', result['live_editing'])
         self.assertNotIn('fixture', json.dumps(result))
+
+    def test_old_question_cannot_offer_a_tunnel_to_reused_ports(self):
+        helper_server = self.listen(type('Helper', (Page,), {'helper': True}))
+        helper = helper_server.server_port
+        live_page = type('LivePage', (Page,), {
+            'script': f'<script src="http://localhost:{helper}/live.js?token=fixture"></script>',
+        })
+        self.server.RequestHandlerClass = live_page
+
+        def shown_question(deliverable):
+            output = StringIO()
+            with chdir(self.repo), patch.dict(os.environ, self.env), redirect_stdout(output), patch.object(
+                    preview_live, 'remote_login', return_value=True), patch.object(
+                    preview_live.pwd, 'getpwuid', return_value=type('Account', (), {'pw_name': 'owner'})()):
+                self.assertEqual(board.main(['show', deliverable, '--json']), 0)
+            return json.loads(output.getvalue())['item']['questions'][0]['text']
+
+        self.cli('board', 'add', 'First preview', '--deliverable', 'first')
+        self.cli('board', 'ask', 'first', 'Approve first?', '--by', 'lead', '--preview-port', self.port)
+        self.assertIn('Manual SSH tunnel', shown_question('first'))
+        saved = self.saved_board()
+        data = json.loads(saved.read_text())
+        data['items']['first']['questions'][0]['preview']['helper_port'] = helper
+        saved.write_text(json.dumps(data))
+        self.preview('unshare')
+        self.server.shutdown()
+        self.server.server_close()
+        self.listen(live_page, self.port)
+        self.cli('board', 'add', 'Second preview', '--deliverable', 'second')
+        self.cli('board', 'ask', 'second', 'Approve second?', '--by', 'lead', '--preview-port', self.port)
+        self.assertIn('Manual SSH tunnel', shown_question('second'))
+        old_question = shown_question('first')
+        self.assertIn(f'Local preview: http://127.0.0.1:{self.port}', old_question)
+        self.assertNotIn('Manual SSH tunnel', old_question)
+        self.assertNotIn('preview connect', old_question)
+        helper_server.RequestHandlerClass = Page
+        self.assertNotIn('Manual SSH tunnel', shown_question('second'))
 
     def test_explicit_scope_and_deliverable_cleanup(self):
         self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
@@ -626,6 +664,25 @@ class PreviewTest(unittest.TestCase):
         calls = [json.loads(line) for line in (self.base / 'curl-calls').read_text().splitlines()]
         self.assertEqual(calls, [['HEAD', self.url + '/'], ['GET', self.url + '/'],
                                 *[['GET', self.url + path] for path in ['/styles.css', *assets[:4]]]])
+
+    def test_same_url_is_checked_as_both_script_and_stylesheet(self):
+        class AssetPage(Page):
+            script = ('<script src="/bundle"></script><script src="/bundle"></script>'
+                      '<link rel="stylesheet" href="/bundle">')
+
+            def do_GET(self):
+                if self.path != '/bundle':
+                    return super().do_GET()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/javascript')
+                self.end_headers()
+
+        self.server.RequestHandlerClass = AssetPage
+        result = self.preview('share')
+        self.assertIsNone(result['tailnet_url'])
+        self.assertIn('instead of a style asset', result['reason'])
+        calls = [json.loads(line) for line in (self.base / 'curl-calls').read_text().splitlines()]
+        self.assertEqual(calls.count(['GET', self.url + '/bundle']), 2)
 
     def test_head_only_lease_cannot_be_handed_over_as_verified(self):
         self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
