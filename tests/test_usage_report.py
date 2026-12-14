@@ -408,13 +408,7 @@ class UsageReportTest(unittest.TestCase):
             self.assertEqual(rows[0]["tok"], (10, 3, 1, 4))
             self.assertEqual(usage_report.project_for_cwd(rows[0]["cwd"], usage_report.profile_project_maps(home, home / ".paseo")[1]), "Fixture Project")
 
-    def test_minimax_list_rates_and_benchmark_temp_mapping(self):
-        rates = {
-            "MiniMax-M3.1-Flash": {"inputPerToken": .15e-6, "cacheReadPerToken": .015e-6, "cacheWritePerToken": .15e-6, "outputPerToken": .60e-6},
-            "MiniMax-M3": {"inputPerToken": .30e-6, "cacheReadPerToken": .06e-6, "cacheWritePerToken": .30e-6, "outputPerToken": 1.20e-6},
-        }
-        self.assertAlmostEqual(usage_report.minimax_cost("MiniMax-M3.1-Flash", (1_000_000, 1_000_000, 0, 1_000_000), rates), .765)
-        self.assertAlmostEqual(usage_report.minimax_cost("MiniMax-M3", (200_001, 0, 0, 0), rates), .1200006)
+    def test_benchmark_temp_mapping(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); benchmarks = root / "benchmarks"; temp = root / "tmp"
             (benchmarks / "minimax-pilot").mkdir(parents=True); (temp / "minimax-pilot-run42" / "flash").mkdir(parents=True)

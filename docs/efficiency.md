@@ -23,8 +23,17 @@ honors `XDG_DATA_HOME` for OpenCode. With an explicit `--home`, sources default
 to directories under that home. The context audit covers Claude Code and Codex
 and uses a bounded sample. Transcript windows use record timestamps regardless
 of file modification times. Malformed rows and token counters are reported as
-counts. A source with no rows or known prices can have empty coverage or zero
-estimated cost.
+counts.
+
+Pricing uses configured rates where available and marks comparison estimates.
+Missing prices for positive token counts and ambiguous OpenCode reasoning
+counters can make a cost partial or unavailable. Reports and weekly summaries
+label partial costs as known subtotals. The usage snapshot keeps a numeric
+`totalCost` for existing readers. Read `pricingCoverage.status` alongside it
+to tell whether it is complete, partial, or unavailable. The context audit
+ranks sessions using available own-cost subtotals and reports coverage across
+all eligible sessions. In session and group results, unknown carry is
+`null`, partial carry is a known subtotal, and complete carry can be zero.
 
 In the guided setup interview, `inputs.extensions.efficiency` accepts three
 independent opt-in booleans. Each selected operation has its own approval.

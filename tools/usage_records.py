@@ -33,6 +33,13 @@ def as_object(value):
     return value if isinstance(value, dict) else {}
 
 
+def agent_profiles(config):
+    daemon = as_object(as_object(config).get("daemon"))
+    profiles = daemon.get("agentProfiles")
+    if isinstance(profiles, list):
+        yield from (profile for profile in profiles if isinstance(profile, dict))
+
+
 def text(value, default=None):
     if not isinstance(value, str) or not value or "\0" in value:
         return default

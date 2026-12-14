@@ -174,8 +174,8 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(report["groups"]["top10"]["carryShareOfSessionCostPercent"], 0)
         self.assertEqual(report["sampleToolCalls"]["total"], 1)
         self.assertTrue(report["invariant"]["allSessionsPass"])
-        self.assertIn("Unknown", markdown)
-        self.assertIn("30 sampled calls with missing model rates", markdown)
+        self.assertIn("unavailable", markdown)
+        self.assertIn("30 of 30 eligible calls", markdown)
 
     def test_codex_prices_each_models_calls_and_tool_carry(self):
         report, markdown = self.run_audit(RATES, codex=["cheap"] * 15 + ["expensive"] * 15)
@@ -201,9 +201,9 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual([call["ownCost"] for call in claude["modelCalls"]], [0.11] * 15 + [None] * 15)
         self.assertEqual(report["groups"]["top10"]["sessionCost"], 34.65)
         self.assertEqual(report["groups"]["top10"]["unpricedCalls"], 15)
-        self.assertTrue(any("missing model rates" in note for note in report["limitations"]))
-        self.assertIn("$1.6500 (priced subtotal)", markdown)
-        self.assertIn("15 sampled calls with missing model rates", markdown)
+        self.assertTrue(any("Ranking uses available own-cost subtotals" in note for note in report["limitations"]))
+        self.assertIn("$1.6500 known subtotal (partial coverage)", markdown)
+        self.assertIn("15 of 60 eligible calls", markdown)
 
     def test_category_classifier(self):
         self.assertEqual(audit.classify("shell","pytest -q"),"test:pytest")
@@ -215,11 +215,6 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(audit.classify("Bash","zsh -lc 'cd repo && pnpm exec vitest run'"),"test:vitest")
         self.assertEqual(audit.classify("Bash","swift test"),"test:swift")
         self.assertEqual(audit.classify("Bash","unrecognized-tool --flag"),"shell:command")
-
-    def test_carry_cost_arithmetic(self):
-        self.assertAlmostEqual(audit.carry_cost(120,3,0.000001),0.00036)
-        self.assertEqual(audit.carry_cost(-3,10,1),0)
-        self.assertEqual(audit.carry_cost(10,-2,1),0)
 
     def test_observed_carry_respects_cached_input_invariant(self):
         calls=[

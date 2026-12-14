@@ -5,6 +5,7 @@ import datetime as dt
 import glob
 import hashlib
 import json
+import math
 import random
 import re
 import shlex
@@ -18,6 +19,8 @@ from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.quota_log import state_directory
 from tools.usage_paths import provider_directories
+from tools.usage_pricing import (ReportCostBudget, coverage_status, covered_dollars,
+                                 price_call, rate_table, reviewer_options, token_cost)
 from tools.usage_records import ReadDiagnostics, as_object, display_id, jsonl_rows, text, transcript_streams
 
 START = END = dt.date.today()
@@ -117,10 +120,6 @@ def classify(name, command=""):
     return "other"
 
 
-def carry_cost(size, later_calls, cached_rate):
-    return max(0, int(size)) * max(0, int(later_calls)) * float(cached_rate or 0)
-
-
 def context_size(call):
     return int(call.get("input", 0)) + int(call.get("cached", 0)) + int(call.get("cacheCreate", 0))
 
@@ -129,37 +128,55 @@ def sharp_context_drop(previous, current):
     return previous >= 4096 and current < previous * 0.7 and previous-current >= 2048
 
 
-def attribute_carry(calls, tools):
+def attribute_carry(calls, tools, cost_budget=None):
     """Use measured context growth and cached-token budgets to bound carried output."""
-    contexts=[context_size(c) for c in calls]
-    by_call=collections.defaultdict(list)
+    cost_budget = cost_budget if cost_budget is not None else ReportCostBudget()
+    contexts = [context_size(c) for c in calls]
+    by_call = collections.defaultdict(list)
     for t in tools:
-        t["carryCost"]=0.
-        source=t.get("callIndex", -1); receipt=source+1
-        if source < 0 or receipt >= len(calls):
-            t["attributedSize"]=0; t["carryCost"]=0.; continue
-        by_call[receipt].append(t)
-    active=[]; total=0.; cached_total=0.
-    for i,call in enumerate(calls):
-        if i and (call.get("epoch") != calls[i-1].get("epoch") or sharp_context_drop(contexts[i-1],contexts[i])):
-            active=[]
+        t.update(carryCost=0.0, attributedSize=0, pricedCarry=False, unpricedCarry=False)
+        source = t.get("callIndex", -1)
+        receipt = source + 1
+        if source >= 0 and receipt < len(calls):
+            by_call[receipt].append(t)
+    active = []
+    total = cached_total = 0.0
+    for i, call in enumerate(calls):
+        if i and (call.get("epoch") != calls[i-1].get("epoch") or sharp_context_drop(contexts[i-1], contexts[i])):
+            active = []
         if i in by_call:
-            growth=max(0,contexts[i]-contexts[i-1]) if i else 0
+            growth = max(0, contexts[i]-contexts[i-1]) if i else 0
             for t in by_call[i]:
-                size=min(max(0,int(t.get("size",0))),growth)
-                t["attributedSize"]=size
-                growth-=size
-                if size: active.append(t)
-        budget=max(0,int(call.get("cached",0)))
-        cached_rate=call["cacheReadRate"]
-        cached_total+=budget*cached_rate
+                size = min(max(0, int(t.get("size", 0))), growth)
+                t["attributedSize"] = size
+                growth -= size
+                if size:
+                    active.append(t)
+        budget = call["cached"]
+        cached_rate = call["cacheReadRate"]
+        cached_cost = token_cost(budget, cached_rate)
+        if cached_cost is not None and not cost_budget.include(cached_cost):
+            cached_cost = None
+        call["cachedInputCost"] = cached_cost
+        call["carriedTokens"] = 0
+        remaining_cost = cached_cost
+        cached_total += cached_cost or 0
         for t in active:
-            amount=min(int(t.get("attributedSize",0)),budget)
-            cost=amount*cached_rate
-            t["carryCost"] = t.get("carryCost",0.) + cost
-            total+=cost; budget-=amount
-            if not budget: break
-    return total, cached_total
+            if not budget:
+                break
+            amount = min(t["attributedSize"], budget)
+            budget -= amount
+            call["carriedTokens"] += amount
+            if remaining_cost is None:
+                t["unpricedCarry"] = True
+                continue
+            t["pricedCarry"] = True
+            cost = min(token_cost(amount, cached_rate), remaining_cost)
+            remaining_cost -= cost
+            t["carryCost"] += cost
+            total += cost
+    # The per-call cap bounds dollars. Clamp accumulated floating-point drift.
+    return min(total, cached_total), cached_total
 
 
 def load_json(path, default=None):
@@ -368,16 +385,43 @@ def parse_codex(streams, metadata, diagnostics):
     return sessions
 
 
-def price_calls(calls, rates):
+def price_calls(calls, provider, rates, cost_budget, reviewer):
     for call in calls:
-        rate = rates.get(call["model"]) or {}
-        call["cacheReadRate"] = float(rate.get("cacheReadPerToken") or 0)
-        call["ownCost"] = (
-            call["input"] * (rate.get("inputPerToken") or 0)
-            + call["cached"] * call["cacheReadRate"]
-            + call["cacheCreate"] * (rate.get("cacheWritePerToken") or 0)
-            + call["output"] * (rate.get("outputPerToken") or 0)
-        ) if rate else None
+        counts = tuple(call[key] for key in ("input", "cached", "cacheCreate", "output"))
+        price = price_call(provider, call["model"], counts, rates,
+                           long_write=call.get("cacheCreateLong"), **reviewer)
+        included = cost_budget.include(price.known_subtotal)
+        call["cacheReadRate"] = price.cache_read_rate
+        call["ownCost"] = price.total if included else None
+        call["knownOwnCost"] = price.known_subtotal if included else 0.0
+        call["pricedUsage"] = included and bool(price.priced_components)
+        call["estimated"] = included and price.estimated
+        call["missingComponents"] = price.missing_components
+        call["subtotalOverflow"] = not included
+
+
+def pricing_counts(calls):
+    return collections.Counter(
+        pricedUsage=sum(c["pricedUsage"] for c in calls),
+        unpricedCalls=sum(c["ownCost"] is None for c in calls),
+        estimatedCalls=sum(c["estimated"] for c in calls),
+        pricedCachedCalls=sum(c["cached"] > 0 and c["cachedInputCost"] is not None for c in calls),
+        unpricedCachedCalls=sum(c["cachedInputCost"] is None for c in calls),
+        pricedCarryCalls=sum(c["carriedTokens"] > 0 and c["cachedInputCost"] is not None for c in calls),
+        unpricedCarryCalls=sum(c["carriedTokens"] > 0 and c["cachedInputCost"] is None for c in calls),
+    )
+
+
+def coverage_fields(pricing):
+    return {
+        "ownPricingCoverage": coverage_status(pricing["pricedUsage"], pricing["unpricedCalls"]),
+        "cachedInputPricingCoverage": coverage_status(pricing["pricedCachedCalls"], pricing["unpricedCachedCalls"]),
+        "carryPricingCoverage": coverage_status(pricing["pricedCarryCalls"], pricing["unpricedCarryCalls"]),
+    }
+
+
+def reported_cost(amount, status):
+    return round(amount, 6) if status != "unavailable" else None
 
 
 def main(argv=None):
@@ -405,11 +449,8 @@ def main(argv=None):
     out_md = args.out_md
     out_json = args.out_json or state / f'usage/context-audit-{END}.json'
     started = time.monotonic()
-    rates_doc = load_json(paseo / 'usage-limits/model-rates.json', {}) or {}
-    rates = dict(rates_doc.get('rates', {}))
-    profiles=((load_json(paseo/"config.json",{}) or {}).get("daemon",{}).get("agentProfiles",[]))
-    reviewer=next((p.get("model") for p in profiles if str(p.get("name","")).casefold()=="code reviewer" and p.get("model")),None)
-    rates["codex-auto-review"]=rates.get(reviewer) or rates.get("gpt-6.1-sol") or rates.get("azure_ai/gpt-6.1-sol") or {}
+    rates = rate_table(load_json(paseo / 'usage-limits/model-rates.json'))
+    reviewer = reviewer_options(load_json(paseo / "config.json", {}))
     metadata={}
     for ap in glob.glob(str(paseo/"agents/**/*.json"),recursive=True):
         a=load_json(ap,{}) or {}
@@ -425,62 +466,109 @@ def main(argv=None):
     all_s = {(s['provider'], sid): s for sessions in (claude, codex) for sid, s in sessions.items()}
     # Distinct tool outputs are carried through calls until the next compaction. Transcript formats
     # do not expose per-item inclusion, so this is an upper-bound persistence estimate.
-    for identity, s in all_s.items():
+    eligible = [(identity, s) for identity, s in all_s.items() if len(s["calls"]) >= 30]
+    own_budget, cached_budget = ReportCostBudget(), ReportCostBudget()
+    for identity, s in eligible:
         s["title"] = display_id("session", identity)
         calls = s["calls"]
-        price_calls(calls, rates)
-        s["ownCost"] = sum(c["ownCost"] for c in calls if c["ownCost"] is not None)
-        s["unpricedCalls"] = sum(c["ownCost"] is None for c in calls)
-        s["peakContext"] = max((context_size(c) for c in calls), default=0)
-        s["carryCost"], s["cachedInputCost"] = attribute_carry(calls, s["tools"])
-        s["baseContextCost"]=max(0.,s["cachedInputCost"]-s["carryCost"])
-        assert s["carryCost"] <= s["cachedInputCost"] + 1e-9
-        n=len(s["calls"]); carry=s["tools"]
-        s["callsCount"]=n; s["carry"]=carry
-    eligible=[(sid,s) for sid,s in all_s.items() if s["callsCount"]>=30]
-    ranked=sorted(eligible,key=lambda x:-x[1]["ownCost"])
+        price_calls(calls, s["provider"], rates, own_budget, reviewer)
+        s["ownCost"] = sum(c["knownOwnCost"] for c in calls)
+        s["peakContext"] = max(context_size(c) for c in calls)
+        s["carryCost"], s["cachedInputCost"] = attribute_carry(calls, s["tools"], cached_budget)
+        s["pricing"] = pricing_counts(calls)
+        s["baseContextCost"] = max(0., s["cachedInputCost"] - s["carryCost"])
+        s["callsCount"] = len(calls)
+        s["carry"] = s["tools"]
+
+    def rank_key(entry):
+        session = entry[1]
+        status = coverage_fields(session["pricing"])["ownPricingCoverage"]
+        return status == "unavailable", -session["ownCost"]
+
+    ranked = sorted(eligible, key=rank_key)
     top=ranked[:10]; rest=ranked[10:]; rng=random.Random(seed); chosen=rng.sample(rest,min(20,len(rest)))
     selected=top+chosen
     out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth between a tool call and the next model call, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project or role unknown."]}
     read_notes = diagnostics.summary()
     out["limitations"].extend(read_notes)
-    unpriced = sum(s["unpricedCalls"] for _, s in selected)
+    eligible_pricing = sum((s["pricing"] for _, s in eligible), collections.Counter())
+    eligible_calls = sum(s["callsCount"] for _, s in eligible)
+    unpriced = eligible_pricing["unpricedCalls"]
+    estimates = eligible_pricing["estimatedCalls"]
+    out["pricingCoverage"] = {
+        "eligibleSessions": len(eligible), "eligibleCalls": eligible_calls,
+        "unpricedCalls": unpriced, "estimatedCalls": estimates,
+        "unpricedCachedCalls": eligible_pricing["unpricedCachedCalls"],
+        "unpricedCarryCalls": eligible_pricing["unpricedCarryCalls"],
+        **coverage_fields(eligible_pricing),
+    }
+    pricing_notes = []
     if unpriced:
-        pricing_note = f"Cost figures and cost rankings exclude {unpriced} sampled calls with missing model rates."
-        out["limitations"].append(pricing_note)
+        pricing_notes.append(f"Own cost is incomplete for {unpriced} of {eligible_calls} eligible calls. "
+                             "Ranking uses available own-cost subtotals.")
+    if estimates:
+        pricing_notes.append(f"{estimates} of {eligible_calls} eligible calls use estimated rates.")
+    if eligible_pricing["unpricedCarryCalls"]:
+        pricing_notes.append(f"Carry pricing is incomplete for {eligible_pricing['unpricedCarryCalls']} "
+                             f"of {eligible_calls} eligible calls.")
+    out["limitations"].extend(pricing_notes)
     for _, s in selected:
+        coverage = coverage_fields(s["pricing"])
         out["sessions"].append({
             "title": s["title"], "project": s["project"], "role": s["role"], "model": s["model"],
-            "calls": s["callsCount"], "unpricedCalls": s["unpricedCalls"], "peakContext": s["peakContext"],
-            "ownCost": round(s["ownCost"], 6) if s["unpricedCalls"] < s["callsCount"] else None,
-            "cachedInputCost": round(s["cachedInputCost"], 6), "carryCost": round(s["carryCost"], 6),
-            "baseContextCost": round(s["baseContextCost"], 6), "compactions": s["compactions"],
+            "calls": s["callsCount"], "unpricedCalls": s["pricing"]["unpricedCalls"],
+            "estimatedCalls": s["pricing"]["estimatedCalls"], "peakContext": s["peakContext"],
+            "ownCost": reported_cost(s["ownCost"], coverage["ownPricingCoverage"]),
+            "cachedInputCost": reported_cost(s["cachedInputCost"], coverage["cachedInputPricingCoverage"]),
+            "carryCost": reported_cost(s["carryCost"], coverage["carryPricingCoverage"]),
+            "baseContextCost": reported_cost(s["baseContextCost"], coverage["cachedInputPricingCoverage"]),
+            "compactions": s["compactions"], **coverage,
             "modelCalls": [
                 {"model": c["model"], "input": c["input"], "cachedInput": c["cached"],
+                 "cacheCreate": c["cacheCreate"], "cacheCreateLong": c.get("cacheCreateLong"),
                  "output": c["output"], "context": context_size(c),
-                 "ownCost": round(c["ownCost"], 6) if c["ownCost"] is not None else None}
+                 "ownCost": round(c["ownCost"], 6) if c["ownCost"] is not None else None,
+                 "knownOwnCost": round(c["knownOwnCost"], 6), "estimated": c["estimated"],
+                 "missingComponents": c["missingComponents"], "subtotalOverflow": c["subtotalOverflow"]}
                 for c in s["calls"]
             ],
-            "tools": [{k: v for k, v in t.items() if k not in ("fileHash", "callIndex", "epoch")}
-                      for t in s["carry"]],
+            "tools": [
+                {**{k: v for k, v in t.items()
+                    if k not in ("fileHash", "callIndex", "epoch", "pricedCarry", "unpricedCarry")},
+                 "carryPricingCoverage": coverage_status(t["pricedCarry"], t["unpricedCarry"])}
+                for t in s["carry"]
+            ],
         })
     for name,group in (("top10",top),("random20",chosen)):
-        cats=collections.Counter(); totals=0; outputs=collections.Counter(); reread=collections.defaultdict(list); cached_total=0
-        for _,s in group:
-            cached_total+=s["cachedInputCost"]
+        cats = collections.Counter()
+        outputs = collections.Counter()
+        reread = collections.defaultdict(list)
+        for _, s in group:
             for t in s["carry"]:
-                cats[t["category"]]+=t["carryCost"]; totals+=t["carryCost"]; outputs[(t["name"],t["category"])]+=t["carryCost"]
-                if t.get("fileHash"): reread[t["fileHash"]].append(t["carryCost"])
-        reread_cost=sum(sum(vals) for vals in reread.values() if len(vals)>1)
+                cats[t["category"]] += t["carryCost"]
+                outputs[(t["name"],t["category"])] += t["carryCost"]
+                if t.get("fileHash"):
+                    reread[t["fileHash"]].append(t["carryCost"])
+        reread_cost = sum(sum(vals) for vals in reread.values() if len(vals) > 1)
         session_cost = sum(s["ownCost"] for _, s in group)
+        cached_total = sum(s["cachedInputCost"] for _, s in group)
+        totals = sum(s["carryCost"] for _, s in group)
+        pricing = sum((s["pricing"] for _, s in group), collections.Counter())
+        coverage = coverage_fields(pricing)
         out["groups"][name] = {
-            "sessionCost": round(session_cost, 6), "cachedInputCost": round(cached_total, 6),
-            "unpricedCalls": sum(s["unpricedCalls"] for _, s in group),
-            "carryCost": round(totals, 6), "baseContextCost": round(max(0, cached_total - totals), 6),
-            "carryInvariantPass": totals <= cached_total + 1e-9,
+            "sessionCost": reported_cost(session_cost, coverage["ownPricingCoverage"]),
+            "cachedInputCost": reported_cost(cached_total, coverage["cachedInputPricingCoverage"]),
+            "unpricedCalls": pricing["unpricedCalls"], "estimatedCalls": pricing["estimatedCalls"],
+            "unpricedCarryCalls": pricing["unpricedCarryCalls"], **coverage,
+            "carryCost": reported_cost(totals, coverage["carryPricingCoverage"]),
+            "baseContextCost": reported_cost(max(0, cached_total - totals), coverage["cachedInputPricingCoverage"]),
+            "carryInvariantPass": totals <= cached_total,
             "carryByCategory": {k: round(v, 6) for k, v in cats.items()},
-            "carryShareOfCachedInputCostPercent": round(100 * totals / cached_total, 2) if cached_total else 0,
-            "carryShareOfSessionCostPercent": round(100 * totals / session_cost, 2) if session_cost else 0,
+            "carryShareOfCachedInputCostPercent": round(100 * (totals / cached_total), 2) if cached_total else 0,
+            "carryShareOfSessionCostPercent": (
+                round(100 * (totals / session_cost), 2)
+                if session_cost and all(status == "complete" for status in coverage.values()) else 0
+            ),
             "topOutputTypes": [{"tool": k[0], "category": k[1], "carryCost": round(v, 6)}
                                for k, v in outputs.most_common(10)],
             "rereadCarryCost": round(reread_cost, 6), "rereadFiles": sum(len(v) > 1 for v in reread.values()),
@@ -490,41 +578,72 @@ def main(argv=None):
     size_stats={}
     for category in sorted(distribution):
         vals=sorted(t["size"] for t in selected_tools if t["category"]==category)
-        size_stats[category]={"count":len(vals),"medianSize":statistics.median(vals),"p90Size":vals[max(0,__import__("math").ceil(.9*len(vals))-1)]}
+        size_stats[category]={"count":len(vals),"medianSize":statistics.median(vals),"p90Size":vals[max(0,math.ceil(.9*len(vals))-1)]}
     codex_tools=[t for _,s in selected if s["provider"]=="codex" for t in s["tools"]]
     codex_truncated=sum(bool(t.get("explicitTruncationMarker")) for t in codex_tools)
     out["sampleToolCalls"]={"total":len(selected_tools),"categoryCounts":dict(distribution),"categorySharesPercent":{k:round(100*v/len(selected_tools),2) for k,v in distribution.items()} if selected_tools else {},"outputSizeByCategory":size_stats}
     out["codexOutputStorage"]={"toolOutputs":len(codex_tools),"explicitTruncationMarkers":codex_truncated,"assessment":"Transcript records store tool output as output strings; no reliable full-versus-truncated flag is present. Explicit truncation markers were counted where detectable; absence does not prove the source command output was complete."}
-    out["invariant"]={"sessionsChecked":len(selected),"allSessionsPass":all(s["carryCost"]<=s["cachedInputCost"]+1e-9 for _,s in selected),"definition":"Each call's carried tool-output tokens are budgeted against that call's cached input tokens."}
+    out["invariant"]={"sessionsChecked":len(selected),"allSessionsPass":all(s["carryCost"] <= s["cachedInputCost"] for _, s in selected),"definition":"Each call's carried tool-output tokens are budgeted against that call's cached input tokens."}
     out["runtimeSeconds"]=round(time.monotonic()-started,3)
-    atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2) + '\n').encode(), 0o600))
-    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: 10 highest own-cost sessions plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
+    atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2, allow_nan=False) + '\n').encode(), 0o600))
+    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: up to 10 sessions ranked by available own cost plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
     if read_notes:
         md += read_notes + [""]
-    if unpriced:
-        md += [pricing_note, ""]
+    if pricing_notes:
+        md += pricing_notes + [""]
     md += ["| Session | Project | Role | Model | Calls | Peak context | Own cost |",
            "|---|---|---|---|---:|---:|---:|"]
     for x in out["sessions"]:
-        cost = "Unknown"
-        if x["ownCost"] is not None:
-            cost = f"${x['ownCost']:.4f}"
-            if x["unpricedCalls"]:
-                cost += " (priced subtotal)"
+        cost = covered_dollars(x["ownCost"], x["ownPricingCoverage"], 4)
         md.append(f"| {x['title']} | {x['project']} | {x['role']} | {x['model']} | {x['calls']} | {x['peakContext']:,} | {cost} |")
     md += ["","## Carry cost and re-reads",""]
     for g in ("top10","random20"):
         x=out["groups"][g]
-        carry_line=f"Carry: ${x['carryCost']:.4f} ({x['carryShareOfCachedInputCostPercent']:.1f}% cached-input cost; {x['carryShareOfSessionCostPercent']:.1f}% own cost); base context: ${x['baseContextCost']:.4f}. Re-read files: {x['rereadFiles']}, carrying ${x['rereadCarryCost']:.4f} ({100*x['rereadCarryCost']/x['carryCost'] if x['carryCost'] else 0:.1f}% of carry). Invariant: {'PASS' if x['carryInvariantPass'] else 'FAIL' }."
-        category_rows=sorted(x["carryByCategory"].items(),key=lambda kv:-kv[1]); shown=category_rows[:6]; remaining=sum(v for _,v in category_rows[6:])
-        category_text="; ".join(f"{cat} ${val:.2f} ({100*val/x['carryCost'] if x['carryCost'] else 0:.1f}%; {100*val/x['sessionCost'] if x['sessionCost'] else 0:.2f}%)" for cat,val in shown)
-        if remaining: category_text += f"; remaining categories ${remaining:.2f} ({100*remaining/x['carryCost'] if x['carryCost'] else 0:.1f}% carry)"
-        md += [f"### {g}","",carry_line,"Carry by category (top six; amount, % carry, % own cost): " + category_text + ". Full category breakdown is in the JSON companion."]
-        md.append("Top outputs: " + "; ".join(f"{t['tool']}/{t['category']} ${t['carryCost']:.3f}" for t in x["topOutputTypes"]) + ".")
-        md.append("")
+        status = x["carryPricingCoverage"]
+        carry = covered_dollars(x["carryCost"], status, 4)
+        base = covered_dollars(x["baseContextCost"], x["cachedInputPricingCoverage"], 4)
+        carry_line = f"Carry: {carry}. Base context: {base}. Known-dollar invariant: {'PASS' if x['carryInvariantPass'] else 'FAIL'}."
+        if status == "complete" and x["cachedInputPricingCoverage"] == "complete":
+            carry_line += f" Carry accounts for {x['carryShareOfCachedInputCostPercent']:.1f}% of cached-input cost."
+        if status == "complete" and x["ownPricingCoverage"] == "complete":
+            carry_line += f" Carry accounts for {x['carryShareOfSessionCostPercent']:.1f}% of own cost."
+        if status != "unavailable":
+            reread_amount = covered_dollars(x["rereadCarryCost"], status, 4)
+            carry_line += f" Re-read files: {x['rereadFiles']}, carrying {reread_amount}."
+        category_rows = sorted(x["carryByCategory"].items(), key=lambda kv: -kv[1])
+        md += [f"### {g}", "", carry_line]
+        if status != "unavailable":
+            label = "Carry by category" if status == "complete" else "Known carry subtotals by category"
+            category_text = ", ".join(f"{cat} ${val:.2f}" for cat, val in category_rows[:6])
+            md += [f"{label} (top six): {category_text}. Full category breakdown is in the JSON companion."]
+            md.append("Top outputs: " + ", ".join(f"{t['tool']}/{t['category']} ${t['carryCost']:.3f}" for t in x["topOutputTypes"]) + ".")
     md += ["## Tool-call distribution and output sizes","","| Category | Calls | Share | Median size (tokens est.) | P90 size (tokens est.) |","|---|---:|---:|---:|---:|"]
     for cat,v in sorted(size_stats.items(),key=lambda kv:-distribution[kv[0]]):md.append(f"| {cat} | {v['count']} | {out['sampleToolCalls']['categorySharesPercent'][cat]:.1f}% | {v['medianSize']:.0f} | {v['p90Size']:.0f} |")
-    md += ["","Codex output storage: transcript records hold tool output in output strings; no reliable full/truncated flag is available. Explicit truncation markers were found in " + str(codex_truncated) + f"/{len(codex_tools)} sampled Codex outputs. Marker absence does not establish completeness; observed context deltas cap carry attribution.","","## Composition and rule candidates","","System/instruction vs user/agent vs tool-output shares at median and peak calls are not consistently attributable in both transcript schemas; this split is unavailable. JSON has each call's input, cached-input, output and context sizes.","","Rule candidates (observed carry, not causal savings):",f"- Suppress test output: test categories account for ${sum(v for k,v in out['groups']['top10']['carryByCategory'].items() if k.startswith('test:'))+sum(v for k,v in out['groups']['random20']['carryByCategory'].items() if k.startswith('test:')):.2f} measured carry; evidence: category tables.",f"- Avoid unchanged file re-reads: repeated-read carry is ${sum(x['rereadCarryCost'] for x in out['groups'].values()):.2f}; evidence: group rows.",f"- Cap large reads: read categories account for ${sum(v for x in out['groups'].values() for k,v in x['carryByCategory'].items() if k.startswith('read:')):.2f} measured carry; evidence: category tables.","- Bound unrelated tool output: 'other' calls are " + f"{out['sampleToolCalls']['categorySharesPercent'].get('other',0):.1f}% of sampled calls; classify the largest remaining tools before adopting a global quiet-output rule.","","",f"Runtime: {out['runtimeSeconds']:.3f}s."]
+    md += [
+        "", "Codex output storage: transcript records hold tool output in output strings; no reliable "
+        "full/truncated flag is available. Explicit truncation markers were found in "
+        f"{codex_truncated}/{len(codex_tools)} sampled Codex outputs. Marker absence does not establish "
+        "completeness; observed context deltas cap carry attribution.",
+        "", "## Composition and rule candidates", "",
+        "System/instruction vs user/agent vs tool-output shares at median and peak calls are not consistently "
+        "attributable in both transcript schemas; this split is unavailable. JSON has each call's input, "
+        "cached-input, output and context sizes.",
+        "", "Rule candidates (observed carry, not causal savings):",
+    ]
+    sampled_pricing = sum((s["pricing"] for _, s in selected), collections.Counter())
+    carry_status = coverage_fields(sampled_pricing)["carryPricingCoverage"]
+    groups = out["groups"].values()
+    test_carry = sum(v for x in groups for k, v in x["carryByCategory"].items() if k.startswith("test:"))
+    read_carry = sum(v for x in groups for k, v in x["carryByCategory"].items() if k.startswith("read:"))
+    reread_carry = sum(x["rereadCarryCost"] for x in groups)
+    md += [
+        f"- Suppress test output. Test category carry: {covered_dollars(test_carry, carry_status)}.",
+        f"- Avoid unchanged file re-reads. Re-read carry: {covered_dollars(reread_carry, carry_status)}.",
+        f"- Cap large reads. Read category carry: {covered_dollars(read_carry, carry_status)}.",
+        f"- Bound unrelated tool output. The other category represents "
+        f"{out['sampleToolCalls']['categorySharesPercent'].get('other', 0):.1f}% of sampled calls.",
+        "", f"Runtime: {out['runtimeSeconds']:.3f}s.",
+    ]
     markdown = "\n".join(md) + "\n"
     if out_md:
         atomic_write(out_md.expanduser().absolute(), Snapshot(markdown.encode(), 0o600))

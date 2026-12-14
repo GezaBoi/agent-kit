@@ -20,8 +20,11 @@ from tools import claude_usage, codex_usage
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.usage_paths import provider_directories
-from tools.usage_records import (ReadDiagnostics, as_object, display_id, jsonl_rows, object_row,
-                                 regular_file, text, transcript_streams, valid_counts)
+from tools.usage_pricing import (ReportCostBudget, coverage_status, covered_dollars,
+                                 price_call, rate_table, reviewer_options)
+from tools.usage_records import (ReadDiagnostics, agent_profiles, as_object, decode_row, display_id,
+                                 jsonl_rows, object_row, regular_file, text, transcript_streams,
+                                 valid_counts)
 from tools.quota_log import history_path
 
 
@@ -117,17 +120,18 @@ def normalize_role(value, candidates=()):
 
 def profile_maps(config):
     by_id, by_name, by_pair, by_triple, definitions = {}, {}, defaultdict(list), defaultdict(list), []
-    for p in config.get("daemon", {}).get("agentProfiles", []):
-        name = p.get("name")
+    for p in agent_profiles(config):
+        name = text(p.get("name"))
         if not name:
             continue
         name = normalize_role(name) if normalize_role(name) != "unknown" else name
         by_name[name.casefold()] = name
-        if p.get("id"):
-            by_id[p["id"]] = name
-        if p.get("provider") and p.get("model"):
-            provider = provider_family(p["provider"])
-            model_name = model_key(provider, p["model"])
+        if profile_id := text(p.get("id")):
+            by_id[profile_id] = name
+        provider, model = text(p.get("provider")), text(p.get("model"))
+        if provider and model:
+            provider = provider_family(provider)
+            model_name = model_key(provider, model)
             definitions.append((name, provider, model_name))
             by_pair[(provider, model_name)].append(name)
             thinking = p.get("thinkingOptionId")
@@ -271,7 +275,7 @@ def deliverable_coverage(stats):
     return {
         "multiAgentDeliverables": {"count": len(multi), "cost": round(sum(x["cost"] for x in multi), 6)},
         "singleAgentDeliverables": {"count": len(single), "cost": round(sum(x["cost"] for x in single), 6)},
-        "explicitRootLabelCostPercent": round(100*labeled_cost/total_cost, 3) if total_cost else 0,
+        "explicitRootLabelCostPercent": round(100*(labeled_cost/total_cost), 3) if total_cost else 0,
     }
 
 
@@ -279,16 +283,6 @@ def is_subscription(provider, model):
     model = str(model).casefold()
     provider = str(provider).casefold()
     return "opencode_go" in provider or "token-plan" in model or "token_plan" in model or model in ("minimax-m3", "minimax-m3.1-flash")
-
-
-def minimax_cost(model, tok, rates):
-    """List-price comparison rates per token; M3 doubles above a 200k input context."""
-    u, c, cc, o = tok
-    rate = rates.get(model)
-    if not rate:
-        return None
-    multiplier = 2 if model == "MiniMax-M3" and u + c > 200_000 else 1
-    return multiplier * (u * rate["inputPerToken"] + c * rate["cacheReadPerToken"] + cc * rate["cacheWritePerToken"] + o * rate["outputPerToken"])
 
 
 def benchmark_roots(benchmark_dir, temp_root=None):
@@ -484,7 +478,8 @@ def _opencode_usage(usage):
 
 def read_opencode(path, start, end, missing):
     rows = []
-    malformed = ambiguous = 0
+    diagnostics = ReadDiagnostics()
+    ambiguous = 0
     try:
         if not path.exists():
             return rows
@@ -496,36 +491,35 @@ def read_opencode(path, start, end, missing):
                 "FROM message m LEFT JOIN session s ON s.id = m.session_id"
             )
             for sid, created, payload, cwd, agent in messages:
+                data = decode_row(payload, diagnostics)
+                if data is None or data.get("role") != "assistant":
+                    continue
+                sid = text(sid)
                 try:
-                    data = json.loads(payload)
-                    if not isinstance(data, dict):
-                        raise ValueError("Invalid OpenCode message")
-                    if data.get("role") != "assistant":
-                        continue
                     time = data.get("time", {})
                     stamp = time.get("created", created) if isinstance(time, dict) else None
                     day = iso_day(stamp) if type(stamp) in (int, float, str) else None
-                    if day is None or not isinstance(sid, str) or not sid:
+                    if day is None or sid is None:
                         raise ValueError("Invalid OpenCode message metadata")
                     if not start <= day <= end or data.get("tokens") is None:
                         continue
                     tok, unresolved = _opencode_usage(data["tokens"])
                 except (TypeError, ValueError, RecursionError):
-                    malformed += 1
+                    diagnostics.malformed_rows += 1
                     continue
                 ambiguous += unresolved
                 if not any(tok) and not unresolved:
                     continue
-                model = data.get("modelID")
-                provider = data.get("providerID")
-                provider = provider if isinstance(provider, str) and provider else "opencode"
-                rows.append(dict(provider=f"opencode/{provider}", model=model if isinstance(model, str) and model else "unknown",
+                model = text(data.get("modelID"), "unknown")
+                provider = text(data.get("providerID"), "opencode")
+                rows.append(dict(provider=f"opencode/{provider}", model=model,
                                  day=day, source="opencode", sid=sid, ts=stamp, tok=tok,
-                                 cwd=cwd if isinstance(cwd, str) else "", opencode_agent=agent if isinstance(agent, str) else None))
+                                 cwd=text(cwd, ""), opencode_agent=text(agent),
+                                 ambiguous_reasoning=unresolved))
     except (OSError, sqlite3.Error):
         missing.append("OpenCode SQLite database could not be read")
-    if malformed:
-        missing.append(f"OpenCode SQLite reader skipped {malformed} malformed message row(s)")
+    if diagnostics.malformed_rows:
+        missing.append(f"OpenCode SQLite reader skipped {diagnostics.malformed_rows} malformed message row(s)")
     if ambiguous:
         print(
             "OpenCode usage coverage is incomplete. "
@@ -717,14 +711,7 @@ def build(args):
     cache = load(cache_path)
     if cache is None:
         missing.append(str(cache_path))
-    rates_doc = load(paseo / "usage-limits/model-rates.json", {}) or {}
-    rates = dict(rates_doc.get("rates", {}))
-    # Comparison estimates for model entries absent from the local Paseo rates table.
-    rates.setdefault("gpt-6.2-sol", {"inputPerToken": 2e-6, "cacheReadPerToken": .1e-6, "cacheWritePerToken": 2.5e-6, "outputPerToken": 10e-6})
-    rates.setdefault("gpt-6.2-astra", {"inputPerToken": 8e-6, "cacheReadPerToken": .8e-6, "cacheWritePerToken": 10e-6, "outputPerToken": 40e-6})
-    # MiniMax trial reports use the configured list rates as subscription comparison costs.
-    rates["MiniMax-M3.1-Flash"] = {"inputPerToken": .15e-6, "cacheReadPerToken": .015e-6, "cacheWritePerToken": .15e-6, "outputPerToken": .60e-6}
-    rates["MiniMax-M3"] = {"inputPerToken": .30e-6, "cacheReadPerToken": .06e-6, "cacheWritePerToken": .30e-6, "outputPerToken": 1.20e-6}
+    rates = rate_table(load(paseo / "usage-limits/model-rates.json"))
     readings = load(paseo / "usage-limits/last-readings.json")
     if readings is None:
         missing.append(str(paseo / "usage-limits/last-readings.json"))
@@ -740,8 +727,7 @@ def build(args):
         return display_id("agent", aid)
 
     deliverable_leads = deliverable_roots(agent_ids, profiles)
-    profile_config = load(paseo / "config.json", {}) or {}
-    reviewer_model = next((p.get("model") for p in profile_config.get("daemon", {}).get("agentProfiles", []) if p.get("name", "").casefold() == "code reviewer" and p.get("model")), None)
+    reviewer = reviewer_options(load(paseo / "config.json", {}))
     start = dt.date.fromisoformat(args.since)
     end = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now().date()
     rows, codex_coverage = read_codex(codex, start, end, missing, diagnostics)
@@ -817,6 +803,10 @@ def build(args):
     agent_stats = defaultdict(lambda: {"tok": [0, 0, 0, 0], "cost": 0., "calls": 0, "peak": 0, "inputs": [], "outputs": [], "contexts": [], "times": [], "waste": 0})
     unattributed, unpriced = Counter(), Counter()
     all_call_rows = []
+    cost_budget = ReportCostBudget()
+    model_pricing = defaultdict(Counter)
+    unpriced_components = Counter()
+    ambiguous_calls = overflow_calls = 0
     deliverable_stats = {}
     fact_stats = defaultdict(lambda: {"calls": 0, "tokens": 0, "cost": 0.0})
     orchestrator_cost = 0.0
@@ -834,29 +824,22 @@ def build(args):
         model = r["model"]
         provider = r["provider"]
         u, c, cc, o = r["tok"]
-        rate = rates.get(model)
-        estimated = False
-        if model == "codex-auto-review":
-            review_rate = rates.get(reviewer_model) if reviewer_model else None
-            review_rate = review_rate or (rates.get("gpt-6.1-sol") if not reviewer_model else None) or rates.get("azure_ai/gpt-6.1-sol")
-            if review_rate:
-                rate, estimated = review_rate, True
-            else:
-                # Documented fallback: list price of configured routine Code Reviewer model.
-                rate = {"inputPerToken": .000002, "cacheReadPerToken": .0000001, "cacheWritePerToken": .0000025, "outputPerToken": .00001}
-                estimated = True
-        if not rate and model != "unknown":
-            # Common OpenCode provider/model ids are often provider-prefixed in the rate file.
-            rate = rates.get(f"{provider.split('/')[-1]}/{model}") or rates.get(f"opencode/{model}")
-        if model in ("MiniMax-M3", "MiniMax-M3.1-Flash"):
-            cost = minimax_cost(model, r["tok"], rates)
-        elif not rate:
-            unpriced[model] += 1
-            cost = 0.
-        else:
-            cost = u * (rate.get("inputPerToken") or 0) + c * (rate.get("cacheReadPerToken") or 0) + cc * (rate.get("cacheWritePerToken") or rate.get("inputPerToken") or 0) + o * (rate.get("outputPerToken") or 0)
-        subscription = is_subscription(provider, model)
+        price = price_call(provider, model, r["tok"], rates,
+                           long_write=r.get("cache_create_long"), **reviewer)
+        included = cost_budget.include(price.known_subtotal)
+        cost = price.known_subtotal if included else 0.0
+        estimated = included and price.estimated
+        ambiguous = r.get("ambiguous_reasoning", False)
+        incomplete = not price.complete or not included or ambiguous
+        known = included and bool(price.priced_components)
         key = (provider, model)
+        model_pricing[key].update(known=int(known), incomplete=int(incomplete), estimated=int(estimated))
+        ambiguous_calls += ambiguous
+        overflow_calls += not included
+        if not price.complete or not included:
+            unpriced[model] += 1
+            unpriced_components.update(price.missing_components)
+        subscription = is_subscription(provider, model)
         t = totals[key]; t[0] += u; t[1] += c; t[2] += cc; t[3] += o; t[4] += cost; t[5] += 1
         mt = model_totals[model]; mt[0] += u + c + cc; mt[1] += cost; mt[2] += 1; mt[3] += cost; mt[4] += cost
         if not a:
@@ -908,12 +891,31 @@ def build(args):
     total_spend = sum(row["cost"] for row in all_call_rows)
     unknown_role = sum(x["cost"] for x in all_call_rows if x["role"] == "unknown")
     unknown_project = sum(x["cost"] for x in all_call_rows if x["project"] == "unknown")
-    out = [f"# AI usage report: {start} to {end}", "", "## Current quota readings", ""]
+    pricing = sum(model_pricing.values(), Counter())
+    status = coverage_status(pricing["known"], pricing["incomplete"])
+    cost_text = covered_dollars(total_spend, status)
+    out = [f"# AI usage report: {start} to {end}", "",
+           f"Usage at list-price equivalents: {cost_text}.", ""]
+    if pricing["incomplete"]:
+        out += [f"{pricing['incomplete']} of {len(rows)} calls have incomplete cost coverage. "
+                "Dollar breakdowns and spend shares use the available pricing subtotal.", ""]
+    if ambiguous_calls:
+        out += [f"Usage and cost use the stored subtotal for {ambiguous_calls} OpenCode calls "
+                "with ambiguous reasoning counters.", ""]
+    if pricing["estimated"]:
+        out += [f"{pricing['estimated']} calls use estimated rates.", ""]
+    if overflow_calls:
+        out += [f"{overflow_calls} call subtotals exceeded the report's numeric range.", ""]
+    out += ["## Current quota readings", ""]
     out.extend(quota_lines(readings, codex_coverage.get("weeklyQuota")))
     out += ["", "## Provider and model", "", "| Provider | Model | Input | Cached | Cache create | Output | Cost | Spend share | Calls |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     for (p, m), t in sorted(totals.items(), key=lambda x: -x[1][4]):
-        tags = (" (subscription (list-price comparison))" if any(x["model"] == m and x["subscription"] for x in all_call_rows) else "") + (" (estimate)" if m == "codex-auto-review" else "") + (" (unpriced)" if m in unpriced else "")
-        out.append(f"| {p} | {m}{tags} | {t[0]} | {t[1]} | {t[2]} | {t[3]} | ${t[4]:.2f} | {100*t[4]/total_cost if total_cost else 0:.1f}% | {t[5]} |")
+        component_coverage = model_pricing[p, m]
+        tags = (" (subscription (list-price comparison))" if any(x["model"] == m and x["subscription"] for x in all_call_rows) else "")
+        if component_coverage["estimated"]:
+            tags += " (estimate)"
+        model_cost = covered_dollars(t[4], coverage_status(component_coverage["known"], component_coverage["incomplete"]))
+        out.append(f"| {p} | {m}{tags} | {t[0]} | {t[1]} | {t[2]} | {t[3]} | {model_cost} | {100*(t[4]/total_cost) if total_cost else 0:.1f}% | {t[5]} |")
     out += ["", "## By role", "", "| Role | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
     for k, v in sorted(role_totals.items()): out.append(f"| {k} | {v[0]} | {v[1]} | {v[2]} | ${v[3]:.2f} |")
     out += ["", "## By project", "", "| Project | Input | Cached | Output | Cost |", "|---|---:|---:|---:|---:|"]
@@ -951,7 +953,7 @@ def build(args):
         waste_flags.extend(flags)
     out += ["", "## Waste flags", ""] + [f"- {x}" for x in waste_flags]
     cheap = sum(x["cost"] for x in all_call_rows if any(y in x["model"].lower() for y in ('luna', 'sonnet', 'minimax')))
-    cheap_share = 100*cheap/total_cost if total_cost else 0
+    cheap_share = 100*(cheap/total_cost) if total_cost else 0
     out.append(f"- Cheap-tier spend: ${cheap:.2f} ({cheap_share:.1f}%); expensive/other: ${total_cost-cheap:.2f}.")
     # List-price rates are used for comparison even when OpenCode/Token Plan usage is subscription-covered.
     subscriptions = sum(x["cost"] for x in all_call_rows if x["subscription"])
@@ -976,7 +978,7 @@ def build(args):
     parent_count = sum(bool(parent_id(a)) for a in agent_ids.values())
     multi = deliverable_split["multiAgentDeliverables"]
     single = deliverable_split["singleAgentDeliverables"]
-    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after Claude call reconciliation): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Unpriced models by call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*unknown_role/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*unknown_project/total_spend if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*identified_cost/total_spend if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
+    out += ["", "## Coverage", "", f"- Claude Code usage rows added from JSONL (after Claude call reconciliation): {claude_log_rows}.", f"- Unattributed API calls by provider: {dict(unattributed) or 'none'}.", f"- Missing component pricing by model and call count: {dict(unpriced) or 'none'}.", f"- Unknown role share: {100*(unknown_role/total_spend) if total_spend else 0:.1f}% of list-price cost ({sum(x['role']=='unknown' for x in all_call_rows)} calls).", f"- Unknown project share: {100*(unknown_project/total_spend) if total_spend else 0:.1f}% of list-price cost ({sum(x['project']=='unknown' for x in all_call_rows)} calls).", f"- Cost in an identified deliverable: {100*(identified_cost/total_spend) if total_spend else 0:.1f}% (${identified_cost:.2f}).", f"- Multi-agent deliverables: {multi['count']} deliverables, ${multi['cost']:.2f}.", f"- Single-agent deliverables: {single['count']} deliverables, ${single['cost']:.2f}.", f"- Deliverable cost whose root has an explicit deliverable or predecessor label: {deliverable_split['explicitRootLabelCostPercent']:.1f}%.", f"- Agents with explicit role label: {100*explicit_role_count/len(agent_ids) if agent_ids else 0:.1f}% ({explicit_role_count}/{len(agent_ids)}).", f"- Agents with parent link: {100*parent_count/len(agent_ids) if agent_ids else 0:.1f}% ({parent_count}/{len(agent_ids)}).", f"- Orchestrator bucket cost: ${orchestrator_cost:.2f}.", f"- Unattributed cost: ${unattributed_cost:.2f}.", f"- Subscription usage shown at list-price comparison rates: ${subscriptions:.2f}.", "- Role cost consistency by provider (role sum / provider model-cost total):"]
     for p in sorted(set(model_costs_by_provider) | {p for p, _ in role_provider_totals}):
         role_sum = sum(cost for (provider, _), cost in role_provider_totals.items() if provider == p)
         model_sum = model_costs_by_provider[p]
@@ -1025,7 +1027,12 @@ def build(args):
                           for sid, ast in sorted(agent_stats.items(), key=lambda item: -item[1]['cost']) if ast['times']]
     snapshot["dataCoverage"] = data_coverage
     snapshot["unpricedModelCalls"] = sum(unpriced.values())
-    snapshot["coverage"] = {"identifiedDeliverableCostPercent": round(100*identified_cost/total_spend, 3) if total_spend else 0,
+    snapshot["pricingCoverage"] = {
+        "status": status, "incompleteCalls": pricing["incomplete"], "estimatedCalls": pricing["estimated"],
+        "ambiguousOpenCodeCalls": ambiguous_calls, "missingComponents": dict(unpriced_components),
+        "overflowCalls": overflow_calls,
+    }
+    snapshot["coverage"] = {"identifiedDeliverableCostPercent": round(100*(identified_cost/total_spend), 3) if total_spend else 0,
                             "explicitRoleAgentsPercent": round(100*explicit_role_count/len(agent_ids), 3) if agent_ids else 0,
                             "parentLinkedAgentsPercent": round(100*parent_count/len(agent_ids), 3) if agent_ids else 0,
                             "orchestratorCost": round(orchestrator_cost, 6), "unattributedCost": round(accounted_unattributed, 6), **deliverable_split}
@@ -1033,8 +1040,8 @@ def build(args):
         prev = load(args.compare)
         if prev:
             out += ["", "## Week over week", ""] + compare_snapshots(snapshot, prev)
-    data = {"agent_stats": agent_stats, "agent_ids": agent_ids, "profiles": profiles, "totals": totals, "rows": rows, "claude_log_rows": claude_log_rows, "snapshot": snapshot, "unknown_role_share": 100*unknown_role/total_spend if total_spend else 0,
-            "unknown_project_share": 100*unknown_project/total_spend if total_spend else 0,
+    data = {"agent_stats": agent_stats, "agent_ids": agent_ids, "profiles": profiles, "totals": totals, "rows": rows, "claude_log_rows": claude_log_rows, "snapshot": snapshot, "unknown_role_share": 100*(unknown_role/total_spend) if total_spend else 0,
+            "unknown_project_share": 100*(unknown_project/total_spend) if total_spend else 0,
             "provider_role_costs": {f"{p}|{r}": round(cost, 6) for (p, r), cost in provider_role_costs.items()},
             "model_role_costs": {f"{m}|{r}": round(cost, 6) for (m, r), cost in model_role_costs.items()}}
     return "\n".join(out)+"\n", data
@@ -1117,6 +1124,9 @@ def quota_aggregates(rows):
 
 def compare_snapshots(current, previous):
     lines = [f"Compared with {previous.get('since')} to {previous.get('until')}:", "", f"- Cost: ${current['totalCost']:.2f} vs ${previous.get('totalCost', 0):.2f} ({current['totalCost']-previous.get('totalCost', 0):+.2f}).", f"- Cheap-tier share: {current['cheapTierSharePercent']:.1f}% vs {previous.get('cheapTierSharePercent', 0):.1f}%.", f"- Waste flags: {current['wasteFlagCount']} vs {previous.get('wasteFlagCount', 0)}.", "", "| Dimension | Name | Current share | Previous share | Cost change |", "|---|---|---:|---:|---:|"]
+    for label, snapshot in (("Current", current), ("Previous", previous)):
+        if snapshot.get("pricingCoverage", {}).get("incompleteCalls", snapshot.get("unpricedModelCalls", 0)):
+            lines.insert(2, f"{label} dollar figures use the available pricing subtotal.")
     movers = []
     for dimension in ("models", "roles", "projects"):
         now, old = current.get(dimension, {}), previous.get(dimension, {})
@@ -1157,12 +1167,12 @@ def main(argv=None):
     report, data = build(a)
     if a.save_snapshot:
         dest = Path(a.save_snapshot).expanduser().absolute() / f"{data['snapshot']['until']}.json"
-        snapshot = json.dumps(data['snapshot'], indent=2, sort_keys=True) + '\n'
+        snapshot = json.dumps(data['snapshot'], indent=2, sort_keys=True, allow_nan=False) + '\n'
         atomic_write(dest, Snapshot(snapshot.encode(), 0o600))
     if a.format == 'json':
         report = json.dumps({"markdown": report, "claudeLogRowsAdded": data['claude_log_rows'],
                              "calls": len(data['rows']), "snapshot": data['snapshot'],
-                             "facts": data['snapshot']["facts"]}, indent=2) + '\n'
+                             "facts": data['snapshot']["facts"]}, indent=2, allow_nan=False) + '\n'
     if a.out:
         atomic_write(Path(a.out).expanduser().absolute(), Snapshot(report.encode(), 0o600))
     else:

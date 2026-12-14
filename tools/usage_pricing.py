@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from math import isfinite
 from sys import float_info
 
+from tools.usage_records import agent_profiles, text
+
 
 _RATE_KEYS = {
     "input": "inputPerToken",
@@ -41,6 +43,7 @@ class PricingResult:
     missing_components: tuple[str, ...]
     component_rates: dict[str, ComponentRate]
     estimated: bool
+    priced_components: tuple[str, ...]
 
     @property
     def complete(self):
@@ -133,6 +136,59 @@ def _review_rates(rates, reviewer_model, reviewer_provider, input_length):
     return {**fallback, **defaults}
 
 
+def rate_table(document):
+    rates = document.get("rates") if isinstance(document, Mapping) else None
+    return rates if isinstance(rates, Mapping) else {}
+
+
+def reviewer_options(config):
+    for profile in agent_profiles(config):
+        model = text(profile.get("model"))
+        if model and text(profile.get("name"), "").casefold() == "code reviewer":
+            return {"reviewer_model": model, "reviewer_provider": text(profile.get("provider"))}
+    return {}
+
+
+def token_cost(count, rate):
+    """Return a finite component cost, or None when its dollars are unknown."""
+    if not count or rate == 0:
+        return 0.0
+    if rate is None:
+        return None
+    try:
+        cost = count * rate
+    except OverflowError:
+        return None
+    return cost if isfinite(cost) else None
+
+
+class ReportCostBudget:
+    """Bound disjoint report subtotals even with absurd configured rates."""
+
+    def __init__(self):
+        self.subtotal = 0.0
+
+    def include(self, cost):
+        # Leave headroom for summing the same costs in a different order
+        # and for arithmetic across report buckets.
+        subtotal = self.subtotal + cost
+        if subtotal > float_info.max / 2:
+            return False
+        self.subtotal = subtotal
+        return True
+
+
+def coverage_status(known, incomplete):
+    return ("partial" if known else "unavailable") if incomplete else "complete"
+
+
+def covered_dollars(cost, status, decimals=2):
+    if status == "unavailable":
+        return "unavailable"
+    amount = f"${cost:,.{decimals}f}"
+    return f"{amount} known subtotal (partial coverage)" if status == "partial" else amount
+
+
 def price_call(provider, model, counts, rates, *, long_write=None,
                reviewer_model=None, reviewer_provider=None):
     """Return USD pricing for (uncached input, cache read, total write, output).
@@ -173,23 +229,18 @@ def price_call(provider, model, counts, rates, *, long_write=None,
     }
     subtotal = 0.0
     missing = []
+    priced = []
     estimated = False
     for component, count in component_counts.items():
         if not count:
             continue
         rate = resolved.get(component)
-        if rate is None:
+        cost = token_cost(count, rate.per_token if rate else None)
+        if cost is None or not isfinite(subtotal + cost):
             missing.append(component)
             continue
-        try:
-            cost = count * rate.per_token if rate.per_token else 0.0
-        except OverflowError:
-            missing.append(component)
-            continue
-        next_subtotal = subtotal + cost
-        if not isfinite(next_subtotal):
-            missing.append(component)
-            continue
-        subtotal = next_subtotal
+        subtotal += cost
+        priced.append(component)
         estimated |= rate.estimated
-    return PricingResult(subtotal, None if missing else subtotal, tuple(missing), resolved, estimated)
+    return PricingResult(subtotal, None if missing else subtotal, tuple(missing),
+                         resolved, estimated, tuple(priced))

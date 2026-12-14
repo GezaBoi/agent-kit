@@ -12,6 +12,7 @@ import tempfile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tools.orchestrator import bounded_paseo
+from tools.usage_pricing import coverage_status, covered_dollars
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENT_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
@@ -97,19 +98,24 @@ def nonnegative_number(value):
     return value
 
 
-def dollars(value):
-    return f'${nonnegative_number(value):,.2f}'
-
-
 def summary(start, end, usage, friction, audit):
     snapshot = usage['snapshot']
+    calls = count(usage['calls'])
+    pricing = snapshot.get('pricingCoverage', {})
+    incomplete = count(pricing.get('incompleteCalls', snapshot.get('unpricedModelCalls', 0)))
+    estimated = count(pricing.get('estimatedCalls', 0))
+    subtotal = nonnegative_number(snapshot['totalCost'])
+    status = pricing.get('status', coverage_status(calls > incomplete or subtotal > 0, incomplete))
+    cost = covered_dollars(subtotal, status)
+    cost_text = 'list-price equivalents unavailable' if status == 'unavailable' else f'{cost} at list-price equivalents'
     lines = [
         f'Weekly efficiency summary for {start} through {end}',
-        f'Usage: {count(usage["calls"]):,} calls and {dollars(snapshot["totalCost"])} at list-price equivalents.',
+        f'Usage: {calls:,} calls and {cost_text}.',
     ]
-    unpriced = count(snapshot.get('unpricedModelCalls', 0))
-    if unpriced:
-        lines.append(f'{unpriced:,} calls had no available model rate.')
+    if incomplete:
+        lines.append(f'Usage pricing is incomplete for {incomplete:,} of {calls:,} calls.')
+    if estimated:
+        lines.append(f'Usage includes estimated rates for {estimated:,} calls.')
     lines.append(f'Cross-project friction: {count(friction["actionable_items"])} actionable items in the weekly digest.')
     for rank, item in enumerate(friction['top'][:3], 1):
         repeat = count(item['count'])
@@ -120,10 +126,25 @@ def summary(start, end, usage, friction, audit):
         reference = f' ({key})' if isinstance(key, str) and re.fullmatch(r'[0-9a-f]{12}', key) else ''
         lines.append(f'  Ranked item {rank}{reference}: {repeat} occurrences, {interruptions} human interruptions, {duration}.')
     sampled = count(audit['invariant']['sessionsChecked'])
-    lines.append(f'Context audit covered {sampled} eligible Claude Code and Codex sessions.')
+    eligible = audit.get('pricingCoverage', {})
+    eligible_sessions = count(eligible.get('eligibleSessions', sampled))
+    lines.append(f'Context audit covered {sampled} eligible Claude Code and Codex sessions'
+                 + (f' out of {eligible_sessions}' if sampled != eligible_sessions else '') + '.')
+    eligible_calls = count(eligible.get('eligibleCalls', 0))
+    unpriced = count(eligible.get('unpricedCalls', 0))
+    if unpriced:
+        lines.append(f'Own cost is incomplete for {unpriced:,} of {eligible_calls:,} eligible calls.')
+    unpriced_carry = count(eligible.get('unpricedCarryCalls', 0))
+    if unpriced_carry:
+        lines.append(f'Carry pricing is incomplete for {unpriced_carry:,} of {eligible_calls:,} eligible calls.')
     for key, label in (('top10', 'highest-cost sample'), ('random20', 'random sample')):
-        carry = audit['groups'][key]['carryCost']
-        lines.append(f'Context audit, {label}: {dollars(carry)} estimated tool-output carry.')
+        group = audit['groups'][key]
+        carry = group['carryCost']
+        if carry is None:
+            lines.append(f'Context audit, {label}: estimated tool-output carry unavailable.')
+        else:
+            amount = covered_dollars(nonnegative_number(carry), group.get('carryPricingCoverage', 'complete'))
+            lines.append(f'Context audit, {label}: {amount} estimated tool-output carry.')
     return '\n'.join(lines) + '\n'
 
 
