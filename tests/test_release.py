@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD = 'v0.9.2'
@@ -254,6 +255,32 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.git('status', '--porcelain').stdout, '')
         self.release('--apply', '--yes')
         self.assertEqual(self.seen(), ['gate', 'gate'])
+
+    def test_release_gate_uses_machine_scheduler_and_can_resume_after_timeout(self):
+        scheduler = self.fake/'scheduler'
+        timeout = self.base/'gate-timeout'
+        self.env['FIXTURE_GATE_TIMEOUT'] = str(timeout)
+        self.config.mkdir()
+        (self.config/'machine.toml').write_text(f'heavy_scheduler = {json.dumps(str(scheduler))}\n')
+        self.script(scheduler,
+                    '[ "$1" = "--project" ] && [ "$2" = "$PWD/.git" ] && '
+                    '[ "$7" = "unit-test" ] && [ "$8" = "--" ] || exit 99\n'
+                    'echo scheduler >> "$FIXTURE_CALLS"\n'
+                    '[ ! -f "$FIXTURE_GATE_TIMEOUT" ] || exit 124\n'
+                    'shift 8\nexec "$@"\n')
+        timeout.touch()
+        run = self.release('--apply', '--yes', code=2)
+        self.assertIn('full unittest gate timed out after 30 min; no test result', run.stderr)
+        self.assertIn('Release files and full unittest gate | timed out', run.stdout)
+        self.assertNotIn('inspect the failure', run.stderr)
+        self.assertIn('Resume', run.stdout)
+        self.assertEqual(self.seen(), ['scheduler'])
+        self.assertEqual(self.git('--git-dir', self.origin, 'rev-parse', 'main').stdout.strip(), self.initial)
+        self.git('--git-dir', self.origin, 'rev-parse', '--verify', f'refs/tags/{TAG}', code=128)
+
+        timeout.unlink()
+        self.release('--apply', '--yes')
+        self.assertEqual(self.seen(), ['scheduler', 'scheduler', 'gate'])
 
     def test_s3_candidate_bound_private_evidence_and_conditional_reload(self):
         self.branch('plugin', 'plugins/work-board/client/pills.tsx')
@@ -706,3 +733,17 @@ exec {real_git} "$@"
         resumed = self.release('--apply', '--yes')
         self.assertIn('Sync ', resumed.stdout)
         self.assertEqual(self.registry()[common]['repo'], str(repo))
+
+
+class ReleaseGateTests(unittest.TestCase):
+    def test_gate_worker_signals_timeout_separately_from_test_failure(self):
+        from tools import release_gate
+
+        with patch.object(release_gate.subprocess, 'run',
+                          side_effect=subprocess.TimeoutExpired('unittest', 1800)) as run:
+            self.assertEqual(release_gate.main(), 124)
+        self.assertEqual(run.call_args.kwargs['timeout'], 1800)
+
+        with patch.object(release_gate.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess('unittest', 1)):
+            self.assertEqual(release_gate.main(), 1)

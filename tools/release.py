@@ -16,6 +16,7 @@ from sync import ROOT, atomic, digest, existing_worktrees, identity, load_regist
 from tools.evidence import private_dirs
 from tools.machine import evidence_directory, project_context
 from tools.registry_paths import checkout_identity, registered_root
+from tools.release_gate import GATE, GATE_TIMED_OUT, GATE_TIMEOUT_MINUTES
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
 SMOKE_PATHS = {
@@ -31,7 +32,7 @@ SMOKE_PATHS = {
 }
 MAIN = 'refs/heads/main'
 FILES = ('VERSION', 'CHANGELOG.md')
-GATE = ('-m', 'unittest', 'discover', '-s', 'tests', '-q')
+GATE_COMMAND = 'agent-kit heavy unit-test -- python3 ' + ' '.join(GATE)
 SMOKE = (
     'Sidebar Work board → global goals, including the Waiting on you queue.',
     'Project Command Center → goals for the selected project workspace.',
@@ -389,7 +390,7 @@ def show_plan(plan, published, skip, evidence_ok):
         smoke = 'override: ' + skip if skip else ('evidence verified' if evidence_ok else 'evidence required')
         print(f'  Smoke: {smoke}')
     print('  Replace VERSION and the top changelog heading')
-    print(f'  Run python3 {" ".join(GATE)}, then commit and tag')
+    print(f'  Run {GATE_COMMAND}, then commit and tag')
     print('  Atomically push main and the tag to origin' + (' (published)' if published else ''))
     if plan['plugin']:
         print('  Run paseo plugin reload work-board after publication')
@@ -447,10 +448,15 @@ def publish(repo, plan, state, save, rows):
             write_bytes(repo/name, value, mode=0o644)
         if not commit:
             try:
-                capture(repo, (sys.executable, *GATE), 'full unittest gate', timeout=1800, output=False)
+                result = capture(repo, (str(ROOT/'agent-kit'), 'heavy', 'unit-test', '--',
+                                        sys.executable, str(ROOT/'tools/release_gate.py')),
+                                 'full unittest gate', allowed=(0, GATE_TIMED_OUT), timeout=None, output=False)
             except ReleaseError as error:
-                raise ReleaseError(f'{error}. Run python3 {" ".join(GATE)} in this checkout '
+                raise ReleaseError(f'{error}. Run {GATE_COMMAND} in this checkout '
                                    'to inspect the failure before retrying') from None
+            if result.returncode == GATE_TIMED_OUT:
+                rows[-1] = (rows[-1][0], 'timed out')
+                raise ReleaseError(f'full unittest gate timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
         check_checkout(repo, plan, state)
         for name, value in expected.items():
             if (repo/name).read_bytes() != value:
