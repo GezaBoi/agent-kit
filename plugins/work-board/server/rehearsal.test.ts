@@ -1036,6 +1036,16 @@ test("design review waits stay attached to their exact owner question and open o
   assert.equal(boardItem.parse(legacy).owner_wait?.design_workspace, undefined);
   assert.throws(() => boardItem.parse({ ...card.item, owner_wait: { ...ownerWait,
     design_url: "http://example.test:8400/mockup" } }));
+  const tailnetUrl = "https://host.example.ts.net:8401/mockup";
+  const tailnetWait = boardItem.parse({ ...card.item, owner_wait: { ...ownerWait, design_url: tailnetUrl } }).owner_wait;
+  const tailnetReview = linkedDesignReview(card.question.id, tailnetWait);
+  assert.ok(tailnetReview);
+  openDesignReview(navigation, tailnetReview, "selected-host");
+  assert.deepEqual(calls.at(-1), { url: tailnetUrl, workspaceId: "workspace-local", serverId: "selected-host" });
+  for (const design_url of ["https://example.test:8401/mockup", "https://host.example.ts.net:08401/mockup",
+    "https://account@host.example.ts.net:8401/mockup"]) {
+    assert.throws(() => boardItem.parse({ ...card.item, owner_wait: { ...ownerWait, design_url } }));
+  }
 });
 
 test("Queue answers a choice through the asking agent and derives Shipped on reload", async (t) => {

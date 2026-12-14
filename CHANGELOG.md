@@ -1,6 +1,7 @@
 # Unreleased
 
 - Add platform-aware Impeccable enrollment, design review, and adaptation for native apps. The design check scans web changes in mixed diffs and flags native changes for manual audit. Native Board approvals use simulator or device screenshots, with optional Expo web approximations.
+- Add tailnet-only, read-only preview leases, Work Board design links that verify the shared page and sample its assets, and a client command and standalone script for Impeccable Live over SSH.
 
 # 0.9.10
 

@@ -1,5 +1,6 @@
 """Manage the machine-local work board."""
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime
 from functools import cache
@@ -14,7 +15,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import board_lint, board_stale
+from . import board_lint, board_stale, preview
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment
@@ -49,12 +50,16 @@ def positive_int(value):
 def design_review_url(value):
     if any(ord(char) < 0x20 or ord(char) == 0x7f or char == '\\' or char.isspace() for char in value):
         raise argparse.ArgumentTypeError('unsafe design URL: whitespace, controls and backslashes are not allowed')
-    if not value.startswith('http://'):
-        raise argparse.ArgumentTypeError('unsafe design URL: scheme must be lowercase http')
+    if not value.startswith(('http://', 'https://')):
+        raise argparse.ArgumentTypeError('unsafe design URL: scheme must be lowercase http or https')
     try:
         parsed = urlsplit(value)
     except ValueError:
         raise argparse.ArgumentTypeError('unsafe design URL: expected an absolute loopback HTTP URL') from None
+    if parsed.scheme == 'https':
+        if not parsed.hostname or not preview.DNS_NAME.fullmatch(parsed.hostname):
+            raise argparse.ArgumentTypeError('unsafe design URL: HTTPS requires a kit tailnet preview')
+        return value  # Verify the exact authority and Board link inside the mutation.
     authority = re.fullmatch(r'127\.0\.0\.1:([0-9]+)', parsed.netloc)
     if parsed.scheme != 'http' or not authority:
         raise argparse.ArgumentTypeError('unsafe design URL: use HTTP on 127.0.0.1 with an explicit port')
@@ -173,6 +178,7 @@ def block(item, args, stamp, by):
 def waiting(item, args, stamp, by):
     has_design_url = args.design_url is not None
     has_design_workspace = args.design_workspace is not None
+    preview_check = None
     if has_design_url != has_design_workspace:
         raise ValueError('--design-url and --design-workspace must be provided together')
     if has_design_url and args.pr:
@@ -186,6 +192,11 @@ def waiting(item, args, stamp, by):
             raise ValueError('waiting requires an unanswered question')
         if has_design_url and store.question_state(question) != 'with_owner':
             raise ValueError('design review requires an unanswered owner-routed question')
+    if has_design_url and args.design_url.startswith('https://'):
+        preview_check = preview.require_review_url(args.design_url, {'repository': args.preview_repository,
+                                                                     'deliverable': item['deliverable'],
+                                                                     'question': args.question})
+        question['preview'] = {'port': urlsplit(args.design_url).port or 443}
     transition(item, 'waiting_on_owner', stamp)
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
                           'since': stamp, **args.schedule}
@@ -196,6 +207,8 @@ def waiting(item, args, stamp, by):
     if has_design_url:
         item['owner_wait']['design_url'] = args.design_url
         item['owner_wait']['design_workspace'] = args.design_workspace
+        if preview_check:
+            item['owner_wait']['design_preview_check'] = preview_check
     return 'Waiting on '+item['owner_wait']['for']+': '+args.reason, {}
 
 
@@ -295,12 +308,27 @@ def ask(item, args, stamp, by):
     question = {'id': identifier, 'text': args.text, 'choices': list(dict.fromkeys(args.choice)),
                 'free_text_allowed': args.free_text or not args.choice, 'asked_by': agent_id(by),
                 'asked_at': stamp, 'answer': None, **args.schedule}
+    extras = {'question': question}
+    preview_port = getattr(args, 'preview_port', None)
+    helper_port = getattr(args, 'preview_helper_port', None)
+    if helper_port is not None and preview_port is None:
+        raise ValueError('--preview-helper-port requires --preview-port')
     if args.follow_up:
         parent = answered_question(item, args.follow_up)
         question['follow_up_to'] = parent['id']
         parent['resolution'] = {'note': 'follow-up '+identifier, 'at': stamp}
+    if preview_port is not None:
+        require_active(item)
+        share = preview.share_locked(args.preview_path, args.preview_entries, preview_port,
+                                     {'repository': args.preview_repository,
+                                      'deliverable': item['deliverable'], 'question': identifier},
+                                     helper_hint=helper_port, pending_question=True)
+        question['preview'] = {'port': preview_port, 'reason': share['reason']}
+        for warning in share['warnings']:
+            print(f'agent-kit preview: {warning}', file=sys.stderr)
+        extras['preview'] = share
     item['questions'].append(question)
-    return 'Asked '+identifier+': '+args.text, {'question': question}
+    return 'Asked '+identifier+': '+args.text, extras
 
 
 def triage_question(item, args, stamp, by):
@@ -533,7 +561,7 @@ def parser():
     reference = wait.add_mutually_exclusive_group()
     reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
-    wait.add_argument('--design-url', type=design_review_url, help='validated loopback mockup URL for an owner design review')
+    wait.add_argument('--design-url', type=design_review_url, help='loopback or kit-registered tailnet URL for an owner design review')
     wait.add_argument('--design-workspace', type=workspace_id, help='Paseo workspace ID containing the mockup')
     finish = mutation('done', done)
     later = mutation('defer', defer)
@@ -605,6 +633,10 @@ def parser():
     question = mutation('ask', ask)
     question.add_argument('text', type=nonempty)
     question.add_argument('--id', type=slug)
+    question.add_argument('--preview-port', type=preview.port_number,
+                          help='share an HTTP preview and include its links in the question')
+    question.add_argument('--preview-helper-port', type=preview.port_number,
+                          help='check an Impeccable live helper used only on a subpage')
     question.add_argument('--by', type=nonempty)
     question.add_argument('--not-before', help=schedule_help)
     question.add_argument('--choice', type=nonempty, action='append', default=[])
@@ -897,7 +929,10 @@ def mutate(args, directory, root, common, repo):
     deliverable = args.deliverable or label
     if not deliverable:
         raise ValueError('provide a deliverable slug or run from an agent with a deliverable label')
-    with store.transaction(directory, repo, root, common) as data:
+    args.preview_repository = repo['repository_key']
+    args.preview_path = preview.directory() if getattr(args, 'preview_port', None) is not None else None
+    share_lock = preview.ledger(args.preview_path) if args.preview_path else nullcontext()
+    with share_lock as args.preview_entries, store.transaction(directory, repo, root, common) as data:
         items = data['items']
         stamp = store.iso(store.now())
         if args.verb == 'add':
@@ -951,10 +986,27 @@ def mutate(args, directory, root, common, repo):
             store.refresh_design(item, repo)
             item['updated_at'] = stamp
             item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
+    if args.verb in ('answer', 'resolve', 'done') or (args.verb == 'ask' and args.follow_up):
+        try:
+            # Work Board has a short CLI deadline for receiving the saved delivery receipt.
+            preview.schedule_sweep()
+        except (OSError, ValueError) as exc:
+            print(f'agent-kit preview: cleanup pending: {exc}', file=sys.stderr)
     projected = store.project_item(item, repo, datetime.fromisoformat(stamp), args.viewer)
     if 'question' in extras:
         extras['question'] = find(projected['questions'], extras['question']['id'], 'question')
+        if 'preview' in extras:
+            extras['preview'].update(extras['question']['preview'])
     return {'item': projected, **extras}
+
+
+def sweep_previews():
+    try:
+        for warning in preview.sweep():
+            print(f'agent-kit preview: {warning}', file=sys.stderr)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        # Cleanup failure must leave the saved Board change and its delivery receipt intact.
+        print(f'agent-kit preview: cleanup pending: {exc}', file=sys.stderr)
 
 
 def display_state(row, state):
@@ -1009,6 +1061,8 @@ def emit(result, as_json, *, show_history=False):
         if 'question' in result:
             question = result['question']
             print(f"Question: {question['id']} · {display_state(question, question['state'])}")
+            if 'preview' in question:
+                print('\n'.join(preview.link_lines(question['preview'])))
             if question.get('resolution') is not None:
                 print('Resolution: '+question['resolution']['note'])
         elif show_history:
@@ -1059,6 +1113,7 @@ def main(argv=None):
         reading_goals = args.verb == 'goal' and args.goal == 'list'
         checking_stale = args.verb == 'check' and args.check == 'stale'
         if checking_stale:
+            sweep_previews()
             result = stale_report(directory, args, timestamp, configured_owner)
         elif reading_goals and args.all:
             boards = [store.migrate(data) for data in store.discovery(directory, configured_owner=configured_owner)]

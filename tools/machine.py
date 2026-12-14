@@ -28,6 +28,24 @@ def heavy_mode():
     return {'mode': 'scheduler' if value else 'direct', 'source': source, 'path': value or None}
 
 
+def preview_policy():
+    path = config_dir() / 'machine.toml'
+    data = tomllib.loads(path.read_text()) if path.exists() else {}
+    table = data.get('preview', {})
+    if not isinstance(table, dict) or set(table) - {'tailnet', 'max_lifetime_hours', 'helper_port'}:
+        raise ValueError('preview must contain only tailnet, max_lifetime_hours and helper_port')
+    mode = table.get('tailnet', 'auto')
+    if mode not in ('auto', 'off'):
+        raise ValueError('preview.tailnet must be auto or off')
+    hours = table.get('max_lifetime_hours', 24)
+    if type(hours) is not int or not 1 <= hours <= 8760:
+        raise ValueError('preview.max_lifetime_hours must be an integer from 1 to 8760')
+    helper = table.get('helper_port', 8400)
+    if type(helper) is not int or not 1 <= helper <= 65535:
+        raise ValueError('preview.helper_port must be an integer port')
+    return mode == 'auto', hours, helper
+
+
 def project_max(data):
     """0 means unlimited; reject booleans and invalid limits rather than silently bypassing."""
     heavy = data.get('heavy', {})

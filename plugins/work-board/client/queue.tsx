@@ -326,7 +326,9 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
     {agentId ? <AskingAgent agentId={agentId} title={primary?.title}
       fallbackRole={agentId === item.owner ? item.role : null} /> : item.role && <Copy tone="muted">{item.role}</Copy>}
     <Copy heading="item"><BoardLinks text={card.kind === "question" ? card.question.text : card.wait.reason} target={files} /></Copy>
-    <Copy tone="muted"><BoardLinks text={context} target={files} /></Copy>
+    <Copy tone="muted" lines={1}><BoardLinks text={context} target={files} /></Copy>
+    {item.owner_wait?.design_preview_status && question?.id === item.owner_wait.question_id &&
+      <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
     {designReview && !navigation?.openBrowser &&
       <Copy tone="warning">Workspace browser is unavailable on this platform.</Copy>}
     {!target && <Copy tone="warning">Open this project in its Paseo workspace to act on this card.</Copy>}

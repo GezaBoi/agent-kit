@@ -514,8 +514,9 @@ applies that precedence only to deliverables with current live agent evidence.
 
 `board check --stale [--days N] [--idle-hours N] [--polling] [--all]` emits JSON with a
 `lint_command` pointer. `board check stale` accepts the same flags and returns
-the same JSON. The check is read-only, including on legacy boards. With
-`--all`, results include a row per known repository and can be requested from
+the same JSON. The check leaves board records untouched, including on legacy
+boards, and sweeps stale [preview shares](docs/preview.md).
+With `--all`, results include a row per known repository and can be requested from
 outside a Git checkout. The `goals` list includes open goals that have reached
 the day threshold (default 2), or have remaining steps and no active work. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
