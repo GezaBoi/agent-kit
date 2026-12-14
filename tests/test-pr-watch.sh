@@ -66,7 +66,7 @@ assert "owner/repo#7" in msg and "Overall: fail" in msg
 assert "Failing check: CI" in msg and "review phase skipped" in msg
 assert len(msg.encode()) < 4000
 PY
-python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify agent --foreground \
+python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr 7 --notify agent \
   --timeout 0s --review-wait 0s
 [ "$(grep -c '^send agent ' "$STATE/paseo")" -eq 1 ]
 grep -q -- '--no-wait' "$STATE/paseo"

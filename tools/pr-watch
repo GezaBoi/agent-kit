@@ -40,6 +40,8 @@ def parser():
     p.add_argument("--notify", help="Paseo agent ID (defaults to the calling agent)")
     p.add_argument("--notify-fallback")
     p.add_argument("--_watch", help=argparse.SUPPRESS)
+    p.add_argument("--_notification", help=argparse.SUPPRESS)
+    p.add_argument("--events", action="store_true", help="use detached state-change events with an explicit recipient")
     p.add_argument("--required-only", action="store_true", help="watch only branch-protection required checks (repos with protection only)")
     p.add_argument("--no-checks-grace", type=duration, default=600, help="how long an empty check list counts as still pending (default 10m)")
     p.add_argument("--head")
@@ -97,6 +99,13 @@ def get_head(repo, pr):
     return json_cmd(["gh", "pr", "view", str(pr), "-R", repo, "--json", "headRefOid"])["headRefOid"]
 
 
+def get_pr(repo, pr):
+    row = json_cmd(['gh', 'pr', 'view', str(pr), '-R', repo, '--json', 'headRefOid,state'])
+    if row['state'] not in ('OPEN', 'CLOSED', 'MERGED') or not policy.valid_sha(row['headRefOid']):
+        raise ValueError('invalid PR head or state')
+    return row['headRefOid'], row['state']
+
+
 def actions_run_id(repo, check):
     link = urlsplit(check.get('link') or '')
     if link.scheme != 'https' or link.netloc.lower() != (os.environ.get('GH_HOST') or 'github.com').lower():
@@ -135,14 +144,23 @@ def optional_review_checks(repo, pr, head, linked, latest, required_cmd):
         optional = [row for row in candidates if row['name'] not in names]
         if not optional:
             return []
-        required_passes = {row['link'] for row in required if row['bucket'] == 'pass' and row.get('link')}
-        for check, run_id in linked:
-            if not run_id or check.get('link') not in required_passes or check.get('bucket') != 'pass':
-                continue
-            run = json_cmd(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}'])
-            if (run['id'] == run_id and run['head_sha'] == head and run['event'] == 'pull_request'
-                    and run['status'] == 'completed' and run['conclusion'] == 'success' and run_matches_pr(run, pr)):
-                return optional
+        matching = {(row.get('link'), row.get('bucket')) for row, _ in linked}
+        verified = {}
+        pr_passed = False
+        for check in required:
+            run_id = actions_run_id(repo, check)
+            if not run_id or (check.get('link'), check['bucket']) not in matching:
+                return []
+            if run_id not in verified:
+                verified[run_id] = json_cmd(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}'])
+            run = verified[run_id]
+            conclusions = ('success',) if check['bucket'] == 'pass' else ('success', 'skipped')
+            if (run['id'] != run_id or run['head_sha'] != head or run['status'] != 'completed'
+                    or run['conclusion'] not in conclusions or not run_matches_pr(run, pr)):
+                return []
+            pr_passed |= run['event'] == 'pull_request' and check['bucket'] == 'pass'
+        if pr_passed:
+            return optional
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         # Without the required projection and exact-head run proof, keep every check.
         pass
@@ -369,17 +387,30 @@ def make_report(repo, pr, head, status, failures, review=None, *, expired=None,
     return '\n'.join(lines)[:3900]
 
 
-def detached(opts):
+def watch_log(opts):
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", opts.repo)
     logdir = Path(os.environ.get("PR_WATCH_LOG_DIR", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "pr-watch")))
     logdir.mkdir(parents=True, exist_ok=True)
-    if opts.dry_run:
-        logfile = logdir / f'{safe_repo}-{opts.pr}-{stamp}-dry-run.log'
-        proc = launch_watch(logfile)
-        print(f'PID: {proc.pid}\nLog: {logfile}')
-        return
-    head = opts.head or get_head(opts.repo, opts.pr)
+    return logdir, f'{safe_repo}-{opts.pr}-{stamp}'
+
+
+def detached_completion(opts, caller):
+    logdir, prefix = watch_log(opts)
+    logfile = logdir / f'{prefix}.log'
+    identifier = None
+    if not opts.dry_run:
+        identifier = notifications.register('pr-watch', opts.notify, opts.notify_fallback, logfile, caller=caller)
+    extra = ('--_notification', identifier) if identifier else ()
+    proc = launch_watch(logfile, *extra)
+    if identifier:
+        notifications.attach(identifier, proc.pid)
+    print(f'PID: {proc.pid}\nLog: {logfile}\nNotification: {identifier}')
+
+
+def detached(opts, caller):
+    logdir, prefix = watch_log(opts)
+    head = opts.head or get_pr(opts.repo, opts.pr)[0]
     if not policy.valid_sha(head):
         raise ValueError('detached watch requires a full head SHA')
     route = notifications.route_for(opts.notify, opts.notify_fallback)
@@ -387,20 +418,22 @@ def detached(opts):
     settings = {'required_only': opts.required_only, 'no_fail_fast': opts.no_fail_fast,
                 'no_post': opts.no_post, 'interval': max(60, opts.interval), 'timeout': opts.timeout,
                 'review_wait': opts.review_wait, 'no_checks_grace': opts.no_checks_grace,
-                'notify_fallback': notifications.agent_id(opts.notify_fallback)}
-    with events.record(identifier) as (path, previous):
-        if events.active(previous):
+                'notify_fallback': notifications.agent_id(opts.notify_fallback), 'caller': caller}
+    with events.record(identifier) as (path, previous), events.lease(identifier) as lease:
+        if lease is None:
+            if not previous:
+                raise ValueError('watch lease has no saved registration')
             if previous.get('settings') != settings:
                 raise ValueError(f'watch {identifier} is already running with different options. '
                                  f'Inspect it with agent-kit pr-watch --recover {identifier}')
             pid, logfile = previous['pid'], previous['log']
         else:
-            logfile = logdir / f"{safe_repo}-{opts.pr}-{stamp}-{identifier[:8]}.log"
-            proc = launch_watch(logfile, '--_watch', identifier)
+            logfile = logdir / f'{prefix}-{identifier[:8]}.log'
+            proc = launch_watch(logfile, '--_watch', identifier, lease=lease)
             pid = proc.pid
             row = {**(previous or {}), 'id': identifier, 'repo': opts.repo, 'pr': opts.pr, 'head': head,
-                   'state': 'watching', 'route': route, 'pid': pid, 'log': str(logfile), 'settings': settings,
-                   'expires_at': time.time() + opts.timeout + opts.review_wait + 1800}
+                   'state': 'watching', 'route': route, 'caller': caller, 'pid': pid,
+                   'log': str(logfile), 'settings': settings}
             row.setdefault('events', [])
             row.setdefault('snapshot', {})
             notifications.save(path, row)
@@ -408,12 +441,12 @@ def detached(opts):
           f'Recovery: agent-kit pr-watch --recover {identifier}')
 
 
-def launch_watch(logfile, *extra):
+def launch_watch(logfile, *extra, lease=None):
     args = [x for x in sys.argv[1:] if x != '--background']
     child = [sys.executable, str(Path(__file__).resolve()), *args, *extra]
     with logfile.open('ab') as out:
         return subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                start_new_session=True, close_fds=True)
+                                start_new_session=True, pass_fds=(lease,) if lease is not None else ())
 
 
 def main():
@@ -428,14 +461,21 @@ def main():
         return watch_events(opts, opts._watch)
     if opts.snapshot:
         return watch_events(opts)
-    caller = caller_agent()
+    caller = caller_agent() if not opts._notification else None
+    implicit = opts.notify is None
     opts.notify = opts.notify or caller
     if not opts.notify and not opts.dry_run:
         cli.error("--notify is required outside a recognized agent")
-    if opts.background or (caller and not opts.foreground and not opts.dry_run):
-        detached(opts)
+    if opts.events and (opts.foreground or opts.dry_run):
+        cli.error("--events requires a live detached watch")
+    if not opts._notification and (opts.events or (implicit and caller and not opts.foreground and not opts.dry_run)):
+        detached(opts, caller)
         return 0
-    identifier=None if opts.dry_run else notifications.register('pr-watch',opts.notify,opts.notify_fallback)
+    if opts.background:
+        detached_completion(opts, caller)
+        return 0
+    identifier = None if opts.dry_run else (opts._notification or notifications.register(
+        'pr-watch', opts.notify, opts.notify_fallback, caller=caller))
     if identifier: notifications.attach(identifier,os.getpid())
     try:
         return watch(opts,identifier)
@@ -527,15 +567,22 @@ def thread_state(opts, head):
 OBSERVATION_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 
 
+def carryover_report(carried, status):
+    return (f'Codex review: {status} from {carried["carried_from"]}\n'
+            'Original review provenance: ' + json.dumps(carried['original_review_provenance'], sort_keys=True))
+
+
 def watch_events(opts, identifier=None):
+    previous = {}
     if identifier:
         with events.record(identifier) as (_, row):
             if not row or row['pid'] != os.getpid():
                 return 1
             head = row['head']
+            previous = row['snapshot']
         events.drain(row)
     else:
-        head = opts.head or get_head(opts.repo, opts.pr)
+        head = opts.head or get_pr(opts.repo, opts.pr)[0]
     if not policy.valid_sha(head):
         raise ValueError('snapshot requires a full head SHA')
     notes = []
@@ -543,12 +590,16 @@ def watch_events(opts, identifier=None):
     root = review_root(config, notes) if identifier else None
     started = time.monotonic()
     ci_deadline = started + opts.timeout
+    lifetime = ci_deadline + opts.review_wait + opts.timeout
     review_deadline = None
     interval = max(60, opts.interval)
-    superseded_runs, completed_runs = {}, {}
+    saved_checks = previous.get('check_tracking', {})
+    superseded_runs = {int(key): value for key, value in saved_checks.get('superseded', {}).items()}
+    completed_runs = {int(key): value for key, value in saved_checks.get('completed', {}).items()}
     errors = {}
-    policy_done = False
-    previous_ci = None
+    carried = previous.get('carryover')
+    policy_done = bool(carried or previous.get('codex'))
+    previous_ci = previous.get('ci')
     cmd = checks_command(opts)
 
     def observe(label, query):
@@ -565,11 +616,14 @@ def watch_events(opts, identifier=None):
 
     while True:
         now = time.monotonic()
-        current = observe('head', lambda: get_head(opts.repo, opts.pr))
+        current = observe('head', lambda: get_pr(opts.repo, opts.pr))
         update, ci_report = {}, None
-        if current == head:
-            checks = observe('CI', lambda: confirmed_checks(opts, head, cmd, superseded_runs, completed_runs))
+        if current == (head, 'OPEN'):
+            superseded, completed = superseded_runs.copy(), completed_runs.copy()
+            checks = observe('CI', lambda: confirmed_checks(opts, head, cmd, superseded, completed))
             if checks is not None:
+                superseded_runs, completed_runs = superseded, completed
+                update['check_tracking'] = {'superseded': superseded, 'completed': completed}
                 waiting = [row for row in checks if row.get('bucket') == 'pending']
                 failed = [row for row in checks if row.get('bucket') in ('fail', 'cancel')]
                 if failed and (not opts.no_fail_fast or not waiting):
@@ -580,47 +634,68 @@ def watch_events(opts, identifier=None):
                     ci = 'no checks'
                 else:
                     ci = 'pending'
-                if identifier and ci == 'pending' and review_deadline is None and now >= ci_deadline:
-                    ci = 'timeout'
+                if ci == 'pending':
+                    if review_deadline is not None and previous_ci != 'pending':
+                        ci_deadline = min(now + opts.timeout, lifetime)
+                        review_deadline = None
+                    if identifier and time.monotonic() >= ci_deadline:
+                        ci = 'timeout'
                 update['ci'] = ci
                 if identifier and ci != 'pending' and ci != previous_ci:
                     ci_report = (f'CI: {ci.upper()}\n' +
                                  make_report(opts.repo, opts.pr, head, ci, failed, pending=waiting if failed else ()))
                 previous_ci = ci
-                if ci != 'pending' and review_deadline is None:
-                    review_deadline = now + opts.review_wait
+                if ci not in ('pending', 'timeout') and review_deadline is None:
+                    review_deadline = min(now + opts.review_wait, lifetime)
             elif errors.get('CI', (0, ''))[0] >= 5:
                 update['ci'] = 'polling failed'
                 ci_report = (f'PR watch: {opts.repo}#{opts.pr}\nHead: {head}\nCI: POLLING FAILED\n'
                              + errors['CI'][1])
                 if review_deadline is None:
-                    review_deadline = now + opts.review_wait
+                    review_deadline = min(now + opts.review_wait, lifetime)
 
-            reviews = observe('submitted reviews', lambda: review_arrivals(opts, head))
-            if reviews is not None:
-                submitted, raw_reviews = reviews
-                update.update(submitted)
-                review = observe('Codex review', lambda: policy.review_evidence(
-                    opts.repo, opts.pr, head, reviews=raw_reviews))
+            if update.get('ci') != 'timeout':
+                review = None
+                reviews = observe('submitted reviews', lambda: review_arrivals(opts, head))
+                if reviews is not None:
+                    submitted, raw_reviews = reviews
+                    update.update(submitted)
+                    review = observe('Codex review', lambda: policy.review_evidence(
+                        opts.repo, opts.pr, head, reviews=raw_reviews))
+                if carried:
+                    if review and review.outcome:
+                        update['review_policy'] = 'Exact-head Codex verdict supersedes carried review.'
+                        update['carryover'] = carried = None
+                    else:
+                        unresolved = observe('carry-over blockers', lambda: policy.unresolved(opts.repo, opts.pr))
+                        if unresolved or (review and review.blocks_carryover):
+                            status = 'blocked'
+                        elif unresolved is None or review is None:
+                            status = 'unverified'
+                        else:
+                            status = 'carried'
+                        update['review_policy'] = carryover_report(carried, status)
+                elif review is not None and root and not policy_done and update.get('ci') == 'pass':
+                    review, carried, blocked = apply_review_policy(opts, config, root, head, review, notes)
+                    policy_done = bool(carried or review.outcome)
+                    if carried:
+                        update['carryover'] = carried
+                        update['review_policy'] = carryover_report(carried, 'blocked' if blocked else 'carried')
                 if review is not None:
-                    if root and not policy_done and update.get('ci') == 'pass':
-                        review, carried, blocked = apply_review_policy(opts, config, root, head, review, notes)
-                        policy_done = bool(carried or review.outcome)
-                        if carried:
-                            status = 'blocked' if blocked else 'carried'
-                            update['review_policy'] = (f'Codex review: {status} from {carried["carried_from"]}\n'
-                                'Original review provenance: ' + json.dumps(carried['original_review_provenance'], sort_keys=True))
                     update['codex'] = review.outcome
                     update['codex_findings'] = [list(finding) for finding in sorted(review.findings)]
-            threads = observe('review threads', lambda: thread_state(opts, head))
-            if threads is not None:
-                update.update(threads)
-            current = observe('head verification', lambda: get_head(opts.repo, opts.pr))
-        if current and current != head:
-            update = {'watch': 'Superseded head. Current head: ' + current}
-            ci_report = None
-        elif current is None:
+                threads = observe('review threads', lambda: thread_state(opts, head))
+                if threads is not None:
+                    update.update(threads)
+            current = observe('head verification', lambda: get_pr(opts.repo, opts.pr))
+        if current is None:
             update, ci_report = {}, None
+        elif current[1] != 'OPEN':
+            update = {'watch': 'PR is ' + current[1].lower() + '.', 'pr_state': current[1]}
+            ci_report = None
+        elif current[0] != head:
+            update = {'watch': 'Superseded head. Current head: ' + current[0]}
+            ci_report = None
         if not identifier:
             print(json.dumps({'repo': opts.repo, 'pr': opts.pr, 'head': head, **update,
                               'errors': {name: error for name, (_, error) in errors.items()}}, sort_keys=True))
@@ -635,12 +710,14 @@ def watch_events(opts, identifier=None):
                 update['watch'] = 'Cannot verify the watched head: ' + head_problem
             else:
                 update['observation_errors'] = incomplete
+            if remaining <= 0 and update.get('ci') == 'pending':
+                update['ci'] = 'timeout'
         if notes:
             for note in dict.fromkeys(notes):
                 progress('review', head, note)
             notes.clear()
         events.publish(identifier, update, ci_report)
-        if 'watch' in update or remaining <= 0:
+        if 'watch' in update or update.get('ci') == 'timeout' or remaining <= 0:
             events.finish(identifier)
             return 0
         time.sleep(min(interval, remaining))

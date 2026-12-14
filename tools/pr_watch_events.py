@@ -1,8 +1,9 @@
 """Private subscription state and durable event delivery for detached PR watches."""
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
-import time
 import uuid
 
 import notifications
@@ -17,24 +18,32 @@ def subscription_id(host, repo, pr, head, target):
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
-def active(row):
-    if row and row['state'] == 'watching' and time.time() <= row['expires_at']:
+@contextlib.contextmanager
+def lease(identifier):
+    directory = notifications.root() / 'pr-watch'
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if len(identifier) != 32 or any(ch not in '0123456789abcdef' for ch in identifier):
+        raise ValueError('invalid PR watch registration ID')
+    fd = os.open(directory / (identifier + '.lease'), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
         try:
-            os.kill(row['pid'], 0)
-            return True
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            return True
-    return False
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield fd
+    finally:
+        os.close(fd)
 
 
 def recover(identifier):
     with record(identifier) as (_, row):
         if row is None:
             raise ValueError('PR watch registration not found')
-    if row['state'] == 'watching' and not active(row):
-        row['state'] = 'interrupted'
+    if row['state'] == 'watching':
+        with lease(identifier) as fd:
+            if fd is not None:
+                row['state'] = 'interrupted'
     for event in row['events']:
         with notifications.record(event['id']) as (_, delivery):
             event['delivery'] = delivery['state'] if delivery else 'queued'
@@ -102,7 +111,8 @@ def drain(row):
         with notifications.record(identifier) as (_, delivery):
             if delivery and delivery['state'] != 'pending':
                 continue
-        notifications.enqueue(identifier, 'pr-watch-event', row['route'], row['log'], report)
+        notifications.enqueue(identifier, 'pr-watch-event', row['route'], row['log'], report,
+                              caller=row.get('caller'))
         notifications.deliver(identifier, report, probe_window=15)
 
 

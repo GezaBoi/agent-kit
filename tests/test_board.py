@@ -801,6 +801,8 @@ elif verb == 'logs':
         'busy': [working] * 7 + [waiting] * 3,
         'lead-full': ['sleep 1'] * 2,
         'duplicate': [waiting] * 12,
+        'triage': [f'gh pr view {i} -R owner/repo --json number,body,files' for i in range(8)],
+        'many-prs': [f'gh pr view {i} -R owner/repo --json number,reviewDecision' for i in range(8)],
     }[identifier]
     items = [{'type': 'tool_call', 'callId': 'same' if identifier == 'duplicate' else str(i),
               'detail': {'type': 'shell', 'command': command, 'output': 'private-result'}}
@@ -812,7 +814,8 @@ elif verb == 'logs':
             with self.subTest(mode=mode):
                 paths = [self.agent_record('lead-full', lead, lastStatus='running',
                                            labels={'paseo.parent-agent-id': 'supervisor'})]
-                for identifier in ('worker', 'stale-worker', 'no-evidence', 'oversized', 'busy', 'duplicate', 'isolated'):
+                for identifier in ('worker', 'stale-worker', 'no-evidence', 'oversized', 'busy', 'duplicate',
+                                   'isolated', 'triage', 'many-prs'):
                     parent = 'another-project' if identifier == 'isolated' else 'lead-full'
                     paths.append(self.agent_record(identifier, worker, lastStatus='running',
                                                    labels={'paseo.parent-agent-id': parent, 'deliverable': 'work'}))

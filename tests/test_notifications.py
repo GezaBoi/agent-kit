@@ -102,7 +102,7 @@ import json,sys
 print(json.dumps({'headRefOid':'abc'}) if sys.argv[1:3]==['pr','view'] else json.dumps([{'bucket':'pass','name':'CI'}]))
 '''); gh.chmod(0o755)
         self.change('target',Status='closed',Archived=True)
-        p=subprocess.run([str(ROOT/'tools/pr-watch'),'--repo','owner/repo','--pr','7','--notify','target','--notify-fallback','owner','--foreground','--review-wait','0s','--timeout','0s'],env=self.env,text=True,capture_output=True)
+        p=subprocess.run([str(ROOT/'tools/pr-watch'),'--repo','owner/repo','--pr','7','--notify','target','--notify-fallback','owner','--review-wait','0s','--timeout','0s'],env=self.env,text=True,capture_output=True)
         self.assertEqual(p.returncode,0,p.stderr); self.assertEqual(self.sends()[0][1],'owner')
         self.assertIn('Overall: pass',self.sends()[0][2])
         rows=[json.loads(p.read_text()) for p in (self.base/'state/notifications').glob('*.json')]

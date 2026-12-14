@@ -533,8 +533,9 @@ The `findings` list for each repository includes these checks:
   `--idle-hours` (default 24).
 - `--polling` adds `agent_polling` findings for running deliverable owners and
   their direct children. The check considers up to 16 distinct Paseo tool calls
-  from the last 20 minutes and requires at least eight calls, at least 75%
-  classified as waits or status checks, and at least three in one category.
+  from the last 20 minutes and requires at least eight calls, with at least
+  75% attributable to repeated waits or status observations of the same
+  target. Each counted pattern must appear at least three times.
   Findings contain the agent, supervisor, counts and suggested notifier.
   Missing, oversized, or ambiguous evidence yields no finding. A child’s
   deliverable label selects its lane when its supervisor owns several. External
@@ -814,18 +815,25 @@ project-orchestrator confirmation.
 * `agent-kit pr-watch --repo OWNER/REPO --pr 123` registers a detached watch
   for the current PR head when the invoking Paseo agent is known. Pass `--head
   FULL_SHA` to pin an already selected head. The command prints a registration
-  ID and an `agent-kit pr-watch --recover ID` command, then returns. Outside
-  a recognized agent, pass `--background --notify AGENT_ID`. A linked native
+  ID and an `agent-kit pr-watch --recover ID` command, then returns. For
+  detached events with an explicit recipient, pass `--events --notify AGENT_ID`. A linked native
   Claude or Codex session can identify its Paseo agent when `PASEO_AGENT_ID`
-  is unavailable. Use `--foreground` for the synchronous final-report workflow,
-  or `--dry-run` to print its report without sending.
+  is unavailable. Explicit `--notify AGENT_ID` keeps the synchronous final
+  report. Add `--background` to that invocation for the legacy completion
+  receipt and terminal callback. Inside an agent, `--foreground` selects
+  the synchronous workflow with the implicit caller. `--dry-run` prints its
+  report without sending.
 
   Detached watchers send updates for terminal CI, submitted reviews on the
   watched commit, exact-head Codex verdicts, and thread resolutions or reopenings
   on comments originally attached to that commit. Updates observed together in
-  the same category share one notification. Watches stop on a superseded head,
-  the CI timeout (default 3h), or the review window after terminal CI (default
-  30m). Optional Codex request and carry-over policy runs after green CI.
+  the same category share one notification. Watches stop on PR closure or
+  merge, a superseded head, the CI timeout (default 3h), or the review window
+  after terminal CI (default 30m). A CI rerun observed before the review
+  window closes gets a CI deadline bounded by the original CI budget, the
+  review window and one additional CI budget. Optional Codex request and
+  carry-over policy runs after green CI. The watcher refreshes mutable
+  blockers while relying on a carried review.
   Identical registrations for the same recipient and head share observations
   and suppress duplicate notices. A conflicting request reports the running
   registration and its recovery command. Five consecutive failures suspend the
@@ -841,7 +849,9 @@ project-orchestrator confirmation.
   `--no-fail-fast` is set. The watcher follows newer replacements proven to
   match the cancelled workflow's head, source branch, repository and event.
   It suppresses cancellations and skips from optional review-event workflows
-  only when GitHub confirms passing required PR CI on the same head.
+  only when GitHub confirms the required Actions checks on the same head,
+  including a passing `pull_request` workflow. Detached events retain
+  replacement tracking and its confirmation state across worker restarts.
   Background logs live under `$XDG_STATE_HOME/pr-watch` (fallback
   `~/.local/state/pr-watch`), overridable with `PR_WATCH_LOG_DIR`.
 * `agent-kit heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:

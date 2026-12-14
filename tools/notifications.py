@@ -113,10 +113,10 @@ def route_for(target,fallback=None):
     return target, fallback, source
 
 
-def enqueue(identifier, kind, route, log=None, report=None):
+def enqueue(identifier, kind, route, log=None, report=None, *, caller=None):
     target, fallback, source = route
     row={'id':identifier,'kind':kind,'target':target,'fallback':fallback,
-         'fallback_source':source,
+         'fallback_source':source,'caller':agent_id(caller),
          'state':'pending','created_at':time.time(),'worker_pid':os.getpid(),'log':str(log) if log else None,
          'report':report,'recipient':None,'reason':None}
     with record(identifier) as (path,existing):
@@ -124,9 +124,9 @@ def enqueue(identifier, kind, route, log=None, report=None):
             save(path,row)
 
 
-def register(kind,target,fallback=None,log=None):
+def register(kind,target,fallback=None,log=None,*,caller=None):
     identifier=uuid.uuid4().hex
-    enqueue(identifier, kind, route_for(target,fallback), log)
+    enqueue(identifier, kind, route_for(target,fallback), log, caller=caller)
     return identifier
 
 
@@ -180,7 +180,11 @@ def deliver(identifier,report,*,terminal=True,probe_window=None):
                 delivery.update(state='sending',recipient=recipient,route=route,updated_at=time.time())
                 save(path,row)  # Reserve before side effects; interrupted sends are not retried.
                 try:
-                    sent=subprocess.run(['paseo','send',recipient,outgoing[:4000],'--no-wait'],capture_output=True,text=True,timeout=30)
+                    environment = dict(os.environ)
+                    if row.get('caller'):
+                        environment['PASEO_AGENT_ID'] = row['caller']
+                    sent=subprocess.run(['paseo','send',recipient,outgoing[:4000],'--no-wait','--behavior','queue'],
+                                        capture_output=True,text=True,timeout=30,env=environment)
                     success=sent.returncode==0
                     attempt['exit']=sent.returncode
                     reason='accepted by Paseo (not a model-delivery receipt)' if success else 'send failed'

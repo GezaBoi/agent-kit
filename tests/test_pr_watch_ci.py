@@ -36,8 +36,9 @@ args = sys.argv[1:]
 base = "repos/" + scenario["repository"] + "/actions"
 pr = str(scenario["pr"])
 if args[:2] == ["pr", "view"]:
-    assert args == ["pr", "view", pr, "-R", scenario["repository"], "--json", "headRefOid"]
-    result = {"headRefOid": scenario["head"]}
+    assert args[:-1] == ["pr", "view", pr, "-R", scenario["repository"], "--json"]
+    assert args[-1] in ("headRefOid", "headRefOid,state")
+    result = {"headRefOid": scenario["head"], "state": "OPEN"}
 elif args[:2] == ["pr", "checks"]:
     expected = ["pr", "checks", pr, "-R", scenario["repository"]]
     projection = "--required" in args and not scenario["required"]
@@ -143,6 +144,62 @@ class SupersededWorkflowTests(unittest.TestCase):
         self.assertIn('cancelled run 8001 superseded by 8002', report)
         self.assertIn('Overall: pass', report)
         self.assertNotIn('Failing check:', report)
+
+    def test_detached_restart_keeps_waiting_for_a_queued_replacement(self):
+        queued = {**REPLACEMENT, 'status': 'queued', 'conclusion': None}
+        polls = [poll(OLD_CHECKS + [UNRELATED_PASS], queued), poll([UNRELATED_PASS], queued),
+                 poll(NEW_CHECKS + [UNRELATED_PASS]), poll(NEW_CHECKS + [UNRELATED_PASS])]
+        args = ['--repo', REPO, '--pr', str(CASE['pr']), '--review-wait', '0s', '--timeout', '4m']
+        opts = watch.parser().parse_args(args)
+        watch_id = 'e' * 32
+        out = io.StringIO()
+        clock = [0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gh = root / 'gh'
+            gh.write_text('#!' + sys.executable + '\n' + FAKE_GH)
+            gh.chmod(0o755)
+            scenario = root / 'scenario.json'
+            scenario.write_text(json.dumps({**CASE, 'polls': polls, 'required': False}))
+            env = {'PATH': directory + os.pathsep + os.environ['PATH'], 'GH_HOST': 'github.com',
+                   'CI_SCENARIO': str(scenario), 'HEAVY_STATE_DIR': str(root / 'outbox')}
+            with patch.dict(os.environ, env), patch.object(watch.machine, 'project_overlay', return_value={}), \
+                    patch.object(watch, 'review_arrivals', return_value=({'reviews': {}}, [])), \
+                    patch.object(watch.policy, 'review_evidence', return_value=watch.policy.ReviewEvidence()), \
+                    patch.object(watch, 'thread_state', return_value={'threads': {}}), \
+                    patch.object(watch.events, 'drain'), contextlib.redirect_stdout(out):
+                with watch.events.record(watch_id) as (path, _):
+                    watch.notifications.save(path, {'id': watch_id, 'repo': REPO, 'pr': CASE['pr'], 'head': HEAD,
+                                                    'pid': os.getpid(), 'events': [], 'snapshot': {}, 'state': 'watching'})
+                crashed = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: sys.exit(1))
+                with patch.object(watch, 'time', crashed), self.assertRaises(SystemExit):
+                    watch.watch_events(opts, watch_id)
+                pending = watch.events.recover(watch_id)
+                self.assertEqual(pending['snapshot']['ci'], 'pending')
+                self.assertEqual(pending['snapshot']['check_tracking']['superseded'],
+                                 {str(CANCELLED['id']): REPLACEMENT['id']})
+                clock[0] = 60
+                restarted = SimpleNamespace(monotonic=lambda: clock[0],
+                                            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+                with patch.object(watch, 'time', restarted):
+                    self.assertEqual(watch.watch_events(opts, watch_id), 0)
+                result = watch.events.recover(watch_id)
+                self.assertEqual([row['kind'] for row in result['events']], ['ci'])
+                self.assertEqual(result['snapshot']['ci'], 'pass')
+                self.assertEqual(int((root / 'poll').read_text()), 3)
+
+    def test_optional_refresh_needs_same_head_evidence_for_every_required_workflow(self):
+        refresh = {**CANCELLED, 'event': 'pull_request_review', 'workflow_id': 7002}
+        cancelled = {**OLD_CHECKS[0], 'name': 'Review metadata refresh'}
+        metadata = {**REPLACEMENT, 'id': 8003, 'workflow_id': 7003}
+        metadata_check = {**NEW_CHECKS[0], 'name': 'PR metadata',
+                          'link': NEW_CHECKS[0]['link'].replace('/8002/', '/8003/')}
+        for head, expected in ((HEAD, 'pass'), ('b' * 40, 'fail')):
+            with self.subTest(head=head):
+                required = [metadata_check, *NEW_CHECKS]
+                report, _ = self.invoke([{'checks': [cancelled, *required], 'required_checks': required,
+                                          'runs': [metadata, {**REPLACEMENT, 'head_sha': head}, refresh]}])
+                self.assertIn(f'Overall: {expected}', report)
 
     def test_optional_cancelled_replacement_clears_after_required_ci_passes(self):
         first = {**CANCELLED, 'event': 'pull_request_review', 'workflow_id': 7002}

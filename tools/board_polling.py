@@ -35,32 +35,71 @@ def shell_steps(command):
         return []
 
 
-def command_kind(argv):
+STATUS_PR_FIELDS = frozenset(('headRefOid', 'state', 'reviewDecision', 'mergeStateStatus',
+                              'statusCheckRollup', 'mergeable', 'updatedAt', 'number'))
+
+
+def gh_observation(args, cwd):
+    verb = tuple(args[:2])
+    if verb not in (('pr', 'checks'), ('pr', 'view'), ('run', 'view'), ('run', 'watch')):
+        return None
+    options = {}
+    positional = []
+    remaining = iter(args[2:])
+    for arg in remaining:
+        key, equals, value = arg.partition('=')
+        if key in ('-R', '--repo', '--json', '-q', '--jq', '-i', '--interval'):
+            value = value if equals else next(remaining, '')
+            if not value:
+                return None
+            options['--repo' if key == '-R' else key] = value
+        elif key in ('--watch', '--required', '--fail-fast', '--exit-status', '--compact'):
+            continue
+        elif arg.startswith('-'):
+            return None
+        else:
+            positional.append(arg)
+    if verb == ('pr', 'view'):
+        fields = options.get('--json', '').split(',')
+        if not set(fields) <= STATUS_PR_FIELDS:
+            return None
+    if len(positional) > 1 or (verb[0] == 'run' and not positional):
+        return None
+    scope = options.get('--repo') or cwd
+    if not scope:
+        return None
+    target = positional[0] if positional else 'current'
+    return 'pr', (scope, verb[0], target)
+
+
+def observation(argv, cwd):
     if not argv:
         return None
     tool, args = PurePath(argv[0]).name, argv[1:]
     if (tool == 'sleep' and len(args) == 1) or (tool == 'wait' and len(args) <= 1):
-        return 'wait'
-    if tool == 'gh' and args[:2] in (
-        ['pr', 'checks'], ['pr', 'view'], ['run', 'list'], ['run', 'view'], ['run', 'watch'],
-    ) and not any(arg.startswith('--log') for arg in args):
-        return 'pr'
+        return 'wait', None
+    if tool == 'gh':
+        return gh_observation(args, cwd)
     if tool == 'agent-kit' and args[:2] == ['heavy', 'status']:
-        return 'heavy'
-    if tool == 'paseo' and args[:1] in (['inspect'], ['ls']):
-        return 'agent'
+        return 'heavy', cwd
+    if tool == 'paseo' and args[:1] == ['inspect'] and len(args) >= 2 and not args[1].startswith('-'):
+        return 'agent', args[1]
     return None
 
 
-def polling_kind(item):
+def polling_observation(item):
     detail = item.get('detail')
-    if isinstance(detail, dict) and detail.get('type') == 'shell':
-        kinds = [command_kind(step) for step in shell_steps(detail.get('command'))]
-        meaningful = set(kinds) - {'wait'}
-        if kinds and None not in kinds and len(meaningful) <= 1:
-            return next(iter(meaningful), 'wait')
-    if item.get('name') in ('wait_agent', 'mcp__paseo__get_agent_status', 'get_agent_status'):
-        return 'agent'
+    if not isinstance(detail, dict) or detail.get('type') != 'shell':
+        return None
+    cwd = detail.get('cwd')
+    if not isinstance(cwd, str):
+        cwd = None
+    observations = [observation(step, cwd) for step in shell_steps(detail.get('command'))]
+    if not observations or None in observations:
+        return None
+    targets = {entry for entry in observations if entry[0] != 'wait'}
+    if len(targets) <= 1:
+        return next(iter(targets), ('wait', None))
     return None
 
 
@@ -77,11 +116,12 @@ def detect(identifier, since, deadline):
         if (isinstance(item, dict) and item.get('type') == 'tool_call'
                 and isinstance(item.get('callId'), str) and item['callId']):
             calls[item['callId']] = item
-    kinds = Counter(kind for item in calls.values() if (kind := polling_kind(item)))
-    total, polling = len(calls), sum(kinds.values())
-    if total < MINIMUM_CALLS or polling * 4 < total * 3 or max(kinds.values(), default=0) < 3:
+    counts = Counter(entry for item in calls.values() if (entry := polling_observation(item)))
+    repeated = [(kind, count) for (kind, _), count in counts.most_common() if count >= 3]
+    total, polling = len(calls), sum(count for _, count in repeated)
+    if total < MINIMUM_CALLS or polling * 4 < total * 3:
         return None
-    return polling, total, next((kind for kind, _ in kinds.most_common() if kind != 'wait'), 'wait')
+    return polling, total, next((kind for kind, _ in repeated if kind != 'wait'), 'wait')
 
 
 def candidates(owners, deadline):

@@ -33,6 +33,8 @@ delivery states. Use `agent-kit pr-watch --snapshot --repo OWNER/REPO --pr NUMBE
 observations are committed before delivery. Each event gets a durable outbox ID
 and uses the same bounded routing as heavy completion. An interrupted or
 stopped worker can be restarted with the same registration command and head.
+The worker holds its registration lease until it exits. Use
+`--events --notify AGENT_ID` for a detached event watch with an explicit recipient.
 
 `heavy --background --notify AGENT_ID` and `pr-watch --foreground --notify AGENT_ID`
 register a completion report before work starts. Both tools accept
@@ -60,9 +62,10 @@ Each recipient still gets an initial probe bounded to 15 seconds, even if that
 window is exhausted. Every skipped or attempted route records its reason and
 probe count, including the last probe error. Archived recipients are never sent
 to, even when persistent: normal send can revive archived agents.
-Normal `paseo send ID REPORT --no-wait` can load closed persistent runtimes while
-preserving provenance; the notifier does not restart providers or impersonate a
-human sender.
+The notifier uses `paseo send ID REPORT --no-wait --behavior queue` so callbacks
+wait for an active turn to finish. A PR watcher retains the verified caller ID
+separately from its chosen recipient and carries that identity to the send
+process. Queued notifications can load closed persistent runtimes.
 After queue acknowledgement it checks for an active recipient, allowing ten
 seconds for recovery (`AGENT_KIT_NOTIFY_RESUME_WAIT` overrides this worker wait).
 Unavailable/nonpersistent recipients, failed sends or unconfirmed recovery route

@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 TOOL = Path(__file__).resolve().parents[1] / 'tools/pr-watch'
@@ -18,7 +19,7 @@ args = sys.argv[1:]
 head = 'a' * 40
 other = 'b' * 40
 if args[:2] == ['pr', 'view']:
-    result = {'headRefOid': head}
+    result = {'headRefOid': head, 'state': os.environ.get('PR_STATE', 'OPEN')}
 elif args[:2] == ['pr', 'checks']:
     result = [{'name': 'CI', 'bucket': 'pass'}]
 elif args[:2] == ['api', 'graphql']:
@@ -51,7 +52,7 @@ if args[0] == 'inspect':
     print(json.dumps({'id': args[1], 'status': 'idle'}))
 elif args[0] == 'send':
     with open(os.environ['SEND_LOG'], 'a') as log:
-        print(json.dumps(args[1:3]), file=log)
+        print(json.dumps([*args[1:3], os.environ.get('PASEO_AGENT_ID'), args[3:]]), file=log)
 else:
     raise AssertionError(args)
 '''
@@ -86,6 +87,15 @@ class EventWatchTests(unittest.TestCase):
     def cli(self, env, *args):
         return subprocess.run([str(TOOL), *args], env=env, text=True, capture_output=True, timeout=20)
 
+    def finished(self, env, identifier):
+        for _ in range(60):
+            receipt = self.cli(env, '--recover', identifier)
+            self.assertEqual(receipt.returncode, 0, receipt.stderr)
+            data = json.loads(receipt.stdout)
+            if data['state'] == 'finished':
+                return data
+        self.fail(f'Watch did not finish: {data["state"]}')
+
     def test_agent_defaults_and_read_only_recovery_in_all_provider_modes(self):
         for mode, provider, connector in [
             ('Claude-only', 'claude', False), ('Codex-only', 'codex', True), ('mixed', 'paseo', True),
@@ -99,16 +109,11 @@ class EventWatchTests(unittest.TestCase):
                 command = next(line for line in result.stdout.splitlines()
                                if line.startswith('Recovery: agent-kit pr-watch --recover '))
                 identifier = command.split()[-1]
-                for _ in range(40):
-                    receipt = self.cli(env, '--recover', identifier)
-                    self.assertEqual(receipt.returncode, 0, receipt.stderr)
-                    data = json.loads(receipt.stdout)
-                    if data['state'] == 'finished':
-                        break
-                self.assertEqual(data['state'], 'finished')
+                self.finished(env, identifier)
                 saved = Path(env['SEND_LOG']).read_text().splitlines()
                 sends = [json.loads(line) for line in saved]
-                self.assertTrue(all(target == caller for target, _ in sends))
+                self.assertTrue(all(target == identity == caller and flags == ['--no-wait', '--behavior', 'queue']
+                                    for target, _, identity, flags in sends))
                 self.assertEqual(len(sends), 3)
                 again = self.cli(env, *args)
                 self.assertIn(identifier, again.stdout)
@@ -150,6 +155,59 @@ class EventWatchTests(unittest.TestCase):
                     os.kill(int(fields['PID']), signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+
+    def test_explicit_background_keeps_completion_receipt_and_review_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'caller', 'paseo', False)
+            result = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--notify', 'recipient',
+                              '--background', '--review-wait', '1s')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fields = dict(line.split(': ', 1) for line in result.stdout.splitlines())
+            outbox = Path(env['HEAVY_STATE_DIR']) / 'notifications' / (fields['Notification'] + '.json')
+            for _ in range(100):
+                row = json.loads(outbox.read_text())
+                if row['state'] == 'accepted':
+                    break
+                time.sleep(.025)
+            self.assertEqual(row['state'], 'accepted')
+            self.assertIn('Overall: review timeout', row['report'])
+            self.assertNotIn('Watch', fields)
+            delivered = [json.loads(line) for line in Path(env['SEND_LOG']).read_text().splitlines()]
+            self.assertEqual(len(delivered), 2)
+            self.assertTrue(all(target == 'recipient' and identity == 'caller'
+                                for target, _, identity, _ in delivered))
+
+    def test_explicit_event_target_uses_verified_native_caller_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'native-agent', 'codex', True)
+            result = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--events', '--notify', 'other-agent',
+                              '--review-wait', '0s')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fields = dict(line.split(': ', 1) for line in result.stdout.splitlines())
+            self.finished(env, fields['Watch'])
+            for line in Path(env['SEND_LOG']).read_text().splitlines():
+                target, _, identity, flags = json.loads(line)
+                self.assertEqual((target, identity, flags), ('other-agent', 'native-agent',
+                                                             ['--no-wait', '--behavior', 'queue']))
+
+    def test_reused_pid_without_a_lease_does_not_block_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'caller', 'paseo', False)
+            args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s')
+            result = self.cli(env, *args)
+            fields = dict(line.split(': ', 1) for line in result.stdout.splitlines())
+            identifier = fields['Watch']
+            self.finished(env, identifier)
+            subscription = Path(env['HEAVY_STATE_DIR']) / 'notifications' / 'pr-watch' / (identifier + '.json')
+            row = json.loads(subscription.read_text())
+            row.update(state='watching', pid=os.getpid(), expires_at=time.time() + 60)
+            subscription.write_text(json.dumps(row))
+            receipt = self.cli(env, '--recover', identifier)
+            self.assertEqual(json.loads(receipt.stdout)['state'], 'interrupted')
+            restarted = self.cli(env, *args)
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+            self.assertNotIn(f'PID: {os.getpid()}\n', restarted.stdout)
+            self.assertEqual(len(self.finished(env, identifier)['events']), 3)
 
 
 if __name__ == '__main__':
