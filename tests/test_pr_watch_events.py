@@ -1,0 +1,262 @@
+"""PR watch callbacks through the provider-neutral CLI and durable outbox."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+from threading import Event
+import time
+import unittest
+from unittest.mock import patch
+
+from test_pr_watch import watch
+
+TOOL = Path(__file__).resolve().parents[1] / 'tools/pr-watch'
+HEAD = 'a' * 40
+OTHER = 'b' * 40
+
+FAKE_GH = '''
+import json, os, sys
+args = sys.argv[1:]
+head = 'a' * 40
+other = 'b' * 40
+if args[:2] == ['pr', 'view']:
+    result = {'headRefOid': head, 'state': os.environ.get('PR_STATE', 'OPEN')}
+elif args[:2] == ['pr', 'checks']:
+    result = [{'name': 'CI', 'bucket': 'pass'}]
+elif args[:2] == ['api', 'graphql']:
+    result = [{'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [
+        {'id': 'right', 'isResolved': True, 'comments': {'nodes': [{'originalCommit': {'oid': head}}]}},
+        {'id': 'wrong', 'isResolved': True, 'comments': {'nodes': [{'originalCommit': {'oid': other}}]}},
+    ]}}}}}]
+elif args[0] == 'api':
+    result = [[]]
+    if args[1].endswith('/reviews'):
+        result = [[
+            {'id': 42, 'commit_id': head, 'state': 'APPROVED', 'submitted_at': '2026-01-01T00:00:00Z'},
+            {'id': 43, 'commit_id': other, 'state': 'APPROVED', 'submitted_at': '2026-01-01T00:00:00Z'},
+        ]]
+    if args[1].endswith('/issues/7/comments') and os.environ.get('REVIEW_CONNECTOR'):
+        body = '<!-- codex-review-state:v1 ' + json.dumps({'code_review': {
+            'commit_sha': head, 'status': 'completed', 'has_any_findings': False,
+            'has_unresolved_findings': False,
+        }}) + ' -->'
+        result = [[{'body': body, 'user': {'login': 'chatgpt-codex-connector[bot]'}}]]
+else:
+    raise AssertionError(args)
+print(json.dumps(result))
+'''
+
+FAKE_PASEO = '''
+import json, os, sys
+args = sys.argv[1:]
+if args[0] == 'inspect':
+    print(json.dumps({'id': args[1], 'status': 'idle'}))
+elif args[0] == 'send':
+    with open(os.environ['SEND_LOG'], 'a') as log:
+        print(json.dumps([*args[1:3], os.environ.get('PASEO_AGENT_ID'), args[3:]]), file=log)
+else:
+    raise AssertionError(args)
+'''
+
+
+class EventWatchTests(unittest.TestCase):
+    def setup_fixture(self, directory, caller, provider, connector):
+        root = Path(directory)
+        for name, body in [('gh', FAKE_GH), ('paseo', FAKE_PASEO)]:
+            file = root / name
+            file.write_text('#!' + sys.executable + '\n' + body)
+            file.chmod(0o755)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('PASEO_AGENT_ID', 'CLAUDE_SESSION_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID')}
+        env.update(PATH=f'{root}{os.pathsep}{os.environ["PATH"]}', PASEO_HOME=str(root / 'paseo-home'),
+                   HEAVY_STATE_DIR=str(root / 'outbox'), PR_WATCH_LOG_DIR=str(root / 'logs'),
+                   SEND_LOG=str(root / 'sends'))
+        if provider == 'paseo':
+            env['PASEO_AGENT_ID'] = caller
+        else:
+            native = 'provider-session'
+            agents = Path(env['PASEO_HOME']) / 'agents' / provider
+            agents.mkdir(parents=True)
+            (agents / f'{caller}.json').write_text(json.dumps({
+                'id': caller, 'provider': provider, 'persistence': {'sessionId': native},
+            }))
+            env['CODEX_THREAD_ID' if provider == 'codex' else 'CLAUDE_SESSION_ID'] = native
+        if connector:
+            env['REVIEW_CONNECTOR'] = '1'
+        return env
+
+    def cli(self, env, *args):
+        return subprocess.run([str(TOOL), *args], env=env, text=True, capture_output=True, timeout=20)
+
+    def finished(self, env, identifier):
+        for _ in range(60):
+            receipt = self.cli(env, '--recover', identifier)
+            self.assertEqual(receipt.returncode, 0, receipt.stderr)
+            data = json.loads(receipt.stdout)
+            if data['state'] == 'finished':
+                return data
+        self.fail(f'Watch did not finish: {data["state"]}')
+
+    def test_agent_defaults_and_read_only_recovery_in_all_provider_modes(self):
+        for mode, provider, connector in [
+            ('Claude-only', 'claude', False), ('Codex-only', 'codex', True), ('mixed', 'paseo', True),
+        ]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                caller = 'agent-' + provider
+                env = self.setup_fixture(directory, caller, provider, connector)
+                args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s', '--no-post')
+                result = self.cli(env, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                command = next(line for line in result.stdout.splitlines()
+                               if line.startswith('Recovery: agent-kit pr-watch --recover '))
+                identifier = command.split()[-1]
+                self.finished(env, identifier)
+                saved = Path(env['SEND_LOG']).read_text().splitlines()
+                sends = [json.loads(line) for line in saved]
+                self.assertTrue(all(target == identity == caller and flags == ['--no-wait', '--behavior', 'queue']
+                                    for target, _, identity, flags in sends))
+                self.assertEqual(len(sends), 3)
+                again = self.cli(env, *args)
+                self.assertIn(identifier, again.stdout)
+                snapshot = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--snapshot', '--head', HEAD)
+                self.assertEqual(snapshot.returncode, 0, snapshot.stderr)
+                data = json.loads(snapshot.stdout)
+                self.assertEqual(data['head'], HEAD)
+                self.assertEqual(data['threads'], {'right': True})
+                self.assertEqual(set(data['reviews']), {'42'})
+                self.assertEqual(data['codex'], 'clean' if connector else None)
+                self.assertEqual(Path(env['SEND_LOG']).read_text().splitlines(), saved)
+
+    def test_foreground_override_returns_a_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'agent-codex', 'paseo', False)
+            result = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--foreground', '--review-wait', '0s')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sent = json.loads(Path(env['SEND_LOG']).read_text())
+            self.assertEqual(sent[0], 'agent-codex')
+            self.assertIn('Overall: pass', sent[1])
+            self.assertNotIn('Recovery:', result.stdout)
+
+    def test_running_watch_rejects_conflicting_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'agent-codex', 'paseo', False)
+            args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '10m')
+            started = self.cli(env, *args)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            fields = dict(line.split(': ', 1) for line in started.stdout.splitlines())
+            try:
+                again = self.cli(env, *args)
+                self.assertIn(f"PID: {fields['PID']}", again.stdout)
+                conflict = self.cli(env, *args, '--required-only', '--no-post')
+                self.assertNotEqual(conflict.returncode, 0)
+                self.assertIn('already running with different options', conflict.stderr)
+                self.assertIn(fields['Watch'], conflict.stderr)
+            finally:
+                try:
+                    os.kill(int(fields['PID']), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+    def test_explicit_background_keeps_completion_receipt_and_review_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'caller', 'paseo', False)
+            result = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--notify', 'recipient',
+                              '--background', '--review-wait', '1s')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fields = dict(line.split(': ', 1) for line in result.stdout.splitlines())
+            outbox = Path(env['HEAVY_STATE_DIR']) / 'notifications' / (fields['Notification'] + '.json')
+            for _ in range(100):
+                row = json.loads(outbox.read_text())
+                if row['state'] == 'accepted':
+                    break
+                time.sleep(.025)
+            self.assertEqual(row['state'], 'accepted')
+            self.assertIn('Overall: review timeout', row['report'])
+            self.assertNotIn('Watch', fields)
+            delivered = [json.loads(line) for line in Path(env['SEND_LOG']).read_text().splitlines()]
+            self.assertEqual(len(delivered), 2)
+            self.assertTrue(all(target == 'recipient' and identity == 'caller' and flags == ['--no-wait']
+                                for target, _, identity, flags in delivered))
+
+    def test_explicit_event_target_uses_verified_native_caller_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'native-agent', 'codex', True)
+            result = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--events', '--notify', 'other-agent',
+                              '--review-wait', '0s')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fields = dict(line.split(': ', 1) for line in result.stdout.splitlines())
+            self.finished(env, fields['Watch'])
+            for line in Path(env['SEND_LOG']).read_text().splitlines():
+                target, _, identity, flags = json.loads(line)
+                self.assertEqual((target, identity, flags), ('other-agent', 'native-agent',
+                                                             ['--no-wait', '--behavior', 'queue']))
+
+    def test_reused_pid_without_a_lease_does_not_block_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'caller', 'paseo', False)
+            args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s')
+            result = self.cli(env, *args)
+            fields = dict(line.split(': ', 1) for line in result.stdout.splitlines())
+            identifier = fields['Watch']
+            self.finished(env, identifier)
+            subscription = Path(env['HEAVY_STATE_DIR']) / 'notifications' / 'pr-watch' / (identifier + '.json')
+            row = json.loads(subscription.read_text())
+            row.update(state='watching', pid=os.getpid(), expires_at=time.time() + 60)
+            subscription.write_text(json.dumps(row))
+            receipt = self.cli(env, '--recover', identifier)
+            self.assertEqual(json.loads(receipt.stdout)['state'], 'interrupted')
+            restarted = self.cli(env, *args)
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+            self.assertNotIn(f'PID: {os.getpid()}\n', restarted.stdout)
+            self.assertEqual(len(self.finished(env, identifier)['events']), 3)
+
+    def test_recovery_probe_and_restart_are_serialized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = self.setup_fixture(directory, 'caller', 'paseo', False)
+            env['GH_HOST'] = 'github.com'
+            identifier = watch.events.subscription_id('github.com', 'owner/repo', 7, HEAD, 'caller')
+            lease_entered = Event()
+            release_lease = Event()
+            real_lease = watch.events.lease
+
+            @contextmanager
+            def paused_lease(watch_id):
+                with real_lease(watch_id) as lease:
+                    lease_entered.set()
+                    if not release_lease.wait(5):
+                        raise TimeoutError('test did not release recovery lease')
+                    yield lease
+
+            with patch.dict(os.environ, {'HEAVY_STATE_DIR': env['HEAVY_STATE_DIR']}):
+                with watch.events.record(identifier) as (path, _):
+                    watch.notifications.save(path, {'id': identifier, 'pid': os.getpid(), 'state': 'watching',
+                                                    'expires_at': time.time() + 60, 'events': [], 'snapshot': {}})
+                with patch.object(watch.events, 'lease', side_effect=paused_lease), ThreadPoolExecutor() as pool:
+                    recovery = pool.submit(watch.events.recover, identifier)
+                    try:
+                        self.assertTrue(lease_entered.wait(5))
+                        args = [str(TOOL), '--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s']
+                        with subprocess.Popen(args, env=env, text=True, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE) as restart:
+                            try:
+                                with self.assertRaises(subprocess.TimeoutExpired):
+                                    restart.communicate(timeout=.5)
+                            finally:
+                                release_lease.set()
+                            stdout, stderr = restart.communicate(timeout=10)
+                            self.assertEqual(restart.returncode, 0, stderr)
+                    finally:
+                        release_lease.set()
+                    self.assertEqual(recovery.result(timeout=5)['state'], 'interrupted')
+                self.assertIn(f'Watch: {identifier}', stdout)
+                self.assertNotIn(f'PID: {os.getpid()}\n', stdout)
+                self.assertEqual(len(self.finished(env, identifier)['events']), 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

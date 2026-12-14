@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import notifications
 import machine
+from agent_liveness import caller_agent
+import pr_watch_events as events
 import pr_watch_policy as policy
 
 
@@ -33,18 +35,24 @@ def duration(value):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument("--repo", required=True, help="OWNER/REPO")
-    p.add_argument("--pr", type=int, required=True)
-    p.add_argument("--notify", required=True, help="Paseo agent ID")
+    p.add_argument("--repo", help="OWNER/REPO")
+    p.add_argument("--pr", type=int)
+    p.add_argument("--notify", help="Paseo agent ID (defaults to the calling agent)")
     p.add_argument("--notify-fallback")
-    p.add_argument("--_notification",help=argparse.SUPPRESS)
+    p.add_argument("--_watch", help=argparse.SUPPRESS)
+    p.add_argument("--_notification", help=argparse.SUPPRESS)
+    p.add_argument("--events", action="store_true", help="use detached state-change events with an explicit recipient")
     p.add_argument("--required-only", action="store_true", help="watch only branch-protection required checks (repos with protection only)")
     p.add_argument("--no-checks-grace", type=duration, default=600, help="how long an empty check list counts as still pending (default 10m)")
     p.add_argument("--head")
     p.add_argument("--timeout", type=duration, default=3 * 3600)
     p.add_argument("--review-wait", type=duration, default=30 * 60)
     p.add_argument("--interval", type=int, default=60)
-    p.add_argument("--background", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--background", action="store_true", help="detach (default inside a recognized agent)")
+    mode.add_argument("--foreground", action="store_true", help="wait for a final report in this process")
+    mode.add_argument("--snapshot", action="store_true", help="query current state once without sending or posting")
+    mode.add_argument("--recover", metavar="ID", help="read saved observations and event delivery receipts")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-fail-fast", action="store_true", help="wait for all checks even after a failure")
     p.add_argument("--no-post", action="store_true", help="do not post on-demand Codex requests")
@@ -91,6 +99,13 @@ def get_head(repo, pr):
     return json_cmd(["gh", "pr", "view", str(pr), "-R", repo, "--json", "headRefOid"])["headRefOid"]
 
 
+def get_pr(repo, pr):
+    row = json_cmd(['gh', 'pr', 'view', str(pr), '-R', repo, '--json', 'headRefOid,state'])
+    if row['state'] not in ('OPEN', 'CLOSED', 'MERGED') or not policy.valid_sha(row['headRefOid']):
+        raise ValueError('invalid PR head or state')
+    return row['headRefOid'], row['state']
+
+
 def actions_run_id(repo, check):
     link = urlsplit(check.get('link') or '')
     if link.scheme != 'https' or link.netloc.lower() != (os.environ.get('GH_HOST') or 'github.com').lower():
@@ -111,7 +126,48 @@ def run_matches_pr(run, pr):
     return not associated or any(item['number'] == pr for item in associated)
 
 
-def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
+def optional_review_checks(repo, pr, head, linked, latest, required_cmd):
+    candidates = [
+        check for check, run_id in linked
+        if (run := latest.get(run_id)) and run.get('event') in ('pull_request_review', 'pull_request_review_comment')
+        and run.get('status') == 'completed' and run.get('conclusion') in ('cancelled', 'skipped')
+        and (check.get('bucket') in ('cancel', 'skipping') or check.get('state') in ('CANCELLED', 'SKIPPED'))
+        and run_matches_pr(run, pr)
+    ]
+    if not candidates or not required_cmd:
+        return []
+    try:
+        required = check_rows(required_cmd)
+        if any(row['bucket'] not in ('pass', 'skipping') for row in required):
+            return []
+        names = {row['name'] for row in required}
+        optional = [row for row in candidates if row['name'] not in names]
+        if not optional:
+            return []
+        matching = {(row.get('link'), row.get('bucket')) for row, _ in linked}
+        verified = {}
+        pr_passed = False
+        for check in required:
+            run_id = actions_run_id(repo, check)
+            if not run_id or (check.get('link'), check['bucket']) not in matching:
+                return []
+            if run_id not in verified:
+                verified[run_id] = json_cmd(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}'])
+            run = verified[run_id]
+            conclusions = ('success',) if check['bucket'] == 'pass' else ('success', 'skipped')
+            if (run['id'] != run_id or run['head_sha'] != head or run['status'] != 'completed'
+                    or run['conclusion'] not in conclusions or not run_matches_pr(run, pr)):
+                return []
+            pr_passed |= run['event'] == 'pull_request' and check['bucket'] == 'pass'
+        if pr_passed:
+            return optional
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        # Without the required projection and exact-head run proof, keep every check.
+        pass
+    return []
+
+
+def follow_replacement_checks(repo, pr, head, checks, superseded, completed, required_cmd=None):
     """Keep waiting for proven replacements even if the stale check rows disappear."""
     linked = [(check, actions_run_id(repo, check)) for check in checks]
     candidates = set(superseded.values())
@@ -127,6 +183,15 @@ def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
                 raise ValueError('Replacement run does not match the watched head')
             continue
         latest[run_id] = details
+    optional = optional_review_checks(repo, pr, head, linked, latest, required_cmd)
+    optional_runs = {run_id for check, run_id in linked if check in optional}
+    linked = [(check, run_id) for check, run_id in linked if check not in optional]
+    represented = {run_id for _, run_id in linked}
+    optional_runs -= represented
+    relevant = (represented | set(superseded.values())) - optional_runs
+    for run_id, details in sorted(latest.copy().items()):
+        if run_id not in relevant:
+            continue
         if details['conclusion'] != 'cancelled':
             continue
         origin = run_origin(details)
@@ -150,10 +215,9 @@ def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
             progress('checks', head, f'cancelled run {run_id} superseded by {replacement_id}')
 
     active = [check for check, run_id in linked if run_id not in superseded]
-    represented = {run_id for _, run_id in linked}
     confirm = []
     completed_now = {}
-    for run_id in sorted(set(superseded.values()) - superseded.keys()):
+    for run_id in sorted(set(superseded.values()) - superseded.keys() - optional_runs):
         replacement = latest[run_id]
         pending = {'name': f"{replacement['name']} replacement run {run_id}", 'bucket': 'pending'}
         if replacement['status'] == 'completed':
@@ -163,6 +227,13 @@ def follow_replacement_checks(repo, pr, head, checks, superseded, completed):
         elif completed_now[run_id] != completed.get(run_id):
             # This check snapshot predates our observation of run completion.
             confirm.append(pending)
+    # A proven optional terminal replacement no longer needs synthetic pending
+    # checks, even if its projected rows disappear on the next poll.
+    while optional_runs:
+        retired = {run_id for run_id, successor in superseded.items() if successor in optional_runs}
+        for run_id in retired:
+            del superseded[run_id]
+        optional_runs = retired
     completed.clear()
     completed.update(completed_now)
     return active, confirm
@@ -180,8 +251,9 @@ def check_rows(cmd):
 
 def check_snapshot(opts, head, cmd, superseded, completed):
     checks = check_rows(cmd)
+    required_cmd = None if opts.required_only else [*cmd[:6], '--required', *cmd[6:]]
     try:
-        return follow_replacement_checks(opts.repo, opts.pr, head, checks, superseded, completed)
+        return follow_replacement_checks(opts.repo, opts.pr, head, checks, superseded, completed, required_cmd)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         if opts.no_fail_fast:
             raise
@@ -315,30 +387,95 @@ def make_report(repo, pr, head, status, failures, review=None, *, expired=None,
     return '\n'.join(lines)[:3900]
 
 
-def detached(opts):
+def watch_log(opts):
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", opts.repo)
     logdir = Path(os.environ.get("PR_WATCH_LOG_DIR", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "pr-watch")))
     logdir.mkdir(parents=True, exist_ok=True)
-    logfile = logdir / f"{safe_repo}-{opts.pr}-{stamp}.log"
-    identifier=None if opts.dry_run else notifications.register("pr-watch",opts.notify,opts.notify_fallback,logfile)
-    child = [sys.executable, str(Path(__file__).resolve())] + [x for x in sys.argv[1:] if x != "--background"]
-    if identifier: child += ["--_notification",identifier]
-    with logfile.open("ab") as out:
-        proc = subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                start_new_session=True, close_fds=True)
-    if identifier: notifications.attach(identifier,proc.pid)
-    print(f"PID: {proc.pid}\nLog: {logfile}\nNotification: {identifier}")
+    return logdir, f'{safe_repo}-{opts.pr}-{stamp}'
+
+
+def detached_completion(opts, caller):
+    logdir, prefix = watch_log(opts)
+    logfile = logdir / f'{prefix}.log'
+    identifier = None
+    if not opts.dry_run:
+        identifier = notifications.register('pr-watch', opts.notify, opts.notify_fallback, logfile, caller=caller)
+    extra = ('--_notification', identifier) if identifier else ()
+    proc = launch_watch(logfile, *extra)
+    if identifier:
+        notifications.attach(identifier, proc.pid)
+    print(f'PID: {proc.pid}\nLog: {logfile}\nNotification: {identifier}')
+
+
+def detached(opts, caller):
+    logdir, prefix = watch_log(opts)
+    head = opts.head or get_pr(opts.repo, opts.pr)[0]
+    if not policy.valid_sha(head):
+        raise ValueError('detached watch requires a full head SHA')
+    route = notifications.route_for(opts.notify, opts.notify_fallback)
+    identifier = events.subscription_id(os.environ.get('GH_HOST') or 'github.com', opts.repo, opts.pr, head, route[0])
+    settings = {'required_only': opts.required_only, 'no_fail_fast': opts.no_fail_fast,
+                'no_post': opts.no_post, 'interval': max(60, opts.interval), 'timeout': opts.timeout,
+                'review_wait': opts.review_wait, 'no_checks_grace': opts.no_checks_grace,
+                'notify_fallback': notifications.agent_id(opts.notify_fallback), 'caller': caller}
+    with events.record(identifier) as (path, previous), events.lease(identifier) as lease:
+        if lease is None:
+            if not previous:
+                raise ValueError('watch lease has no saved registration')
+            if previous.get('settings') != settings:
+                raise ValueError(f'watch {identifier} is already running with different options. '
+                                 f'Inspect it with agent-kit pr-watch --recover {identifier}')
+            pid, logfile = previous['pid'], previous['log']
+        else:
+            logfile = logdir / f'{prefix}-{identifier[:8]}.log'
+            proc = launch_watch(logfile, '--_watch', identifier, lease=lease)
+            pid = proc.pid
+            row = {**(previous or {}), 'id': identifier, 'repo': opts.repo, 'pr': opts.pr, 'head': head,
+                   'state': 'watching', 'route': route, 'caller': caller, 'pid': pid,
+                   'log': str(logfile), 'settings': settings}
+            row.setdefault('events', [])
+            row.setdefault('snapshot', {})
+            notifications.save(path, row)
+    print(f'Watch: {identifier}\nHead: {head}\nPID: {pid}\nLog: {logfile}\n'
+          f'Recovery: agent-kit pr-watch --recover {identifier}')
+
+
+def launch_watch(logfile, *extra, lease=None):
+    args = [x for x in sys.argv[1:] if x != '--background']
+    child = [sys.executable, str(Path(__file__).resolve()), *args, *extra]
+    with logfile.open('ab') as out:
+        return subprocess.Popen(child, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True, pass_fds=(lease,) if lease is not None else ())
 
 
 def main():
-    opts = parser().parse_args()
-    if not re.fullmatch(r"[^/]+/[^/]+", opts.repo) or opts.pr < 1:
-        parser().error("--repo must be OWNER/REPO and --pr must be positive")
-    if opts.background:
-        detached(opts)
+    cli = parser()
+    opts = cli.parse_args()
+    if opts.recover:
+        print(json.dumps(events.recover(opts.recover), indent=2))
         return 0
-    identifier=None if opts.dry_run else (opts._notification or notifications.register('pr-watch',opts.notify,opts.notify_fallback))
+    if not opts.repo or not re.fullmatch(r"[^/]+/[^/]+", opts.repo) or not opts.pr or opts.pr < 1:
+        cli.error("--repo must be OWNER/REPO and --pr must be positive")
+    if opts._watch:
+        return watch_events(opts, opts._watch)
+    if opts.snapshot:
+        return watch_events(opts)
+    caller = caller_agent() if not opts._notification else None
+    implicit = opts.notify is None
+    opts.notify = opts.notify or caller
+    if not opts.notify and not opts.dry_run:
+        cli.error("--notify is required outside a recognized agent")
+    if opts.events and (opts.foreground or opts.dry_run):
+        cli.error("--events requires a live detached watch")
+    if not opts._notification and (opts.events or (implicit and caller and not opts.foreground and not opts.dry_run)):
+        detached(opts, caller)
+        return 0
+    if opts.background:
+        detached_completion(opts, caller)
+        return 0
+    identifier = None if opts.dry_run else (opts._notification or notifications.register(
+        'pr-watch', opts.notify, opts.notify_fallback, caller=caller))
     if identifier: notifications.attach(identifier,os.getpid())
     try:
         return watch(opts,identifier)
@@ -347,20 +484,257 @@ def main():
         raise
 
 
-def watch(opts,identifier):
+def review_config():
     try:
         overlay = machine.project_overlay()
     except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
         # Watching a remote PR never requires an enrolled, valid local project.
         overlay = {}
-    config = machine.pr_watch(overlay)
-    enabled = config['codex_request'] == 'on-demand' or 'review_carryover_verifier' in config
-    notes = []; carried = None; root = None
-    try:
-        if enabled: root = policy.git(Path.cwd(), 'rev-parse', '--show-toplevel')
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        notes.append('codex request undetermined: '+str(exc))
-        enabled = False
+    return machine.pr_watch(overlay)
+
+
+def review_root(config, notes):
+    if config['codex_request'] == 'on-demand' or 'review_carryover_verifier' in config:
+        try:
+            return policy.git(Path.cwd(), 'rev-parse', '--show-toplevel')
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            notes.append('codex request undetermined: '+str(exc))
+    return None
+
+
+def apply_review_policy(opts, config, root, head, review, notes):
+    carried = None
+    if review.outcome is None and 'review_carryover_verifier' in config:
+        try:
+            completed, _, _ = policy.history(opts.repo, opts.pr)
+            earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
+            if earlier:
+                carried, reason = policy.verify(config['review_carryover_verifier'], root, opts.repo, opts.pr, head, earlier)
+                if reason:
+                    notes.append('Review carry-over declined: '+reason)
+        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+            notes.append('Review carry-over unavailable: '+str(exc))
+    blocked = False
+    carry_eligible = bool(carried)
+    if carried:
+        # Refresh mutable blockers after verification.
+        try:
+            review = policy.review_evidence(opts.repo, opts.pr, head)
+            blocked = review.blocks_carryover or policy.unresolved(opts.repo, opts.pr)
+        except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
+            carried = None
+            notes.append('Review carry-over declined: current blockers unavailable')
+    if config['codex_request'] == 'on-demand':
+        try:
+            note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, carry_eligible)
+            if note:
+                notes.append(note)
+        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+            notes.append('codex request undetermined: '+str(exc))
+    return review, carried, blocked
+
+
+def checks_command(opts):
+    cmd = ['gh', 'pr', 'checks', str(opts.pr), '-R', opts.repo, '--json', 'name,state,bucket,link,workflow']
+    if opts.required_only:
+        cmd.insert(6, '--required')
+    return cmd
+
+
+def confirmed_checks(opts, head, cmd, superseded, completed):
+    checks, confirm = check_snapshot(opts, head, cmd, superseded, completed)
+    if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
+        checks, confirm = check_snapshot(opts, head, cmd, superseded, completed)
+    return checks + confirm
+
+
+def review_arrivals(opts, head):
+    rows = policy.api(opts.repo, f'pulls/{opts.pr}/reviews')
+    submitted = {str(row['id']): row['state'] for row in rows
+                 if row.get('commit_id') == head and row.get('state') in policy.SUBMITTED}
+    return {'reviews': submitted}, rows
+
+
+def thread_state(opts, head):
+    result = {}
+    for thread in policy.review_threads(opts.repo, opts.pr, exact=True):
+        first = next(iter(thread['comments']['nodes']), None)
+        if first and (first.get('originalCommit') or {}).get('oid') == head:
+            result[thread['id']] = thread['isResolved']
+    return {'threads': result}
+
+
+OBSERVATION_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
+
+
+def carryover_report(carried, status):
+    return (f'Codex review: {status} from {carried["carried_from"]}\n'
+            'Original review provenance: ' + json.dumps(carried['original_review_provenance'], sort_keys=True))
+
+
+def watch_events(opts, identifier=None):
+    previous = {}
+    if identifier:
+        with events.record(identifier) as (_, row):
+            if not row or row['pid'] != os.getpid():
+                return 1
+            head = row['head']
+            previous = row['snapshot']
+        events.drain(row)
+    else:
+        head = opts.head or get_pr(opts.repo, opts.pr)[0]
+    if not policy.valid_sha(head):
+        raise ValueError('snapshot requires a full head SHA')
+    notes = []
+    config = review_config() if identifier else {}
+    root = review_root(config, notes) if identifier else None
+    started = time.monotonic()
+    ci_deadline = started + opts.timeout
+    lifetime = ci_deadline + opts.review_wait + opts.timeout
+    review_deadline = None
+    interval = max(60, opts.interval)
+    saved_checks = previous.get('check_tracking', {})
+    superseded_runs = {int(key): value for key, value in saved_checks.get('superseded', {}).items()}
+    completed_runs = {int(key): value for key, value in saved_checks.get('completed', {}).items()}
+    errors = {}
+    carried = previous.get('carryover')
+    policy_done = bool(carried or previous.get('codex'))
+    previous_ci = previous.get('ci')
+    cmd = checks_command(opts)
+
+    def observe(label, query):
+        if errors.get(label, (0, ''))[0] >= 5:
+            return None
+        try:
+            result = query()
+        except OBSERVATION_ERRORS as exc:
+            count = errors.get(label, (0, ''))[0] + 1
+            errors[label] = count, poll_error(exc)
+            return None
+        errors.pop(label, None)
+        return result
+
+    while True:
+        now = time.monotonic()
+        # A check and review observation belongs to the pinned head only after
+        # the closing head check. Keep its in-memory state transactional too.
+        verified_state = (superseded_runs, completed_runs, previous_ci, ci_deadline,
+                          review_deadline, carried, policy_done)
+        current = observe('head', lambda: get_pr(opts.repo, opts.pr))
+        update, ci_report = {}, None
+        if current == (head, 'OPEN'):
+            superseded, completed = superseded_runs.copy(), completed_runs.copy()
+            checks = observe('CI', lambda: confirmed_checks(opts, head, cmd, superseded, completed))
+            if checks is not None:
+                superseded_runs, completed_runs = superseded, completed
+                update['check_tracking'] = {'superseded': superseded, 'completed': completed}
+                waiting = [row for row in checks if row.get('bucket') == 'pending']
+                failed = [row for row in checks if row.get('bucket') in ('fail', 'cancel')]
+                if failed and (not opts.no_fail_fast or not waiting):
+                    ci = 'fail'
+                elif checks and not waiting:
+                    ci = 'pass'
+                elif not checks and (not identifier or now - started >= opts.no_checks_grace):
+                    ci = 'no checks'
+                else:
+                    ci = 'pending'
+                if ci == 'pending':
+                    if review_deadline is not None and previous_ci != 'pending':
+                        ci_deadline = min(now + opts.timeout, lifetime)
+                        review_deadline = None
+                    if identifier and time.monotonic() >= ci_deadline:
+                        ci = 'timeout'
+                update['ci'] = ci
+                if identifier and ci != 'pending' and ci != previous_ci:
+                    ci_report = (f'CI: {ci.upper()}\n' +
+                                 make_report(opts.repo, opts.pr, head, ci, failed, pending=waiting if failed else ()))
+                previous_ci = ci
+                if ci not in ('pending', 'timeout') and review_deadline is None:
+                    review_deadline = min(now + opts.review_wait, lifetime)
+            elif errors.get('CI', (0, ''))[0] >= 5:
+                update['ci'] = 'polling failed'
+                ci_report = (f'PR watch: {opts.repo}#{opts.pr}\nHead: {head}\nCI: POLLING FAILED\n'
+                             + errors['CI'][1])
+                if review_deadline is None:
+                    review_deadline = min(now + opts.review_wait, lifetime)
+
+            if update.get('ci') != 'timeout':
+                review = None
+                reviews = observe('submitted reviews', lambda: review_arrivals(opts, head))
+                if reviews is not None:
+                    submitted, raw_reviews = reviews
+                    update.update(submitted)
+                    review = observe('Codex review', lambda: policy.review_evidence(
+                        opts.repo, opts.pr, head, reviews=raw_reviews))
+                if carried:
+                    if review and review.outcome:
+                        update['review_policy'] = 'Exact-head Codex verdict supersedes carried review.'
+                        update['carryover'] = carried = None
+                    else:
+                        unresolved = observe('carry-over blockers', lambda: policy.unresolved(opts.repo, opts.pr))
+                        if unresolved or (review and review.blocks_carryover):
+                            status = 'blocked'
+                        elif unresolved is None or review is None:
+                            status = 'unverified'
+                        else:
+                            status = 'carried'
+                        update['review_policy'] = carryover_report(carried, status)
+                elif review is not None and root and not policy_done and update.get('ci') == 'pass':
+                    review, carried, blocked = apply_review_policy(opts, config, root, head, review, notes)
+                    policy_done = bool(carried or review.outcome)
+                    if carried:
+                        update['carryover'] = carried
+                        update['review_policy'] = carryover_report(carried, 'blocked' if blocked else 'carried')
+                if review is not None:
+                    update['codex'] = review.outcome
+                    update['codex_findings'] = [list(finding) for finding in sorted(review.findings)]
+                threads = observe('review threads', lambda: thread_state(opts, head))
+                if threads is not None:
+                    update.update(threads)
+            current = observe('head verification', lambda: get_pr(opts.repo, opts.pr))
+        if current != (head, 'OPEN'):
+            (superseded_runs, completed_runs, previous_ci, ci_deadline,
+             review_deadline, carried, policy_done) = verified_state
+        if current is None:
+            update, ci_report = {}, None
+        elif current[1] != 'OPEN':
+            update = {'watch': 'PR is ' + current[1].lower() + '.', 'pr_state': current[1]}
+            ci_report = None
+        elif current[0] != head:
+            update = {'watch': 'Superseded head. Current head: ' + current[0]}
+            ci_report = None
+        if not identifier:
+            print(json.dumps({'repo': opts.repo, 'pr': opts.pr, 'head': head, **update,
+                              'errors': {name: error for name, (_, error) in errors.items()}}, sort_keys=True))
+            return int(bool(errors or 'watch' in update))
+
+        deadline = review_deadline if review_deadline is not None else ci_deadline
+        remaining = deadline - time.monotonic()
+        if 'watch' not in update:
+            incomplete = {name: detail for name, (count, detail) in errors.items() if count >= 5 or remaining <= 0}
+            head_problem = incomplete.get('head') or incomplete.get('head verification')
+            if head_problem:
+                update['watch'] = 'Cannot verify the watched head: ' + head_problem
+            else:
+                update['observation_errors'] = incomplete
+            if remaining <= 0 and update.get('ci') == 'pending':
+                update['ci'] = 'timeout'
+        if notes:
+            for note in dict.fromkeys(notes):
+                progress('review', head, note)
+            notes.clear()
+        events.publish(identifier, update, ci_report)
+        if 'watch' in update or update.get('ci') == 'timeout' or remaining <= 0:
+            events.finish(identifier)
+            return 0
+        time.sleep(min(interval, remaining))
+
+
+def watch(opts,identifier):
+    config = review_config()
+    notes = []; carried = None
+    root = review_root(config, notes)
+    enabled = root is not None
     interval = max(60, opts.interval)
     head = opts.head
     started = time.monotonic()
@@ -377,16 +751,12 @@ def watch(opts,identifier):
                 progress('checks', head, 'superseded')
                 status = "superseded head"
                 break
-            cmd = ["gh", "pr", "checks", str(opts.pr), "-R", opts.repo, "--json", "name,state,bucket,link,workflow"]
-            if opts.required_only: cmd.insert(6, "--required")
-            checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
-            if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
-                checks, confirm = check_snapshot(opts, head, cmd, superseded_runs, completed_runs)
-                if get_head(opts.repo, opts.pr) != head:
-                    progress('checks', head, 'superseded')
-                    status = 'superseded head'
-                    break
-            checks.extend(confirm)
+            cmd = checks_command(opts)
+            checks = confirmed_checks(opts, head, cmd, superseded_runs, completed_runs)
+            if get_head(opts.repo, opts.pr) != head:
+                progress('checks', head, 'superseded')
+                status = 'superseded head'
+                break
             pending = [c for c in checks if c.get("bucket") == "pending"]
             failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
             passed = sum(c.get('bucket') in ('pass', 'skipping') for c in checks)
@@ -436,34 +806,8 @@ def watch(opts,identifier):
                     break
                 review = policy.review_evidence(opts.repo, opts.pr, head)
                 if enabled:
-                    if review.outcome is None and 'review_carryover_verifier' in config:
-                        try:
-                            completed, _, _ = policy.history(opts.repo, opts.pr)
-                            earlier = None if any(sha == head for _, sha in completed) else next((sha for _, sha in completed), None)
-                            if earlier:
-                                carried, reason = policy.verify(config['review_carryover_verifier'], root,
-                                                                opts.repo, opts.pr, head, earlier)
-                                if reason: notes.append('Review carry-over declined: '+reason)
-                        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                            notes.append('Review carry-over unavailable: '+str(exc))
-                    carry_eligible = bool(carried)
-                    if carried:
-                        # Verification is not a current-head review or a PASS. Refresh
-                        # all mutable blockers after the verifier has returned.
-                        try:
-                            review = policy.review_evidence(opts.repo, opts.pr, head)
-                            blocked = (review.blocks_carryover
-                                       or policy.unresolved(opts.repo, opts.pr))
-                            if blocked: status = 'blocked'
-                        except (subprocess.CalledProcessError, ValueError, OSError, KeyError, TypeError):
-                            carried = None
-                            notes.append('Review carry-over declined: current blockers unavailable')
-                    if config['codex_request'] == 'on-demand':
-                        try:
-                            note = policy.request_review(root, opts.repo, opts.pr, head, opts.no_post, carry_eligible)
-                            if note: notes.append(note)
-                        except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                            notes.append('codex request undetermined: '+str(exc))
+                    review, carried, blocked = apply_review_policy(opts, config, root, head, review, notes)
+                    if blocked: status = 'blocked'
                     if get_head(opts.repo, opts.pr) != head:
                         progress('review', head, 'superseded', review_until)
                         status = 'superseded head'; carried = None
@@ -506,6 +850,6 @@ def watch(opts,identifier):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except subprocess.CalledProcessError as exc:
-        print(f"pr-watch: command failed: {shlex.join(exc.cmd)}", file=sys.stderr)
+    except (subprocess.SubprocessError, ValueError) as exc:
+        print(f"pr-watch: {poll_error(exc) if isinstance(exc, subprocess.SubprocessError) else exc}", file=sys.stderr)
         raise SystemExit(2)

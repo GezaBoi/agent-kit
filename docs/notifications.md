@@ -12,19 +12,33 @@ dispatch. Paseo exposes no plugin hook to filter these callbacks before the wake
 
 app friction `000000000001` concerns reviewer completion wakes and forwards
 through the Lead to the Orchestrator. The shared delivery rule avoids producing
-duplicate acknowledgments and unchanged interim forwards, while explicitly
-reporting questions, errors, permission needs, completions and material status
-changes from notification-only turns, including already-followed turns. Pure
-reports to a caller use `send_agent_prompt` with `notifyOnFinish:false` or
-`paseo send --no-wait CALLER_ID "REPORT"` when MCP is unavailable. Keep native callbacks enabled
-for delegated work. Fleet-watch-managed heartbeats still end blocked runs with one
-stable `BLOCKED: <description>` line, report first or changed status, and route
+duplicate acknowledgments and unchanged interim forwards. Keep routine progress
+and waiting status in the deliverable’s `board next` and `board log` entries.
+Supervisors read those entries at decision points. Send new or changed blockers,
+questions, permission needs, errors and completions promptly and once, including
+on already-followed turns. Pure reports to a caller use `send_agent_prompt`
+with `notifyOnFinish:false` or `paseo send --no-wait CALLER_ID "REPORT"` when
+MCP is unavailable. Keep native callbacks enabled for delegated work.
+Fleet-watch-managed heartbeats end blocked runs with one stable
+`BLOCKED: <description>` line, report new or changed blockers, and route
 human gates through the board.
 
 ## Heavy and PR watch outbox
 
-`heavy --background --notify AGENT_ID` and `pr-watch --notify AGENT_ID`
-register a report before work starts. Both accept `--notify-fallback AGENT_ID`.
+Inside an agent, `agent-kit pr-watch --repo OWNER/REPO --pr NUMBER` registers an
+exact-head subscription and immediately prints its recovery command. Use the
+printed `agent-kit pr-watch --recover ID` to review past observations and their
+delivery states. Use `agent-kit pr-watch --snapshot --repo OWNER/REPO --pr NUMBER
+--head FULL_SHA` for a fresh read without dispatching callbacks. Exact-head
+observations are committed before delivery. Each event gets a durable outbox ID
+and uses the same bounded routing as heavy completion. An interrupted or
+stopped worker can be restarted with the same registration command and head.
+The worker holds its registration lease until it exits. Use
+`--events --notify AGENT_ID` for a detached event watch with an explicit recipient.
+
+`heavy --background --notify AGENT_ID` and `pr-watch --foreground --notify AGENT_ID`
+register a completion report before work starts. Both tools accept
+`--notify-fallback AGENT_ID`.
 Without it, the target’s parent agent is inspected and recorded at submission;
 a later parent change does not silently redirect ownership. Pass an explicit
 orchestrator fallback for root agents or when ancestry cannot be inspected.
@@ -48,9 +62,11 @@ Each recipient still gets an initial probe bounded to 15 seconds, even if that
 window is exhausted. Every skipped or attempted route records its reason and
 probe count, including the last probe error. Archived recipients are never sent
 to, even when persistent: normal send can revive archived agents.
-Normal `paseo send ID REPORT --no-wait` can load closed persistent runtimes while
-preserving provenance; the notifier does not restart providers or impersonate a
-human sender.
+Subscription events use `paseo send ID REPORT --no-wait --behavior queue`
+so they wait for an active turn to finish. Heavy-job and synchronous or legacy
+background PR completion reports use Paseo's default send behavior. A PR
+watcher retains the verified caller ID separately from its chosen recipient
+and carries that identity to the send process.
 After queue acknowledgement it checks for an active recipient, allowing ten
 seconds for recovery (`AGENT_KIT_NOTIFY_RESUME_WAIT` overrides this worker wait).
 Unavailable/nonpersistent recipients, failed sends or unconfirmed recovery route

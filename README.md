@@ -512,7 +512,7 @@ earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`. `live_running_status`
 applies that precedence only to deliverables with current live agent evidence.
 
-`board check --stale [--days N] [--idle-hours N] [--all]` emits JSON with a
+`board check --stale [--days N] [--idle-hours N] [--polling] [--all]` emits JSON with a
 `lint_command` pointer. `board check stale` accepts the same flags and returns
 the same JSON. The check is read-only, including on legacy boards. With
 `--all`, results include a row per known repository and can be requested from
@@ -531,6 +531,17 @@ The `findings` list for each repository includes these checks:
   owner of a planned or in-progress deliverable using last-known Paseo
   records. Idle and closed owners require a known last activity older than
   `--idle-hours` (default 24).
+- `--polling` adds `agent_polling` findings for running deliverable owners and
+  their direct children. The check considers up to 16 distinct Paseo tool calls
+  from the last 20 minutes and requires at least eight calls, with at least
+  75% attributable to repeated waits or status observations of the same
+  target. Each counted pattern must appear at least three times.
+  Findings contain the agent, supervisor, counts and suggested notifier.
+  Missing, oversized, or ambiguous evidence yields no finding. A child’s
+  deliverable label selects its lane when its supervisor owns several. External
+  supervisors can route the finding once per observed episode using the
+  repository key, deliverable and agent as the deduplication key. The check
+  sends no messages and never includes raw tool calls in its output.
 - `next_already_merged` covers actions such as `Merge commit abc1234 into main`
   when local Git proves integration through the local `origin/HEAD` target or
   `origin/main`. PR-only actions and subject suffixes such as `(#PR_NUMBER)` do
@@ -801,34 +812,48 @@ project-orchestrator confirmation.
   Logs can contain command secrets: choose commands carefully and inspect only
   relevant failure ranges. See [instruction sizes](docs/instruction-sizes.md).
 
-* `agent-kit pr-watch --repo OWNER/REPO --pr 123 --notify AGENT_ID --background`:
-  bounded exact-head GitHub check/review report. Watches all checks by default;
-  `--required-only` opts into protected-branch requirements. An empty check list
-  waits for registration until `--no-checks-grace` (10 minutes by default), then
-  reports `no checks`; it never reports an empty set as passing. `--dry-run` prints
-  without sending. Failures and standalone cancellations notify immediately,
-  listing pending checks that were not awaited. `--no-fail-fast` waits for all
-  checks. When GitHub Actions confirms a cancelled run has a newer run for the
-  same workflow, head, source branch, repository and event, the watcher follows
-  the replacement and waits for its selected checks to register and finish. Red heads
-  always skip the Codex review phase, including requests and carry-over verification,
-  as do `no checks`, `timeout` and `polling failed`: the review phase runs only after green CI.
-  Passing CI sends an immediate interim update when a review phase will run
-  (`--review-wait` defaults to 30m, or an enabled `[pr_watch]` policy), followed by
-  the final report. With `--review-wait 0s` and policy disabled, only the final
-  report is sent. Interim updates use the same target/fallback recovery routing,
-  record attempts under `interim`, and leave the notification pending for final
-  delivery; an interim send failure is logged and does not stop the watcher.
-  Every gh/git command is bounded to 30 seconds (policy fetch/verifier: 120s).
-  Polling errors, including timeouts, retry at the next interval; five consecutive
-  errors in either phase produce a final polling-failed report with a redacted
-  error summary. Flushed UTC progress lines show phase, head, check counts or
-  review state, and review deadline on each poll.
-  An expired review window reports `Overall: review timeout` and `CI: pass`,
-  with the missing exact-head review, completion, findings verdict, or successful
-  poll. A review that reports a terminal error has its own status in the report.
-  Logs default to `$XDG_STATE_HOME/pr-watch` (fallback `~/.local/state/pr-watch`);
-  override with `PR_WATCH_LOG_DIR`. `gh` and `paseo` are optional until invoked.
+* `agent-kit pr-watch --repo OWNER/REPO --pr 123` registers a detached watch
+  for the current PR head when the invoking Paseo agent is known. Pass `--head
+  FULL_SHA` to pin an already selected head. The command prints a registration
+  ID and an `agent-kit pr-watch --recover ID` command, then returns. For
+  detached events with an explicit recipient, pass `--events --notify AGENT_ID`. A linked native
+  Claude or Codex session can identify its Paseo agent when `PASEO_AGENT_ID`
+  is unavailable. Explicit `--notify AGENT_ID` keeps the synchronous final
+  report. Add `--background` to that invocation for the legacy completion
+  receipt and terminal callback. Inside an agent, `--foreground` selects
+  the synchronous workflow with the implicit caller. `--dry-run` prints its
+  report without sending.
+
+  Detached watchers send updates for terminal CI, submitted reviews on the
+  watched commit, exact-head Codex verdicts, and thread resolutions or reopenings
+  on comments originally attached to that commit. Updates observed together in
+  the same category share one notification. Watches stop on PR closure or
+  merge, a superseded head, the CI timeout (default 3h), or the review window
+  after terminal CI (default 30m). A CI rerun observed before the review
+  window closes gets a CI deadline bounded by the original CI budget, the
+  review window and one additional CI budget. Optional Codex request and
+  carry-over policy runs after green CI. The watcher refreshes mutable
+  blockers while relying on a carried review.
+  Identical registrations for the same recipient and head share observations
+  and suppress duplicate notices. A conflicting request reports the running
+  registration and its recovery command. Five consecutive failures suspend the
+  affected observation and report it once. Healthy checks continue while the
+  head can be verified. `--recover ID` reads the saved observations
+  and delivery receipts. `--snapshot --repo OWNER/REPO --pr 123 --head FULL_SHA`
+  re-queries current state once without sending a notification or posting a
+  review request. A snapshot of a superseded head exits with a nonzero status.
+
+  Both workflows observe all checks by default. `--required-only` selects
+  protected-branch requirements. Empty checks wait until `--no-checks-grace`
+  (default 10m) before reporting `no checks`. Failures notify promptly unless
+  `--no-fail-fast` is set. The watcher follows newer replacements proven to
+  match the cancelled workflow's head, source branch, repository and event.
+  It suppresses cancellations and skips from optional review-event workflows
+  only when GitHub confirms the required Actions checks on the same head,
+  including a passing `pull_request` workflow. Detached events retain
+  replacement tracking and its confirmation state across worker restarts.
+  Background logs live under `$XDG_STATE_HOME/pr-watch` (fallback
+  `~/.local/state/pr-watch`), overridable with `PR_WATCH_LOG_DIR`.
 * `agent-kit heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:
   resolves the scheduler from `HEAVY_SCHEDULER`, then `heavy_scheduler` in the
   machine-local `machine.toml` below the resolved config directory, then runs

@@ -154,6 +154,19 @@ class CarryWatchTests(unittest.TestCase):
     def test_opt_out_golden(self):
         self.assertEqual(self.invoke(config={}),f'PR watch: owner/repo#7\nHead: {HEAD}\nOverall: pass\n')
 
+    def test_blocker_refresh_error_keeps_eligible_head_from_being_requested(self):
+        opts = watch.parser().parse_args(['--repo', 'owner/repo', '--pr', '7'])
+        config = {'codex_request': 'on-demand', 'review_carryover_verifier': ['verify']}
+        notes = []
+        with patch.object(policy, 'history', return_value=([('2026', OLD)], True, [])), \
+                patch.object(policy, 'verify', return_value=(EVIDENCE, None)), \
+                patch.object(policy, 'review_evidence', side_effect=ValueError('unavailable')), \
+                patch.object(policy, 'request_review', return_value=None) as request:
+            _, carried, _ = watch.apply_review_policy(opts, config, '/repo', HEAD, policy.ReviewEvidence(), notes)
+        self.assertIsNone(carried)
+        self.assertIn('Review carry-over declined: current blockers unavailable', notes)
+        request.assert_called_once_with('/repo', 'owner/repo', 7, HEAD, False, True)
+
 class GitComparisonTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
