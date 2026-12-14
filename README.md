@@ -512,7 +512,7 @@ earliest wait or null. `running_status` reflects saved deliverable statuses,
 with `in_progress` taking precedence over `in_review`. `live_running_status`
 applies that precedence only to deliverables with current live agent evidence.
 
-`board check --stale [--days N] [--idle-hours N] [--all]` emits JSON with a
+`board check --stale [--days N] [--idle-hours N] [--polling] [--all]` emits JSON with a
 `lint_command` pointer. `board check stale` accepts the same flags and returns
 the same JSON. The check is read-only, including on legacy boards. With
 `--all`, results include a row per known repository and can be requested from
@@ -531,6 +531,15 @@ The `findings` list for each repository includes these checks:
   owner of a planned or in-progress deliverable using last-known Paseo
   records. Idle and closed owners require a known last activity older than
   `--idle-hours` (default 24).
+- `--polling` adds `agent_polling` findings for running deliverable owners and
+  their direct children. The check considers up to 16 distinct Paseo tool calls
+  from the last 20 minutes and requires at least eight calls, at least 75%
+  classified as waits or status checks, and at least three in one category.
+  Findings contain the agent, supervisor, counts and suggested notifier.
+  Missing, oversized, or ambiguous evidence yields no finding. External
+  supervisors can route the finding once per observed episode using the
+  repository key, deliverable and agent as the deduplication key. The check
+  sends no messages and never includes raw tool calls in its output.
 - `next_already_merged` covers actions such as `Merge commit abc1234 into main`
   when local Git proves integration through the local `origin/HEAD` target or
   `origin/main`. PR-only actions and subject suffixes such as `(#PR_NUMBER)` do

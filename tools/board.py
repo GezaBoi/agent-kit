@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from . import board_lint, board_stale
 from . import board_store as store
-from .agent_liveness import read_agent_activity
+from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment
 from .cli import ArgumentParser
 
@@ -87,39 +87,8 @@ def agent_id(value):
 
 def inspect(identifier):
     """Use only the attribution fields from a size- and time-bounded Paseo probe."""
-    if not identifier:
-        return {}
-    output = bytearray()
-    deadline = time.monotonic() + 1.5
-    try:
-        with subprocess.Popen(['paseo', 'inspect', identifier, '--json'],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as proc:
-            try:
-                with selectors.DefaultSelector() as selector:
-                    selector.register(proc.stdout, selectors.EVENT_READ)
-                    while len(output) <= 64 * 1024:
-                        if not selector.select(max(0, deadline - time.monotonic())):
-                            return {}
-                        chunk = os.read(proc.stdout.fileno(), 8192)
-                        if not chunk:
-                            break
-                        output.extend(chunk)
-                        if time.monotonic() >= deadline:
-                            return {}
-                    else:
-                        return {}
-                if proc.wait(timeout=max(0, deadline - time.monotonic())):
-                    return {}
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-        row = json.loads(output)
-        if isinstance(row, dict):
-            return {key.lower(): value for key, value in row.items()}
-    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
-        pass
-    return {}
+    row = paseo_json(['inspect', identifier, '--json']) if identifier else {}
+    return {key.lower(): value for key, value in row.items()}
 
 
 def attribution(identifier):
@@ -597,6 +566,7 @@ def parser():
     stale.add_argument('--idle-hours', type=positive_int, default=24,
                        help='flag owners with known activity older than this many hours (default: 24)')
     stale.add_argument('--all', action='store_true', help='check all known repositories')
+    stale.add_argument('--polling', action='store_true', help='include bounded live-agent polling findings')
     stale.set_defaults(json=True)
 
     goals = verbs.add_parser('goal', allow_abbrev=False).add_subparsers(dest='goal', required=True)
@@ -873,6 +843,10 @@ def stale_report(directory, args, timestamp, configured_owner):
     deadline = time.monotonic() + board_stale.GIT_REPORT_SECONDS
     repository_matches = cache(lambda path, key: board_stale.LocalGit(
         path, key, deadline).matches_repository())
+    polling = {}
+    if args.polling:
+        from .board_polling import findings as polling_findings
+        polling = polling_findings(boards, timestamp)
     repositories = []
     for data in boards:
         data = store.migrate(data)
@@ -880,7 +854,7 @@ def stale_report(directory, args, timestamp, configured_owner):
         cwd = repo['cwd'] if args.all else root
         findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours, deadline)
         result = goal_listing(data, repo, args, timestamp, activity, repository_matches)
-        result['findings'] = findings
+        result['findings'] = findings + polling.get(repo['repository_key'], [])
         repositories.append(result)
 
     if args.all:

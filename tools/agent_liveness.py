@@ -3,7 +3,10 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import selectors
 import stat
+import subprocess
+from time import monotonic
 
 
 LIVE_STATUSES = frozenset(('initializing', 'running'))
@@ -41,6 +44,40 @@ def raw_record(path, identifier):
 
 def agent_directory():
     return Path(os.environ.get('PASEO_HOME') or Path.home()/'.paseo').expanduser()/'agents'
+
+
+def paseo_json(args, *, seconds=1.5, limit=64 * 1024):
+    """Read one bounded Paseo JSON response, abstaining on errors or truncation."""
+    output = bytearray()
+    deadline = monotonic() + seconds
+    try:
+        with subprocess.Popen(['paseo', *args], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while len(output) <= limit:
+                        if not selector.select(max(0, deadline - monotonic())):
+                            return {}
+                        chunk = os.read(proc.stdout.fileno(), min(8192, limit + 1 - len(output)))
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                        if monotonic() >= deadline:
+                            return {}
+                    else:
+                        return {}
+                if proc.wait(timeout=max(0, deadline - monotonic())):
+                    return {}
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        row = json.loads(output)
+        if isinstance(row, dict):
+            return row
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+        pass
+    return {}
 
 
 def caller_agent():

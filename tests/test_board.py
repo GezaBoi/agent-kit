@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -774,6 +775,56 @@ esac
                 for record in files:
                     record.unlink()
         self.assertFalse(marker.exists())
+
+    def test_polling_findings_are_bounded_and_routable_across_providers(self):
+        self.board('add', 'Polling fixture', '--owner', 'lead-full')
+        (self.bin/'paseo').write_text('#!' + sys.executable + '''
+import json, sys
+verb, identifier, *args = sys.argv[1:]
+if verb == 'inspect':
+    print(json.dumps({'Id': identifier, 'Status': 'idle' if identifier == 'stale-worker' else 'running',
+                      'ParentAgentId': 'lead-full'}))
+elif verb == 'logs':
+    assert args[:5] == ['--tail', '16', '--filter', 'tools', '--since'] and args[-1] == '--json'
+    if identifier == 'no-evidence':
+        raise SystemExit(4)
+    if identifier == 'oversized':
+        print('x' * 1000000)
+        raise SystemExit()
+    waiting = 'gh pr checks 7 -R owner/repo'
+    working = 'git diff && python3 -m unittest'
+    commands = {
+        'worker': [waiting] * 8 + [working] * 2,
+        'stale-worker': [waiting] * 10,
+        'isolated': [waiting] * 12,
+        'busy': [working] * 7 + [waiting] * 3,
+        'lead-full': ['sleep 1'] * 2,
+        'duplicate': [waiting] * 12,
+    }[identifier]
+    items = [{'type': 'tool_call', 'callId': 'same' if identifier == 'duplicate' else str(i),
+              'detail': {'type': 'shell', 'command': command, 'output': 'private-result'}}
+             for i, command in enumerate(commands)]
+    print(json.dumps({'agentId': identifier, 'items': items}))
+''')
+        for mode, lead, worker in [('Claude-only', 'claude', 'claude'), ('Codex-only', 'codex', 'codex'),
+                                   ('mixed', 'codex', 'claude')]:
+            with self.subTest(mode=mode):
+                paths = [self.agent_record('lead-full', lead, lastStatus='running',
+                                           labels={'paseo.parent-agent-id': 'supervisor'})]
+                for identifier in ('worker', 'stale-worker', 'no-evidence', 'oversized', 'busy', 'duplicate', 'isolated'):
+                    parent = 'another-project' if identifier == 'isolated' else 'lead-full'
+                    paths.append(self.agent_record(identifier, worker, lastStatus='running',
+                                                   labels={'paseo.parent-agent-id': parent}))
+                result = self.board('check', '--stale', '--polling')
+                finding, = result['findings']
+                self.assertEqual((finding['code'], finding['agent'], finding['supervisor']),
+                                 ('agent_polling', 'worker', 'lead-full'))
+                self.assertEqual((finding['polling_calls'], finding['sampled_calls']), (8, 10))
+                self.assertIn('agent-kit pr-watch', finding['suggested_command'])
+                self.assertNotIn('private-result', json.dumps(result))
+                self.assertNotIn('gh pr checks', json.dumps(result))
+                for path in paths:
+                    path.unlink()
 
     def test_stale_next_checks_only_exact_integrated_or_released_evidence(self):
         original = self.run_cmd('git', 'rev-parse', 'HEAD').stdout.strip()
