@@ -1,6 +1,7 @@
 # Unreleased
 
 - Orchestrator rule: every owner decision is filed as a board question before it is raised in chat, so the Work Board queue shows it.
+- Count each Claude Code assistant message and request once in context audits, using its final usage across content blocks. Repeated Codex usage records for the same response also count once. Call counts, costs, tool-output carry, and sample eligibility use the deduplicated calls.
 
 # 0.9.9
 
