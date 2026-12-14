@@ -2,6 +2,10 @@
 
 Run `agent-kit preview share --port 8401` from the host with a loopback HTTP preview. The command prints both the tailnet URL and the local URL, or explains why tailnet sharing is unavailable. Link an existing Board question with `--deliverable SLUG --question q-N` from its repository. For a new question, `board ask --preview-port PORT` creates the share and includes the links. Work Board checks the verified lease and current Serve route before displaying the HTTPS design link. If either is unavailable, the design link uses loopback and the card shows the reason.
 
+Before publishing a share, the kit loads the page through its HTTPS URL and fetches up to five same-origin scripts and stylesheets referenced in the HTML. If any of these requests fails, the kit reports the failed resource and falls back to loopback. Repeat `preview share` to verify a lease that previously passed only a HEAD check. Before handing the link to the owner, open the exact shared URL in a browser and confirm the page renders and works. Capture review screenshots from that URL.
+
+For blocked development assets, add only the specific tailnet hostname to the appropriate project setting. The kit prints a hint when it identifies these frameworks and leaves project configuration to the operator. See [Next.js `allowedDevOrigins`](https://nextjs.org/docs/app/api-reference/config/next-config-js/allowedDevOrigins) and [Vite `server.allowedHosts`](https://vite.dev/config/server-options#server-allowedhosts).
+
 The host needs Tailscale Serve with HTTPS and access to `lsof` and `ps`. Sharing checks the local Tailscale status for a running client, one visible user and no shared devices. The local view reflects the users and devices visible under the tailnet policy. Use this on a personal tailnet where you control access. See [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
 
 In `machine.toml`, the defaults are:

@@ -17,11 +17,12 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from . import board_store as store, machine, preview_connect, preview_lease, preview_live
+from . import board_store as store, machine, preview_connect, preview_lease, preview_live, preview_verify
 from .cli import ArgumentParser
 
 MIN_PORT = 8400
 DNS_NAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net')
+VERIFICATION = 'page-and-assets'
 
 
 def port_number(value):
@@ -212,15 +213,6 @@ def listening(port):
         return False
 
 
-def verify(url):
-    try:
-        subprocess.run(['curl', '--disable', '--noproxy', '*', '--head', '--fail', '--silent',
-                        '--max-time', '8', '--output', os.devnull, url],
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=9, check=True)
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError('Tailnet HTTPS HEAD verification failed') from None
-
-
 def directory():
     root = store.state_home() / 'agent-kit'
     path = root / 'preview'
@@ -328,12 +320,16 @@ def validate_link(scope):
         raise ValueError(reason)
 
 
+def verified(share):
+    return share['verified'] and share.get('verification') == VERIFICATION
+
+
 def cleanup_reason(port, share, now, tailnet, enabled):
     if share.get('revoked'):
         return 'lease revoked'
     if datetime.fromisoformat(share['expires_at']) <= now:
         return 'expired'
-    if not share['verified']:
+    if not verified(share):
         return 'HTTPS verification incomplete'
     if reason := board_reason(share):
         return reason
@@ -445,7 +441,7 @@ def schedule_sweep():
 
 def record_view(port, share, *, reachable=True):
     return {**share, 'port': port, 'local_url': local_url(port),
-            'tailnet_url': https_url(share['host'], port) if reachable and share['verified'] else None}
+            'tailnet_url': https_url(share['host'], port) if reachable and verified(share) else None}
 
 
 def share_locked(path, entries, port, scope, *, helper_hint=None, pending_question=False):
@@ -529,11 +525,11 @@ def share_locked(path, entries, port, scope, *, helper_hint=None, pending_questi
             if serve_entry(serve_config(), port, tailnet.host) != 'vacant':
                 raise ValueError('Tailscale Serve changed before the lease could be installed')
             start_serve(port, share['proxy_port'])
-        verify(https_url(tailnet.host, port))
+        preview_verify.verify(https_url(tailnet.host, port), share['lease_id'])
         if (not exclusive_serve(serve_config(), port, tailnet.host, share['proxy_port'])
                 or not preview_lease.ready(share)):
             raise ValueError('Tailscale did not install the expected private Serve entry')
-        share = {**share, 'verified': True}
+        share = {**share, 'verified': True, 'verification': VERIFICATION}
         update_ledger(path, entries, key, share)
     except (OSError, ValueError) as exc:
         if key in entries:
@@ -577,6 +573,8 @@ def review_registration(parsed, scope):
 def review_status(port, share, timestamp):
     if share.get('revoked') or datetime.fromisoformat(share['expires_at']) <= timestamp:
         return share.get('conflict') or 'Preview lease ended'
+    if not verified(share):
+        return 'Preview page and assets need verification'
     config = serve_config(timeout=0.65)
     if not exclusive_serve(config, port, share['host'], share.get('proxy_port')):
         return 'Tailscale Serve conflict or route unavailable'

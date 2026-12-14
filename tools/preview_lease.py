@@ -18,6 +18,8 @@ from . import board_store as store, machine, preview_live
 MAX_RESPONSE = 32 * 1024 * 1024
 RESPONSE_HEADERS = {'content-type', 'content-language', 'content-disposition', 'location'}
 PROBE_PREFIX = '/_agent-kit-preview/'
+VERIFY_HEADER = 'X-Agent-Kit-Preview-Verify'
+ORIGIN_HEADERS = ('Origin', 'Referer', 'Sec-Fetch-Site', 'Sec-Fetch-Mode', 'Sec-Fetch-Dest')
 
 
 def listener(port):
@@ -172,7 +174,9 @@ class Handler(BaseHTTPRequestHandler):
                 value.strip().lower() == 'upgrade' for value in self.headers.get('Connection', '').split(',')):
             return self.method_not_allowed()
         path, port, identifier, identity = self.server.lease
-        entry = current(path, port, identifier, pending=self.command == 'HEAD')
+        # A new board question is committed only after its HTTPS checks finish.
+        pending = self.command == 'HEAD' or self.headers.get(VERIFY_HEADER) == identifier
+        entry = current(path, port, identifier, pending=pending)
         if not entry:
             return self.send_error(410)
         if self.path == PROBE_PREFIX + identifier and self.command == 'HEAD':
@@ -184,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
         decoded = unquote(urlsplit(self.path).path).lower().replace('\\', '/')
         if '.impeccable' in decoded.split('/') or decoded.endswith('/live.js'):
             return self.send_error(404)
-        from .preview import exclusive_serve, serve_config
+        from .preview import exclusive_serve, https_url, serve_config
         try:
             if not exclusive_serve(serve_config(timeout=0.75), port, entry['host'], entry['proxy_port']):
                 return self.send_error(503)
@@ -195,9 +199,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 upstream.connect()
                 # Check the listener after establishing the connection but before sending a request.
-                if listener(port) != identity or not current(path, port, identifier, pending=self.command == 'HEAD'):
+                if listener(port) != identity or not current(path, port, identifier, pending=pending):
                     return self.send_error(410)
-                upstream.request(self.command, self.path, headers={'Accept-Encoding': 'identity'})
+                headers = {name: self.headers[name] for name in ORIGIN_HEADERS if name in self.headers}
+                headers.update({'Host': https_url(entry['host'], port).removeprefix('https://'),
+                                'Accept-Encoding': 'identity'})
+                upstream.request(self.command, self.path, headers=headers)
                 response = upstream.getresponse()
                 if response.status < 200 or response.getheader('Content-Encoding', 'identity').lower() != 'identity':
                     return self.send_error(502)
@@ -212,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                     body = view_html(body)
             except (OSError, http.client.HTTPException, AssertionError, ValueError):
                 return self.send_error(502)
-            if not current(path, port, identifier, pending=self.command == 'HEAD'):
+            if not current(path, port, identifier, pending=pending):
                 return self.send_error(410)
             self.send_response(response.status)
             for name, value in response.getheaders():

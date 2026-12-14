@@ -60,6 +60,39 @@ else:
     sys.exit('unexpected tailscale arguments')
 """
 
+FAKE_CURL = """
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import urljoin, urlsplit
+
+args = sys.argv[1:]
+url = urlsplit(args[-1])
+assert url.scheme == 'https' and url.hostname == 'host.example.ts.net' and '--location' not in args
+method = 'HEAD' if '--head' in args else 'GET'
+home = Path(os.environ['PREVIEW_TEST_HOME'])
+with (home / 'curl-calls').open('a') as log:
+    print(json.dumps([method, args[-1]]), file=log)
+if method == 'HEAD' and os.environ.get('PREVIEW_HEAD_EXIT'):
+    sys.exit(int(os.environ['PREVIEW_HEAD_EXIT']))
+data = json.loads((home / 'serve.json').read_text())
+proxy = urlsplit(data['Web'][url.netloc]['Handlers']['/']['Proxy'])
+headers = {'Host': url.netloc}
+for index, arg in enumerate(args):
+    if arg == '--header':
+        name, _, value = args[index + 1].partition(':')
+        headers[name] = value.strip()
+connection = HTTPConnection(proxy.hostname, proxy.port, timeout=4)
+connection.request(method, (url.path or '/') + ('?' + url.query if url.query else ''), headers=headers)
+response = connection.getresponse()
+Path(args[args.index('--output') + 1]).write_bytes(response.read())
+location = response.getheader('Location')
+print(response.status, urljoin(args[-1], location) if location else '', sep='\\n', end='')
+connection.close()
+"""
+
 
 class Page(BaseHTTPRequestHandler):
     script = ''
@@ -101,12 +134,7 @@ class PreviewTest(unittest.TestCase):
                     'PASEO_HOME': str(self.base / 'paseo'), 'PASEO_AGENT_ID': '',
                     'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
         self.binary('tailscale', FAKE_TAILSCALE)
-        self.binary('curl', """
-import os
-import sys
-assert '--head' in sys.argv and sys.argv[-1].startswith('https://host.example.ts.net:')
-sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
-""")
+        self.binary('curl', FAKE_CURL)
         self.status = {'BackendState': 'Running', 'Self': {'DNSName': HOST + '.', 'UserID': 101},
                        'User': {'101': {}}, 'Peer': {'nodekey:fixture': {
                            'DNSName': 'device.example.ts.net.', 'UserID': 101}}}
@@ -442,6 +470,78 @@ sys.exit(int(os.environ.get('PREVIEW_HEAD_EXIT', '0')))
                         self.assertIsNone(response.getheader('Location'))
         finally:
             self.preview('unshare')
+
+    def test_https_asset_failure_keeps_preview_off_the_board(self):
+        class DevServer(Page):
+            asset = ''
+            reject_shared = True
+
+            def do_GET(self):
+                if self.path.split('?')[0] != self.asset:
+                    return super().do_GET()
+                if self.asset.startswith('/_next/'):
+                    shared_origin = self.headers.get('Origin', '').startswith('https://' + HOST + ':')
+                else:
+                    shared_origin = self.headers.get('Host', '').startswith(HOST + ':')
+                self.send_response(403 if self.reject_shared and shared_origin else 200)
+                self.end_headers()
+
+        self.server.RequestHandlerClass = DevServer
+        self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
+        for asset, hint in (('/_next/static/chunk.js', 'allowedDevOrigins'), ('/@vite/client', 'server.allowedHosts')):
+            with self.subTest(asset=asset):
+                DevServer.asset = asset
+                DevServer.script = f'<script type="module" src="{asset}?key=fixture-secret"></script>'
+                with closing(HTTPConnection('127.0.0.1', self.port, timeout=3)) as connection:
+                    connection.request('GET', asset)
+                    self.assertEqual(connection.getresponse().status, 200)
+                question = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead',
+                                    '--preview-port', self.port)['question']
+                self.assertIn(f'{asset} returned HTTP 403', question['text'])
+                self.assertIn(hint, question['text'])
+                self.assertNotIn('fixture-secret', question['text'])
+                self.assertNotIn(self.url, question['text'])
+                self.assertEqual(self.cli('preview', 'list')['shares'], [])
+                self.assertEqual(self.mutations()[-1][-1], 'off')
+        DevServer.reject_shared = False
+        self.assertEqual(self.preview('share')['tailnet_url'], self.url)
+
+    def test_https_asset_sample_is_bounded_and_same_origin(self):
+        assets = [f'/chunk-{index}.js' for index in range(6)]
+
+        class AssetPage(Page):
+            script = ('<script src="https://cdn.example.test/no.js"></script>'
+                      '<link rel="stylesheet" href="/styles.css">'
+                      + ''.join(f'<script src="{asset}"></script>' for asset in assets))
+
+            def do_GET(self):
+                if self.path in assets or self.path == '/styles.css':
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                super().do_GET()
+
+        self.server.RequestHandlerClass = AssetPage
+        self.assertEqual(self.preview('share')['tailnet_url'], self.url)
+        calls = [json.loads(line) for line in (self.base / 'curl-calls').read_text().splitlines()]
+        self.assertEqual(calls, [['HEAD', self.url + '/'], ['GET', self.url + '/'],
+                                *[['GET', self.url + path] for path in ['/styles.css', *assets[:4]]]])
+
+    def test_head_only_lease_cannot_be_handed_over_as_verified(self):
+        self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
+        question = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead',
+                            '--preview-port', self.port)['question']['id']
+        self.cli('board', 'with-owner', 'work', question)
+        self.cli('board', 'waiting', 'work', '--reason', 'Review', '--question', question,
+                 '--design-url', self.url, '--design-workspace', 'workspace-local')
+        ledger = self.base / 'state' / 'agent-kit' / 'preview' / 'shares.json'
+        entries = json.loads(ledger.read_text())
+        entries[str(self.port)].pop('verification', None)
+        ledger.write_text(json.dumps(entries))
+        wait = self.cli('board', 'show', 'work')['item']['owner_wait']
+        self.assertEqual(wait['design_url'], f'http://127.0.0.1:{self.port}')
+        self.assertEqual(self.cli('preview', 'list')['shares'], [])
+        self.assertEqual(self.mutations()[-1][-1], 'off')
 
     def test_reserved_and_unknown_helper_ports_are_refused(self):
         self.assertIn('helper', self.cli('preview', 'share', '--port', 8400, success=False))
