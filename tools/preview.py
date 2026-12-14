@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ from .cli import ArgumentParser
 
 MIN_PORT = 8400
 DNS_NAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net')
-VERIFICATION = 'page-and-assets'
+VERIFICATION = 'page-and-asset-types'
 
 
 def port_number(value):
@@ -71,9 +72,9 @@ class Tailnet:
     addresses: tuple = ()
 
 
-def detect():
+def detect(timeout=8):
     try:
-        status = tailscale_json('status', '--json')
+        status = tailscale_json('status', '--json', timeout=timeout)
     except ValueError as exc:
         return Tailnet(reason=str(exc))
     if not isinstance(status, dict):
@@ -507,8 +508,10 @@ def share_locked(path, entries, port, scope, *, helper_hint=None, pending_questi
                  'expires_at': store.iso(timestamp + timedelta(hours=lifetime)), 'verified': False}
         if pending_question:
             share['pending_board_until'] = store.iso(timestamp + timedelta(seconds=30))
-        if helper_hint:
-            share['helper_port'] = helper_hint
+        if helper:
+            share['helper_port'] = helper
+        else:
+            share.pop('helper_port', None)
         if not previous:
             fd = preview_lease.reserve(share)
             try:
@@ -558,6 +561,67 @@ def link_lines(result):
     return lines
 
 
+def migrate_question_preview(question):
+    """Recover the old kit-generated appendix without retaining its links."""
+    if 'preview' in question or '\nLocal preview: http://127.0.0.1:' not in question['text']:
+        return
+    body, separator, appendix = question['text'].rpartition('\n\n')
+    if not separator:
+        return
+    lines = appendix.splitlines()
+    labels = ('Tailnet preview (view only): https://', 'Tailnet preview: https://')
+    tailnet = lines.pop(0) if lines and lines[0].startswith(labels) else None
+    local = re.fullmatch(r'Local preview: http://127\.0\.0\.1:([1-9][0-9]{0,4})', lines.pop(0)) if lines else None
+    unavailable = 'Tailnet preview unavailable: '
+    reason = lines.pop(0).removeprefix(unavailable) if lines and lines[0].startswith(unavailable) else None
+    if (not local or not (tailnet or reason) or not preview_connect.valid_port(port := int(local[1]))
+            or any(not line.startswith(('Live editing is host-only.', 'For live editing on your device,',
+                                        'Without agent-kit,', 'Manual SSH tunnel: ')) for line in lines)):
+        return
+    question['text'] = body
+    question['preview'] = {'port': port, 'reason': reason}
+
+
+def project_question_preview(reference, scope, timestamp, review):
+    port = reference['port']
+    local = local_url(port)
+    url = None
+    reason = reference.get('reason') or 'Tailnet preview unavailable'
+    helper = reference.get('helper_port')
+    tailnet = Tailnet()
+    try:
+        enabled, _, _ = machine.preview_policy()
+        share = read_ledger(directory()).get(str(port)) if enabled else None
+        if share and not all(share.get(key) == value for key, value in scope.items()):
+            share = None
+        if share:
+            helper = share.get('helper_port') or helper
+        if review and review.get('question_id') == scope['question'] and review.get('design_url'):
+            parsed = urlsplit(review['design_url'])
+            if parsed.scheme == 'https':
+                url, reason = review['design_url'], None
+                local = parsed._replace(scheme='http', netloc=f'127.0.0.1:{parsed.port or 443}').geturl()
+            else:
+                local = review['design_url']
+                reason = review.get('design_preview_status') or reason
+                if parsed.port != port:
+                    helper = None
+        elif not enabled:
+            reason = 'preview.tailnet is off'
+        elif share:
+            reason = review_status(port, share, timestamp)
+            if reason is None:
+                url = https_url(share['host'], port)
+        if enabled and helper:
+            tailnet = detect(timeout=0.65)
+    except (OSError, ValueError):
+        pass
+    notes = preview_live.editing_notes(port, helper, tailnet.host if not tailnet.reason else '',
+                                       tailnet.addresses, shared=bool(url))
+    return {'port': port, 'local_url': local, 'tailnet_url': url, 'view_only': bool(url),
+            'reason': reason, 'live_editing': notes}
+
+
 def review_registration(parsed, scope):
     try:
         port = parsed.port or 443
@@ -592,9 +656,22 @@ def require_review_url(url, scope):
     tailnet = detect() if enabled else Tailnet()
     if tailnet.reason or tailnet.host != share['host'] or review_status(port, share, store.now()):
         raise ValueError('unsafe design URL: the registered kit preview is unavailable')
+    try:
+        preview_verify.verify(url, share['lease_id'])
+    except ValueError as exc:
+        raise ValueError(f'unsafe design URL: {exc}') from None
+    current = review_registration(urlsplit(url), scope)
+    if not current or current[1].get('lease_id') != share['lease_id'] or review_status(*current, store.now()):
+        raise ValueError('unsafe design URL: the registered kit preview changed during verification')
+    return review_proof(url, share)
 
 
-def project_review_url(url, scope, timestamp):
+def review_proof(url, share):
+    checked = share['lease_id'] + '\0' + preview_verify.request_url(url)
+    return hashlib.sha256(checked.encode()).hexdigest()
+
+
+def project_review_url(url, scope, timestamp, proof):
     status = 'Tailnet preview unavailable'
     try:
         parsed = urlsplit(url)
@@ -603,11 +680,15 @@ def project_review_url(url, scope, timestamp):
         return None, status
     try:
         enabled, _, _ = machine.preview_policy()
+        if not enabled:
+            status = 'preview.tailnet is off'
         registration = review_registration(parsed, scope) if enabled else None
         if registration:
             status = review_status(*registration, timestamp)
             if status is None:
-                return url, None
+                if proof == review_proof(url, registration[1]):
+                    return url, None
+                status = 'Preview page and assets need verification for this URL'
     except (OSError, ValueError):
         pass
     if port and port >= MIN_PORT:

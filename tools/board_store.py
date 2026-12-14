@@ -196,6 +196,10 @@ def migrate(data):
         for item in data['items'].values():
             implicit_goal(data['goals'], item)
         data['version'] = 2
+    from .preview import migrate_question_preview
+    for item in data['items'].values():
+        for question in item.get('questions', ()):
+            migrate_question_preview(question)
     return data
 
 
@@ -514,9 +518,11 @@ def visible_owner_wait(item, owner, viewer, *, synthesized):
 
 def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
                  repository_matches=same_repository):
+    from .preview import link_lines, migrate_question_preview, project_question_preview, project_review_url
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
     item.setdefault('delivery_receipts', [])
     for question in item['questions']:
+        migrate_question_preview(question)
         question['state'] = question_state(question)
     item['repository_key'] = repository['repository_key']
     item['project'] = repository['project']
@@ -524,10 +530,10 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         refresh_design(item, repository)
     checkpoint_projection(item, saved, repository, repository_matches)
     if (review := item['owner_wait']) and text(review.get('design_url')).startswith('https://'):
-        from .preview import project_review_url
         scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],
                  'question': review.get('question_id')}
-        url, preview_status = project_review_url(review['design_url'], scope, timestamp)
+        url, preview_status = project_review_url(review['design_url'], scope, timestamp,
+                                                 review.pop('design_preview_check', None))
         if preview_status:
             review['design_preview_status'] = preview_status
         if url:
@@ -566,6 +572,13 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         'active': done_age is None or done_age < DAY,
         'recently_done': done_age is not None and done_age < 7*DAY,
     }
+    for question in item['questions']:
+        if reference := question.get('preview'):
+            scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],
+                     'question': question['id']}
+            display = project_question_preview(reference, scope, timestamp, item['owner_wait'])
+            question['text'] += '\n\n' + '\n'.join(link_lines(display))
+            question['preview'] = display
     return item
 
 

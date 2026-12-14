@@ -209,6 +209,7 @@ def block(item, args, stamp, by):
 def waiting(item, args, stamp, by):
     has_design_url = args.design_url is not None
     has_design_workspace = args.design_workspace is not None
+    preview_check = None
     if has_design_url != has_design_workspace:
         raise ValueError('--design-url and --design-workspace must be provided together')
     if has_design_url and args.pr:
@@ -223,9 +224,10 @@ def waiting(item, args, stamp, by):
         if has_design_url and store.question_state(question) != 'with_owner':
             raise ValueError('design review requires an unanswered owner-routed question')
     if has_design_url and args.design_url.startswith('https://'):
-        preview.require_review_url(args.design_url, {'repository': args.preview_repository,
-                                                     'deliverable': item['deliverable'],
-                                                     'question': args.question})
+        preview_check = preview.require_review_url(args.design_url, {'repository': args.preview_repository,
+                                                                     'deliverable': item['deliverable'],
+                                                                     'question': args.question})
+        question['preview'] = {'port': urlsplit(args.design_url).port or 443}
     transition(item, 'waiting_on_owner', stamp)
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
                           'since': stamp, **args.schedule}
@@ -236,6 +238,8 @@ def waiting(item, args, stamp, by):
     if has_design_url:
         item['owner_wait']['design_url'] = args.design_url
         item['owner_wait']['design_workspace'] = args.design_workspace
+        if preview_check:
+            item['owner_wait']['design_preview_check'] = preview_check
     return 'Waiting on '+item['owner_wait']['for']+': '+args.reason, {}
 
 
@@ -350,7 +354,7 @@ def ask(item, args, stamp, by):
                                      {'repository': args.preview_repository,
                                       'deliverable': item['deliverable'], 'question': identifier},
                                      helper_hint=helper_port, pending_question=True)
-        question['text'] += '\n\n' + '\n'.join(preview.link_lines(share))
+        question['preview'] = {'port': preview_port, 'reason': share['reason'], 'helper_port': share['helper_port']}
         for warning in share['warnings']:
             print(f'agent-kit preview: {warning}', file=sys.stderr)
         extras['preview'] = share
@@ -1017,6 +1021,8 @@ def mutate(args, directory, root, common, repo):
     projected = store.project_item(item, repo, datetime.fromisoformat(stamp), args.viewer)
     if 'question' in extras:
         extras['question'] = find(projected['questions'], extras['question']['id'], 'question')
+        if 'preview' in extras:
+            extras['preview'].update(extras['question']['preview'])
     return {'item': projected, **extras}
 
 
@@ -1081,8 +1087,8 @@ def emit(result, as_json, *, show_history=False):
         if 'question' in result:
             question = result['question']
             print(f"Question: {question['id']} · {display_state(question, question['state'])}")
-            if 'preview' in result:
-                print('\n'.join(preview.link_lines(result['preview'])))
+            if 'preview' in question:
+                print('\n'.join(preview.link_lines(question['preview'])))
             if question.get('resolution') is not None:
                 print('Resolution: '+question['resolution']['note'])
         elif show_history:

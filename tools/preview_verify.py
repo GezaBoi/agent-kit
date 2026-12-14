@@ -10,6 +10,11 @@ from urllib.parse import urljoin, urlsplit
 from .preview_lease import VERIFY_HEADER
 
 MAX_ASSETS = 5
+ASSET_TYPES = {
+    'script': {'text/javascript', 'application/javascript', 'text/ecmascript',
+               'application/ecmascript', 'application/x-javascript'},
+    'style': {'text/css'},
+}
 
 
 class PreviewAssets(HTMLParser):
@@ -48,13 +53,19 @@ def same_origin_url(reference, base, origin):
     return None
 
 
-def fetch(url, origin, deadline, headers, *, label, output=os.devnull, head=False):
+def request_url(url):
+    parsed = urlsplit(url)
+    return parsed._replace(path=parsed.path or '/', fragment='').geturl()
+
+
+def fetch(url, origin, deadline, headers, *, label, output=os.devnull, head=False, asset_kind=None):
     for _ in range(4):
         budget = min(8, deadline - time.monotonic())
         if budget <= 0:
             raise ValueError(f'Tailnet HTTPS {label} verification timed out')
         command = ['curl', '--disable', '--noproxy', '*', '--silent', '--globoff', '--proto', '=https',
-                   '--max-time', str(budget), '--output', output, '--write-out', '%{http_code}\n%{redirect_url}']
+                   '--max-time', str(budget), '--output', output,
+                   '--write-out', '%{http_code}\n%{redirect_url}\n%{content_type}']
         if head:
             command.append('--head')
         if output != os.devnull:
@@ -64,11 +75,15 @@ def fetch(url, origin, deadline, headers, *, label, output=os.devnull, head=Fals
         try:
             result = subprocess.run([*command, url], stdin=subprocess.DEVNULL, capture_output=True,
                                     text=True, timeout=budget + 1, check=True)
-            code, _, redirect = result.stdout.partition('\n')
+            code, redirect, content_type = result.stdout.split('\n', 2)
             status = int(code)
         except (OSError, ValueError, subprocess.SubprocessError):
             raise ValueError(f'Tailnet HTTPS {label} verification failed') from None
         if 200 <= status < 300:
+            media_type = content_type.partition(';')[0].strip().lower()
+            if asset_kind and media_type not in ASSET_TYPES[asset_kind]:
+                media = media_type if media_type in ('text/html', 'application/xhtml+xml') else 'an unexpected media type'
+                raise ValueError(f'Tailnet HTTPS {label} returned {media} instead of a {asset_kind} asset')
             return url
         if 300 <= status < 400 and (target := same_origin_url(redirect, url, origin)):
             url = target
@@ -79,7 +94,8 @@ def fetch(url, origin, deadline, headers, *, label, output=os.devnull, head=Fals
 
 def verify(url, identifier):
     origin = urlsplit(url)
-    page = url.rstrip('/') + '/'
+    page = request_url(url)
+    origin_url = origin._replace(path='', query='', fragment='').geturl()
     deadline = time.monotonic() + 20
     headers = {VERIFY_HEADER: identifier}
     fetch(page, origin, deadline, headers, label='HEAD', head=True)
@@ -107,9 +123,9 @@ def verify(url, identifier):
         hint = ''
     for target, kind in list(assets.items())[:MAX_ASSETS]:
         path = urlsplit(target).path.encode('unicode_escape').decode('ascii')[:200]
-        request_headers = {**headers, 'Origin': url, 'Referer': page, 'Sec-Fetch-Site': 'same-origin',
+        request_headers = {**headers, 'Origin': origin_url, 'Referer': page, 'Sec-Fetch-Site': 'same-origin',
                            'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': kind}
         try:
-            fetch(target, origin, deadline, request_headers, label=f'asset {path}')
+            fetch(target, origin, deadline, request_headers, label=f'asset {path}', asset_kind=kind)
         except ValueError as exc:
             raise ValueError(str(exc) + '.' + hint) from None

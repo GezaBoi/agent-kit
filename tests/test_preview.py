@@ -89,7 +89,8 @@ connection.request(method, (url.path or '/') + ('?' + url.query if url.query els
 response = connection.getresponse()
 Path(args[args.index('--output') + 1]).write_bytes(response.read())
 location = response.getheader('Location')
-print(response.status, urljoin(args[-1], location) if location else '', sep='\\n', end='')
+print(response.status, urljoin(args[-1], location) if location else '',
+      response.getheader('Content-Type', ''), sep='\\n', end='')
 connection.close()
 """
 
@@ -256,6 +257,13 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual([args[-1] for args in self.mutations()].count('off'), 2)
 
     def test_board_question_contains_links_and_answer_cleans_owned_share(self):
+        class Mockup(Page):
+            def do_GET(self):
+                if self.path == '/mockup':
+                    self.path = '/'
+                super().do_GET()
+
+        self.server.RequestHandlerClass = Mockup
         self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
         asked = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead', '--preview-port', self.port)
         question = asked['question']
@@ -385,9 +393,8 @@ class PreviewTest(unittest.TestCase):
         self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
         question = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead',
                             '--preview-port', self.port)['question']['id']
-        self.cli('board', 'with-owner', 'work', question)
-        self.cli('board', 'waiting', 'work', '--reason', 'Review', '--question', question,
-                 '--design-url', self.url, '--design-workspace', 'workspace-local')
+        saved = self.saved_board()
+        self.assertEqual(json.loads(saved.read_text())['items']['work']['questions'][0]['text'], 'Approve?')
         config = json.loads(self.serve.read_text())
         proxy = config['Web'][f'{HOST}:{self.port}']['Handlers']['/']['Proxy']
         proxy_port = int(proxy.rsplit(':', 1)[1])
@@ -405,6 +412,14 @@ class PreviewTest(unittest.TestCase):
                 'TCP': {other_port: {'HTTPS': True}},
                 'Web': {other_host: {'Handlers': {'/': {'Proxy': str(proxy_port)}}}}}}},
         }
+        self.serve.write_text(json.dumps(extra_web))
+        listed = self.cli('board', 'list')['items'][0]['questions'][0]['text']
+        self.assertNotIn(self.url, listed)
+        self.assertIn(f'Local preview: http://127.0.0.1:{self.port}', listed)
+        self.serve.write_text(json.dumps(config))
+        self.cli('board', 'with-owner', 'work', question)
+        self.cli('board', 'waiting', 'work', '--reason', 'Review', '--question', question,
+                 '--design-url', self.url, '--design-workspace', 'workspace-local')
         try:
             for name, changed in scenarios.items():
                 with self.subTest(name=name):
@@ -412,12 +427,74 @@ class PreviewTest(unittest.TestCase):
                     with closing(HTTPConnection('127.0.0.1', proxy_port, timeout=3)) as connection:
                         connection.request('GET', '/')
                         self.assertEqual(connection.getresponse().status, 503)
-                    wait = self.cli('board', 'show', 'work')['item']['owner_wait']
+                    item = self.cli('board', 'show', 'work')['item']
+                    self.assertNotIn(self.url, item['questions'][0]['text'])
+                    self.assertIn('conflict', item['questions'][0]['text'])
+                    wait = item['owner_wait']
                     self.assertEqual(wait['design_url'], f'http://127.0.0.1:{self.port}')
                     self.assertIn('conflict', wait['design_preview_status'])
         finally:
             self.serve.write_text(json.dumps(config))
         self.assertEqual(self.cli('board', 'show', 'work')['item']['owner_wait']['design_url'], self.url)
+        (self.config / 'machine.toml').write_text('[preview]\ntailnet = "off"\n')
+        item = self.cli('board', 'show', 'work')['item']
+        self.assertNotIn(self.url, item['questions'][0]['text'])
+        self.assertIn('preview.tailnet is off', item['questions'][0]['text'])
+
+    def saved_board(self):
+        return next((self.base / 'state' / 'agent-kit' / 'board').glob('*.json'))
+
+    def test_existing_question_appendix_is_replaced_on_read_and_write(self):
+        self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
+        self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead')
+        saved = self.saved_board()
+        data = json.loads(saved.read_text())
+        data['items']['work']['questions'][0]['text'] += (
+            f'\n\nTailnet preview (view only): {self.url}\nLocal preview: http://127.0.0.1:{self.port}')
+        saved.write_text(json.dumps(data))
+        displayed = self.cli('board', 'show', 'work')['item']['questions'][0]['text']
+        self.assertNotIn(self.url, displayed)
+        self.assertIn(f'Local preview: http://127.0.0.1:{self.port}', displayed)
+        self.cli('board', 'with-owner', 'work', 'q-1')
+        self.assertEqual(json.loads(saved.read_text())['items']['work']['questions'][0]['text'], 'Approve?')
+
+    def test_board_verifies_attached_path_assets_and_query(self):
+        class Mockup(Page):
+            def do_GET(self):
+                if self.path == '/mockup?variant=good':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html')
+                    self.end_headers()
+                    self.wfile.write(b'<script src="/chunk.js"></script>')
+                elif self.path == '/chunk.js':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/javascript; charset=utf-8')
+                    self.end_headers()
+                else:
+                    super().do_GET()
+
+        self.server.RequestHandlerClass = Mockup
+        self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
+        self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead', '--preview-port', self.port)
+        self.cli('board', 'with-owner', 'work', 'q-1')
+        waiting = ('board', 'waiting', 'work', '--reason', 'Review', '--question', 'q-1',
+                   '--design-workspace', 'workspace-local', '--design-url')
+        broken = self.url + '/mockup?variant=invalid'
+        self.assertIn('page returned HTTP 404', self.cli(*waiting, broken, success=False))
+        attached = self.url + '/mockup?variant=good#section'
+        result = self.cli(*waiting, attached)['item']
+        self.assertEqual(result['owner_wait']['design_url'], attached)
+        self.assertIn(attached, result['questions'][0]['text'])
+        calls = [json.loads(line) for line in (self.base / 'curl-calls').read_text().splitlines()]
+        self.assertEqual(calls[-3:], [['HEAD', attached.split('#')[0]], ['GET', attached.split('#')[0]],
+                                      ['GET', self.url + '/chunk.js']])
+        saved = self.saved_board()
+        data = json.loads(saved.read_text())
+        data['items']['work']['owner_wait']['design_url'] = broken
+        saved.write_text(json.dumps(data))
+        projected = self.cli('board', 'show', 'work')['item']
+        self.assertEqual(projected['owner_wait']['design_url'], f'http://127.0.0.1:{self.port}/mockup?variant=invalid')
+        self.assertNotIn(self.url, projected['questions'][0]['text'])
 
     def test_switching_policy_off_stops_existing_proxy_and_removes_route(self):
         result = self.preview('share')
@@ -484,6 +561,7 @@ class PreviewTest(unittest.TestCase):
                 else:
                     shared_origin = self.headers.get('Host', '').startswith(HOST + ':')
                 self.send_response(403 if self.reject_shared and shared_origin else 200)
+                self.send_header('Content-Type', 'application/javascript')
                 self.end_headers()
 
         self.server.RequestHandlerClass = DevServer
@@ -506,6 +584,27 @@ class PreviewTest(unittest.TestCase):
         DevServer.reject_shared = False
         self.assertEqual(self.preview('share')['tailnet_url'], self.url)
 
+    def test_html_app_shell_cannot_pass_as_a_javascript_asset(self):
+        class Shell(Page):
+            script = '<script src="/_next/static/chunk.js"></script>'
+
+            def do_GET(self):
+                if self.path == '/_next/static/chunk.js':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(b'<html>Application shell</html>')
+                else:
+                    super().do_GET()
+
+        self.server.RequestHandlerClass = Shell
+        result = self.preview('share')
+        self.assertIsNone(result['tailnet_url'])
+        self.assertIn('/_next/static/chunk.js', result['reason'])
+        self.assertIn('text/html', result['reason'])
+        self.assertIn('allowedDevOrigins', result['reason'])
+        self.assertEqual(self.cli('preview', 'list')['shares'], [])
+
     def test_https_asset_sample_is_bounded_and_same_origin(self):
         assets = [f'/chunk-{index}.js' for index in range(6)]
 
@@ -517,6 +616,7 @@ class PreviewTest(unittest.TestCase):
             def do_GET(self):
                 if self.path in assets or self.path == '/styles.css':
                     self.send_response(200)
+                    self.send_header('Content-Type', 'text/css' if self.path.endswith('.css') else 'text/javascript')
                     self.end_headers()
                     return
                 super().do_GET()
