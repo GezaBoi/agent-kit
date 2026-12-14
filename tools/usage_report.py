@@ -19,6 +19,8 @@ from tools import claude_usage, codex_usage
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.usage_paths import provider_directories
+from tools.usage_records import (ReadDiagnostics, as_object, display_id, jsonl_rows, object_row,
+                                 regular_file, text, transcript_streams, valid_counts)
 from tools.quota_log import history_path
 
 
@@ -47,13 +49,22 @@ def iso_day(value):
         return None
 
 
-def tokens(row):
+def tokens(row, diagnostics=None):
+    diagnostics = diagnostics if diagnostics is not None else ReadDiagnostics()
     b = row.get("breakdown", row.get("usage", row))
-    uncached = int(b.get("uncachedInputTokens", b.get("input_tokens", b.get("inputTokens", 0))) or 0)
-    cached = int(b.get("cachedInputTokens", b.get("cache_read_input_tokens", b.get("cacheReadInputTokens", 0))) or 0)
-    cache_create = int(b.get("cacheCreationTokens", b.get("cache_creation_input_tokens", 0)) or 0)
-    cache_long = int(b.get("cacheCreationLongTtlTokens", 0) or 0)
-    output = int(b.get("outputTokens", b.get("output_tokens", 0)) or 0)
+    if not isinstance(b, dict):
+        diagnostics.invalid_counters += 1
+        return None
+    counts = valid_counts((
+        b.get("uncachedInputTokens", b.get("input_tokens", b.get("inputTokens", 0))),
+        b.get("cachedInputTokens", b.get("cache_read_input_tokens", b.get("cacheReadInputTokens", 0))),
+        b.get("cacheCreationTokens", b.get("cache_creation_input_tokens", 0)),
+        b.get("cacheCreationLongTtlTokens", 0),
+        b.get("outputTokens", b.get("output_tokens", 0)),
+    ), diagnostics)
+    if counts is None:
+        return None
+    uncached, cached, cache_create, cache_long, output = counts
     return uncached, cached, cache_create + cache_long, output
 
 
@@ -516,25 +527,28 @@ def read_opencode(path, start, end, missing):
     return rows
 
 
-def read_quota_history(path, start, end):
+def read_quota_history(path, start, end, diagnostics):
     readings = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
+        with regular_file(path) as stream:
+            if stream is None:
+                return readings
+            for item in jsonl_rows(stream, diagnostics):
                 day = iso_day(item.get("logged_at", item.get("timestamp")))
-                if day and start <= day <= end and item.get("percent") is not None:
+                if not day or not start <= day <= end or item.get("percent") is None:
+                    continue
+                percent = item["percent"]
+                if text(item.get("provider")) and type(percent) in (int, float) and 0 <= percent <= 100:
                     readings.append(item)
+                else:
+                    diagnostics.malformed_rows += 1
     except OSError:
         pass
     return readings
 
 
-def read_codex(root, start, end, missing):
-    return codex_usage.read_codex(root, start, end, iso_day, epoch, missing)
+def read_codex(root, start, end, missing, diagnostics=None):
+    return codex_usage.read_codex(root, start, end, iso_day, epoch, missing, diagnostics)
 
 
 def claim_cached_claude(cached, key, timestamp):
@@ -546,7 +560,7 @@ def claim_cached_claude(cached, key, timestamp):
     return None
 
 
-def read_claude(root, start, end, rows, missing):
+def read_claude(root, start, end, rows, missing, diagnostics):
     cached = defaultdict(list)
     for index, row in enumerate(rows):
         if str(row["provider"]).startswith("claude"):
@@ -557,51 +571,46 @@ def read_claude(root, start, end, rows, missing):
     calls = []
     messages = {}
     scanned, disk_days = set(), set()
-    for source in glob.glob(str(root / "projects/**/*.jsonl"), recursive=True):
-        path = Path(source)
+    for path, stream in transcript_streams(root, "projects", missing=missing):
+        source = str(path)
         is_subagent = "subagents" in path.parts
         sid = path.stem
         parent_sid = path.parent.parent.name if is_subagent else sid
         try:
-            if dt.datetime.fromtimestamp(path.stat().st_mtime).date() < start:
-                continue
-            with path.open(encoding="utf-8") as stream:
-                scanned.add(source)
-                for line in stream:
-                    try:
-                        item = json.loads(line)
-                    except ValueError:
-                        continue
-                    timestamp = item.get("timestamp")
-                    day = iso_day(timestamp)
-                    if day is None:
-                        continue
-                    if start <= day <= end:
-                        disk_days.add(day)
-                    message = item.get("message")
-                    if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
-                        continue
-                    counts = claude_usage.token_counts(message["usage"])
-                    model = message.get("model", "unknown")
-                    identity = claude_usage.message_identity(message, item)
-                    index = len(calls)
-                    if identity is not None:
-                        index = messages.setdefault((sid, identity), index)
-                    key = (sid, counts, model)
-                    candidate = (key, epoch(timestamp)) if not is_subagent and key in cached else None
-                    if index == len(calls):
-                        row = dict(provider="claude-code", model=model, day=day, source=source,
-                                   sid=parent_sid, ts=timestamp, tok=counts, cwd=item.get("cwd") or "",
-                                   subagent=is_subagent)
-                        candidates = [candidate] if candidate is not None else []
-                        calls.append(dict(row=row, selected=candidate, candidates=candidates))
-                        continue
-                    call = calls[index]
-                    if candidate is not None:
-                        call["candidates"].append(candidate)
-                    if claude_usage.snapshot_rank(counts) >= claude_usage.snapshot_rank(call["row"]["tok"]):
-                        call["row"].update(tok=counts, model=model)
-                        call["selected"] = candidate
+            scanned.add(source)
+            for item in jsonl_rows(stream, diagnostics):
+                timestamp = item.get("timestamp")
+                day = iso_day(timestamp)
+                if day is None:
+                    continue
+                if start <= day <= end:
+                    disk_days.add(day)
+                message = item.get("message")
+                if not isinstance(message, dict) or message.get("usage") is None:
+                    continue
+                counts = claude_usage.token_counts(message["usage"], diagnostics)
+                if counts is None:
+                    continue
+                model = text(message.get("model"), "unknown")
+                identity = claude_usage.message_identity(message, item)
+                index = len(calls)
+                if identity is not None:
+                    index = messages.setdefault((sid, identity), index)
+                key = (sid, counts, model)
+                candidate = (key, epoch(timestamp)) if not is_subagent and key in cached else None
+                if index == len(calls):
+                    row = dict(provider="claude-code", model=model, day=day, source=source,
+                               sid=parent_sid, ts=timestamp, tok=counts, cwd=text(item.get("cwd"), ""),
+                               subagent=is_subagent)
+                    candidates = [candidate] if candidate is not None else []
+                    calls.append(dict(row=row, selected=candidate, candidates=candidates))
+                    continue
+                call = calls[index]
+                if candidate is not None:
+                    call["candidates"].append(candidate)
+                if claude_usage.snapshot_rank(counts) >= claude_usage.snapshot_rank(call["row"]["tok"]):
+                    call["row"].update(tok=counts, model=model)
+                    call["selected"] = candidate
         except OSError:
             missing.append(source)
 
@@ -668,6 +677,8 @@ def build(args):
     paseo = Path(getattr(args, "paseo_home", None) or (home / ".paseo" if home else local_paseo_home())).expanduser()
     opencode_db = opencode / "opencode.db"
     missing = []
+    diagnostics = ReadDiagnostics()
+    private_metadata = getattr(args, "private_metadata", False)
     cache_path = paseo / "usage-limits/scan-cache.json"
     cache = load(cache_path)
     if cache is None:
@@ -689,33 +700,49 @@ def build(args):
     def resolve_cwd(cwd):
         return project_for_cwd(cwd, project_roots, git_projects, benchmarks)
 
+    def agent_title(aid):
+        if private_metadata:
+            return agent_ids.get(aid, {}).get("title", "(untitled)")
+        return display_id("agent", aid)
+
     deliverable_leads = deliverable_roots(agent_ids, profiles)
     profile_config = load(paseo / "config.json", {}) or {}
     reviewer_model = next((p.get("model") for p in profile_config.get("daemon", {}).get("agentProfiles", []) if p.get("name", "").casefold() == "code reviewer" and p.get("model")), None)
     start = dt.date.fromisoformat(args.since)
     end = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now().date()
-    rows, codex_coverage = read_codex(codex, start, end, missing)
+    rows, codex_coverage = read_codex(codex, start, end, missing, diagnostics)
     seen = set()
     direct_codex_sessions = {r["sid"] for r in rows} | set(codex_coverage.get("sessionIds", ()))
-    for source, entry in ((cache or {}).get("files", {}) or {}).items():
+    for source, entry in as_object(as_object(cache).get("files")).items():
+        if not text(source) or not isinstance(entry, dict) or not isinstance(entry.get("rows", []), list):
+            diagnostics.malformed_rows += 1
+            continue
         stem = Path(source).stem
         suffix = codex_usage.session_uuid(stem)
-        for r in entry.get("rows", []):
-            provider = r.get("providerId", "unknown")
+        for raw in entry.get("rows", []):
+            r = object_row(raw, diagnostics)
+            if r is None:
+                continue
+            provider = text(r.get("providerId"), "unknown")
             is_codex = provider_family(provider) == "codex"
             sid = (suffix or stem) if is_codex else suffix
             if is_codex and (sid in direct_codex_sessions or (source not in missing and Path(source).exists())):
                 continue
-            day = iso_day(r.get("timestampMs", r.get("timestamp")))
+            timestamp = r.get("timestampMs", r.get("timestamp"))
+            day = iso_day(timestamp)
             if not day or not start <= day <= end:
                 continue
-            key = (r.get("providerId"), r.get("dedupKey"))
+            key = (provider, text(r.get("dedupKey")))
             if key[1] and key in seen:
                 continue
+            counts = tokens(r, diagnostics)
+            if counts is None:
+                continue
             seen.add(key)
-            rows.append(dict(provider=provider, model=r.get("model", "unknown"), day=day, source=source, sid=sid, ts=r.get("timestampMs", r.get("timestamp")), tok=tokens(r)))
+            rows.append(dict(provider=provider, model=text(r.get("model"), "unknown"), day=day,
+                             source=source, sid=sid, ts=timestamp, tok=counts))
 
-    rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(claude, start, end, rows, missing)
+    rows, claude_log_rows, claude_scanned, claude_disk_days = read_claude(claude, start, end, rows, missing, diagnostics)
     rows.extend(read_opencode(opencode_db, start, end, missing))
 
     # Rows without usable cwd metadata can inherit project attribution from their agent chain.
@@ -802,13 +829,19 @@ def build(args):
         else:
             project = pr
             key, group_label = deliverable_key(project, lead, a, deliverable_leads)
-            deliverable_id = f"{key[0]}|{key[1]}"
-            deliverable_name = group_label or lead.get("title") or "(untitled)"
-            stat = deliverable_stats.setdefault(key, {"name": group_label or lead.get("title") or "(untitled)", "project": project, "agents": set(), "roles": Counter(), "cost": 0.0, "prs": set(), "times": [], "rootLabeled": bool(explicit_deliverable(lead) or (lead.get("labels") or {}).get("predecessor"))})
+            if private_metadata:
+                deliverable_id = f"{key[0]}|{key[1]}"
+                deliverable_name = group_label or lead.get("title") or "(untitled)"
+            else:
+                deliverable_id = deliverable_name = display_id("deliverable", key)
+            stat = deliverable_stats.setdefault(key, {"name": deliverable_name, "project": project, "agents": set(), "roles": Counter(), "cost": 0.0, "prs": set(), "times": [], "rootLabeled": bool(explicit_deliverable(lead) or (lead.get("labels") or {}).get("predecessor"))})
             stat["agents"].add(str((a or {}).get("id") or r["sid"]))
             stat["roles"][ro] += cost; stat["cost"] += cost
             pr_label = (lead.get("labels") or {}).get("pr") or (a.get("labels") or {}).get("pr")
-            if pr_label: stat["prs"].add(str(pr_label).lstrip("#"))
+            if pr_label:
+                pr_label = str(pr_label).lstrip("#")
+                if private_metadata or re.fullmatch(r"[0-9]+", pr_label):
+                    stat["prs"].add(pr_label)
             stat["times"].append(r["day"].isoformat())
         fact_key = (r["day"].isoformat(), pr, deliverable_id, deliverable_name, ro, provider, model)
         fact = fact_stats[fact_key]
@@ -845,7 +878,7 @@ def build(args):
         a = agent_ids.get(sid, {})
         duration = (max(ast['times'])-min(ast['times']))/3600 if ast['times'] else 0
         model = (a.get('config') or {}).get('model') or (a.get('runtimeInfo') or {}).get('model', 'unknown')
-        out.append(f"| {a.get('title','(untitled)')} | {resolve_cwd(a.get('cwd'))} | {model} | {effort(a)} | {ast['calls']} | {duration:.1f}h | {ast['peak']} | ${ast['cost']:.2f} |")
+        out.append(f"| {agent_title(sid)} | {resolve_cwd(a.get('cwd'))} | {model} | {effort(a)} | {ast['calls']} | {duration:.1f}h | {ast['peak']} | ${ast['cost']:.2f} |")
     deliverable_json = []
     for stat in sorted(deliverable_stats.values(), key=lambda x: -x["cost"]):
         deliverable_json.append({"name": stat["name"], "project": stat["project"], "agents": len(stat["agents"]),
@@ -860,7 +893,7 @@ def build(args):
     waste_flags = []
     for sid, ast in agent_stats.items():
         a = agent_ids.get(sid, {})
-        title = a.get('title', '(untitled)')
+        title = agent_title(sid)
         flags = []
         if ast['calls'] > 300: flags.append(f"{title}: {ast['calls']} calls")
         if ast['peak'] > 300000: flags.append(f"{title}: peak context {ast['peak']} tokens")
@@ -905,7 +938,7 @@ def build(args):
             delta = 0.0
         out.append(f"  - {p}: ${role_sum:.2f} / ${model_sum:.2f}; delta ${delta:+.6f}.")
     out.append("- Impossible role/provider pairs: " + (", ".join(f"{r}/{p} ${cost:.2f}" for p, r, cost in impossible) if impossible else "none" ) + ".")
-    out.append(f"- Missing or unreadable source files: {missing or 'none'}.")
+    out.append(f"- Missing or unreadable source files: {len(missing)}.")
     data_coverage = {}
     for provider in sorted({provider_family(r['provider']) for r in rows} | {'codex', 'claude', 'opencode'}):
         subset = [r for r in rows if provider_family(r['provider']) == provider]
@@ -916,7 +949,8 @@ def build(args):
         gaps = sorted(str(d) for d in disk_days if d and start <= d <= end and d not in days)
         data_coverage[provider] = dict(filesScanned=files, daysWithData=len(days), zeroRowDays=gaps)
         out.append(f"- Data coverage — {provider}: {files} files scanned; {len(days)} days with data." + (f" **WARNING: session files but ZERO rows on {', '.join(gaps)}.**" if gaps else ''))
-    qhistory = read_quota_history(history_path(home, getattr(args, "state_dir", None)), start, end)
+    qhistory = read_quota_history(history_path(home, getattr(args, "state_dir", None)), start, end, diagnostics)
+    out.extend(f"- {line}" for line in diagnostics.summary())
     out += ["", "## Quota history (window)", ""]
     if qhistory:
         for provider in sorted({q['provider'] for q in qhistory}):
@@ -937,7 +971,7 @@ def build(args):
                               calls=v["calls"], tokens=v["tokens"], cost=v["cost"])
                           for k, v in sorted(fact_stats.items(), key=lambda item: tuple("" if x is None else x for x in item[0]))]
     accounted_unattributed = round(total_spend, 6) - sum(d["totalCost"] for d in deliverable_json) - round(orchestrator_cost, 6)
-    snapshot["agents"] = [dict(id=sid, title=agent_ids.get(sid, {}).get('title', '(untitled)'),
+    snapshot["agents"] = [dict(id=sid if private_metadata else display_id("agent", sid), title=agent_title(sid),
                                cost=round(ast['cost'], 6), calls=ast['calls'], peakContext=ast['peak'],
                                firstActivity=dt.datetime.fromtimestamp(min(ast['times']), dt.timezone.utc).isoformat(),
                                lastActivity=dt.datetime.fromtimestamp(max(ast['times']), dt.timezone.utc).isoformat())
@@ -1065,6 +1099,7 @@ def main(argv=None):
     p.add_argument('--paseo-home', type=Path, help='local Paseo data directory')
     p.add_argument('--state-dir', type=Path, help='agent-kit state directory')
     p.add_argument('--benchmarks', type=Path, help='optional benchmark directory for project attribution')
+    p.add_argument('--private-metadata', action='store_true', help='include original agent titles, IDs and deliverable labels')
     p.add_argument('--github', action='store_true', help='query GitHub for merged PR counts')
     a = p.parse_args(argv)
     try:

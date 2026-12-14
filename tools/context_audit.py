@@ -5,25 +5,32 @@ import datetime as dt
 import glob
 import hashlib
 import json
-import os
 import random
 import re
 import shlex
 import statistics
 import time
+from itertools import chain
 from pathlib import Path
 
 from tools import claude_usage
-from tools.codex_usage import as_object, session_uuid, token_counts
+from tools.codex_usage import session_uuid, token_counts
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.quota_log import state_directory
 from tools.usage_paths import provider_directories
+from tools.usage_records import ReadDiagnostics, as_object, display_id, jsonl_rows, text, transcript_streams
 
 START = END = dt.date.today()
 
 
 TEST_WORDS = ("test", "qa", "check", "lint", "e2e", "spec", "verify")
+
+NAMED_TOOLS = {"askuserquestion":"user:ask","websearch":"web:search","webfetch":"web:fetch","toolsearch":"agent:meta","skill":"agent:meta","agent":"agent:delegate","sendmessage":"agent:message","taskstop":"agent:control","schedulewakeup":"agent:control","monitor":"agent:control","listagents":"paseo:agent","wait":"agent:wait","sleep":"agent:wait","spawn_agent":"agent:delegate","followup_task":"agent:delegate","send_message":"agent:message"}
+READ_TOOLS = ("read", "readfile", "cat", "sed", "head", "tail")
+WRITE_TOOLS = ("edit", "write", "apply_patch", "patch")
+SEARCH_TOOLS = ("grep", "rg", "glob", "find")
+SHELL_TOOLS = ("bash", "shell", "exec")
 
 
 def command_parts(command):
@@ -62,15 +69,14 @@ def classify(name, command=""):
         if "workspace" in method or "terminal" in method: return "paseo:workspace"
         if "schedule" in method: return "paseo:schedule"
         return "paseo:other"
-    named={"askuserquestion":"user:ask","websearch":"web:search","webfetch":"web:fetch","toolsearch":"agent:meta","skill":"agent:meta","agent":"agent:delegate","sendmessage":"agent:message","taskstop":"agent:control","schedulewakeup":"agent:control","monitor":"agent:control","listagents":"paseo:agent","wait":"agent:wait","sleep":"agent:wait","spawn_agent":"agent:delegate","followup_task":"agent:delegate","send_message":"agent:message"}
-    if n in named:return named[n]
-    if n in ("read", "readfile", "cat", "sed", "head", "tail"):
+    if n in NAMED_TOOLS: return NAMED_TOOLS[n]
+    if n in READ_TOOLS:
         return "read:cat/sed"
-    if n in ("edit", "write", "apply_patch", "patch"):
+    if n in WRITE_TOOLS:
         return "patch"
-    if n in ("grep", "rg", "glob", "find"):
+    if n in SEARCH_TOOLS:
         return "search:rg"
-    if n in ("bash", "shell", "exec"):
+    if n in SHELL_TOOLS:
         fallback=None
         for a in command_parts(command):
             while a and Path(a[0]).name in ("env", "command", "sudo"):
@@ -180,17 +186,24 @@ def approx_size(value):
 
 
 def safe_tool(name, command, output, path_hint=None):
-    if str(name).casefold() == "bash": name = "shell"
+    tool = text(name, "").casefold()
+    category = classify(tool, command)
+    if tool in SHELL_TOOLS:
+        tool = "shell"
+    elif tool.startswith("mcp__paseo__"):
+        tool = "paseo"
+    elif (tool not in NAMED_TOOLS and tool not in READ_TOOLS and tool not in WRITE_TOOLS
+          and tool not in SEARCH_TOOLS and tool != "exec_command"):
+        tool = "other"
     if not path_hint and command:
         try:
-            argv=shlex.split(command, posix=True)
+            argv=shlex.split(str(command), posix=True)
             exe=Path(argv[0]).name if argv else ""
             if exe in ("cat","sed","head","tail") and len(argv)>1: path_hint=argv[-1]
         except ValueError: pass
-    return {"name": str(name or "unknown")[:60], "category": classify(name, command),
+    return {"name": tool, "category": category,
             "size": approx_size(output), "sizeBasis": "chars/4",
-            "fileHash": hashlib.sha256(str(path_hint).encode()).hexdigest() if path_hint else None,
-            "extension": Path(str(path_hint)).suffix.lower() if path_hint else None,
+            "fileHash": hashlib.sha256(str(path_hint).encode("utf-8", "surrogatepass")).hexdigest() if path_hint else None,
             "explicitTruncationMarker": output_has_truncation_marker(output)}
 
 
@@ -200,39 +213,39 @@ def output_has_truncation_marker(value):
     return bool(re.search(r"(?:\[.{0,30}(?:truncated|output omitted|content omitted).{0,30}\]|(?:output|content) (?:was )?truncated|\.\.\.\s*\(truncated\))",value,re.I))
 
 
-def parse_claude(files, metadata):
+def parse_claude(streams, metadata, diagnostics):
     sessions = {}
-    for fn in files:
-        try:
-            if dt.datetime.fromtimestamp(os.stat(fn).st_mtime).date() < START: continue
-        except OSError: continue
+    for fn, stream in streams:
         # Subagent transcripts have their own stem and must remain separate cost units.
         sid = Path(fn).stem
         rec = sessions.setdefault(sid, {"provider":"claude-code", "calls":[], "tools":[], "compactions":0,
-                                        "title":metadata.get(sid,{}).get("title", "Claude Code session"),
                                         "project":metadata.get(sid,{}).get("project", "unknown"),
                                         "role":metadata.get(sid,{}).get("role", "Claude Code User"), "model":"unknown"})
         tool_lookup={}; epoch=0
         message_calls = {}
         try:
-            for line in open(fn, encoding="utf-8"):
-                try: x=json.loads(line)
-                except ValueError: continue
+            for x in jsonl_rows(stream, diagnostics):
+                m = as_object(x.get("message"))
                 d=day(x.get("timestamp"))
                 if not d: continue
                 in_window = START <= d <= END
                 if in_window and x.get("type") == "system" and x.get("subtype") == "compact_boundary": rec["compactions"] += 1; epoch+=1
                 if in_window and x.get("type") == "user":
-                    for b in (x.get("message") or {}).get("content",[]) if isinstance((x.get("message") or {}).get("content"),list) else []:
+                    for b in m["content"] if isinstance(m.get("content"), list) else []:
                         if isinstance(b,dict) and b.get("type")=="tool_result":
-                            t=tool_lookup.get(b.get("tool_use_id"))
+                            t=tool_lookup.get(text(b.get("tool_use_id")))
                             if t:
                                 t["size"]=approx_size(b.get("content")); t["sizeBasis"]="chars/4"
                                 t["explicitTruncationMarker"]=output_has_truncation_marker(b.get("content"))
                     continue
                 if x.get("type") != "assistant": continue
-                m=x.get("message") or {}; u=m.get("usage") or {}; model=m.get("model") or "unknown"
-                if not u: continue
+                u = m.get("usage")
+                if u is None or u == {}:
+                    continue
+                counts = claude_usage.token_counts(u, diagnostics)
+                if counts is None:
+                    continue
+                model = text(m.get("model"), "unknown")
                 identity = claude_usage.message_identity(m, x)
                 calls = rec["calls"]
                 call_index = len(calls) if in_window else None
@@ -240,7 +253,6 @@ def parse_claude(files, metadata):
                     call_index = message_calls.setdefault(identity, call_index)
                 if call_index is None:
                     continue
-                counts = claude_usage.token_counts(u)
                 keys = ("input", "cached", "cacheCreate", "output")
                 call = dict(zip(keys, counts), model=model)
                 if call_index == len(calls):
@@ -258,19 +270,16 @@ def parse_claude(files, metadata):
                     path_hint=inp.get("file_path") or inp.get("path") if isinstance(inp,dict) else None
                     # Tool-result blocks are correlated by tool_use_id in the next user record.
                     t=safe_tool(name, command, "", path_hint); t["callIndex"]=call_index; t["epoch"]=calls[call_index]["epoch"]
-                    rec["tools"].append(t); tool_lookup[b.get("id")]=t
+                    rec["tools"].append(t); tool_lookup[text(b.get("id"))]=t
         except OSError: pass
         if rec["calls"]:
             rec["model"] = rec["calls"][-1]["model"]
     return sessions
 
 
-def parse_codex(files, metadata):
+def parse_codex(streams, metadata, diagnostics):
     sessions={}
-    for fn in files:
-        try:
-            if dt.datetime.fromtimestamp(os.stat(fn).st_mtime).date() < START: continue
-        except OSError: continue
+    for fn, stream in streams:
         stem = Path(fn).stem
         sid = session_uuid(stem) or stem
         rec = {"provider": "codex", "calls": [], "tools": [], "compactions": 0, "model": "unknown"}
@@ -280,34 +289,44 @@ def parse_codex(files, metadata):
         previous_usage = None
         previous_total = None
         try:
-            for line in open(fn, encoding="utf-8"):
-                try:x=json.loads(line)
-                except ValueError:continue
-                typ=x.get("type"); p=x.get("payload") or {}
+            for x in jsonl_rows(stream, diagnostics):
+                typ = x.get("type")
+                p = x.get("payload", {})
+                if not isinstance(p, dict):
+                    diagnostics.malformed_rows += 1
+                    continue
                 d=day(x.get("timestamp"))
                 if typ=="session_meta":
-                    sid = str(p.get("id") or sid)
+                    sid = text(p.get("id"), sid)
                     if project == "unknown":
-                        project = Path(p.get("cwd") or "unknown").name or "unknown"
-                if typ=="turn_context" and p.get("model"): rec["model"]=p["model"]
+                        project = Path(text(p.get("cwd"), "unknown")).name or "unknown"
+                if typ=="turn_context": rec["model"]=text(p.get("model"), rec["model"])
                 if not d or not START <= d <= END: continue
                 if typ=="compacted" or (typ=="response_item" and p.get("type")=="compaction"):
                     rec["compactions"]+=1; tool_calls.clear()
                 elif typ == 'token_usage_record' or (typ == 'event_msg' and p.get('type') == 'token_count'):
                     info = as_object(p.get('info'))
-                    usage = as_object(p.get('usage') or p.get('turn_token_usage') or info.get('last_token_usage'))
-                    counts = token_counts(usage)
+                    usage = p.get('usage')
+                    if usage is None or usage == {}:
+                        usage = p.get('turn_token_usage')
+                    if usage is None or usage == {}:
+                        usage = info.get('last_token_usage')
+                    if usage is None:
+                        continue
+                    counts = token_counts(usage, diagnostics)
                     if not counts or not any(counts):
                         continue
                     total = info.get('total_token_usage')
+                    if total is not None and token_counts(total, diagnostics) is None:
+                        continue
                     if typ == 'event_msg':
                         if (total and total == previous_total) or counts == previous_usage:
                             previous_usage = None
                             continue
                         previous_total = total
                     previous_usage = counts if typ == 'token_usage_record' else None
-                    if typ == 'token_usage_record' and p.get('response_id'):
-                        identity = (p.get('thread_id') or sid, p['response_id'])
+                    if typ == 'token_usage_record' and text(p.get('response_id')):
+                        identity = (text(p.get('thread_id'), sid), p['response_id'])
                         if identity in seen_responses:
                             continue
                         seen_responses.add(identity)
@@ -323,16 +342,16 @@ def parse_codex(files, metadata):
                         try:
                             args=json.loads(raw)
                             command=args.get("command","") if isinstance(args,dict) else ""
-                        except ValueError: pass
-                    tool_calls[p.get("call_id")]=safe_tool(name,command,"")
+                        except (ValueError, RecursionError): pass
+                    tool_calls[text(p.get("call_id"))]=safe_tool(name,command,"")
                 elif typ=="response_item" and p.get("type") in ("custom_tool_call_output","function_call_output"):
-                    t=tool_calls.pop(p.get("call_id"),None)
+                    t=tool_calls.pop(text(p.get("call_id")),None)
                     if t:
                         output=p.get("output",p.get("content","")); t["size"]=approx_size(output); t["explicitTruncationMarker"]=output_has_truncation_marker(output); t["callIndex"]=len(rec["calls"])-1; t["epoch"]=rec["compactions"]; rec["tools"].append(t)
         except OSError: pass
         if rec["calls"]:
             meta = metadata.get(sid, {})
-            rec.update(title=meta.get("title", "Codex session"), project=meta.get("project", "unknown"),
+            rec.update(project=meta.get("project", "unknown"),
                        role=meta.get("role", "unknown"))
             if rec["project"] == "unknown":
                 rec["project"] = project
@@ -388,14 +407,17 @@ def main(argv=None):
         if not isinstance(a,dict): continue
         sid=a.get("sessionId") or a.get("session_id")
         sid=sid or (a.get("runtimeInfo") or {}).get("sessionId")
-        if sid:metadata[str(sid)]={"title":a.get("title","unknown"),"project":a.get("projectName",a.get("project","unknown")),"role":(a.get("labels") or {}).get("role","unknown")}
-    claude = parse_claude((claude_root / 'projects').rglob('*.jsonl'), metadata)
-    codex_files = sorted((codex_root / 'archived_sessions').glob('*.jsonl')) + sorted((codex_root / 'sessions').rglob('*.jsonl'))
-    codex = parse_codex(codex_files, metadata)
+        if sid:metadata[str(sid)]={"project":a.get("projectName",a.get("project","unknown")),"role":(a.get("labels") or {}).get("role","unknown")}
+    diagnostics = ReadDiagnostics()
+    claude = parse_claude(transcript_streams(claude_root, 'projects'), metadata, diagnostics)
+    codex_streams = chain(transcript_streams(codex_root, 'archived_sessions', recursive=False),
+                          transcript_streams(codex_root, 'sessions'))
+    codex = parse_codex(codex_streams, metadata, diagnostics)
     all_s = {(s['provider'], sid): s for sessions in (claude, codex) for sid, s in sessions.items()}
     # Distinct tool outputs are carried through calls until the next compaction. Transcript formats
     # do not expose per-item inclusion, so this is an upper-bound persistence estimate.
-    for s in all_s.values():
+    for identity, s in all_s.items():
+        s["title"] = display_id("session", identity)
         calls = s["calls"]
         price_calls(calls, rates)
         s["ownCost"] = sum(c["ownCost"] for c in calls if c["ownCost"] is not None)
@@ -410,7 +432,9 @@ def main(argv=None):
     ranked=sorted(eligible,key=lambda x:-x[1]["ownCost"])
     top=ranked[:10]; rest=ranked[10:]; rng=random.Random(seed); chosen=rng.sample(rest,min(20,len(rest)))
     selected=top+chosen
-    out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth between a tool call and the next model call, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project/role/title as unknown."]}
+    out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth between a tool call and the next model call, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project or role unknown."]}
+    read_notes = diagnostics.summary()
+    out["limitations"].extend(read_notes)
     unpriced = sum(s["unpricedCalls"] for _, s in selected)
     if unpriced:
         pricing_note = f"Cost figures and cost rankings exclude {unpriced} sampled calls with missing model rates."
@@ -437,7 +461,7 @@ def main(argv=None):
             cached_total+=s["cachedInputCost"]
             for t in s["carry"]:
                 cats[t["category"]]+=t["carryCost"]; totals+=t["carryCost"]; outputs[(t["name"],t["category"])]+=t["carryCost"]
-                if t.get("fileHash"): reread[(t["fileHash"],t.get("extension"))].append(t["carryCost"])
+                if t.get("fileHash"): reread[t["fileHash"]].append(t["carryCost"])
         reread_cost=sum(sum(vals) for vals in reread.values() if len(vals)>1)
         session_cost = sum(s["ownCost"] for _, s in group)
         out["groups"][name] = {
@@ -466,9 +490,11 @@ def main(argv=None):
     out["runtimeSeconds"]=round(time.monotonic()-started,3)
     atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2) + '\n').encode(), 0o600))
     md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: 10 highest own-cost sessions plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
+    if read_notes:
+        md += read_notes + [""]
     if unpriced:
         md += [pricing_note, ""]
-    md += ["| Title | Project | Role | Model | Calls | Peak context | Own cost |",
+    md += ["| Session | Project | Role | Model | Calls | Peak context | Own cost |",
            "|---|---|---|---|---:|---:|---:|"]
     for x in out["sessions"]:
         cost = "Unknown"

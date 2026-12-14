@@ -161,8 +161,8 @@ class ContextAuditTests(unittest.TestCase):
                 )
                 session, = report["sessions"]
                 self.assertEqual(session["calls"], 30)
-                self.assertEqual((session["title"], session["project"], session["role"]),
-                                 ("Session title", "Fixture project", "Implementer"))
+                self.assertRegex(session["title"], r"^session-[0-9a-f]+$")
+                self.assertEqual((session["project"], session["role"]), ("Fixture project", "Implementer"))
 
     def test_unpriced_claude_session_without_message_ids_writes_both_reports(self):
         report, markdown = self.run_audit({}, claude=["unpriced"] * 30)
@@ -192,7 +192,7 @@ class ContextAuditTests(unittest.TestCase):
     def test_mixed_inventory_keeps_priced_calls_when_a_model_is_unpriced(self):
         report, markdown = self.run_audit(RATES, claude=["cheap"] * 15 + ["unpriced"] * 15,
                                           codex=["expensive"] * 30)
-        claude = next(session for session in report["sessions"] if session["title"] == "Claude Code session")
+        claude = next(session for session in report["sessions"] if session["role"] == "Claude Code User")
         self.assertEqual(len(report["sessions"]), 2)
         self.assertEqual(claude["unpricedCalls"], 15)
         self.assertEqual(claude["ownCost"], 1.65)

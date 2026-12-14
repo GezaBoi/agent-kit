@@ -447,7 +447,7 @@ class UsageReportTest(unittest.TestCase):
             _, data = usage_report.build(self.args(home))
             snapshot = data["snapshot"]; facts = snapshot["facts"]
             self.assertEqual(len(facts), 1)
-            self.assertEqual(facts[0]["deliverableName"], "fixture-work")
+            self.assertRegex(facts[0]["deliverableName"], r"^deliverable-[0-9a-f]+$")
             self.assertEqual(facts[0]["day"], "2026-11-06")
             self.assertAlmostEqual(sum(f["cost"] for f in facts), snapshot["totalCost"], places=6)
             for dimension in ("roles", "projects"):
@@ -485,7 +485,7 @@ class UsageReportTest(unittest.TestCase):
                           for i in range(301)]
             cache = {f"{parent_sid}.json": {"rows": [parent_row]}, f"{child_sid}.json": {"rows": child_rows}}
             (home / ".paseo/usage-limits/scan-cache.json").write_text(json.dumps({"files": cache}))
-            report, _ = usage_report.build(self.args(home))
+            report, _ = usage_report.build(self.args(home, private_metadata=True))
             parent_line = next(line for line in report.splitlines() if "| Parent |" in line)
             self.assertIn("| Parent |", parent_line)
             self.assertIn("| 1 |", parent_line)
