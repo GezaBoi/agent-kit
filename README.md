@@ -631,9 +631,11 @@ owner answers or a new question supersedes it.
 
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board
-opens the scoped goal list. The first open step supplies the phase chip. The
-chip counts distinct labels in step order, including completed steps. An
-unlabeled first open step shows its ordinal out of all retained steps.
+opens the scoped goal list. Each goal shows its About text when present,
+completed steps and how many decisions need you. Open a goal to see steps
+grouped by state and the deliverables working on them. Phase labels appear
+on their steps. The project board also shows agents working or waiting in
+that repository's checkout and worktrees.
 
 Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
 `request_user_input` forms visible in the selected host's agent directory.
