@@ -64,7 +64,7 @@ def same_device(source, destination):
     return source.stat().st_dev == destination.stat().st_dev
 
 
-def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, **policy):
+def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, discard=(), expected=None, **policy):
     from . import worktrees as w
     path = Path(row['worktree']).resolve()
     root = evidence_directory(overlay, repo)
@@ -74,8 +74,12 @@ def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, **policy
         info = w.classify(w.linked_row(repo, path), base, kit, agents, owners,
                           prs=prs, extra=extra, errors=errors, cwds=w.process_cwds(),
                           abandoned=True, **policy)
+        actual = (info['head'], info['branch'], info['workspace'])
+        if expected is not None and actual != expected:
+            raise ValueError('worktree identity changed before evacuation')
         if info['blockers'] and not args.dry_run:
             raise ValueError('evacuation blocked: '+'; '.join(info['blockers']))
+        info['ignored_data'] = [name for name in info['ignored_data'] if not w.matches(name, discard)]
         return info
     info = check()
     names = info['ignored_data']
@@ -110,7 +114,7 @@ def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, **policy
     if cross and shutil.disk_usage(destination).free < math.ceil(total*1.1):
         raise ValueError('insufficient free space for evacuation (requires size + 10%)')
     verified = check()
-    if (verified['head'] != info['head'] or verified['workspace'] != info['workspace']
+    if (any(verified[key] != info[key] for key in ('head', 'branch', 'workspace'))
             or verified['ignored_data'] != names or inventory(path, names, forbidden) != files):
         raise ValueError('worktree changed before evacuation')
     # Recheck processes immediately before mutation too.

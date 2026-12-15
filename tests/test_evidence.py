@@ -120,12 +120,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue((destination/'logs/link').is_symlink())
         self.assertIn(' 5 "logs/run.txt"', (destination/'MANIFEST.sha256').read_text())
 
-    def direct(self, tree, data):
+    def direct(self, tree, data, **options):
         import argparse
         from tools import worktrees as w
         return ev.evacuate(self.repo, w.linked_row(self.repo, tree),
             argparse.Namespace(dry_run=False, audit_log=self.audit, reason='test'), data,
-            base='origin/main',kit=set(),prs=[],extra=[],cwds=None)
+            base='origin/main',kit=set(),prs=[],extra=[],cwds=None, **options)
 
     def test_copy_and_failure(self):
         data = self.overlay()
@@ -155,6 +155,51 @@ class EvidenceTests(unittest.TestCase):
         (tree/'logs/credentials.json').unlink()
         self.agent('active',tree,status='running')
         self.assertIn('blocked',self.cli('evacuate',tree,ok=False).stderr)
+
+    def test_archive_evacuates_unknown_ignored_data_with_manifest(self):
+        self.overlay()
+        tree = self.worktree('evacuate-and-archive')
+        self.logs(tree)
+        (tree/'.venv').mkdir()
+        (tree/'.venv/module').write_text('regenerable')
+        args = ('archive', tree, '--abandoned', '--reason', 'retain evidence',
+                '--evacuate', '--audit-log', self.audit, '--json')
+        row, = json.loads(self.cli(*args, '--dry-run').stdout)['worktrees']
+        self.assertEqual(row['action'], 'would-archive')
+        self.assertEqual(row['evacuated_files'], 1)
+        self.assertTrue((tree/'logs/run.txt').exists())
+        self.assertFalse(self.audit.exists())
+        self.assertFalse((self.base/'evidence').exists())
+
+        row, = json.loads(self.cli(*args).stdout)['worktrees']
+        destination = Path(row['evidence'])
+        self.assertFalse(tree.exists())
+        self.assertEqual((destination/'logs/run.txt').read_text(), 'proof')
+        self.assertIn('logs/run.txt', (destination/'MANIFEST.sha256').read_text())
+        self.assertFalse((destination/'.venv').exists())
+
+    def test_evacuation_refuses_changed_archive_identity_before_moving(self):
+        from tools import worktrees as w
+        tree = self.worktree('changed-identity')
+        self.logs(tree)
+        data = self.overlay()
+        with patch.dict(os.environ, self.env):
+            row = w.linked_row(self.repo, tree)
+            with self.assertRaisesRegex(ValueError, 'changed before evacuation'):
+                self.direct(tree, data, expected=(row['HEAD'], 'previous-branch', None))
+        self.assertTrue((tree/'logs/run.txt').exists())
+        self.assertFalse((self.base/'evidence').exists())
+
+    def test_auto_only_never_evacuates_review_candidates(self):
+        self.overlay(auto_evacuate=True)
+        tree = self.worktree('ignored-evidence')
+        self.logs(tree)
+        row = self.rows('--archive', '--auto-only', '--audit-log', self.audit)[tree.name]
+        self.assertEqual(row['verdict'], 'review')
+        self.assertNotIn('action', row)
+        self.assertTrue((tree/'logs/run.txt').exists())
+        self.assertFalse((self.base/'evidence').exists())
+        self.assertFalse(self.audit.exists())
 
     def test_janitor_gating_cap(self):
         tree = self.worktree('auto')

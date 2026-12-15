@@ -391,9 +391,10 @@ agents are excluded. Reparent changes only unarchived direct children via Paseo
 argv and rereads records to verify each update; any failure exits nonzero.
 The successor must be outside the old parent's descendant tree to avoid cycles;
 move a successor created under the predecessor to its intended parent first.
-Archiving cascades to children and may kill running processes. Archive refuses
-while unarchived descendants remain and prints the reparent command. Explicit
-`--force-cascade` prints the affected descendants before archiving anyway.
+Archiving cascades to children and may kill running processes. Archive can
+proceed when every unarchived descendant is closed. If a descendant has any
+other or unknown status, archive refuses and prints the reparent command.
+`--force-cascade` lists the affected descendants before proceeding.
 Messaging children does not protect them. Record errors fail closed; these
 checks are a snapshot, so avoid concurrent child creation during succession.
 
@@ -756,7 +757,7 @@ to link it yourself. `/o <deliverable>` starts with that item.
 ## Worktree cleanup
 
 ```sh
-agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main]
+agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main] [--auto-only]
 ```
 
 Classification is read-only by default. `auto` requires a clean tracked/untracked
@@ -777,6 +778,10 @@ PR evidence must match both branch
 and HEAD ancestry, which handles squash merges without accepting reused branches.
 An open PR on the same branch also blocks cleanup when the local HEAD is ahead
 or diverged. Hidden index entries (assume-unchanged/skip-worktree) block cleanup.
+Git worktree locks block archive. JSON includes the original `lock_reason` so
+reporting tools can honor date and question holds.
+JSON reports `disposable_ignored_count` without agent-kit's synced outputs.
+Add `--disposable-details` to include the full `disposable_ignored` inventory.
 A live process with its working directory inside the worktree blocks both auto
 archive and explicit abandonment. The janitor excludes its own PID, uses
 `lsof` with a timeout, and blocks cleanup if the lookup fails. It refreshes
@@ -789,22 +794,31 @@ older idle/closed children do not block. Activity inside the workspace still upd
 its quiet time, and orchestrators always block.
 
 ```sh
-agent-kit worktrees /path/to/repo --archive --dry-run
-agent-kit worktrees /path/to/repo --archive
+agent-kit worktrees /path/to/repo --archive --auto-only --dry-run
+agent-kit worktrees /path/to/repo --archive --auto-only
 agent-kit worktrees archive /path/to/worktree --abandoned --reason "superseded by PR 42"
 ```
 
 `--archive` rechecks every `auto` candidate immediately before acting, with a
-default cap of 20 per run. Paseo-owned worktrees use `paseo workspace archive`;
-others use `git worktree remove` without force, then prune. Paseo archives agents
-and removes the owned directory, including ignored files. The Git branch stays.
-The nightly runner initially uses report-only mode; deployment is a separate step.
+default cap of 20 per run. Paseo-owned worktrees use `paseo workspace archive`.
+Other worktrees use `git worktree remove` without force. The Git branch stays.
+Archive previews list the Paseo agents that would be archived with a workspace.
+`--auto-only` requires HEAD to be an ancestor of the base. Squashed or rebased
+commits can be handled in manual review.
+It skips automatic evacuation and broad worktree pruning. It creates a durable
+recovery ref at `refs/agent-kit/auto/<branch-or-detached>-<UTC timestamp>` before
+archive and reports a partial failure if Paseo leaves the directory in place.
+Repeat `--only-worktree PATH` with `--archive --auto-only` to restrict the
+archive attempt to named worktrees. Classification still covers the repository.
+The nightly runner starts in report-only mode.
 
 For weekly `review` items, the project orchestrator commits/pushes/opens a PR for
 valuable work, confirms abandoned work with the command above, and asks the owner
 only when it cannot judge. Explicit abandonment refuses blockers and unknown
-ignored data. Each non-disposable ignored path requires a matching explicit
-`--discard '<glob>'`; discarded ignored data is not included in the snapshot.
+ignored data. Use `--evacuate` to retain ignored data in the configured
+`evidence_dir` with a SHA-256 manifest, or `--discard '<glob>'` for explicitly
+approved deletion. Both can be used together. Evacuation saves data outside
+the Git snapshot, and the snapshot excludes discarded ignored data.
 Dirty/untracked files are saved using a temporary Git index to a snapshot commit
 on `refs/agent-kit/abandoned/<branch-or-detached>-<UTC timestamp>`, without moving
 HEAD or the branch. Detached HEADs receive a recovery ref too. The command prints
@@ -816,7 +830,20 @@ The append-only audit at `~/.local/state/agent-kit/janitor/archive.jsonl` record
 time, repository, path, branch, HEAD, decision/reason and `$PASEO_AGENT_ID`.
 
 Use `disposable = ["qa-artifacts/**"]` to opt into regenerating ignored paths.
-Defaults cover common build and dependency caches. Use
+The ignored defaults match these directory or file names at any depth.
+
+- Dependencies and tool state include `.venv`, `venv`, `node_modules`,
+  `__pycache__`, `site-packages`, `__pypackages__`, `uv-cache`, `.uv-cache`,
+  `.gradle`, `.swiftpm`, `.tox`, `.nox`, and `.dart_tool`.
+- Caches include `.cache`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
+  `.turbo`, `.vite`, `.parcel-cache`, `.sass-cache`, and `.zig-cache`.
+- Build and coverage outputs include `.next`, `.nuxt`, `.svelte-kit`, `.build`,
+  `DerivedData`, `dist`, `build`, `target`, `coverage`, `htmlcov`, `.coverage`,
+  `*.tsbuildinfo`, and `.DS_Store`.
+
+The root `.husky/_` generated launcher directory is also disposable. Use
+`--no-default-discard` on explicit archive or evacuation to handle all those
+paths as ignored data. Project-specific `disposable` policy still applies. Use
 `preserve = ["apple/build/**"]` to treat ignored release evidence as data even
 inside a default build directory or a path covered by `disposable` or a kit
 exclusion. Use `disposable_if_identical = [".env.local"]` to compare an ignored
@@ -966,15 +993,13 @@ hash-verified before source deletion. Secret-like paths (`.env`, `.env.*`,
 `never_evacuate` matches refuse the whole evacuation and remain blocking.
 Agents, processes, locks and uncertain discovery also block evacuation.
 
-With `auto_evacuate = true` and `evidence_dir`, janitor `--archive` first
+With `auto_evacuate = true` and `evidence_dir`, `--archive` without `--auto-only` first
 evacuates candidates whose only remaining reason is ignored data, reclassifies,
 and archives only `auto` candidates. `--max-evacuate-bytes` defaults to 50 GB
 (decimal) per run. Report-only and `--dry-run` print planned files and GB without
 moving files. Evacuations and byte counts go to the existing janitor JSONL audit.
 
-Regenerable components also include `uv-cache`, `.uv-cache`, `site-packages`,
-and `__pypackages__` anywhere in an ignored path (as with `.venv` and `venv`).
-`preserve` still wins. Never write caches or virtualenvs into the evidence
+Never write caches or virtualenvs into the evidence
 directory; leave `UV_CACHE_DIR` at its shared default. Evacuation leaves disposable
 ignored trees in the worktree for archive deletion and records them under
 `# discarded: reproducible environment` in the manifest, with byte sizes and the

@@ -144,6 +144,125 @@ else: raise SystemExit(0)
         self.assertTrue(v['env']['ignored_data'])
         self.assertFalse(v['kit-only']['ignored_data'])
 
+    def test_disposable_output_is_summarized_without_synced_files(self):
+        tree = self.worktree('quiet')
+        (tree/'CLAUDE.local.md').write_text('synced instructions')
+        (tree/'.venv').mkdir()
+        (tree/'.venv/module').write_text('regenerable')
+        row = self.rows()[tree.name]
+        self.assertEqual(row['disposable_ignored_count'], 1)
+        self.assertNotIn('disposable_ignored', row)
+        self.assertNotIn('CLAUDE.local.md', json.dumps(row))
+        self.assertIn('.venv/', self.rows('--disposable-details')[tree.name]['disposable_ignored'])
+
+    def test_worktree_lock_reasons_are_available_without_bypassing_git_locks(self):
+        held = self.worktree('held')
+        reasonless = self.worktree('reasonless')
+        unlocked = self.worktree('unlocked')
+        git(self.repo, 'worktree', 'lock', '--reason', 'keep until 2030-01-02', str(held))
+        git(self.repo, 'worktree', 'lock', str(reasonless))
+        rows = self.rows('--archive', '--auto-only', '--dry-run')
+        self.assertEqual(rows[held.name]['lock_reason'], 'keep until 2030-01-02')
+        self.assertEqual(rows[reasonless.name]['lock_reason'], '')
+        self.assertIsNone(rows[unlocked.name]['lock_reason'])
+        self.assertNotIn('action', rows[held.name])
+        self.assertNotIn('action', rows[reasonless.name])
+
+    def test_auto_only_archives_positively_integrated_and_selected_worktree(self):
+        tree = self.worktree('integrated', detached=True)
+        other = self.worktree('also-integrated')
+        pushed = self.worktree('pushed-only')
+        self.commit(pushed)
+        git(pushed, 'push', '-q', 'origin', 'HEAD:pushed-only')
+        claimed = self.worktree('claimed-merged')
+        self.pr(claimed, 'MERGED', self.commit(claimed, 'unique work'))
+        running = self.worktree('running')
+        self.agent('active', running, status='running')
+        head = git(tree, 'rev-parse', 'HEAD')
+        flags = ('--archive', '--auto-only', '--only-worktree', str(tree), '--audit-log', self.audit)
+        rows = self.rows(*flags, '--dry-run')
+        self.assertEqual(rows[tree.name]['action'], 'would-archive')
+        self.assertNotIn('action', rows[other.name])
+        for path in (pushed, claimed, running):
+            self.assertNotEqual(rows[path.name]['verdict'], 'auto')
+        self.assertFalse(self.audit.exists())
+        self.assertEqual(git(self.repo, 'for-each-ref', 'refs/agent-kit/auto/'), '')
+
+        archived = self.rows(*flags)[tree.name]
+        self.assertEqual(archived['action'], 'archived')
+        self.assertEqual(git(self.repo, 'rev-parse', archived['recovery_ref']), head)
+        self.assertFalse(tree.exists())
+        for path in (other, pushed, claimed, running):
+            self.assertTrue(path.is_dir())
+
+    def test_auto_only_does_not_treat_whitespace_blind_patch_match_as_merge(self):
+        tree = self.worktree('different-indentation')
+        head = self.commit(tree, 'if enabled:\n    run()\nnotify()')
+        self.commit(self.repo, 'if enabled:\n    run()\n    notify()')
+        git(self.repo, 'push', '-q', 'origin', 'HEAD:main')
+        self.assertEqual(git(tree, 'cherry', 'origin/main', 'HEAD'), '- '+head)
+        rows = self.rows('--archive', '--auto-only', '--dry-run')
+        self.assertNotEqual(rows[tree.name]['verdict'], 'auto')
+        self.assertNotIn('action', rows[tree.name])
+
+    def test_auto_only_reports_when_workspace_archive_leaves_directory(self):
+        tree = self.worktree('left-behind')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_local'}]))
+        head = git(tree, 'rev-parse', 'HEAD')
+        result = self.cli(self.repo, '--archive', '--auto-only', '--json', '--audit-log', self.audit, ok=False)
+        self.assertEqual(result.returncode, 1)
+        row, = json.loads(result.stdout)['worktrees']
+        self.assertEqual(row['action'], 'error')
+        self.assertIn('worktree directory remains', ' '.join(row['reasons']))
+        self.assertEqual(git(self.repo, 'rev-parse', row['recovery_ref']), head)
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_archive_protects_nested_git_inside_disposable_cache(self):
+        tree = self.worktree('nested-git')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_nested'}]))
+        with (self.repo/'.git/info/exclude').open('a') as exclude:
+            exclude.write('/.cache/\n')
+        nested = tree/'.cache/prototype'
+        git(tree, 'init', '-q', str(nested))
+        (nested/'unique.txt').write_text('only copy')
+        git(nested, 'add', '.')
+        git(nested, 'commit', '-qm', 'unique work', env=self.old_env)
+        for flags in (('--dry-run',), ()):
+            row = self.rows('--archive', '--auto-only', '--audit-log', self.audit, *flags)[tree.name]
+            self.assertNotEqual(row['verdict'], 'auto')
+            self.assertTrue(any('nested Git repository' in reason for reason in row['reasons']))
+        self.assertNotIn('["workspace", "archive", "wks_nested"]', self.calls.read_text())
+        self.assertEqual((nested/'unique.txt').read_text(), 'only copy')
+        self.assertFalse(self.audit.exists())
+
+    def test_archive_discard_defaults_can_be_disabled(self):
+        with (self.repo/'.git/info/exclude').open('a') as exclude:
+            exclude.write('/.husky/\n')
+        tree = self.worktree('generated-tool-state')
+        (tree/'.husky/_').mkdir(parents=True)
+        (tree/'.husky/_/generated').write_text('regenerable')
+        self.assertNotEqual(self.abandon(tree, '--no-default-discard', '--dry-run', ok=False).returncode, 0)
+        hook = tree/'.husky/custom-hook'
+        hook.write_text('custom')
+        self.assertNotEqual(self.abandon(tree, '--dry-run', ok=False).returncode, 0)
+        self.assertTrue(hook.exists())
+        hook.unlink()
+        self.abandon(tree)
+        self.assertFalse(tree.exists())
+
+    def test_archive_dry_run_names_workspace_agents_without_archiving(self):
+        tree = self.worktree('named-agents')
+        (tree/'nested').mkdir()
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_example'}]))
+        self.agent('worker-one', tree/'nested', hours_ago=240)
+        self.agent('worker-two', tree, hours_ago=240)
+        report = self.abandon(tree, '--dry-run', '--json')
+        row, = json.loads(report.stdout)['worktrees']
+        self.assertEqual([agent['title'] for agent in row['archive_agents']], ['worker-one', 'worker-two'])
+        self.assertIn('worker-one', self.abandon(tree, '--dry-run').stdout)
+        self.assertTrue(tree.is_dir())
+        self.assertNotIn('["workspace", "archive", "wks_example"]', self.calls.read_text())
+
     def test_prunable_worktree_is_reported_and_left_in_place(self):
         path = self.worktree('stale')
         leftover = path/'notes.txt'
@@ -289,7 +408,7 @@ print(pathlib.Path(os.environ['FAKE_PRS']).read_text())
         (wt/'apple/build/releases').mkdir(parents=True)
         for name in ('apple/build/releases/evidence', 'apple/build/cache', 'CLAUDE.local.md', 'keep.tsbuildinfo'):
             (wt/name).write_text('fixture')
-        row = self.rows()[wt.name]
+        row = self.rows('--disposable-details')[wt.name]
         self.assertEqual(row['ignored_data'], ['CLAUDE.local.md', 'apple/build/releases/evidence', 'keep.tsbuildinfo'])
         self.assertIn('apple/build/cache', row['disposable_ignored'])
 
@@ -601,7 +720,7 @@ os.execv({real_git!r}, [{real_git!r}]+args)
         self.assertIn('valuable-private-data',row['ignored_data'])
         self.assertIn(GUIDE,row['ignored_data'])
         guide.write_text(GUIDE_HEADER+'# Agent-kit guide\n')
-        self.assertIn(GUIDE,self.rows()['custom-exclude']['disposable_ignored'])
+        self.assertIn(GUIDE,self.rows('--disposable-details')['custom-exclude']['disposable_ignored'])
 
     def test_detached_head_with_surviving_ref_requires_remote_ref(self):
         wt=self.worktree('referenced',detached=True); head=self.commit(wt)

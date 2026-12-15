@@ -125,6 +125,18 @@ else: raise SystemExit(2)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.invocations()[-1], ['agent', 'archive', 'old'])
 
+    def test_archive_allows_closed_children_and_names_status(self):
+        self.record('child', 'old', provider=None, lastStatus='closed')
+        self.record('second', 'old', lastStatus='closed')
+        self.record('grandchild', 'child', workspace='other', lastStatus='closed')
+        result = self.cli('children', 'old', '--recursive', '--json')
+        self.assertEqual([row['status'] for row in json.loads(result.stdout)], ['closed'] * 3)
+        result = self.cli('archive', 'old')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('closed', result.stdout)
+        self.assertNotIn('unknown', result.stdout)
+        self.assertEqual(self.invocations(), [['agent', 'archive', 'old']])
+
     def test_force_cascade_prints_descendants_and_propagates_cli_failure(self):
         result = self.cli('archive', 'old', '--force-cascade')
         self.assertEqual(result.returncode, 0, result.stderr)

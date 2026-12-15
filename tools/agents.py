@@ -39,9 +39,14 @@ def records():
             if parent is not None:
                 agent_id(parent)
             archived = any(row.get(key) for key in ('archived', 'archivedAt', 'archived_at'))
+            status, last_status = row.get('status'), row.get('lastStatus')
+            if any(value is not None and not isinstance(value, str) for value in (status, last_status)):
+                raise ValueError()
+            status = next((value for value in (status, last_status) if value in ('running', 'initializing')),
+                          status or last_status)
             result[identifier] = {
                 'id': identifier, 'title': row.get('title'),
-                'status': row.get('status'), 'parent': parent, 'archived': bool(archived),
+                'status': status, 'parent': parent, 'archived': bool(archived),
             }
         except (OSError, ValueError, TypeError, argparse.ArgumentTypeError):
             # Never include record contents: they may contain private data.
@@ -121,13 +126,17 @@ def main(argv=None):
         return int(failed)
     found = descendants(rows, args.agent_id, True)
     if found:
-        if not args.force_cascade:
+        all_closed = all(row['status'] == 'closed' for row in found)
+        if not all_closed and not args.force_cascade:
             print('Refusing archive: unarchived descendants would be closed:')
             display(found)
             print('Reparent before archiving:')
             print(shlex.join(['agent-kit', 'agents', 'reparent', '--from', args.agent_id])+' --to <successor>')
             return 1
-        print('Force cascade: these unarchived descendants may be closed or detached by Paseo:')
+        if all_closed:
+            print('Closed descendants included in archive:')
+        else:
+            print('Force cascade: these unarchived descendants may be closed or detached by Paseo:')
         display(found)
     board_stale.warn_open_items({args.agent_id, *(row['id'] for row in found)})
     sys.stdout.flush()
