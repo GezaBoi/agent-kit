@@ -6,6 +6,7 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
 import type { BoardGoal } from "../shared/board";
 import { boardQuestion } from "../shared/board";
+import type { GoalAsk } from "../client/goal-data";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
 const nativeMock = `
@@ -107,6 +108,19 @@ test("expanded Board requests retain linked evidence even with the summary hidde
   const link = background.props.children[0][0].props.children;
   assert.equal(link.type, BoardLinks);
   assert.equal(link.props.text, question.text);
+});
+
+test("expanded standalone Board waits retain their linked evidence", async () => {
+  const { StandaloneWait } = await import("../client/owner-wait-action");
+  const { BoardLinks } = await import("../client/board-links");
+  const ask = {
+    item: { repository_key: "a".repeat(64), deliverable: "work" },
+    text: "[Review the design](design.md)", since: "2026-01-01T00:00:00Z", aged: false,
+  } as GoalAsk;
+  const surface = StandaloneWait({ ask, target: null, scope: { kind: "global" }, now: 0, hideSummary: true });
+  const link = surface.props.children[1].props.children[0].props.children;
+  assert.equal(link.type, BoardLinks);
+  assert.equal(link.props.text, ask.text);
 });
 
 test("Goal overview title links are siblings of the goal navigation control", async () => {

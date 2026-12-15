@@ -468,6 +468,8 @@ def question_answer(item, question, args, stamp, by):
     require_owner_question(question)
     require_question_available(item, question, stamp)
     choices = question['choices']
+    if args.other and any(args.text.casefold() == label.casefold() for label in choices):
+        raise ValueError('use the recorded choice when the answer matches an offered option')
     # Older plugin clients omitted the Other marker for a permitted custom answer.
     other = args.other or (getattr(args, 'payload_stdin', False) and question['free_text_allowed']
                            and bool(choices) and args.text not in choices)
@@ -542,6 +544,7 @@ def discuss_question(item, args, stamp, by):
     if len(getattr(args, 'delivery_plan', ())) != 1:
         raise ValueError('discussion requires one verified delivery recipient')
     if any(receipt['kind'] == 'discuss' and receipt['question_id'] == question['id']
+           and any(recipient['status'] != 'not_sent' for recipient in receipt['recipients'])
            for receipt in item.get('delivery_receipts', ())):
         raise ValueError('discussion context has already been submitted for this question')
     return 'Requested discussion on '+question['id'], {'question': question}
@@ -718,7 +721,7 @@ def load_plugin_payload(args):
         if args.verb == 'delivery':
             if (args.agent_id is not None or args.outcome is not None or set(payload) != {'agent_id', 'outcome'}
                     or not store.AGENT_ID.fullmatch(payload_text(payload['agent_id']))
-                    or payload['outcome'] not in ('accepted', 'unconfirmed')):
+                    or payload['outcome'] not in ('accepted', 'unconfirmed', 'not_sent')):
                 raise ValueError
             args.agent_id, args.outcome = payload['agent_id'], payload['outcome']
             return
@@ -753,6 +756,8 @@ def load_plugin_payload(args):
 
 def record_delivery(item, args):
     receipt = find(item.get('delivery_receipts', []), args.receipt_id, 'delivery receipt')
+    if args.outcome == 'not_sent' and receipt['kind'] != 'discuss':
+        raise ValueError('not_sent is only supported for discussion delivery')
     recipient = next((row for row in receipt['recipients'] if row['agentId'] == args.agent_id), None)
     if recipient is None:
         raise ValueError('unknown delivery recipient')
@@ -1002,7 +1007,7 @@ def parser():
     delivery.add_argument('deliverable', type=slug)
     delivery.add_argument('receipt_id', type=slug)
     delivery.add_argument('agent_id', type=nonempty, nargs='?')
-    delivery.add_argument('outcome', choices=('accepted', 'unconfirmed'), nargs='?')
+    delivery.add_argument('outcome', choices=('accepted', 'unconfirmed', 'not_sent'), nargs='?')
     delivery.add_argument('--repository-key', required=True)
     delivery.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     links = mutation('link', link)

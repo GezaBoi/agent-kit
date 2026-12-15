@@ -155,6 +155,17 @@ esac
         item = self.board('show', 'work')['item']
         self.assertEqual(item['derived']['lifecycle']['stage'], 'building')
 
+        self.board('add', 'New approval', '--deliverable', 'new-approval')
+        self.board('done', 'new-approval')
+        self.board('start', 'new-approval', '--next', 'Update the examples')
+        self.board('link', 'new-approval', '--pr', json.dumps(pr))
+        data = json.loads(path.read_text())
+        del data['items']['new-approval']['_lifecycle']
+        path.write_text(json.dumps(data))
+        item = self.board('show', 'new-approval')['item']
+        self.assertNotIn('lifecycle', item['derived'])
+        self.assertEqual(item['pr']['review'], 'approved')
+
     def test_answered_linked_wait_does_not_count_as_a_scheduled_standalone(self):
         self.board('add', 'Work', '--deliverable', 'work')
         question = self.board('ask', 'work', 'Which approach works?', '--choice', 'Accept')['question']['id']

@@ -20,7 +20,7 @@ import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } 
 import { registerBoardCommands } from "../client/commands";
 import {
   mergeQueue, projectQueue, questionCopy, queueAttention, queueConnectionState, queueRequestCopy, queueSourceModel,
-  queueToday, queueTurn,
+  queueToday, queueTurn, requestedApprovalCard,
 } from "../client/queue-data";
 import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
@@ -249,6 +249,14 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
       { at: "2025-01-01T00:00:00Z", agent: "worker", text: "Started work" },
     ],
   }).stage, "Approved");
+  const legacy = { ...linked, derived: { ...linked.derived, lifecycle: undefined } };
+  const done = { at: "2025-01-01T00:00:00Z", agent: "worker", text: "Marked done" };
+  const restarted = { at: "2025-01-02T00:00:00Z", agent: "worker", text: "Started work" };
+  const newerApproval = { at: "2025-01-03T00:00:00Z", agent: "worker", text: "Updated links" };
+  assert.equal(deliverableProgress({ ...legacy, activity: [newerApproval, restarted, done] }).stage, "Approved");
+  assert.equal(deliverableProgress({
+    ...legacy, activity: [{ ...restarted, at: newerApproval.at }, { ...done, at: restarted.at }, { ...newerApproval, at: done.at }],
+  }).stage, "Building");
   f.cli(f.repo, "log", "work", "Changes requested: revise the examples");
   f.cli(f.repo, "log", "work", "Approved budget only");
   f.cli(f.repo, "link", "work", "--pr", '{"number":17,"url":"https://example.test/pull/17","review":"approved","ci":"passed"}');
@@ -907,6 +915,15 @@ test("Queue approval requires a current linked owner wait and the canonical chec
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /verify merge approval/);
   await f.setGitHub();
   assert.equal((await f.listApprovals()).approvals.length, 1);
+  const [approval] = await f.queue();
+  assert.equal(approval.kind, "merge-approval");
+  const request = { ...f.target, number: approval.approval.number };
+  const differentProject = { ...approval, item: { ...approval.item, repository_key: "f".repeat(64) } };
+  const ordinary = { ...approval, kind: "wait" } as const;
+  assert.equal(requestedApprovalCard([differentProject], request, true), undefined);
+  assert.equal(requestedApprovalCard([differentProject, ordinary], request, false), undefined);
+  assert.equal(requestedApprovalCard([differentProject, ordinary], request, true), ordinary);
+  assert.equal(requestedApprovalCard([differentProject, approval], request, false), approval);
   await writeFile(f.machine, `[work_board]\nsend = true\nmerge_train_approver = "${approver}"\n`);
   const guarded = await f.rpc(boardShowRpc, f.target);
   const finish = { ...f.target, revision: guarded.item.updated_at, kind: "done", waitSince: guarded.item.owner_wait!.since } as const;
@@ -1236,12 +1253,13 @@ test("Queue headings keep legacy text and render sequential lettered parts", () 
 test("owner discussion verifies the orchestrator and a choice explanation is saved and delivered", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "ask", "work", "(a) Read the example (b) Check the result",
-    "--headline", "Is the new setup clear?", "--by", "reviewer", "--id", "q-design",
-    "--choice", "Accept", "--choice", "Revise");
+    "--headline", "Is [the new setup](file:///tmp/DESIGN.md) clear?", "--by", "reviewer", "--id", "q-design",
+    "--choice", "Accept", "--choice", "Revise", "--free-text");
   f.cli(f.repo, "with-owner", "work", "q-design");
   f.cli(f.repo, "waiting", "work", "--reason", "Review the setup", "--question", "q-design",
     "--design-url", "http://127.0.0.1:8412/preview", "--design-workspace", "main");
   assert.throws(() => f.cli(f.repo, "answer", "work", "q-design", "--text", "Revise"), /requires an explanation/);
+  assert.throws(() => f.cli(f.repo, "answer", "work", "q-design", "--other", "Revise"), /use the recorded choice/);
   const initial = { ...await f.actionTarget(), questionId: "q-design" };
   let release!: () => void;
   const hold = new Promise<void>((resolve) => { release = resolve; });
@@ -1264,19 +1282,22 @@ test("owner discussion verifies the orchestrator and a choice explanation is sav
   assert.deepEqual(f.messages.map(([to]) => to), ["parent"]);
   assert.deepEqual(f.deliveryBehaviors, ["queue"]);
   assert.equal(discussed.item.delivery_receipts.find(({ kind }) => kind === "discuss")?.recipients[0].status, "accepted");
-  assert.match(f.messages[0][1], /"Is the new setup clear\?"\n- "Read the example"\n- "Check the result"/);
+  assert.ok(f.messages[0][1].includes('"Is [the new setup](file:///tmp/DESIGN.md) clear?"\n- "Read the example"\n- "Check the result"'));
   assert.match(f.messages[0][1], /"Accept", "Revise" \(note required\)/);
   f.directory.push({ projectId: "mirror", projectRootPath: f.repo, projectKind: "git" });
   f.workspaces.set("mirror", { ...f.workspaces.get("main")!, id: "mirror", projectId: "mirror" });
   await assert.rejects(f.rpc(boardDiscussionRpc, { ...initial, scope: { kind: "workspace", workspaceId: "mirror" } }),
     /outside this Paseo project/);
   f.agents.get("reviewer")!.labels.role = "Orchestrator";
+  await writeFile(f.machine, "[work_board]\nsend = false\n");
   assert.equal((await f.rpc(boardDiscussionRpc, initial)).agentId, "parent");
+  await writeFile(f.machine, "[work_board]\nsend = true\n");
   delete f.agents.get("reviewer")!.labels.role;
   assert.equal(f.messages.length, 1);
   const answer = { ...f.target, revision: discussed.item.updated_at, questionId: initial.questionId, kind: "answer" as const };
   const confirmedRecipients = await f.confirmation(answer);
   await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise" }), /requires an explanation/);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise", other: true }), /recorded choice/);
   assert.equal(f.messages.length, 1);
   const { item } = await f.rpc(boardActionRpc, {
     ...answer, confirmedRecipients, text: "Revise", note: "Show one example.",
@@ -1291,7 +1312,12 @@ test("owner discussion verifies the orchestrator and a choice explanation is sav
   const relabeled = await f.rpc(boardDiscussionRpc, { ...await f.actionTarget(), questionId: "q-rate" });
   assert.equal(relabeled.agentId, null);
   assert.equal(f.messages.length, 2);
-  assert.equal(relabeled.item.delivery_receipts.at(-1)?.recipients[0].status, "unconfirmed");
+  assert.equal(relabeled.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
+  f.agents.get("reviewer")!.labels.role = "Orchestrator";
+  const retried = await f.rpc(boardDiscussionRpc, { ...await f.actionTarget(), questionId: "q-rate" });
+  assert.equal(retried.agentId, "reviewer");
+  assert.equal(retried.item.delivery_receipts.at(-1)?.recipients[0].status, "accepted");
+  assert.deepEqual(f.messages.map(([to]) => to), ["parent", "reviewer", "reviewer"]);
 });
 
 test("Queue keeps a linked legacy question and its unconfirmed discussion available", async (t) => {

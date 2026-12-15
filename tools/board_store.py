@@ -57,9 +57,11 @@ def lifecycle_evidence(item):
     for index, event in enumerate(activity):
         # A legacy PR snapshot has no review timestamp. A recorded restart can
         # displace it when the activity shows completion before that start.
-        if (item['pr'] and event['text'] == 'Started work'
-                and not any(previous['text'] == 'Marked done' for previous in activity[index+1:])):
-            continue
+        if item['pr'] and event['text'] == 'Started work':
+            restart = any(previous['text'] == 'Marked done' for previous in activity[index+1:])
+            newer_link = any(newer['text'] == 'Updated links' for newer in activity[:index])
+            if not restart or newer_link:
+                continue
         if stage := lifecycle_stage(event['text']):
             return {**event, 'stage': stage}
     return None

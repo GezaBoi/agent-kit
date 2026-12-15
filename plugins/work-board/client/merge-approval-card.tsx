@@ -6,6 +6,7 @@ import { deliverableAbout } from "./deliverable-data";
 import type { MergeApprovalCard, QueueProject } from "./queue-data";
 import { QueueCardHeader, QueueDisclosure, type QueuePager } from "./queue-layout";
 import { age, Button, Card, Copy, styles } from "./ui";
+import { activeSince } from "./view-data";
 
 export function ApproveMergeCard({ card, project, pager, busy, approve, skip }: {
   card: MergeApprovalCard;
@@ -25,7 +26,7 @@ export function ApproveMergeCard({ card, project, pager, busy, approve, skip }: 
     <Copy heading="section"><BoardLinks text={headline} target={files} /></Copy>
     <Copy tone="muted">for <BoardLinks text={card.item.title} target={files} /></Copy>
     <QueueCardHeader project={project} pager={pager}>
-      <Copy tone="muted">{card.item.role || "Board agent"} · {age(card.wait.since)}</Copy>
+      <Copy tone="muted">{card.item.role || "Board agent"} · {age(activeSince(card.wait.since, card.wait.derived?.activation_at))}</Copy>
     </QueueCardHeader>
     {about.map((point, index) => <Copy key={index}><BoardLinks text={point} target={files} /></Copy>)}
     {confirming && <Copy>Submit an approving review on GitHub as @{approver}?</Copy>}

@@ -454,7 +454,7 @@ export class BoardCli {
   }
 
   recordDelivery(cwd: string, action: Pick<RpcInput<typeof boardActionRpc>, "deliverable" | "repositoryKey">, receipt: string, agentId: string,
-    status: "accepted" | "unconfirmed") {
+    status: "accepted" | "unconfirmed" | "not_sent") {
     return this.run(cwd, ["delivery", action.deliverable, receipt, "--payload-stdin",
       "--repository-key", action.repositoryKey], itemResult,
     "The board action was saved. Check the refreshed board for unconfirmed deliveries.",

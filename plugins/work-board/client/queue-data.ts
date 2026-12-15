@@ -33,6 +33,15 @@ export type ActiveQueueCard = QueueCard | MergeApprovalCard | LiveCard;
 export type QueueProject = { key: string; label: string };
 const unknownProject: QueueProject = { key: "unknown", label: "Unknown project" };
 
+export function requestedApprovalCard(cards: readonly ActiveQueueCard[], request: {
+  repositoryKey: string; deliverable: string; number: number;
+}, checked: boolean) {
+  const matching = cards.filter((card) => card.kind !== "live" && card.kind !== "question"
+    && card.item.repository_key === request.repositoryKey && card.item.deliverable === request.deliverable
+    && card.wait.pr_number === request.number);
+  return matching.find(({ kind }) => kind === "merge-approval") ?? (checked ? matching[0] : undefined);
+}
+
 function recordedAnswer(row: AnswerRow): QueueAnswer {
   const { item, question } = row;
   const receipt = item.delivery_receipts.find((entry) => entry.kind === "answer" && entry.question_id === question.id);

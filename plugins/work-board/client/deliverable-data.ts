@@ -19,8 +19,11 @@ function legacyMilestone(event: Event, undatedReview: boolean): Milestone | unde
 
 export function deliverableProgress(item: BoardItem) {
   const events = [...item.activity].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const evidence = item.derived.lifecycle ?? events.map((event, index) => legacyMilestone(event,
-    Boolean(item.pr) && !events.slice(index + 1).some(({ text }) => text === "Marked done"))).find(Boolean);
+  const evidence = item.derived.lifecycle ?? events.map((event, index) => {
+    const restart = events.slice(index + 1).some(({ text }) => text === "Marked done");
+    const newerLink = events.slice(0, index).some(({ text }) => text === "Updated links");
+    return legacyMilestone(event, Boolean(item.pr) && (!restart || newerLink));
+  }).find(Boolean);
   const review = item.pr?.review?.trim().toLowerCase();
   const wait = activeDeliverableWait(item);
   const requests = ownerRequests(item);

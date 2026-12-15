@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { View } from "react-native";
 import { boardQueueActionRpc, type BoardItem, type BoardScope } from "../shared/board";
-import { boardLinkLabels } from "../shared/board-links";
+import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import { ownerRequestCopy } from "../shared/question-copy";
 import { useBoardActions } from "./actions";
 import { BoardLinks, itemFileTarget } from "./board-links";
@@ -18,13 +18,17 @@ export function StandaloneWait({ ask, target, scope, now, hideSummary }: {
   ask: GoalAsk; target: Target | null; scope: BoardScope; now: number; hideSummary?: boolean;
 }) {
   const { headline, details } = ownerRequestCopy(ask.text);
+  const linkedHeadline = hideSummary && parseBoardLinks(headline).some(({ path, href }) => path || href);
   const files = itemFileTarget(ask.item, scope);
   return <View style={styles.stack}>
     {!hideSummary && <>
       <Copy heading="item"><BoardLinks text={headline} target={files} /></Copy>
       <Copy tone={ask.aged ? "warning" : "muted"}>{sinceLabel(ask.since, now)}</Copy>
     </>}
-    {details && <Disclosure label="Request background"><Copy><BoardLinks text={details} target={files} /></Copy></Disclosure>}
+    {(details || linkedHeadline) && <Disclosure label="Request background">
+      {linkedHeadline && <Copy><BoardLinks text={headline} target={files} /></Copy>}
+      {details && <Copy><BoardLinks text={details} target={files} /></Copy>}
+    </Disclosure>}
     <MarkOwnerWaitDone item={ask.item} target={target} />
   </View>;
 }
@@ -46,7 +50,9 @@ function MarkOwnerWaitDone({ item, target }: { item: BoardItem; target: Target |
   const wait = activeDeliverableWait(item);
   if (wait?.pr_number) {
     return <Button label="Review approval in Queue" disabled={!openScreen} press={() =>
-      openScreen?.({ screenId: queueScreenId, params: { repositoryKey: item.repository_key, deliverable: item.deliverable } })} />;
+      openScreen?.({ screenId: queueScreenId, params: {
+        repositoryKey: item.repository_key, deliverable: item.deliverable, prNumber: String(wait.pr_number),
+      } })} />;
   }
   if (!target || !wait || wait.question_id || item.status === "done" || item.waiting_on_others?.length
     || item.questions.some(({ answer, state, derived }) => !answer && (state === "with_owner" || derived?.scheduled))) {

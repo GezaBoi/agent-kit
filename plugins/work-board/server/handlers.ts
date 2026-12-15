@@ -13,6 +13,7 @@ import {
   boardPreviewRpc,
   boardQueueActionRpc,
   boardShowRpc,
+  discussionReceipt,
   emptyImplicitGoal,
   linkedOwnerRequest,
   type BoardGoal,
@@ -79,6 +80,9 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
     if ("text" in input) {
       const choiceIndex = question.choices.indexOf(input.text);
       const offeredChoice = choiceIndex >= 0;
+      if (input.other && question.choices.some((label) => label.toLowerCase() === input.text.toLowerCase())) {
+        throw new Error("Use the recorded choice when the answer matches an offered option.");
+      }
       if (input.other && (!question.free_text_allowed || !question.choices.length)) {
         throw new Error("This question does not offer an Other answer.");
       }
@@ -306,14 +310,15 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   });
 
   server.handle(boardDiscussionRpc, (input, { paseo }) => mutate(input, async () => {
-    const cli = await BoardCli.forRequest(legacySend);
+    const cli = await BoardCli.forRequest();
     const { item, location } = await readTarget(paseo, cli, input);
     const question = actionableQuestion(item, input.questionId);
-    const previous = item.delivery_receipts.find(({ kind, question_id }) => kind === "discuss" && question_id === question.id);
-    if (previous) {
-      const { agentId } = await resolveDiscussionRecipient(paseo, cli, location, item, previous.recipients[0]);
+    const previous = discussionReceipt(item, question.id);
+    if (previous && previous.status !== "not_sent") {
+      const { agentId } = await resolveDiscussionRecipient(paseo, cli, location, item, previous);
       return { item, agentId };
     }
+    const writer = await BoardCli.forRequest(legacySend);
     if (item.updated_at !== input.revision) {
       throw new Error("The deliverable changed. Refresh the board before discussing.");
     }
@@ -321,21 +326,22 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       || (question.state !== "with_owner" && !linkedOwnerRequest(item, question.id))) {
       throw new Error("This question is no longer waiting for the owner.");
     }
-    const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, cli, location, item, { kind: "orchestrator" });
+    const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
     const message = discussionContext(item, question);
-    const ownerName = (await cli.list(location.cwd, item.deliverable)).project_owner;
-    const { receipt_id } = await cli.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
-    let status: "accepted" | "unconfirmed" = "unconfirmed";
+    const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
+    const { receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
+    let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
     let agentId: string | null = null;
     try {
       const route = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
       agentId = route.agentId;
+      status = "unconfirmed";
       await route.handle.send(message, { activeTurnBehavior: "queue" });
       status = "accepted";
     } catch {
-      // The daemon may already have queued the message. Keep the receipt and never resend it automatically.
+      // Only a failure before calling send can safely be retried.
     }
-    return { ...await cli.recordDelivery(location.cwd, input, receipt_id, recipient.agentId, status), agentId };
+    return { ...await writer.recordDelivery(location.cwd, input, receipt_id, recipient.agentId, status), agentId };
   }));
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {

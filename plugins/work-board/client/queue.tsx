@@ -23,7 +23,7 @@ import { OutsideAnswers, QuestionBlocks, QuestionSummary, QuestionDetails, Reque
 import { QuestionDiscussion } from "./question-discussion";
 import {
   checkOutcome, choiceActions, mergeQueue, projectQueue, queueActionScope, queueConnectionState,
-  queueProjectFor, queueRequestCopy, queueToday,
+  queueProjectFor, queueRequestCopy, queueToday, requestedApprovalCard,
   type MergeApprovalCard, type QueueAnswer, type QueueCard, type QueueOutside, type QueueProject,
 } from "./queue-data";
 import {
@@ -35,14 +35,16 @@ import { boardRefreshMs, goalScreenId, screenId } from "./scope";
 import { age, Button, Card, Chip, Copy, Input, styles } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
+import { activeSince } from "./view-data";
 
 
 const liveVerificationDelayMs = 4_000;
 type QueueTab = "waiting" | "answers" | "later";
 
 export function QueueScreen(props: PluginScreenProps) {
-  const { repositoryKey, deliverable } = props.params;
-  return <Surface {...props}><QueueContent key={`${props.host.id}/${repositoryKey ?? ""}/${deliverable ?? ""}`} {...props} /></Surface>;
+  const { repositoryKey, deliverable, prNumber } = props.params;
+  return <Surface {...props}><QueueContent
+    key={`${props.host.id}/${repositoryKey ?? ""}/${deliverable ?? ""}/${prNumber ?? ""}`} {...props} /></Surface>;
 }
 
 function QueueContent({ host, layout, theme, openScreen, navigation, params }: PluginScreenProps) {
@@ -97,11 +99,13 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   const projectMatches = (key: string) => !project || key === project.key;
   const filtered = allCards.filter((row) => projectMatches(queueProjectFor(row, attention.projectForCard).key));
   const available = filtered.filter(({ key }) => !skipped.has(key));
-  const requested = (row: typeof available[number]) => row.kind !== "live"
-    && row.item.repository_key === params.repositoryKey && row.item.deliverable === params.deliverable;
-  const card = (selected === undefined
-    ? available.find((row) => row.kind === "merge-approval" && requested(row)) ?? available.find(requested)
-    : available.find(({ key }) => key === selected)) ?? available[0];
+  const requested = selected === undefined && params.repositoryKey && params.deliverable && params.prNumber
+    ? { repositoryKey: params.repositoryKey, deliverable: params.deliverable, number: Number(params.prNumber) }
+    : null;
+  const card = requested
+    ? requestedApprovalCard(available, requested,
+      Boolean(online && approvals.isSuccess && !approvals.isFetching && !approvals.data.unavailable))
+    : available.find(({ key }) => key === selected) ?? available[0];
   const skippedCount = filtered.length - available.length;
   const index = card ? available.indexOf(card) : 0;
   const laterRows = projection.later.filter(({ project: rowProject }) => projectMatches(rowProject.key));
@@ -281,6 +285,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
             <QuestionSummary question={row.question} itemTitle={row.item.title} target={files} />
             <Copy tone="muted">for <BoardLinks text={row.item.title} target={files} /> · {row.repo.project}</Copy>
             {row.question.answer && <Copy>
+              {row.question.answer.other && "Other: "}
               <BoardLinks text={row.question.answer.text} target={files} />
             </Copy>}
             {row.question.answer?.note && <Copy><BoardLinks text={row.question.answer.note} target={files} /></Copy>}
@@ -307,7 +312,12 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
               : <CurrentCard key={card.key} card={card} project={activeProject} pager={pager} goal={currentGoal}
                 host={host} desktop={layout.platform === "web"} navigation={navigation}
                 busy={pending} readOnly={!online} act={act} skip={() => skip(card.key)} answering={() => setLastAnswerKey(card.key)} />}
-        </QueueBody> : <QueueEmpty connection={connection}
+        </QueueBody> : requested ? <Card>
+          <Copy heading="section">{!online ? "Reconnect to check this approval"
+            : board.isFetching || approvals.isFetching ? "Checking this approval…"
+            : "This approval is unavailable"}</Copy>
+          <Button label="Show all requests" quiet press={() => select()} />
+        </Card> : <QueueEmpty connection={connection}
           label={skippedCount ? "You’ve reached the end of Queue" : projection.checking.some(({ repo }) => projectMatches(repo.repository_key))
             ? "No decisions ready while agents check these questions" : "Nothing needs you"} />}
       {tab === "waiting" && skippedCount > 0 && <View style={styles.row}>
@@ -440,7 +450,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, navigation, bu
   const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
     !answer && (state === "with_owner" || derived?.scheduled));
   const waitingOutside = Boolean(item.waiting_on_others?.length);
-  const since = card.kind === "question" ? card.since : card.wait.since;
+  const since = card.kind === "question" ? card.since : activeSince(card.wait.since, card.wait.derived?.activation_at);
   const linked = question?.id === item.owner_wait?.question_id ? item.owner_wait : null;
   const otherWait = Boolean(question && item.owner_wait?.question_id && !linked);
   const check = question?.agent_check;

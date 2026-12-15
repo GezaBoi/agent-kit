@@ -91,9 +91,9 @@ export function discussionContext(item: BoardItem, question: Question) {
   const background = [...details].slice(0, 1600).join("");
   return [
     `I'd like to discuss this Work Board question before deciding. Keep it open until I give an explicit answer.`,
-    `Deliverable: ${quoteBoardMessage(boardLinkLabels(item.title))}`,
-    `Question: ${quoteBoardMessage(boardLinkLabels(headline))}`,
-    ...parts.map((part) => `- ${quoteBoardMessage(boardLinkLabels(part))}`),
+    `Deliverable: ${quoteBoardMessage(item.title)}`,
+    `Question: ${quoteBoardMessage(headline)}`,
+    ...parts.map((part) => `- ${quoteBoardMessage(part)}`),
     preview && `Preview: ${quoteBoardMessage(preview)}`,
     choices.length && `Choices: ${choices.join(", ")}`,
     background && `Background: ${quoteBoardMessage(background + (background.length < details.length ? "…" : ""))}`,

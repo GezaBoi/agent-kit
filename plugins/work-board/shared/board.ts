@@ -111,7 +111,7 @@ const confirmedRecipient = z.strictObject({
   agentId: id,
 });
 const recipient = confirmedRecipient.extend({ workspaceId: id, title: z.string() });
-const deliveryStatus = z.enum(["pending", "accepted", "unconfirmed"]);
+const deliveryStatus = z.enum(["pending", "accepted", "unconfirmed", "not_sent"]);
 const delivery = z.object({ ...recipient.shape, status: deliveryStatus });
 
 const aboutPoint = z.string().trim().min(1).refine(
@@ -375,6 +375,11 @@ export const boardDiscussionRpc = defineRpc({
   input: z.strictObject({ ...actionTarget, questionId: slug }),
   output: z.object({ item: boardItem, agentId: id.nullable() }),
 });
+
+export function discussionReceipt(item: BoardItem, questionId: string) {
+  return item.delivery_receipts.filter(({ kind, question_id }) => kind === "discuss" && question_id === questionId)
+    .at(-1)?.recipients[0];
+}
 
 export function linkedOwnerRequest(item: BoardItem, questionId: string) {
   const wait = item.owner_wait;
