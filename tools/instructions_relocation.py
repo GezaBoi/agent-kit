@@ -1,5 +1,6 @@
 """Plan link changes for rule sheets whose paths will change."""
 
+import codecs
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -10,7 +11,10 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import subprocess
+import tomllib
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 
 from generate import BEGIN, END
@@ -30,6 +34,16 @@ COMMENTS = re.compile(r'<!--.*?(?:-->|$)', re.S)
 MANAGED = re.compile(re.escape(BEGIN) + r'.*?' + re.escape(END), re.S)
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?^(?:---|\.\.\.)[ \t]*\r?$', re.S | re.M)
 MARKDOWN_ESCAPE = re.compile(r'\\([!-/:-@\[-`{-~])')
+TOML_STRING = r"""(?:"(?:\\.|[^"\\])*"|'[^']*')"""
+TOML_ASSIGNMENT = re.compile(
+    rf'^[ \t]*(?P<key>[\w-]+|{TOML_STRING})[ \t]*=[ \t]*'
+    rf'(?P<value>{TOML_STRING}|[^#"\' \t]+)[ \t]*(?:#.*)?$'
+)
+BOM_ENCODINGS = (
+    ((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE), 'UTF-32'),
+    ((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE), 'UTF-16'),
+    ((codecs.BOM_UTF8,), 'UTF-8-SIG'),
+)
 
 
 def repository_files(root):
@@ -172,10 +186,14 @@ def marker_mask(text):
     return re.sub(r'[^\r\n]', ' ', text)
 
 
+def normalized_path_text(text):
+    return unicodedata.normalize('NFC', unicodedata.normalize('NFC', text).casefold())
+
+
 def decoded_path_text(line):
     line = MARKDOWN_ESCAPE.sub(r'\1', line)
     line = html.unescape(unquote(html.unescape(line)))
-    return MARKDOWN_ESCAPE.sub(r'\1', line).casefold()
+    return normalized_path_text(MARKDOWN_ESCAPE.sub(r'\1', line))
 
 
 def directory_context(line, start, end):
@@ -197,20 +215,41 @@ def audit_contents(root, path):
         return None
     with file.open('rb') as stream:
         prefix = stream.read(8192)
+        for markers, encoding in BOM_ENCODINGS:
+            if prefix.startswith(markers):
+                return (prefix + stream.read()).decode(encoding)
         if b'\0' in prefix:
             return None
         data = prefix + stream.read()
     return None if b'\0' in data else data.decode('utf-8', errors='surrogateescape')
 
 
-def projected_config_paths(lines, files, directories):
-    """Mask path values emitted by the supported instruction config edit."""
-    file_keys = {json.dumps(path, ensure_ascii=False) for path in files}
-    rule_paths = {json.dumps(path, ensure_ascii=False) for path in directories}
+def projected_config_paths(text, lines, files, directories):
+    """Mask validated TOML path spans, leaving trailing comments visible."""
+    config = tomllib.loads(text)
+    rules_path = config.get('rules_path')
+    ceilings = config.get('legacy_ceiling_bytes', {})
     for index, line in enumerate(lines):
-        key, equals, value = line.partition(' = ')
-        if equals and (key == 'rules_path' and value in rule_paths or key in file_keys and value.isdecimal()):
-            lines[index] = ''
+        if not (match := TOML_ASSIGNMENT.fullmatch(line)):
+            continue
+        try:
+            key, value = next(iter(tomllib.loads(line).items()))
+        except tomllib.TOMLDecodeError:
+            continue
+        if key == 'rules_path' and value == rules_path and rules_path in directories:
+            start, end = match.span('value')
+        elif key in files and type(value) is int and ceilings.get(key) == value:
+            start, end = match.span('key')
+        else:
+            continue
+        lines[index] = line[:start] + marker_mask(line[start:end]) + line[end:]
+
+
+def existing_stat(path):
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
 
 
 def audit_relocation(root, edits, moves, removed):
@@ -218,16 +257,21 @@ def audit_relocation(root, edits, moves, removed):
     paths = set(repository_files(root))
     by_path = {edit.path: edit for edit in edits}
     retiring = set(moves) | set(removed)
-    retiring_folded = {path.casefold() for path in retiring}
-    file_names = {Path(path).name.casefold() for path in moves}
+    retiring_normalized = {normalized_path_text(path) for path in retiring}
+    file_names = {normalized_path_text(Path(path).name) for path in moves}
     planned_files = set(moves.values()) | {edit.path for edit in edits if edit.after is not None}
+    moved_origins = {new: old for old, new in moves.items()}
     planned_dirs = {parent.as_posix() for path in planned_files for parent in Path(path).parents}
     planned_paths = planned_files | planned_dirs
     names = defaultdict(set)
+    identities = defaultdict(set)
     before_hits, residual = set(), set()
+    decode_problems = []
 
     for path in retiring:
-        names[Path(path).name.casefold()].add((path, False))
+        names[normalized_path_text(Path(path).name)].add((path, False))
+        if info := existing_stat(layout.safe_path(root, path)):
+            identities[info.st_dev, info.st_ino].add(path)
     for path in paths:
         alias = root / path
         if not alias.is_symlink():
@@ -236,14 +280,15 @@ def audit_relocation(root, edits, moves, removed):
             target = alias.resolve(strict=False)
         except (OSError, RuntimeError) as error:
             raise ValueError(f'cannot resolve a possible relocation alias: {path}') from error
+        target = Path(normalized_path_text(target.as_posix()))
         for former in retiring:
-            destination = (root / former).as_posix().casefold()
-            if target.as_posix().casefold() == destination:
+            destination = Path(normalized_path_text((root / former).as_posix()))
+            if target == destination:
                 hit = (path, 1, former, True)
                 before_hits.add(hit)
                 residual.add(hit)
-            if Path(destination).is_relative_to(target.as_posix().casefold()):
-                names[alias.name.casefold()].add((former, True))
+            if destination.is_relative_to(target):
+                names[normalized_path_text(alias.name)].add((former, True))
 
     alternatives = '|'.join(re.escape(name) for name in sorted(names, key=lambda x: (-len(x), x)))
     occurrence = re.compile(r'(?<![\w.-])(?:' + alternatives + r')(?![\w-])')
@@ -262,25 +307,35 @@ def audit_relocation(root, edits, moves, removed):
         # exists or is supplied by the approved edits.
         try:
             _, path, target = local_target(value, source, root, projected_dirs=planned_dirs)
-            if not target or target.casefold() in retiring_folded:
+            if not target or normalized_path_text(target) in retiring_normalized:
                 return False
+            info = existing_stat(root if target == '.' else layout.safe_path(root, target))
+            if info:
+                origins = identities.get((info.st_dev, info.st_ino))
+                # Recovery can leave the destination temporarily hard-linked to its source.
+                if origins and origins != {moved_origins.get(target)}:
+                    return False
             if target in planned_paths:
                 return target in planned_dirs or not path.endswith('/')
-            file = layout.safe_path(root, target)
-            return file.is_dir() if path.endswith('/') else file.exists()
+            return info is not None and (not path.endswith('/') or stat.S_ISDIR(info.st_mode))
         except (OSError, ValueError):
             return False
 
     for path in sorted(paths | by_path.keys()):
         edit = by_path.get(path)
-        before, after = (edit.before, edit.after) if edit else (audit_contents(root, path),) * 2
+        try:
+            before, after = (edit.before, edit.after) if edit else (audit_contents(root, path),) * 2
+        except UnicodeDecodeError as error:
+            decode_problems.append(f'Cannot decode {path} as {error.encoding.upper()} at byte {error.start}: '
+                                   f'{error.reason}')
+            continue
         before_hits.update(scan(path, (before or '').splitlines()))
         lines = (after or '').splitlines()
         hits = set(scan(path, lines))
         if not hits:
             continue
         if path == layout.CONFIG_NAME:
-            projected_config_paths(lines, planned_files, planned_dirs)
+            projected_config_paths(after, lines, planned_files, planned_dirs)
         elif is_document(path):
             for number, _, spans in link_lines(after, path):
                 original_line = line = lines[number - 1]
@@ -295,7 +350,7 @@ def audit_relocation(root, edits, moves, removed):
         f'Unrewritten path ({path}:{number}): {target}' + (' via symlink alias' if alias else '')
         for path, number, target, alias in sorted(residual)
     ]
-    return inventory, problems
+    return inventory, decode_problems + problems
 
 
 def link_spans(line, visible, *, table=False, claude=False):

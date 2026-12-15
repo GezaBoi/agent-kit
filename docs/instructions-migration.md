@@ -24,11 +24,13 @@ source files stay intact. Routes can use Markdown links or standalone
 paths in cells, including code-formatted paths. After computing the
 rewrites, the preview scans Git-visible text files, including untracked
 files. It matches moved filenames and emptied directory names in paths
-without regard to case, after decoding common path escapes. Occurrences
-outside supported links with valid destinations block the move and list
-their file and line. This includes literal examples, unsupported syntax,
-and paths through symlink aliases. Resolve flagged references by hand
-or convert them to supported links before running a new preview.
+after decoding common path escapes, normalizing Unicode, and folding
+case. The scan includes BOM-marked UTF-16 and UTF-32 text and blocks if
+the declared encoding cannot be decoded. Occurrences outside supported
+links with valid destinations block the move and list their file and line.
+This includes literal examples, unsupported syntax, and paths through
+symlink aliases. Resolve flagged references by hand or convert them to
+supported links before running a new preview.
 
 The table keeps its rows and points them at the moved sheets. The preview
 lists rows that need review, such as links to an external site or a non-sheet

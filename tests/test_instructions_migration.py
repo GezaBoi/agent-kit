@@ -1,6 +1,7 @@
 """Migration proposals operate only on temporary fixture repositories."""
 
 import argparse
+import codecs
 from dataclasses import asdict
 from contextlib import redirect_stdout
 import io
@@ -611,6 +612,22 @@ class MigrationTest(unittest.TestCase):
         report = self.apply_preview(plan)
         self.assertTrue(report['ok'], report)
 
+    def test_move_masks_only_the_validated_toml_path_value(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](handbook/rules/build.md) |\n')
+        self.write('handbook/rules/build.md', '# Build\n')
+        setting = 'rules_path="docs/rules"'
+        self.write(migration.layout.CONFIG_NAME, setting + ' # existing path\n')
+        plan = self.plan()
+        self.assertEqual(plan.file_moves, {'handbook/rules/build.md': 'docs/rules/build.md'}, plan.notes)
+        self.assertNotIn(migration.layout.CONFIG_NAME, self.edits(plan))
+        comment = setting + ' # Previous destination: handbook/rules/\n'
+        self.write(migration.layout.CONFIG_NAME, comment)
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn(f'{migration.layout.CONFIG_NAME}:1', '\n'.join(plan.notes))
+        self.assertEqual((self.root / migration.layout.CONFIG_NAME).read_text(), comment)
+
     def test_relocation_rename_map_rewrites_routes_and_intra_sheet_links(self):
         self.write('AGENTS.md', '## Task guides\n\n| File | Contents |\n| --- | --- |\n'
                    '| `docs/topics/build.md` | Build guidance |\n')
@@ -719,6 +736,67 @@ class MigrationTest(unittest.TestCase):
         plan = self.plan()
         self.assertEqual(plan.edits, [])
         self.assertIn('README.md:1', '\n'.join(plan.notes))
+
+    def test_coarse_audit_reads_bom_marked_utf16_and_utf32(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        script = '# Setup\nGet-Content "docs/topics/build.md"\n'
+        for encoding, bom in (
+            ('utf-16-le', codecs.BOM_UTF16_LE),
+            ('utf-16-be', codecs.BOM_UTF16_BE),
+            ('utf-32-le', codecs.BOM_UTF32_LE),
+            ('utf-32-be', codecs.BOM_UTF32_BE),
+        ):
+            with self.subTest(encoding=encoding):
+                original = bom + script.encode(encoding)
+                path = self.root / 'setup.ps1'
+                path.write_bytes(original)
+                self.track('setup.ps1')
+                plan = self.plan()
+                self.assertEqual(plan.edits, [])
+                self.assertIn('setup.ps1:2', '\n'.join(plan.notes))
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_coarse_audit_rejects_malformed_bom_marked_text(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        original = codecs.BOM_UTF16_LE + b'x'
+        path = self.root / 'setup.ps1'
+        path.write_bytes(original)
+        self.track('setup.ps1')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertRegex('\n'.join(plan.notes), r'setup\.ps1.*UTF-16')
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_coarse_audit_blocks_canonically_equivalent_filenames(self):
+        sheet = 'docs/topics/Caf\N{LATIN SMALL LETTER E WITH ACUTE}.md'
+        alias = 'docs/topics/Cafe\N{COMBINING ACUTE ACCENT}.md'
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   f'| Setup | [Setup]({sheet}) |\n')
+        self.write(sheet, '# Setup\n')
+        # Keep the source directory in place so the filename alone must be found.
+        self.write('docs/topics/logo.png', 'Image placeholder')
+        self.write('README.md', f'[Setup]({alias})\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn('README.md:1', '\n'.join(plan.notes))
+        self.assertTrue((self.root / sheet).is_file())
+
+    def test_coarse_audit_checks_the_identity_of_supported_destinations(self):
+        sheet = 'docs/topics/build.md'
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   f'| Build | [Build]({sheet}) |\n')
+        self.write(sheet, '# Build\n')
+        alias = self.root / 'build.md'
+        os.link(self.root / sheet, alias)
+        self.write('README.md', '[Build](build.md)\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn('README.md:1', '\n'.join(plan.notes))
+        self.assertTrue(alias.samefile(self.root / sheet))
 
     def test_coarse_audit_blocks_unknown_syntax_in_untracked_text(self):
         self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
