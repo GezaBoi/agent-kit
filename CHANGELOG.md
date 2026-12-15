@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.12
 
 - Usage reports and context audits: count each Claude Code, Codex and OpenCode call once by its immutable identity across replays and rollout formats, reconcile cached Codex usage per call, price usage with component-aware rates that report gaps instead of guessing, attribute tool output and context carry to the right calls, align weekly report windows, and read transcripts with bounded memory without exposing private content.
 - Work Board queues owner answers behind the agent's current turn instead of steering it mid-turn, rechecks the recipient immediately before delivery and marks uncertain deliveries unconfirmed, and retries transient connection drops with backoff and refetches on reconnect instead of showing a sticky error.
