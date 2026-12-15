@@ -64,6 +64,7 @@ class Plan:
     file_moves: dict[str, str] = field(default_factory=dict)
     old_rules_path: str | None = None
     emptied_directories: list[str] = field(default_factory=list)
+    relocation_inventory: str | None = None
     guide_anchors: dict[str, dict[str, str]] = field(default_factory=dict)
     retained: list[str] = field(default_factory=list)
     nested: list[str] = field(default_factory=list)
@@ -814,6 +815,11 @@ def relocate_sheets(root, plan, documents, source_dir, destination, external_gui
             plan.edit(target, None, revised)
         else:
             plan.edit(path, before, revised)
+    if file_moves:
+        plan.relocation_inventory, residual = relocation.audit_relocation(
+            root, plan.edits, file_moves, plan.emptied_directories
+        )
+        problems.update(residual)
     if problems:
         plan.notes.extend(sorted(problems))
         return Plan(nested=plan.nested, notes=plan.notes)
@@ -983,6 +989,7 @@ def run(args):
                                     source_ref='instructions-plan', edits=plan.edits, reissue=args.reissue,
                                     file_moves=plan.file_moves, old_rules_path=plan.old_rules_path,
                                     guide_anchors=plan.guide_anchors, emptied_directories=plan.emptied_directories,
+                                    relocation_inventory=plan.relocation_inventory,
                                     migration_notes=plan.notes if plan.file_moves or plan.guide_anchors else ())
     if args.json:
         report = {**asdict(plan), 'measurements': measurements, 'diff': diff}

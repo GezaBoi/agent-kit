@@ -14,14 +14,18 @@ the routing table and links between sheets in the detected directory.
 The preview identifies other Markdown files in that directory that stay
 in place. A routed sheet excluded from the repository inventory, such as
 an untracked Git-ignored sheet, needs review before the move.
+Git-ignored destinations block the move.
 
 The plan converts the existing table to `## Instruction routing` and
 previews changes to links in repository Markdown files. This includes
 relative links inside moved sheets, image links to assets that stay in
 place, and links to directories emptied by the move. Code examples and
 source files stay intact. Routes can use Markdown links or standalone
-paths in cells, including code-formatted paths. Links whose original
-target cannot be preserved pause the migration for review.
+paths in cells, including code-formatted paths. After computing the
+rewrites, the preview scans tracked text for references to the original
+sheet paths and emptied directories. Remaining path occurrences,
+including references in unsupported syntax, literal examples, and
+symlink aliases, block the move and list their file and line.
 
 The table keeps its rows and points them at the moved sheets. The preview
 lists rows that need review, such as links to an external site or a non-sheet
@@ -93,6 +97,9 @@ reviewed edits for the Work Board deliverable. Submission records the
 proposal for review and leaves repository files untouched.
 Approved application moves the sheets in the working tree and removes
 the directories emptied by the move. The Git index stays untouched.
+Before writing, application checks the Git ignore rules and scans for
+inbound paths again. If a new reference appeared or a destination is
+now ignored, make a fresh preview and request new approval.
 Review the moved files and link edits, then stage them when committing.
 
 An identical submission reports the existing proposal's status. To request a

@@ -1,6 +1,6 @@
 # Unreleased
 
-- Preview moving routed topic sheets into `docs/rules`, with optional renames or an explicit option to retain their directory. Preserve byte ceilings, rebase Markdown links, images and guide anchors, and surface ambiguous or unsafe references for owner review. Approved moves leave the Git index untouched.
+- Preview moving routed topic sheets into `docs/rules`, with optional renames or an explicit option to retain their directory. Preserve byte ceilings and rebase supported Markdown links, images, and guide anchors. Block moves on Git-ignored destinations, unrewritten tracked references, or inbound paths that change after review. Approved moves leave the Git index untouched.
 - Exclude shared managed blocks and private root overrides verified against their local sync receipts from project instruction checks. Check tracked, unverified, and modified overrides as project text.
 
 # 0.9.12

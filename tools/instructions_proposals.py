@@ -466,6 +466,21 @@ def snapshot_hash(root, path):
         raise StaleProposal(f'{path} cannot be read safely: {exc}') from exc
 
 
+def revalidate_relocation(root, payload, edits):
+    moves = payload['file_moves']
+    if not payload.get('relocation_inventory'):
+        raise StaleProposal('the proposal has no reviewed inbound path inventory')
+    try:
+        relocation.verify_move_destinations(root, moves)
+        inventory, residual = relocation.audit_relocation(root, edits, moves, payload['emptied_directories'])
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise StaleProposal(str(exc)) from exc
+    if residual:
+        raise StaleProposal('\n'.join(residual))
+    if inventory != payload['relocation_inventory']:
+        raise StaleProposal('inbound paths changed since preview')
+
+
 def preflight(root, payload, edits, *, recovering=False):
     config_hash = snapshot_hash(root, CONFIG)
     config_edit = next((edit for edit in edits if edit.path == CONFIG), None)
@@ -496,6 +511,8 @@ def preflight(root, payload, edits, *, recovering=False):
         )):
             continue
         raise StaleProposal(f'{edit.path} changed since capture')
+    if moves:
+        revalidate_relocation(root, payload, edits)
 
 
 def summary(proposal):
@@ -507,7 +524,8 @@ def summary(proposal):
 
 
 def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(), checker=None, reissue=False,
-           file_moves=None, old_rules_path=None, guide_anchors=None, emptied_directories=(), migration_notes=()):
+           file_moves=None, old_rules_path=None, guide_anchors=None, emptied_directories=(),
+           relocation_inventory=None, migration_notes=()):
     """Store a complete, worktree-bound edit batch without asking or applying it."""
     if (source not in SOURCES or not isinstance(source_ref, str) or not source_ref.strip()
             or len(source_ref) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in source_ref)):
@@ -543,7 +561,7 @@ def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(),
                                             'after_hash': text_hash(edit.after)} for edit in edits]}
         if file_moves:
             payload.update(file_moves=file_moves, old_rules_path=old_rules_path,
-                           emptied_directories=list(emptied_directories))
+                           emptied_directories=list(emptied_directories), relocation_inventory=relocation_inventory)
         if guide_anchors:
             payload['guide_anchors'] = guide_anchors
         if migration_notes:
@@ -747,7 +765,7 @@ def proposal_apply(root, identifier):
     # Persist the journal before the first write. The second transaction holds
     # the same project lock over all revalidation and filesystem writes.
     for apply in (False, True):
-        declined = False
+        error = None
         with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
             proposal = lookup(data, identifier)
             payload = proposal['payload']
@@ -768,12 +786,23 @@ def proposal_apply(root, identifier):
                 choice = owner_choice(question, proposal, configured_owner(root, common))
             if choice == 'No' and status == 'asked':
                 finish(data, proposal, item, question, 'declined')
-                declined = True
+                error = ValueError('instruction proposal was declined')
             elif choice != 'Yes':
                 raise ValueError('application requires Yes from the configured owner or explicit owner record')
             else:
-                preflight(root, payload, edits, recovering=status == 'applying')
-                if apply:
+                try:
+                    preflight(root, payload, edits, recovering=status == 'applying')
+                except StaleProposal as exc:
+                    if not payload.get('file_moves'):
+                        raise
+                    # Preserve a journal if an interrupted application may
+                    # already have changed the checkout.
+                    if status == 'applying' and any(snapshot_hash(root, edit.path) != text_hash(edit.before)
+                                                   for edit in edits):
+                        raise
+                    finish(data, proposal, item, question, 'invalidated', note_suffix='before relocation. New preview required.')
+                    error = StaleProposal(f'{exc}\nRun a new preview before requesting approval.')
+                if error is None and apply:
                     moves = payload.get('file_moves', {})
                     if moves:
                         by_path = {edit.path: edit for edit in edits}
@@ -790,9 +819,10 @@ def proposal_apply(root, identifier):
                         finish_relocations(root, payload)
                     finish(data, proposal, item, question, 'applied')
                     return summary(proposal)
-                proposal.update(status='applying', journal_answer=question['answer'])
-        if declined:
-            raise ValueError('instruction proposal was declined')
+                if error is None and status == 'asked':
+                    proposal.update(status='applying', journal_answer=question['answer'])
+        if error is not None:
+            raise error
 
 
 def check_abandoned(root, scope, repo):

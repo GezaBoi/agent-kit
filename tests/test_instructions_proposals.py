@@ -486,6 +486,55 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.assertEqual(self.git('show', ':docs/rules/build.md'), '# Newer staged revision\n')
         self.assertEqual((self.root/'docs/rules/build.md').read_text(), '# Build\n')
 
+    def approved_relocation(self, *, journaled=False):
+        source = self.root/'docs/topics/build.md'
+        source.parent.mkdir(parents=True)
+        source.write_text('# Build\n')
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/build.md) |\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review'))
+        identifier = plan['proposal']['id']
+        self.next()
+        answer = self.reply(identifier)['question']['answer']
+        if journaled:
+            self.change_state(lambda data: data['instruction_proposals'][identifier].update(
+                status='applying', journal_answer=answer))
+        return identifier
+
+    def assert_relocation_invalidated_without_writes(self, identifier, message):
+        def working_files():
+            return {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*')
+                    if path.is_file() and ('.git' not in path.relative_to(self.root).parts
+                                           or path == self.root/'.git/index')}
+
+        before = working_files()
+        error = self.proposal('proposal-apply', identifier, ok=False)
+        self.assertRegex(error, message)
+        self.assertIn('new preview', error)
+        self.assertEqual(working_files(), before)
+        self.assertFalse((self.root/'docs/rules').exists())
+        self.assertEqual(json.loads(self.board_file().read_text())['instruction_proposals'][identifier]['status'],
+                         'invalidated')
+
+    def test_relocation_rechecks_ignored_destinations_after_approval(self):
+        identifier = self.approved_relocation()
+        (self.root/'.gitignore').write_text('/docs/rules/\n')
+        self.assert_relocation_invalidated_without_writes(identifier, r'ignored.*docs/rules/build\.md')
+
+    def test_relocation_rejects_inbound_paths_added_after_approval(self):
+        identifier = self.approved_relocation()
+        (self.root/'README.md').write_text('[Build](docs/topics/build.md)\n')
+        self.git('add', 'README.md')
+        self.assert_relocation_invalidated_without_writes(identifier, r'README\.md:1')
+
+    def test_relocation_revalidates_inbound_paths_before_the_first_journaled_write(self):
+        identifier = self.approved_relocation(journaled=True)
+        (self.root/'README.md').write_text('[Build](docs/topics/build.md)\n')
+        self.assert_relocation_invalidated_without_writes(identifier, r'README\.md:1')
+
 
 if __name__ == '__main__':
     unittest.main()

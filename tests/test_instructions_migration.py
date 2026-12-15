@@ -30,6 +30,9 @@ class MigrationTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content.encode('utf-8'))
 
+    def track(self, *paths):
+        subprocess.run(['git', 'add', '--', *paths], cwd=self.root, check=True)
+
     def plan(self, **kwargs):
         return migration.migration_plan(self.root, **kwargs)
 
@@ -636,6 +639,58 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(plan.edits, [])
         self.assertIn('docs/topics/build.md:3', '\n'.join(plan.notes))
         self.assertIn('../../../shared.md', '\n'.join(plan.notes))
+
+    def test_move_rejects_a_git_ignored_destination_in_preview(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('.gitignore', '/docs/rules/\n')
+        with self.assertRaisesRegex(ValueError, r'ignored.*docs/rules/build\.md'):
+            self.plan()
+        self.assertEqual((self.root / 'docs/topics/build.md').read_bytes(), b'# Build\n')
+        self.assertFalse((self.root / 'docs/rules').exists())
+
+    def test_move_blocks_on_residual_paths_in_tracked_text(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        files = {
+            'README.md': '[Open [build guide]](/docs/topics/build.md)\n',
+            'docs/linked-image.md': '[![Badge](badge.png)](topics/build.md)\n',
+            'docs/multiline.md': '[Build](\n  ./topics/build.md\n)\n',
+            'docs/reference.md': '[build]:\n  ../docs/topics/build.md\n',
+            'docs/directory.md': '[Open [guides]](topics/)\n',
+            'snippet.py': 'HELP = "docs/topics/build.md"\n',
+        }
+        for path, content in files.items():
+            self.write(path, content)
+        self.track(*files)
+        before = (self.root / '.git/index').read_bytes()
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertEqual(plan.file_moves, {})
+        for path, content in files.items():
+            number = 2 if path in ('docs/multiline.md', 'docs/reference.md') else 1
+            with self.subTest(path=path):
+                self.assertIn(f'{path}:{number}', '\n'.join(plan.notes))
+                self.assertEqual((self.root / path).read_bytes(), content.encode())
+        self.assertEqual((self.root / '.git/index').read_bytes(), before)
+        self.assertFalse((self.root / 'docs/rules').exists())
+
+    def test_move_blocks_on_an_inbound_symlink_alias(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('README.md', '[Build](docs/topic-alias/build.md#build)\n')
+        alias = self.root / 'docs/topic-alias'
+        alias.symlink_to('topics', target_is_directory=True)
+        self.track('README.md', 'docs/topic-alias')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertRegex('\n'.join(plan.notes), r'README\.md:1.*symlink')
+        self.assertEqual(alias.readlink(), Path('topics'))
+        self.assertEqual((alias / 'build.md').read_bytes(), b'# Build\n')
+        self.assertFalse((self.root / 'docs/rules').exists())
 
     def test_link_sweep_preserves_literal_examples_and_source_files(self):
         self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
