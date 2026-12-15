@@ -53,20 +53,34 @@ def lifecycle_stage(note):
 def lifecycle_evidence(item):
     if milestone := item.get('_lifecycle'):
         return milestone
+    pr = item['pr']
     for event in item['activity']:
+        if pr and event['text'] == 'Updated links':
+            return pr_milestone(pr, event)
+        if pr and event['text'] == 'Started work':
+            continue
         if stage := lifecycle_stage(event['text']):
             return {**event, 'stage': stage}
     return None
 
 
-def record_activity(item, note, stamp, by, *, pr_updated=False):
+def pr_milestone(pr, event):
+    review = text(pr['review']).casefold()
+    stage = {'approved': 'approved', 'changes_requested': 'building'}.get(review, 'in_review')
+    summary = f"PR #{pr['number']} · Review {pr['review']}" if review else f"PR #{pr['number']} linked"
+    return {**event, 'stage': stage, 'text': summary}
+
+
+def pr_review_key(pr):
+    return (pr['number'], pr['url'], text(pr['review']).casefold()) if pr else None
+
+
+def record_activity(item, note, stamp, by, *, pr_updated=False, review_started=False):
     event = {'at': stamp, 'agent': by, 'text': note}
     if pr_updated:
-        pr = item['pr']
-        review = text(pr['review']).casefold()
-        stage = {'approved': 'approved', 'changes_requested': 'building'}.get(review, 'in_review')
-        summary = f"PR #{pr['number']} · Review {pr['review']}" if pr['review'] else f"PR #{pr['number']} linked"
-        item['_lifecycle'] = {**event, 'stage': stage, 'text': summary}
+        item['_lifecycle'] = pr_milestone(item['pr'], event)
+    elif review_started:
+        item['_lifecycle'] = {**event, 'stage': 'in_review'}
     elif stage := lifecycle_stage(note):
         item['_lifecycle'] = {**event, 'stage': stage}
     elif milestone := lifecycle_evidence(item):
@@ -591,6 +605,10 @@ def visible_owner_wait(item, owner, viewer, *, synthesized):
         return None
     recipient = wait['for'].casefold()
     if reference := wait.get('question_id'):
+        question = next((row for row in item['questions'] if row['id'] == reference), None)
+        if (question is None or question['state'] not in OPEN_QUESTIONS or is_scheduled(question)
+                or board_outside.active(question) or (question.get('agent_check') or {}).get('state') == 'checking'):
+            return None
         if recipient in (owner.casefold(), viewer.casefold()) and any(
                 question['id'] == reference for question in active_owner_questions(item)):
             return None
@@ -768,7 +786,7 @@ def goal_waits(item, owner):
               'reason': question['text'], 'since': active_since(question, 'with_owner_at')}
              for question in active_owner_questions(item)]
     wait = item['owner_wait']
-    if item['status'] == 'waiting_on_owner' and wait and not item['derived']['owner_wait_suppressed']:
+    if item['status'] == 'waiting_on_owner' and wait and not item['claim'] and not item['derived']['owner_wait_suppressed']:
         waits.append({'deliverable': deliverable, **{key: value for key, value in wait.items()
                                                      if key not in ('question_id', 'derived')},
                       'since': active_since(wait, 'since')})

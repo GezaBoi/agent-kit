@@ -1388,7 +1388,11 @@ def mutate(args, directory, root, common, repo):
         if note is not None:
             store.refresh_design(item, repo)
             item['updated_at'] = stamp
-            store.record_activity(item, note, stamp, by, pr_updated=args.verb == 'link' and args.pr is not None)
+            pr_updated = (args.verb == 'link' and args.pr is not None
+                          and store.pr_review_key(before['pr']) != store.pr_review_key(item['pr']))
+            review_started = (args.verb != 'add' and item['status'] == 'in_review'
+                              and before.get('_status_at') != item.get('_status_at'))
+            store.record_activity(item, note, stamp, by, pr_updated=pr_updated, review_started=review_started)
     if pending_checks:
         launch_question_checks(root, repo['repository_key'])
     if (args.verb in ('start', 'ask', 'waiting', 'with-owner', 'outside-answer')

@@ -153,9 +153,9 @@ function canClaim(item: BoardItem) {
     && (item.derived.waiting_on_you || item.derived.stale || item.blockers.length > 0 || item.status === "blocked");
 }
 
-function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
+function ItemCard({ item, target, now, openProject, showQuestions, muted, projectOwner }: {
   item: BoardItem; target: Target | null; openProject?: () => void; showQuestions?: boolean; muted?: boolean;
-  now: number;
+  now: number; projectOwner?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const files = itemFileTarget(item, target?.scope);
@@ -179,7 +179,7 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
     {expanded && <>
       {item.goal && <Copy><BoardLinks text={item.goal} target={files} /></Copy>}
       <Checklist item={item} target={target} />
-      <Activity item={item} scope={target?.scope} now={now} />
+      <Activity item={item} scope={target?.scope} now={now} projectOwner={projectOwner} />
     </>}
   </Card>;
 }
@@ -306,7 +306,7 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
     }]}>
       <GroupTitle title={status === "other" ? "Other work" : statusNames[status]} count={rows.length} />
       {rows.map((item) => <ItemCard key={item.deliverable} item={item}
-        target={scopedTarget(repo, item, scope)} now={now} showQuestions />)}
+        target={scopedTarget(repo, item, scope)} now={now} projectOwner={repo.project_owner} showQuestions />)}
       {!rows.length && <Copy tone="muted">No deliverables</Copy>}
     </View>;
   });
@@ -359,7 +359,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
       <GroupTitle title={title} count={countsAttention
         ? entries.filter(({ item }) => !item.derived.attention_suppressed).length : entries.length} />
       {entries.map(({ repo, item }) => <ItemCard key={`${repo.repository_key}/${item.deliverable}`}
-        item={item} target={scopedTarget(repo, item)} now={now} muted={muted}
+        item={item} target={scopedTarget(repo, item)} now={now} muted={muted} projectOwner={repo.project_owner}
         openProject={() => openProject(repo.repository_key)} />)}
     </View>;
   }

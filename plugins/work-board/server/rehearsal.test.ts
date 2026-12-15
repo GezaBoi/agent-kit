@@ -191,6 +191,7 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
   const answered = await load();
   assert.equal(answered.asks.length, 0);
+  assert.notEqual(goalStatusLabel(answered.goal), "Waiting on owner");
   assert.notEqual(deliverableProgress(answered.goal.deliverables.find(({ deliverable }) => deliverable === "work")!).label, "Needs you");
   assert.ok(goalProgress(answered.goal, answered.asks).groups.every(({ state }) => state !== "Needs you"));
   f.cli(f.repo, "done", "work");
@@ -231,9 +232,19 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   assert.equal(deliverableProgress(integrating).label, "In release");
   assert.equal(deliverableHistory(deliverableProgress(integrating)).heading, "Release integration started");
   f.cli(f.repo, "link", "work", "--pr", '{"number":17,"url":"https://example.test/pull/17","review":"approved","ci":null}');
-  assert.equal(deliverableProgress(await read()).label, "Approved");
+  const linked = await read();
+  assert.equal(deliverableProgress(linked).label, "Approved");
+  const at = linked.updated_at;
+  assert.equal(deliverableProgress({
+    ...linked, derived: { ...linked.derived, lifecycle: undefined },
+    activity: [
+      { at, agent: "reviewer", text: "Updated links" },
+      { at: "2025-01-01T00:00:00Z", agent: "worker", text: "Started work" },
+    ],
+  }).stage, "Approved");
   f.cli(f.repo, "log", "work", "Changes requested: revise the examples");
   f.cli(f.repo, "log", "work", "Approved budget only");
+  f.cli(f.repo, "link", "work", "--pr", '{"number":17,"url":"https://example.test/pull/17","review":"approved","ci":"passed"}');
   const requested = deliverableProgress(await read());
   assert.equal(requested.label, "In progress");
   assert.equal(deliverableHistory(requested).heading, "Changes requested");
@@ -245,6 +256,10 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   const blocked = deliverableProgress(await read());
   assert.equal(blocked.label, "Blocked");
   assert.equal(blocked.reason?.text, "The sample fails to install");
+  f.cli(f.repo, "start", "work", "--next", "Update the guide");
+  assert.equal(deliverableProgress(await read()).stage, "Building");
+  f.cli(f.repo, "check", "flag", "work", "findings", "--note", "Review the new example");
+  assert.equal(deliverableProgress(await read()).stage, "In review");
 });
 
 test("goal sidebar keeps one row per goal and one oldest-first row per actionable ask", async (t) => {

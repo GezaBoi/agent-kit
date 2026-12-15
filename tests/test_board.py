@@ -95,6 +95,21 @@ esac
         path.write_text(json.dumps({'id': identifier, **fields}))
         return path
 
+    def test_legacy_pr_review_survives_start_history_and_ci_refresh(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('start', 'work', '--next', 'Update the guide')
+        pr = dict(number=17, url='https://example.test/pull/17', review='approved', ci=None)
+        self.board('link', 'work', '--pr', json.dumps(pr))
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        del data['items']['work']['_lifecycle']
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.board('show', 'work')['item']['derived']['lifecycle']['stage'], 'approved')
+        self.board('log', 'work', 'Changes requested: revise the examples')
+        pr['ci'] = 'passed'
+        self.assertEqual(self.board('link', 'work', '--pr', json.dumps(pr))['item']
+                         ['derived']['lifecycle']['stage'], 'building')
+
     def test_lint_is_read_only_for_empty_and_legacy_boards(self):
         self.assertEqual(self.board('lint')['findings'], [])
         self.assertFalse(self.state.exists())
