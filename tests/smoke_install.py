@@ -38,7 +38,7 @@ try {
     deliverable: 'test-item',
   });
   const items = result.repositories.flatMap(repository => repository.items);
-  if (!items.some(item => item.deliverable === 'test-item' && item.goal_id === 'test-install')) {
+  if (!items.some(item => item.deliverable === 'test-item' && item.goal === 'Verify installation')) {
     throw new Error('Work Board RPC did not return the saved goal-linked item');
   }
 } finally {
@@ -71,7 +71,6 @@ def run_case(root, source, ref, providers, tools):
         'PASEO_HOME': str(state),
         'PASEO_LISTEN': str(root / 'p.sock'),
         'PASEO_RELAY_ENABLED': 'false',
-        'PASEO_SERVICE_PROXY_LISTEN': '127.0.0.1:0',
         'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': os.devnull,
         'GIT_TERMINAL_PROMPT': '0',
@@ -178,7 +177,7 @@ def run_case(root, source, ref, providers, tools):
             board('goal', 'create', 'Verify installation', '--id', 'test-install')
             board('add', 'Round trip', '--deliverable', 'test-item', '--goal-id', 'test-install')
             stored = json.loads(run('agent-kit', 'board', 'show', 'test-item', '--json', cwd=linked))
-            if stored['item']['deliverable'] != 'test-item' or stored['item']['goal_id'] != 'test-install':
+            if stored['item']['deliverable'] != 'test-item' or stored['item']['goal'] != 'Verify installation':
                 raise RuntimeError('Linked worktree could not read the recorded board item.')
             run('node', '--input-type=module', '-e', READ_BOARD_RPC, str(bin_dir / 'paseo'),
                 str(state), str(root / 'p.sock'), workspace['workspaceId'], timeout=20)
