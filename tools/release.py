@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from sync import ROOT, atomic, digest, existing_worktrees, identity, load_regist
 from tools.evidence import private_dirs
 from tools.machine import evidence_directory, project_context
 from tools.registry_paths import checkout_identity, registered_root
-from tools.release_gate import GATE, GATE_TIMEOUT_MINUTES
+from tools.release_gate import CANCELLATION_SIGNALS, GATE, GATE_TIMEOUT_MINUTES, cancellation_path
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
 SMOKE_PATHS = {
@@ -33,6 +34,7 @@ SMOKE_PATHS = {
 MAIN = 'refs/heads/main'
 FILES = ('VERSION', 'CHANGELOG.md')
 GATE_COMMAND = 'agent-kit heavy unit-test -- python3 ' + ' '.join(GATE)
+GATE_CANCELLED = 'full unittest gate cancelled; no test result'
 SMOKE = (
     'Sidebar Work board → global goals, including the Waiting on you queue.',
     'Project Command Center → goals for the selected project workspace.',
@@ -56,7 +58,7 @@ def capture(repo, args, label, allowed=(0,), timeout=90, *, output=True):
                                 stderr=subprocess.DEVNULL, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         raise ReleaseError(f'{label} could not complete') from None
-    if allowed is not None and result.returncode not in allowed:
+    if result.returncode not in allowed:
         raise ReleaseError(f'{label} failed (exit {result.returncode})')
     return result
 
@@ -420,31 +422,75 @@ def release_lock(path):
         yield
 
 
+def run_gate(repo, outcome_file):
+    interrupted = None
+
+    def interrupt(signum, frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+
+    previous = {sig: signal.signal(sig, interrupt) for sig in CANCELLATION_SIGNALS}
+    try:
+        args = (str(ROOT/'agent-kit'), 'heavy', 'unit-test', '--', sys.executable,
+                str(ROOT/'tools/release_gate.py'), str(outcome_file))
+        # Own signal delivery so a foreground interrupt cannot kill a worker
+        # that is still cleaning up its suite process group.
+        try:
+            runner = subprocess.Popen(args, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            message = GATE_CANCELLED if interrupted is not None else 'full unittest gate heavy runner could not start'
+            raise ReleaseError(message) from None
+        forwarded = False
+        while True:
+            try:
+                if interrupted is not None and not forwarded:
+                    with contextlib.suppress(OSError):
+                        cancellation_path(outcome_file).touch()
+                    runner.send_signal(interrupted)
+                    forwarded = True
+                # The scheduler withdraws a queued job or forwards to its
+                # worker and waits for cleanup. Keep the release lock until then.
+                code = runner.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+            except KeyboardInterrupt:
+                interrupt(signal.SIGINT, None)
+        if interrupted is not None:
+            raise ReleaseError(GATE_CANCELLED)
+        return code
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def gate_timed_out(repo):
     with tempfile.TemporaryDirectory(prefix='agent-kit-release-gate-') as directory:
         outcome_file = Path(directory)/'outcome'
-        runner = capture(repo, (str(ROOT/'agent-kit'), 'heavy', 'unit-test', '--',
-                                sys.executable, str(ROOT/'tools/release_gate.py'), str(outcome_file)),
-                         'full unittest gate', allowed=None, timeout=None, output=False)
+        runner_code = run_gate(repo, outcome_file)
         try:
             outcome = outcome_file.read_bytes()
         except FileNotFoundError:
             raise ReleaseError('full unittest gate failed before worker startup '
-                               f'(scheduler admission or worker launch, heavy runner exit {runner.returncode}). '
+                               f'(scheduler admission or worker launch, heavy runner exit {runner_code}). '
                                'Check agent-kit heavy status before retrying') from None
 
+    if outcome == b'interrupted':
+        raise ReleaseError(GATE_CANCELLED)
     if outcome == b'timeout':
         return True
     try:
         code = int(outcome)
     except ValueError:
         raise ReleaseError('full unittest gate worker did not report a completed result '
-                           f'(heavy runner exit {runner.returncode})') from None
+                           f'(heavy runner exit {runner_code})') from None
     if code:
         raise ReleaseError(f'full unittest gate failed (exit {code}). Run {GATE_COMMAND} in this checkout '
                            'to inspect the failure before retrying')
-    if runner.returncode:
-        raise ReleaseError(f'heavy runner failed (exit {runner.returncode}) after the full unittest gate passed')
+    if runner_code:
+        raise ReleaseError(f'heavy runner failed (exit {runner_code}) after the full unittest gate passed')
     return False
 
 

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -150,6 +151,33 @@ class ReleaseTests(unittest.TestCase):
                     f'[ "$5" = "--project-max" ] && [ "$6" = "{project_max}" ] && '
                     '[ "$7" = "unit-test" ] && [ "$8" = "--" ] || exit 99\n'
                     'echo scheduler >> "$FIXTURE_CALLS"\n' + body)
+
+    def python_scheduler(self, body):
+        script = self.base/'scheduler.py'
+        script.write_text(body)
+        self.scheduler(f'shift 8\nexec {shlex.join((sys.executable, str(script)))} "$@"\n')
+
+    def start_release(self):
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        return subprocess.Popen((str(self.source/'agent-kit'), 'release', TAG, '--branch',
+                                 'candidate', '--apply', '--yes'), cwd=self.source, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+
+    def wait_for_file(self, path):
+        deadline = time.monotonic() + 15
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(path.exists(), f'{path.name} was never created')
+
+    def assert_cancelled_release(self, process):
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 2, stdout + stderr)
+        self.assertIn('full unittest gate cancelled; no test result', stderr)
+        self.assertIn('Resume after resolving', stdout)
+        self.assertEqual(self.git('rev-parse', 'main', cwd=self.origin).stdout.strip(), self.initial)
+        self.git('show-ref', '--verify', f'refs/tags/{TAG}', cwd=self.origin, code=128)
 
     def prompt(self, answer, *args, while_waiting=None):
         master, slave = pty.openpty()
@@ -292,6 +320,126 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('exit 124', run.stderr)
         self.assertNotIn('timed out', run.stdout + run.stderr)
         self.assertEqual(self.seen(), ['scheduler'])
+
+    def assert_cancellation_cleans_up_suite(self, signum, *, scheduled=False):
+        lease, ready, terminating = (self.base/name for name in ('suite-lease', 'suite-ready', 'suite-term'))
+        descendant = (
+            'import fcntl, os, signal, time\n'
+            'from pathlib import Path\n'
+            f'signal.signal(signal.SIGTERM, lambda *_: Path({str(terminating)!r}).touch())\n'
+            f'with open({str(lease)!r}, "w") as lock:\n'
+            '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+            f'    Path({str(ready)!r}).write_text(str(os.getpid()))\n'
+            '    time.sleep(20)\n')
+        (self.source/'tests'/'test_blocking.py').write_text(
+            'import subprocess, sys, unittest\n'
+            'class Blocking(unittest.TestCase):\n'
+            '    def test_wait(self):\n'
+            f'        subprocess.run([sys.executable, "-c", {descendant!r}])\n')
+        if scheduled:
+            self.python_scheduler(
+                'import os, signal, subprocess, sys\n'
+                'worker = subprocess.Popen(sys.argv[1:], start_new_session=True)\n'
+                'for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n'
+                '    signal.signal(sig, lambda sig, _: os.killpg(worker.pid, sig))\n'
+                'raise SystemExit(worker.wait())\n')
+        with self.start_release() as release:
+            stopped = False
+            try:
+                self.wait_for_file(ready)
+                if scheduled:
+                    os.kill(release.pid, signum)
+                else:
+                    os.killpg(release.pid, signum)
+                self.wait_for_file(terminating)
+                with (self.source/'.git'/'agent-kit-release.lock').open() as journal_lock:
+                    try:
+                        fcntl.flock(journal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        # The suite may have already stopped before this probe ran.
+                        with lease.open('r') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                release.wait(timeout=10)
+                with lease.open('r') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.fail('release returned while the unittest descendant still held its lease')
+                stopped = True
+                self.assert_cancelled_release(release)
+            finally:
+                if not stopped and ready.exists():
+                    try:
+                        os.kill(int(ready.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if release.poll() is None:
+                    release.kill()
+
+    def test_cancellation_cleans_up_direct_suite(self):
+        self.assert_cancellation_cleans_up_suite(signal.SIGINT)
+
+    def test_cancellation_cleans_up_scheduled_suite(self):
+        self.assert_cancellation_cleans_up_suite(signal.SIGHUP, scheduled=True)
+
+    def test_cancellation_withdraws_queued_gate(self):
+        queued, admit = self.base/'queued', self.base/'admit'
+        self.python_scheduler(
+            'import signal, subprocess, sys, time\n'
+            'from pathlib import Path\n'
+            'def cancel(signum, frame):\n'
+            '    raise SystemExit(128 + signum)\n'
+            'signal.signal(signal.SIGTERM, cancel)\n'
+            f'queued = Path({str(queued)!r})\n'
+            'try:\n'
+            '    queued.touch()\n'
+            f'    while not Path({str(admit)!r}).exists():\n'
+            '        time.sleep(0.02)\n'
+            '    raise SystemExit(subprocess.call(sys.argv[1:]))\n'
+            'finally:\n'
+            '    queued.unlink()\n')
+        with self.start_release() as release:
+            try:
+                self.wait_for_file(queued)
+                os.kill(release.pid, signal.SIGTERM)
+                self.assert_cancelled_release(release)
+                self.assertFalse(queued.exists(), 'release left the scheduler ticket queued')
+            finally:
+                admit.touch()
+                if release.poll() is None:
+                    release.kill()
+        self.assertEqual(self.seen(), ['scheduler'])
+
+    def test_cancellation_during_scheduler_handoff_stops_worker(self):
+        waiting, proceed = self.base/'handoff', self.base/'proceed'
+        self.python_scheduler(
+            'import signal, subprocess, sys, time\n'
+            'from pathlib import Path\n'
+            f'proceed = Path({str(proceed)!r})\n'
+            'signal.signal(signal.SIGTERM, lambda *_: proceed.touch())\n'
+            f'Path({str(waiting)!r}).touch()\n'
+            'while not proceed.exists():\n'
+            '    time.sleep(0.02)\n'
+            'raise SystemExit(subprocess.call(sys.argv[1:], start_new_session=True))\n')
+        with self.start_release() as release:
+            try:
+                self.wait_for_file(waiting)
+                os.kill(release.pid, signal.SIGTERM)
+                self.assert_cancelled_release(release)
+            finally:
+                proceed.touch()
+                if release.poll() is None:
+                    release.kill()
+        self.assertEqual(self.seen(), ['scheduler'])
+
+    def test_worker_reported_cancellation_is_recognized(self):
+        self.scheduler('shift 8\nprintf interrupted > "$3"\nexit 143\n')
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        result = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn('full unittest gate cancelled; no test result', result.stderr)
 
     def test_unittest_exit_124_is_reported_as_test_failure(self):
         (self.source/'tests'/'test_exit.py').write_text('import os\nos._exit(124)\n')
