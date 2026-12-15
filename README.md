@@ -896,6 +896,17 @@ project-orchestrator confirmation.
   `heavy status --ticket ID` explains a scheduler wait or running job. Add
   `--json` to parse the ticket report. With a scheduler that supports disk floors,
   pass `--min-free-disk-mib N` to delay an individual job when its working volume is low.
+  `heavy status --human` includes the headroom trial summary on supporting hosts.
+  `heavy adaptive-observe` and `heavy adaptive-report` delegate to the host
+  scheduler's report-only trial commands. They leave admission to the host's
+  static scheduler.
+
+  Use `agent-kit heavy unit-test --share-result -- COMMAND ...` for explicitly
+  shareable, noninteractive checks on a supporting host. Identical submissions
+  from the same clean checkout can wait for and reuse the original exit code and
+  private log. Pass `--share-result-ttl SECONDS` to bound reuse. Use normal
+  execution when a job reads changing external inputs or produces required
+  artifacts.
   `agent-kit doctor REPO` includes
   `heavy.mode`, `heavy.source` and `heavy.path`, and rejects an unusable configured
   scheduler. A machine file can contain:
@@ -961,6 +972,10 @@ that modifies the checkout. The command requires a configured scheduler and
 uses `PASEO_AGENT_ID` for the completion callback. Pass `--notify AGENT_ID`
 when invoking it from an ordinary shell and `--notify-fallback AGENT_ID` to
 choose an alternate recipient.
+
+Use `share_result = true` on an individual check step to opt it into scheduler
+result sharing. Its step log includes the shared command log path. Keep steps
+that install dependencies or produce artifacts in normal execution mode.
 
 The submission prints a receipt and returns while the detached worker runs.
 Use `agent-kit gate status ID` to inspect the result. Private state under

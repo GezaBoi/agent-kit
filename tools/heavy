@@ -11,6 +11,7 @@ if sys.version_info < (3, 11):
 os.environ.pop('AGENT_KIT_PY_REEXEC', None)
 import argparse
 import json
+import math
 from pathlib import Path
 import signal
 import subprocess
@@ -21,12 +22,15 @@ import notifications
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('hold', 'release'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('hold', 'release', 'adaptive-observe', 'adaptive-report'):
         scheduler = heavy_mode()['path']
         if not scheduler:
             print(f'heavy: {sys.argv[1]} requires scheduler mode', file=sys.stderr)
             return 2
-        os.execvpe(scheduler, scheduler_invocation(scheduler, sys.argv[1:], project_context()), os.environ)
+        args = sys.argv[1:]
+        command = (scheduler_invocation(scheduler, args, project_context()) if args[0] in ('hold', 'release')
+                   else [scheduler, *args])
+        os.execvpe(scheduler, command, os.environ)
     # Split before argparse: options after -- belong entirely to the command.
     args=sys.argv[1:]; command=[]
     if '--' in args:
@@ -35,12 +39,22 @@ def main():
                 'typechecks and lint, next-build for builds, and batch for long sweeps.'), allow_abbrev=False)
     p.add_argument('job_class',choices=(*HEAVY_CLASSES,'status','notify-redeliver','notify-dismiss')); p.add_argument('--background',action='store_true'); p.add_argument('--notify'); p.add_argument('--notify-fallback'); p.add_argument('--_notification',help=argparse.SUPPRESS); p.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--_log',help=argparse.SUPPRESS)
     p.add_argument('notification_id',nargs='?')
-    p.add_argument('--json',action='store_true',help='emit only JSON on stdout (status)')
+    output = p.add_mutually_exclusive_group()
+    output.add_argument('--json',action='store_true',help='emit only JSON on stdout (status)')
+    output.add_argument('--human',action='store_true',help='print a compact text summary (status)')
     p.add_argument('--ticket',help='inspect one scheduler ticket (status)')
     p.add_argument('--min-free-disk-mib',type=int,help='delay admission until this much disk is free')
+    p.add_argument('--share-result', action='store_true', help='reuse an identical clean checkout result with scheduler mode')
+    p.add_argument('--share-result-ttl', type=float, metavar='SECONDS', help='limit result reuse lifetime')
     p.add_argument('--older-than',type=float,metavar='HOURS')
     a=p.parse_args(args)
-    if a.job_class != 'status' and (a.json or a.ticket is not None): p.error('--json and --ticket require status')
+    if a.job_class != 'status' and (a.json or a.human or a.ticket is not None):
+        p.error('--json, --human and --ticket require status')
+    if a.share_result and a.job_class not in HEAVY_CLASSES:
+        p.error('--share-result requires a job class')
+    ttl = a.share_result_ttl
+    if ttl is not None and (not a.share_result or not math.isfinite(ttl) or ttl <= 0):
+        p.error('--share-result-ttl requires --share-result and positive finite seconds')
     if a.min_free_disk_mib is not None and (a.min_free_disk_mib < 0 or a.job_class not in HEAVY_CLASSES):
         p.error('--min-free-disk-mib requires a nonnegative amount and a job class')
     if a.job_class=='notify-dismiss':
@@ -73,6 +87,11 @@ def main():
                     p.error('--ticket requires a scheduler with ticket status support')
             sys.stdout.write(result.stdout)
             return result.returncode
+        if a.human:
+            if not scheduler:
+                print('Heavy mode: direct')
+                return 0
+            os.execvpe(scheduler, [scheduler, 'status', '--human'], os.environ)
         report={'mode':'direct'}
         if scheduler:
             # Host schedulers have historically emitted JSON for plain status.
@@ -86,18 +105,24 @@ def main():
             if not isinstance(report,dict): report={'scheduler_status':report}
         report['notifications']=notifications.status()
         print(json.dumps(report,indent=2)); return 0
+    if a.share_result and not scheduler:
+        p.error('--share-result requires scheduler mode')
     if a.min_free_disk_mib and not scheduler:
         p.error('--min-free-disk-mib requires scheduler mode')
     if not command: p.error('command required after --')
     if a.background and not a.notify: p.error('--background requires --notify AGENT_ID')
     if a.notify and not (a.background or a._worker): p.error('--notify requires --background')
-    disk_args = ['--min-free-disk-mib', str(a.min_free_disk_mib)] if a.min_free_disk_mib else []
+    scheduler_options = ['--min-free-disk-mib', str(a.min_free_disk_mib)] if a.min_free_disk_mib else []
+    if a.share_result:
+        scheduler_options.append('--share-result')
+    if ttl is not None:
+        scheduler_options.extend(['--share-result-ttl', str(ttl)])
     if a.background:
         logdir=Path(os.environ.get('HEAVY_LOG_DIR',str(Path(os.environ.get('XDG_STATE_HOME',str(Path.home()/'.local/state')))/'heavy/logs')))
         logdir.mkdir(parents=True,exist_ok=True,mode=0o700)
         fd,name=tempfile.mkstemp(prefix=a.job_class+'-',suffix='.log',dir=logdir)
         identifier=notifications.register('heavy',a.notify,a.notify_fallback,name)
-        child=[sys.executable,str(Path(__file__).resolve()),a.job_class, *disk_args, '--_worker','--notify',a.notify,'--_log',name,'--_notification',identifier,'--',*command]
+        child=[sys.executable,str(Path(__file__).resolve()),a.job_class, *scheduler_options, '--_worker','--notify',a.notify,'--_log',name,'--_notification',identifier,'--',*command]
         try:
             with os.fdopen(fd,'ab') as log:
                 proc=subprocess.Popen(child,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
@@ -110,7 +135,7 @@ def main():
         notifications.attach(a._notification,os.getpid())
     def invocation():
         if scheduler:
-            return scheduler_invocation(scheduler, [*disk_args, a.job_class, '--', *command], project_context())
+            return scheduler_invocation(scheduler, [*scheduler_options, a.job_class, '--', *command], project_context())
         return command
     if not a._worker:
         args=invocation()

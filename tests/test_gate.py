@@ -31,7 +31,9 @@ class GateTests(unittest.TestCase):
 from pathlib import Path
 with Path(os.environ['FAKE_CALLS']).open('a') as log:
     log.write(json.dumps(sys.argv[1:]) + '\\n')
-if sys.argv[1] == 'status':
+if sys.argv[1] in ('adaptive-observe', 'adaptive-report'):
+    print(json.dumps({'forwarded': sys.argv[1:]}))
+elif sys.argv[1] == 'status':
     print('notification warning', file=sys.stderr)
     ticket = sys.argv[sys.argv.index('--ticket')+1] if '--ticket' in sys.argv and not os.getenv('FAKE_OLD_STATUS') else None
     print(json.dumps({'ticket': ticket, 'forwarded': sys.argv[2:]}))
@@ -135,6 +137,23 @@ else:
         self.assertEqual([step['state'] for step in done['steps']], ['failed', 'skipped'])
         self.assertEqual(len((self.base/'calls').read_text().splitlines()), 1)
         self.assertIn('exit 7', self.received.read_text())
+
+    def test_result_sharing_is_forwarded_for_an_explicit_step_and_heavy_command(self):
+        self.overlay([('Check', 'unit-test', ['print("checked")'])])
+        with (self.repo/'agent-kit.toml').open('a') as overlay:
+            overlay.write('share_result = true\n')
+        receipt = json.loads(self.cli('gate', 'run').stdout)
+        self.until(receipt, lambda status: status['state'] == 'passed' and self.delivered(receipt))
+        self.cli('heavy', 'unit-test', '--share-result', '--share-result-ttl', '25',
+                 '--', sys.executable, '-c', 'pass')
+        calls = [json.loads(line)[6:] for line in (self.base/'calls').read_text().splitlines()]
+        self.assertEqual(calls[0][:3], ['--share-result', 'unit-test', '--'])
+        self.assertEqual(calls[1][:5], ['--share-result', '--share-result-ttl', '25.0', 'unit-test', '--'])
+        report = self.cli('heavy', 'adaptive-report', '--since-hours', '2', cwd=self.base)
+        self.assertEqual(json.loads(report.stdout)['forwarded'], ['adaptive-report', '--since-hours', '2'])
+        self.env['HEAVY_SCHEDULER'] = ''
+        self.assertIn('requires scheduler mode',
+                      self.cli('heavy', 'unit-test', '--share-result', '--', 'true', code=2).stderr)
 
     def test_invalid_overlay_and_ticket_output(self):
         for steps in ([], [{'name': 'check', 'class': 'invalid', 'argv': ['command']}],

@@ -76,8 +76,11 @@ def gate_steps(data):
         raise ValueError('gate.steps must contain at least one step')
     names = set()
     for step in steps:
-        if not isinstance(step, dict) or set(step) != {'name', 'class', 'argv'}:
+        required = {'name', 'class', 'argv'}
+        if not isinstance(step, dict) or set(step) - {'share_result'} != required:
             raise ValueError('each gate step needs name, class and argv')
+        if type(step.get('share_result', False)) is not bool:
+            raise ValueError('gate step share_result must be a boolean')
         name, command = step['name'], step['argv']
         if not isinstance(name, str) or not name.strip() or any(not c.isprintable() for c in name) or name in names:
             raise ValueError('gate step names must be printable, nonempty and unique')

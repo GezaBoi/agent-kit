@@ -95,8 +95,11 @@ def submit(args):
                              'log': str(directory/f'{index:02}.log')}
                             for index, step in enumerate(steps, start=1)]}
         notifications.save(directory/'status.json', status)
-        plan = {'commands': [scheduler_invocation(
-            scheduler, [step['class'], '--', *step['argv']], project) for step in steps]}
+        commands = []
+        for step in steps:
+            options = ['--share-result'] if step.get('share_result') else []
+            commands.append(scheduler_invocation(scheduler, [*options, step['class'], '--', *step['argv']], project))
+        plan = {'commands': commands}
         notifications.save(directory/'plan.json', plan)
         try:
             with worker_log.open('ab') as log:
