@@ -9,7 +9,7 @@ import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
-import { deliverableNext, deliverableProgress } from "./deliverable-data";
+import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
 import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose } from "./goal-data";
 import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
@@ -116,7 +116,7 @@ function GoalDeliverableRow({ item, now, press, projectOwner }: {
   const colors = useColors();
   const { label, latest } = deliverableProgress(item);
   const title = boardLinkLabels(item.title);
-  const next = deliverableNext(item);
+  const next = deliverableNextCopy(item)?.headline;
   return <Pressable accessibilityRole="button" accessibilityLabel={[title, label, next && boardLinkLabels(next)].filter(Boolean).join(", ")} onPress={press}
     style={({ pressed }) => ({ minHeight: 44, padding: 10, gap: 3, borderBottomWidth: 1,
       borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>

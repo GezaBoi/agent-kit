@@ -1,5 +1,6 @@
 import type { BoardItem } from "../shared/board";
 import { boardLinkLabels } from "../shared/board-links";
+import { ownerRequestCopy } from "../shared/question-copy";
 import { activeDeliverableWait, activeSince, ownerRequests } from "./view-data";
 
 export const lifecycle = ["Building", "In review", "Approved", "In release", "Done"] as const;
@@ -60,6 +61,11 @@ export function deliverableNext(item: BoardItem) {
   const key = contentKey(next);
   return next && !item.checklist.some(({ text }) => contentKey(text) === key)
     && !deliverableAbout(item).some((point) => contentKey(point) === key) ? next : undefined;
+}
+
+export function deliverableNextCopy(item: BoardItem) {
+  const next = deliverableNext(item)?.replace(/^Idle[;,. ]+next:\s*/i, "");
+  return next ? ownerRequestCopy(next, "") : undefined;
 }
 
 export function deliverableHistory({ events, evidence }: ReturnType<typeof deliverableProgress>) {

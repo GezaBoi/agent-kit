@@ -2,7 +2,7 @@ import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
 import { AgentName, useAgentName } from "./agent-name";
 import { About, Disclosure, ProgressLine } from "./board-summary";
-import { deliverableAbout, deliverableHistory, deliverableNext, deliverableProgress, lifecycle } from "./deliverable-data";
+import { deliverableAbout, deliverableHistory, deliverableNextCopy, deliverableProgress, lifecycle } from "./deliverable-data";
 import { ScrollView, View } from "react-native";
 import type { BoardGoal, BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
@@ -196,7 +196,7 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
   const progress = deliverableProgress(item);
   const owner = useAgentName(item.owner, item.role, item.owner ? "Deliverable owner" : "Unassigned", repo.project_owner);
   const about = deliverableAbout(item);
-  const next = deliverableNext(item);
+  const next = item.next !== progress.reason?.text ? deliverableNextCopy(item) : undefined;
   const compact = layout.compact || width < 500;
   const lifecycleTone = progress.attention === "Blocked" ? "danger" : progress.attention ? "warning"
     : progress.stage === "Approved" || progress.stage === "Done" ? "success" : "muted";
@@ -238,11 +238,16 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
       {item.owner && <View style={styles.row}><ChatButton target={target} destination={{ kind: "owner" }}
         label={`Open ${owner} chat`} /></View>}
     </View>
-    <Checklist item={item} target={target} highlight={highlight} />
-    {next && next !== progress.reason?.text && <View style={styles.stack}>
-      <Copy heading="item">Next</Copy>
-      <Copy><BoardLinks text={next} target={files} /></Copy>
+    {next && <View style={styles.stack}>
+      {next.headline && <>
+        <Copy heading="item">Next</Copy>
+        <Copy><BoardLinks text={next.headline} target={files} /></Copy>
+      </>}
+      {next.details && <Disclosure label={next.headline ? "Next action details" : "Recorded next action"}>
+        <Copy><BoardLinks text={next.details} target={files} /></Copy>
+      </Disclosure>}
     </View>}
+    <Checklist item={item} target={target} highlight={highlight} />
     <Mockups item={item} target={target} />
     <ClaimControl item={item} target={target} canClaim={canClaim(item)} />
     <View style={styles.section}>

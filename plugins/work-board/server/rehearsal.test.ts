@@ -208,7 +208,8 @@ test("goal progress uses linked deliverables and routes each design wait once", 
 });
 
 test("deliverable summaries derive milestones, unblockers and verified agent work", async (t) => {
-  const { deliverableAbout, deliverableHistory, deliverableNext, deliverableProgress } = await import("../client/deliverable-data");
+  const { deliverableAbout, deliverableHistory, deliverableNext, deliverableNextCopy, deliverableProgress } =
+    await import("../client/deliverable-data");
   const { currentAgentWork } = await import("../client/view-data");
   const f = await fixture(t);
   const read = async () => (await f.rpc(boardShowRpc, f.target)).item;
@@ -218,6 +219,10 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   assert.equal(currentAgentWork({ id: "lead", labels: { deliverable: "work" } }, [item]), item);
   assert.deepEqual(deliverableAbout({ ...item, about: [item.title, "Keep setup short"] }), ["Keep setup short"]);
   assert.equal(deliverableNext({ ...item, about: ["Keep setup short."], next: "Keep setup short" }), undefined);
+  assert.deepEqual(deliverableNextCopy({ ...item, next: "Update the setup guide. Check PR #17." }),
+    { headline: "Update the setup guide.", details: "Check PR #17." });
+  assert.deepEqual(deliverableNextCopy({ ...item, next: "Confirm exact head abc1234 in PR #17." }),
+    { headline: "", details: "Confirm exact head abc1234 in PR #17." });
 
   f.cli(f.repo, "log", "work", "Approved after review. Examples checked.");
   f.cli(f.repo, "next", "work", "--next", "Reviewed and approved. Include the guide in the next release.");

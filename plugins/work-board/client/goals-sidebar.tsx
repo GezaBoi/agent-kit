@@ -7,7 +7,7 @@ import { BoardLinks, itemFileTarget } from "./board-links";
 import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, goalStatusLabel, sinceLabel, type GoalAsk } from "./goal-data";
-import { deliverableNext, deliverableProgress } from "./deliverable-data";
+import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
 import { ProjectAgents } from "./project-agents";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import { Later } from "./later";
@@ -48,10 +48,10 @@ export function GoalRow({ theme, repo, goal, asks, open, scope }: {
   const files = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
   const titleLinks = hasLinks(goal.title);
   const actionable = !goal.parked && goal.status !== "done" ? goal.deliverables.filter((item) =>
-    item.repository_key === repo.repository_key && item.next !== "Start work" && deliverableNext(item)
+    item.repository_key === repo.repository_key && item.next !== "Start work" && deliverableNextCopy(item)?.headline
     && !deliverableProgress(item).attention) : [];
   const current = actionable.find((item) => deliverableProgress(item).stage) ?? actionable[0];
-  const next = current && ownerRequestCopy(deliverableNext(current)?.replace(/^Idle[;,. ]+next:\s*/i, "") ?? "", "").headline;
+  const next = current && deliverableNextCopy(current)?.headline;
   const title = boardLinkLabels(goal.title);
   const about = goal.about?.find((point) => boardLinkLabels(point).toLowerCase() !== title.toLowerCase());
   const parked = goal.parked?.reason;
