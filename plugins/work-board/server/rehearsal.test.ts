@@ -21,7 +21,7 @@ import { registerBoardCommands } from "../client/commands";
 import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
 import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
-import { runBoardProcess } from "./cli";
+import { BoardCli, runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
   boardActionRpc,
@@ -1654,6 +1654,43 @@ test("an archive between preview and confirm requires a new confirmation", async
   assert.equal((await f.actionTarget()).revision, preview.revision);
   await f.rpc(boardActionRpc, { ...preview, confirmedRecipients: changed });
   assert.deepEqual(f.messages.map(([id]) => id), ["parent"]);
+});
+
+test("an asker archived after the answer is saved receives no message", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  const mutate = BoardCli.prototype.mutate;
+  t.mock.method(BoardCli.prototype, "mutate", async function (this: BoardCli, ...args: Parameters<typeof mutate>) {
+    const saved = await mutate.apply(this, args);
+    f.agents.get("reviewer")!.archivedAt = "2026-01-01T00:00:00Z";
+    return saved;
+  });
+
+  const answered = await f.rpc(boardActionRpc, { ...preview, text: "Per-IP", confirmedRecipients });
+  assert.deepEqual(f.messages, []);
+  assert.deepEqual(answered.deliveries.map(({ agentId, status }) => [agentId, status]), [["reviewer", "unconfirmed"]]);
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.questions[0].answer?.text, "Per-IP");
+  assert.deepEqual(item.delivery_receipts[0].recipients, answered.deliveries);
+});
+
+test("a notice recipient archived during primary delivery receives no message", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  f.hooks.onSend = async (id) => {
+    if (id === "lead") f.agents.get("parent")!.archivedAt = "2026-01-01T00:00:00Z";
+  };
+
+  const claimed = await f.rpc(boardActionRpc, { ...preview, confirmedRecipients });
+  assert.deepEqual(f.messages.map(([id]) => id), ["lead"]);
+  assert.deepEqual(claimed.deliveries.map(({ agentId, status }) => [agentId, status]), [
+    ["lead", "accepted"], ["parent", "unconfirmed"],
+  ]);
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.claim?.by, "Casey");
+  assert.deepEqual(item.delivery_receipts[0].recipients, claimed.deliveries);
 });
 
 test("agent-authored fields cannot insert quotation boundaries or raw controls", async (t) => {

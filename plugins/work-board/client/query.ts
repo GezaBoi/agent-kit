@@ -13,7 +13,8 @@ export function useBoardQuery<TQueryFnData, TError = Error, TData = TQueryFnData
     if (hostId) {
       void refreshAfterHostReconnect(cache, hostId, hosts.find((host) => host.serverId === hostId)?.status === "online");
     } else {
-      // The sidebar has a host-local cache but its props omit the selected host ID.
+      // The sidebar props omit the installation host ID. Only a transport
+      // failure makes its queries eligible for recovery on these transitions.
       for (const host of hosts) {
         void refreshAfterHostReconnect(cache, host.serverId, host.status === "online");
       }

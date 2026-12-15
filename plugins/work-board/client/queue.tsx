@@ -1,5 +1,5 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useActionHandler, useActionScope, useAgent, useHosts, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
@@ -36,6 +36,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const goals = useGoalList({ scope: globalScope }, host.id);
   const cache = useQueryClient();
   const { agents } = usePaseo();
+  const hostOnline = useHosts().find((candidate) => candidate.serverId === host.id)?.status === "online";
   const goalLabels = useMemo(() => goalLabelsByDeliverable(goals.data?.repositories ?? []), [goals.data]);
   const goalSummary = goalStatusSummary(goals.data?.repositories ?? []);
   const projection = useMemo(() => projectQueue(board.data?.repositories ?? [], goalLabels), [board.data, goalLabels]);
@@ -72,6 +73,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   }, []);
 
   useEffect(() => {
+    setLive(undefined);
+    if (!hostOnline) return;
     const stop = observeLiveQuestions(agents, host.id, (cards, complete, error) => {
       const directory = { cards, complete, error };
       latestLive.current = directory;
@@ -81,7 +84,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       latestLive.current = undefined;
       stop();
     };
-  }, [agents, host.id, liveRefresh]);
+  }, [agents, host.id, hostOnline, liveRefresh]);
 
   const liveCards = live?.cards.filter(({ key, form }) => !form || changed.get(key) !== form.signature) ?? [];
   const boardCards = live?.complete || live?.error ? projection.cards : projection.cards.filter(({ kind }) => kind === "question");

@@ -256,3 +256,81 @@ test("directory publishes the reconnect first page and newer removals while the 
   assert.equal(unsubscribed, 1);
   assert.equal(released, 1);
 });
+
+test("directory retries transient setup and stops retrying after its budget", { timeout: 5000 }, async (t) => {
+  const transient = new Error("Transport closed (code 1006)");
+  let attempts = 0;
+  let failing = false;
+  const agents = {
+    list: async () => {
+      attempts++;
+      if (failing || attempts === 1) throw transient;
+      return { subscription: {
+        subscribe: (observer: { snapshot(page: unknown): void }) => {
+          observer.snapshot({ entries: [entry("codex", [request("codex")])], pageInfo: { hasMore: false } });
+          return () => {};
+        },
+        release: async () => {},
+      } };
+    },
+  } as unknown as Pick<PluginPaseoApi["agents"], "list">;
+  await new Promise<void>((resolve, reject) => {
+    t.after(observeLiveQuestions(agents, host, (cards, complete, error) => {
+      if (error) return reject(error);
+      assert.equal(complete, true);
+      assert.equal(cards.length, 1);
+      resolve();
+    }));
+  });
+  assert.equal(attempts, 2);
+
+  failing = true;
+  const error = await new Promise<Error | undefined>((resolve) => {
+    t.after(observeLiveQuestions(agents, host, (_cards, _complete, failure) => resolve(failure)));
+  });
+  assert.match(error?.message ?? "", /Could not load live questions/);
+  assert.equal(attempts, 6);
+});
+
+test("directory cancels old setup and releases a late subscription after reconnect", async (t) => {
+  let finishOld!: (result: unknown) => void;
+  const oldSetup = new Promise((resolve) => { finishOld = resolve; });
+  let oldSignal: AbortSignal | undefined;
+  let attempts = 0;
+  let oldReleased = 0;
+  let oldListeners = 0;
+  let newReleased = 0;
+  const agents = {
+    list: async ({ signal }: { signal: AbortSignal }) => {
+      if (++attempts === 1) {
+        oldSignal = signal;
+        return oldSetup;
+      }
+      return { subscription: {
+        subscribe: (observer: { snapshot(page: unknown): void }) => {
+          observer.snapshot({ entries: [], pageInfo: { hasMore: false } });
+          return () => {};
+        },
+        release: async () => { newReleased++; },
+      } };
+    },
+  } as unknown as Pick<PluginPaseoApi["agents"], "list">;
+  const stop = observeLiveQuestions(agents, host, () => assert.fail("Superseded reader reported data"));
+  stop();
+  assert.equal(oldSignal?.aborted, true);
+  await new Promise<void>((resolve) => {
+    t.after(observeLiveQuestions(agents, host, (_cards, complete) => {
+      assert.equal(complete, true);
+      resolve();
+    }));
+  });
+  finishOld({ subscription: {
+    subscribe: () => { oldListeners++; },
+    release: async () => { oldReleased++; },
+  } });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  assert.equal(oldListeners, 0);
+  assert.equal(oldReleased, 1);
+  assert.equal(newReleased, 0);
+});

@@ -90,8 +90,82 @@ test("a host reconnect refreshes its active enabled Work Board reads once", asyn
   assert.deepEqual(calls, []);
   await refreshAfterHostReconnect(cache, "host-a", true);
   await refreshAfterHostReconnect(cache, "host-a", true);
-  assert.deepEqual(calls.sort(), ["board", "preview", "sidebar"]);
+  assert.deepEqual(calls.sort(), ["board", "preview"]);
   assert.equal(preview.getCurrentResult().data, "fresh");
   assert.equal(otherHost.getCurrentResult().data, "stale");
   assert.equal(inactive.getCurrentResult().data, "stale");
+});
+
+test("a reconnect restarts an empty read after its old in-flight retry fails", { timeout: 5000 }, async (t) => {
+  const cache = new QueryClient();
+  const transportClosed = new Error("Transport closed (code 1006)");
+  let signalFourth!: () => void;
+  let rejectFourth!: (error: Error) => void;
+  const fourthStarted = new Promise<void>((resolve) => { signalFourth = resolve; });
+  const heldRead = new Promise<string>((_, reject) => { rejectFourth = reject; });
+  let attempts = 0;
+  const preview = new QueryObserver(cache, {
+    queryKey: ["recipients"],
+    ...boardReadRetry,
+    retryDelay: () => 0,
+    meta: { workBoardHostId: "host-a" },
+    queryFn: async () => {
+      attempts++;
+      if (attempts < 4) throw transportClosed;
+      if (attempts === 4) {
+        signalFourth();
+        return heldRead;
+      }
+      return "fresh";
+    },
+  });
+  t.after(preview.subscribe(() => {}));
+  t.after(() => cache.clear());
+
+  await refreshAfterHostReconnect(cache, "host-a", true);
+  await fourthStarted;
+  assert.equal(preview.getCurrentResult().data, undefined);
+  assert.equal(preview.getCurrentResult().fetchStatus, "fetching");
+  await refreshAfterHostReconnect(cache, "host-a", false);
+  const reconnect = refreshAfterHostReconnect(cache, "host-a", true);
+  await refreshAfterHostReconnect(cache, "host-a", true);
+  rejectFourth(transportClosed);
+  await reconnect;
+
+  assert.equal(attempts, 5);
+  assert.equal(preview.getCurrentResult().status, "success");
+  assert.equal(preview.getCurrentResult().data, "fresh");
+});
+
+test("hostless sidebar recovery refreshes only failed transport reads", async (t) => {
+  const cache = new QueryClient();
+  const calls: string[] = [];
+  const makeSidebar = (key: string, error: Error) => new QueryObserver(cache, {
+    queryKey: [key],
+    initialData: "stale",
+    staleTime: Infinity,
+    meta: { workBoardHostId: null },
+    retry: false,
+    queryFn: async () => {
+      if (!calls.includes(key)) {
+        calls.push(key);
+        throw error;
+      }
+      calls.push(key);
+      return "fresh";
+    },
+  });
+  const transient = makeSidebar("transient", new Error("Transport closed (code 1006)"));
+  const permanent = makeSidebar("permanent", new Error("Permission denied"));
+  t.after(transient.subscribe(() => {}));
+  t.after(permanent.subscribe(() => {}));
+  t.after(() => cache.clear());
+  await transient.refetch();
+  await permanent.refetch();
+  await refreshAfterHostReconnect(cache, "host-b", false);
+  await refreshAfterHostReconnect(cache, "host-b", true);
+
+  assert.deepEqual(calls, ["transient", "permanent", "transient"]);
+  assert.equal(transient.getCurrentResult().data, "fresh");
+  assert.equal(permanent.getCurrentResult().status, "error");
 });
