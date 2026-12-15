@@ -1,6 +1,6 @@
 # Unreleased
 
-- Adopt existing topic-sheet directories and routing tables, merge compatible Claude and Codex routes while keeping reference links and unmapped rows, and surface ambiguous layouts in migration previews. Existing routing sections can receive missing configuration and Claude adapter updates.
+- Preview moving existing topic sheets into `docs/rules`, with optional renames or an explicit option to retain their directory. Rewrite repository links, merge compatible Claude and Codex routing tables, preserve unmapped rows, and surface ambiguous layouts for owner review before applying the migration.
 - Exclude shared managed blocks and private root overrides verified against their local sync receipts from project instruction checks. Check tracked, unverified, and modified overrides as project text.
 
 # 0.9.12

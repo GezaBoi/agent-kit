@@ -407,6 +407,61 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.proposal('proposal-apply', identifier)
         self.assertTrue((self.root/'handbook/start.md').is_file())
 
+    def test_migration_relocation_moves_tracked_sheets_only_after_owner_yes(self):
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/nested/build.md) |\n')
+        (self.root/'CLAUDE.md').write_text('@AGENTS.md\n\n## Setup\n\nRead the hook settings.\n')
+        sheet = self.root/'docs/topics/nested/build.md'
+        sheet.parent.mkdir(parents=True)
+        sheet.write_text('# Build\n')
+        (self.root/'README.md').write_text('[Build](docs/topics/nested/build.md#build) and [Setup](CLAUDE.md#setup).\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review', '--rename', 'nested/build.md=compile.md',
+                                       '--migrate-claude'))
+        identifier = plan['proposal']['id']
+        self.assertTrue(sheet.is_file())
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+        self.next()
+        self.assertIn('docs/topics/nested/build.md', self.proposal('proposal-show', identifier))
+        self.proposal('proposal-apply', identifier, ok=False)
+        self.assertTrue(sheet.is_file())
+        self.reply(identifier)
+        self.proposal('proposal-apply', identifier)
+        self.assertFalse((self.root/'docs/topics').exists())
+        self.assertEqual((self.root/'docs/rules/nested/compile.md').read_text(), '# Build\n')
+        self.assertIn('docs/rules/nested/compile.md#build', (self.root/'README.md').read_text())
+        self.assertIn('[Setup](AGENTS.md#setup)', (self.root/'README.md').read_text())
+        self.assertEqual(self.git('diff', '--cached', '--name-status', '-M').strip(),
+                         'R100\tdocs/topics/nested/build.md\tdocs/rules/nested/compile.md')
+        self.proposal('proposal-apply', identifier)
+
+    def test_interrupted_relocation_resumes_from_the_original_destination_text(self):
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/build.md) |\n')
+        sheet = self.root/'docs/topics/build.md'
+        sheet.parent.mkdir(parents=True)
+        sheet.write_text('# Build\n\n[Setup](../setup.md#setup).\n')
+        (self.root/'docs/setup.md').write_text('# Setup\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review', '--rename', 'build.md=advanced/build.md'))
+        identifier = plan['proposal']['id']
+        self.next()
+        answer = self.reply(identifier)['question']['answer']
+        self.change_state(lambda data: data['instruction_proposals'][identifier].update(
+            status='applying', journal_answer=answer))
+        target = self.root/'docs/rules/advanced/build.md'
+        target.parent.mkdir(parents=True)
+        os.link(sheet, target)
+        self.proposal('proposal-apply', identifier)
+        self.assertFalse(sheet.exists())
+        self.assertEqual(target.read_text(), '# Build\n\n[Setup](../../setup.md#setup).\n')
+        self.assertIn('R100\tdocs/topics/build.md\tdocs/rules/advanced/build.md',
+                      self.git('diff', '--cached', '--name-status', '-M'))
+
 
 if __name__ == '__main__':
     unittest.main()

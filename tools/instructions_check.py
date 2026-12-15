@@ -156,10 +156,10 @@ def generated_private_override(root, text):
         return False
 
 
-def anchors(text):
+def anchor_positions(text):
     found = set()
     previous = ''
-    for _, line in markdown_lines(text):
+    for number, line in markdown_lines(text):
         heading = HEADING.match(line)
         title = heading[2] if heading else previous if re.fullmatch(r' {0,3}(?:=+|-+)\s*', line) else ''
         previous = line.strip() if not heading and not title else ''
@@ -171,9 +171,15 @@ def anchors(text):
                 occurrence += 1
                 anchor = f'{slug}-{occurrence}'
             found.add(anchor)
+            yield number, anchor
         if '<' in line:
-            found.update(HTML_ANCHOR.findall(line))
-    return found
+            for anchor in HTML_ANCHOR.findall(line):
+                found.add(anchor)
+                yield number, anchor
+
+
+def anchors(text):
+    return {anchor for _, anchor in anchor_positions(text)}
 
 
 def target_path(root, source, value):
