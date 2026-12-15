@@ -1,3 +1,10 @@
+# Unreleased
+
+- Make Work Board Queue scannable with project-first cards, matching attention counts, project filters, and a wide queue index while preserving one-tap answers and keyboard shortcuts.
+- Keep cached owner waits visible and read-only when the host is offline. Recover live Queue requests after transient read and subscription failures.
+- Add optional Board question headlines and choice annotations, and close replaced questions with `board ask --supersedes`. Route conflicting owner questions to the assigned agent for confirmation, with a visible queue fallback when the agent is unavailable or the check times out.
+- Record off-list owner decisions with `board answer --other` and show them as Other in Work Board history.
+
 # 0.9.12
 
 - Usage reports and context audits: count each Claude Code, Codex and OpenCode call once by its immutable identity across replays and rollout formats, reconcile cached Codex usage per call, price usage with component-aware rates that report gaps instead of guessing, attribute tool output and context carry to the right calls, align weekly report windows, and read transcripts with bounded memory without exposing private content.

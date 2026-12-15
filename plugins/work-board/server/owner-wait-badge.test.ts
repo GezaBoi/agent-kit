@@ -20,10 +20,10 @@ test("zero and missing counts hide the badge", () => {
   assert.equal(ownerWaitBadge([], workspaceId), null);
 });
 
-test("workspaces being archived and non-Git rows are ineligible", () => {
-  assert.equal(ownerWaitWorkspace({ projectKind: "git", id: workspaceId, archivingAt: now }), null);
-  assert.equal(ownerWaitWorkspace({ projectKind: "directory", id: workspaceId, archivingAt: null }), null);
-  assert.equal(ownerWaitWorkspace({ projectKind: "git", id: workspaceId, archivingAt: null }), workspaceId);
+test("non-Git workspaces are eligible for live counts unless being archived", () => {
+  const directory = { projectKind: "directory", id: workspaceId, archivingAt: null };
+  assert.equal(ownerWaitWorkspace(directory), workspaceId);
+  assert.equal(ownerWaitWorkspace({ ...directory, archivingAt: now }), null);
 });
 
 test("duplicate counts for the same workspace hide the badge", () => {

@@ -2,25 +2,31 @@ import { useState } from "react";
 import { View } from "react-native";
 import { BoardLinks, Choice } from "./board-links";
 import { boardLinkLabels } from "../shared/board-links";
+import type { LiveSubmissionBlock } from "./live-question-directory";
 import { liveResponse, type LiveAnswer, type LiveCard } from "./live-questions";
+import type { QueueProject } from "./queue-data";
+import { QueueCardHeader, type QueuePager } from "./queue-layout";
 import { Button, Card, Copy, Input, styles } from "./ui";
 
 type Props = {
   card: LiveCard;
+  project: QueueProject;
+  pager: QueuePager;
   busy: boolean;
   status?: "waiting" | "unconfirmed";
+  submissionBlock?: LiveSubmissionBlock;
   answer: (draft: readonly LiveAnswer[]) => void;
   openChat?: () => void;
   skip: () => void;
 };
 
-export function LiveQuestionCard({ card, busy, status, answer, openChat, skip }: Props) {
+export function LiveQuestionCard({ card, project, pager, busy, status, submissionBlock, answer, openChat, skip }: Props) {
   const form = card.form;
   const target = { agentId: card.agentId, requestId: card.requestId };
   const [draft, setDraft] = useState<{ signature: string; answers: readonly LiveAnswer[] }>();
   const answers = draft?.signature === form?.signature && draft
     ? draft.answers : form?.fields.map(() => ({ choices: [], text: "" })) ?? [];
-  const disabled = busy || !!status;
+  const disabled = busy || !!status || !!submissionBlock;
   const valid = liveResponse(card, answers) !== null;
 
   function change(index: number, entry: LiveAnswer) {
@@ -29,13 +35,14 @@ export function LiveQuestionCard({ card, busy, status, answer, openChat, skip }:
   }
 
   return <Card>
-    {card.project && <Copy tone="muted">{card.project}</Copy>}
-    <Copy heading="section"><BoardLinks text={card.title} target={target} /></Copy>
-    <Copy tone="muted">{card.agent}{card.role && ` · ${card.role}`}</Copy>
+    <QueueCardHeader project={project} pager={pager}>
+      <Copy tone="muted">{card.agent}{card.role && card.role !== card.agent && ` · ${card.role}`}</Copy>
+    </QueueCardHeader>
+    {!form && <Copy heading="section"><BoardLinks text={card.title} target={target} /></Copy>}
     {form ? form.fields.map((field, index) => {
       const fieldAnswer = answers[index];
       return <View style={styles.stack} key={index}>
-        <Copy heading="item"><BoardLinks text={field.question} target={target} /></Copy>
+        <Copy heading={index === 0 ? "section" : "item"}><BoardLinks text={field.question} target={target} /></Copy>
         {field.multiSelect && field.options.length > 0 && <Copy tone="muted">Select one or more options.</Copy>}
         {field.options.map(({ label, description }, optionIndex) => {
           const selected = fieldAnswer.choices.includes(optionIndex);
@@ -62,10 +69,16 @@ export function LiveQuestionCard({ card, busy, status, answer, openChat, skip }:
         {status === "waiting" ? "Waiting for Paseo to update this request." : "Response unconfirmed. Open chat to check the request."}
       </Copy>
     </View>}
+    {!status && submissionBlock && <View accessibilityLiveRegion="polite">
+      <Copy tone="warning">{submissionBlock === "capacity"
+        ? "Queue has reached its limit for unconfirmed live responses. Open chat to respond."
+        : "This connection can’t send live responses. Open chat to respond."}
+      </Copy>
+    </View>}
     <View style={styles.row}>
       {form && <Button label="Submit answers" primary disabled={disabled || !valid} press={() => answer(answers)} />}
-      {openChat && <Button label="Open chat" disabled={busy} press={openChat} />}
-      <Button label="Skip" disabled={busy} press={skip} />
+      {openChat && <Button label="Open chat" quiet disabled={busy} press={openChat} />}
+      <Button label="Skip" quiet disabled={busy} press={skip} />
     </View>
   </Card>;
 }

@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import board_lint, board_stale, preview
+from . import board_lint, board_question_check, board_stale, preview
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment
@@ -45,6 +45,13 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError('expected a positive integer')
     return number
+
+
+def choice_consequence(value):
+    number, separator, text = value.partition('=')
+    if not separator or not re.fullmatch(r'[1-9][0-9]*', number):
+        raise argparse.ArgumentTypeError('expected N=TEXT for a 1-based choice number')
+    return int(number), one_line(text)
 
 
 def design_review_url(value):
@@ -227,6 +234,9 @@ def defer(item, args, stamp, by):
         question = find(item['questions'], args.question, 'question')
         if store.question_state(question) not in store.OPEN_QUESTIONS:
             raise ValueError('only unanswered questions can be deferred')
+        require_question_available(item, question, stamp)
+        if check := board_question_check.current(item, question):
+            check['_generation'] = uuid4().hex
         question.update(args.schedule)
         return 'Deferred '+question['id'], {'question': question}
     if item['owner_wait'] is None:
@@ -308,6 +318,22 @@ def ask(item, args, stamp, by):
     question = {'id': identifier, 'text': args.text, 'choices': list(dict.fromkeys(args.choice)),
                 'free_text_allowed': args.free_text or not args.choice, 'asked_by': agent_id(by),
                 'asked_at': stamp, 'answer': None, **args.schedule}
+    if headline := getattr(args, 'headline', None):
+        question['headline'] = headline
+    details = {}
+    if recommendation := getattr(args, 'recommend_choice', None):
+        details[recommendation] = {'recommended': True}
+    for number, consequence in getattr(args, 'choice_consequence', ()):
+        entry = details.setdefault(number, {})
+        if 'consequence' in entry:
+            raise ValueError(f'choice {number} already has a consequence')
+        entry['consequence'] = consequence
+    if details:
+        if len(question['choices']) != len(args.choice):
+            raise ValueError('choice labels must be unique when adding choice details')
+        if max(details) > len(question['choices']):
+            raise ValueError('choice detail refers to a nonexistent choice')
+        question['choice_details'] = [details.get(index, {}) for index in range(1, len(args.choice)+1)]
     extras = {'question': question}
     preview_port = getattr(args, 'preview_port', None)
     helper_port = getattr(args, 'preview_helper_port', None)
@@ -317,6 +343,17 @@ def ask(item, args, stamp, by):
         parent = answered_question(item, args.follow_up)
         question['follow_up_to'] = parent['id']
         parent['resolution'] = {'note': 'follow-up '+identifier, 'at': stamp}
+    if supersedes := getattr(args, 'supersedes', None):
+        require_active(item)
+        previous = find(item['questions'], supersedes, 'question')
+        if previous.get('resolution') is not None:
+            raise ValueError(f'question is already closed: {previous["id"]}')
+        if item.get('owner') and board_question_check.current(item, previous):
+            require_question_check_agent(item, by)
+        question['supersedes'] = previous['id']
+        previous['resolution'] = {'note': 'Superseded by '+identifier, 'at': stamp, 'superseded_by': identifier}
+        if (item['owner_wait'] or {}).get('question_id') == previous['id']:
+            transition(item, 'in_progress', stamp)
     if preview_port is not None:
         require_active(item)
         share = preview.share_locked(args.preview_path, args.preview_entries, preview_port,
@@ -351,21 +388,69 @@ def answer(item, args, stamp, by):
     question = find(item['questions'], args.question_id, 'question')
     if question['answer'] is not None:
         raise ValueError('question is already answered')
+    if question.get('resolution') is not None:
+        raise ValueError('question is already closed')
+    require_question_available(item, question, stamp)
+    choices = question['choices']
+    # Older plugin clients omitted the Other marker for a permitted custom answer.
+    other = args.other or (getattr(args, 'payload_stdin', False) and question['free_text_allowed']
+                           and bool(choices) and args.text not in choices)
     if item['deliverable'] == design_enrollment.ITEM_ID and question['id'] == design_enrollment.QUESTION_ID:
+        if other:
+            raise ValueError('design enrollment requires an exact Yes or No choice')
         if (not getattr(args, 'payload_stdin', False) or not design_enrollment.routed_question(question)
                 or by != args.project_owner
                 or not design_enrollment.has_primary_recipient(args.delivery_plan, question.get('asked_by'))):
             raise ValueError('Confirm design enrollment through Work Board as the project owner')
-    if args.text not in question['choices'] and not question['free_text_allowed']:
+    if not other and (choices or not question['free_text_allowed']) and args.text not in choices:
         raise ValueError('answer must be one of the recorded choices')
     question['answer'] = {'text': args.text, 'by': by, 'at': stamp}
+    if other:
+        question['answer']['other'] = True
     return 'Answered '+question['id'], {'question': question}
 
 
 def resolve(item, args, stamp, by):
-    question = answered_question(item, args.question_id)
+    question = find(item['questions'], args.question_id, 'question')
+    check = guarded_question_check(item, question, args)
+    if not check:
+        question = answered_question(item, args.question_id)
+    else:
+        require_question_check_agent(item, by)
     question['resolution'] = {'note': args.note, 'at': stamp}
     return 'Resolved '+question['id']+': '+args.note, {'question': question}
+
+
+def require_question_check_agent(item, by):
+    owner = agent_id(store.text(item.get('owner')))
+    if not by or not owner or (by != owner and by != attribution(owner)[0]):
+        raise ValueError('only the deliverable owner agent can finish a question check')
+
+
+def require_question_available(item, question, stamp):
+    check = board_question_check.project(item, question, datetime.fromisoformat(stamp))
+    if check and check['state'] == 'checking':
+        raise ValueError('this question is being checked with the deliverable owner agent')
+
+
+def guarded_question_check(item, question, args):
+    check = board_question_check.current(item, question)
+    generation = getattr(args, 'if_check', None)
+    if generation is not None and (not check or check['_generation'] != generation):
+        raise ValueError('question check changed; refresh the board before acting')
+    return check
+
+
+def confirm_question(item, args, stamp, by):
+    question = find(item['questions'], args.question_id, 'question')
+    check = guarded_question_check(item, question, args)
+    if check is None:
+        raise ValueError('question has no active agent check')
+    require_question_check_agent(item, by)
+    if check['state'] == 'confirmed':
+        return None, {'question': question}
+    check.update(state='confirmed', note='Still needed')
+    return 'Confirmed '+question['id']+': Still needed', {'question': question}
 
 
 def claim(item, args, stamp, by):
@@ -449,6 +534,11 @@ def load_plugin_payload(args):
             return
         field = 'text' if args.verb == 'answer' else 'note'
         fields = {'delivery_plan', field, 'by'}
+        if args.verb == 'answer':
+            fields.add('other')
+            if args.other_text is not None or ('other' in payload and payload['other'] is not True):
+                raise ValueError
+            args.other = payload.get('other', False)
         if (getattr(args, field) is not None or not payload.keys() <= fields or 'by' not in payload
                 or 'delivery_plan' not in payload or (field == 'text' and field not in payload)):
             raise ValueError
@@ -525,7 +615,9 @@ def parser():
     listing = command('list', viewer=True)
     listing.add_argument('--all', action='store_true', help='discover all known repositories, from any directory')
     listing.add_argument('--deliverable', type=slug, help='return only this deliverable')
-    listing.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
+    projection = listing.add_mutually_exclusive_group()
+    projection.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
+    projection.add_argument('--queue', action='store_true', help='with --all, return Queue items and recent answer receipts')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
     command('identity')
     lint = command('lint')
@@ -640,9 +732,17 @@ def parser():
     question.add_argument('--by', type=nonempty)
     question.add_argument('--not-before', help=schedule_help)
     question.add_argument('--choice', type=nonempty, action='append', default=[])
+    question.add_argument('--headline', type=one_line, help='short question separate from the full text')
+    question.add_argument('--recommend-choice', type=positive_int, metavar='N',
+                          help='mark the Nth --choice as recommended (1-based)')
+    question.add_argument('--choice-consequence', type=choice_consequence, action='append', default=[],
+                          metavar='N=TEXT', help='one-line consequence for the Nth --choice (repeatable)')
     question.add_argument('--free-text', action='store_true')
-    question.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
-                          help='ask a new question and close this answered question')
+    replacement = question.add_mutually_exclusive_group()
+    replacement.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
+                             help='ask a new question and close this answered question')
+    replacement.add_argument('--supersedes', type=slug, metavar='QUESTION_ID',
+                             help='replace this question and keep it in history')
     for verb in ('seen', 'with-owner'):
         mutation(verb, triage_question).add_argument('question_id', type=slug, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
@@ -650,10 +750,17 @@ def parser():
     reply.set_defaults(_answer_parser=reply)
     reply.add_argument('question_id', type=slug)
     reply.add_argument('--by', type=nonempty)
-    reply.add_argument('--text', type=nonempty)
+    answer_text = reply.add_mutually_exclusive_group()
+    answer_text.add_argument('--text', type=nonempty, help='record an exact choice or answer a question without choices')
+    answer_text.add_argument('--other', dest='other_text', type=nonempty, metavar='TEXT',
+                             help='record an answer outside the choices')
     close = mutation('resolve', resolve)
     close.add_argument('question_id', type=slug)
     close.add_argument('--note', type=nonempty, required=True, help='record how the answer was handled')
+    confirm = mutation('confirm', confirm_question)
+    confirm.add_argument('question_id', type=slug, metavar='QUESTION_ID')
+    for action in (close, confirm):
+        action.add_argument('--if-check', type=slug, help='require the check generation from an agent prompt')
     take = mutation('claim', claim)
     take.add_argument('--by', type=nonempty)
     take.add_argument('--note', type=nonempty)
@@ -689,8 +796,33 @@ def locate(items, deliverable):
 def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
     viewer = args.viewer or repo['project_owner']
-    return {**repo, 'items': [store.project_item(item, repo, timestamp, viewer, discover_design=args.all)
-                               for item in sorted(matches, key=lambda row: row['deliverable'])]}
+    queue = getattr(args, 'queue', False)
+    projected = (store.project_item(item, repo, timestamp, viewer, discover_design=args.all and not queue)
+                 for item in sorted(matches, key=lambda row: row['deliverable']))
+    return {**repo, 'items': list(queue_items(projected, timestamp) if queue else projected)}
+
+
+def queue_items(items, timestamp):
+    cutoff = timestamp - 2*store.DAY
+
+    def recent(value):
+        return bool(value and datetime.fromisoformat(value) >= cutoff)
+
+    for item in items:
+        active = item['status'] != 'done'
+        questions = item['questions']
+        answers = {row['id'] for row in questions if recent((row['answer'] or {}).get('at'))}
+        item['questions'] = [row for row in questions if row['id'] in answers
+                             or (active and (row['state'] == 'with_owner' or store.is_scheduled(row)))]
+        wait = item['owner_wait'] or {}
+        standalone = (item['derived']['waiting_on_you'] and not wait.get('question_id')) or store.is_scheduled(wait)
+        if not (item['questions'] or (active and standalone) or recent(item.get('done_at'))):
+            continue
+        item.update(activity=[], checklist=[], jobs=[], delivery_receipts=[
+            receipt for receipt in item['delivery_receipts']
+            if receipt['kind'] == 'answer' and receipt.get('question_id') in answers
+        ])
+        yield item
 
 def attention_count(data, viewer, timestamp, repository_matches):
     repo = data['repository']
@@ -703,10 +835,14 @@ def attention_count(data, viewer, timestamp, repository_matches):
         count += item['derived']['waiting_on_you']
         count += sum(1 for _ in store.active_owner_questions(item))
         for row in [item['owner_wait'], *item['questions']]:
-            if row and store.is_scheduled(row):
-                activation = row['derived']['activation_at']
-                if next_activation is None or activation < next_activation:
-                    next_activation = activation
+            if not row:
+                continue
+            check = row.get('agent_check') or {}
+            activations = [row['derived']['activation_at']] if store.is_scheduled(row) else []
+            if check.get('state') == 'checking':
+                activations.append(check['deadline'])
+            if activations:
+                next_activation = min(activations + ([next_activation] if next_activation else []))
     result = {'repository_key': repo['repository_key'], 'count': count}
     if next_activation:
         result['next_activation'] = next_activation
@@ -881,6 +1017,7 @@ def stale_report(directory, args, timestamp, configured_owner):
         path, key, deadline).matches_repository())
     repositories = []
     for data in boards:
+        data = reconcile_board_question_checks(directory, data, timestamp, activity)
         data = store.migrate(data)
         repo = data['repository']
         cwd = repo['cwd'] if args.all else root
@@ -892,6 +1029,43 @@ def stale_report(directory, args, timestamp, configured_owner):
     if args.all:
         return {'repositories': repositories, 'lint_command': 'agent-kit board lint --all'}
     return {**repositories[0], 'workspace_root': str(root), 'lint_command': 'agent-kit board lint'}
+
+
+def launch_question_checks(root, key):
+    try:
+        board_question_check.launch(root, key)
+    except OSError:
+        print('agent-kit board: question check delivery pending until the next stale check', file=sys.stderr)
+
+
+def reconcile_board_question_checks(directory, data, timestamp, activity):
+    repo = data['repository']
+    try:
+        if not any((item.get('owner_wait') or {}).get('question_id')
+                   or any('agent_check' in question for question in item['questions'])
+                   for item in data['items'].values()):
+            return data
+        timeout = board_question_check.timeout()
+        if not any(any(board_question_check.reconcile(deepcopy(item), timestamp, timeout, activity))
+                   for item in data['items'].values()):
+            return data
+        root, common = store.identity(Path(repo['cwd']))
+        if store.repository_key(common) != repo['repository_key']:
+            return data
+        pending = False
+        with store.transaction(directory, repo, root, common, preserve_repository=True) as updated:
+            reconciled_at = store.now()
+            for item in updated['items'].values():
+                changed, delivery = board_question_check.reconcile(item, reconciled_at, timeout, activity)
+                pending |= delivery
+                if changed:
+                    item['updated_at'] = store.iso(reconciled_at)
+        if pending:
+            launch_question_checks(root, repo['repository_key'])
+        return updated
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f'agent-kit board: question check sweep pending: {exc}', file=sys.stderr)
+        return data
 
 
 def movement_fields(item):
@@ -908,6 +1082,14 @@ def deliverable_moved(before, item, note, by, verb):
     # Keep the legacy revision and activity behavior for repeated commands.
     # Refreshing those timestamps alone does not move the goal.
     return movement_fields(before) != movement_fields(item)
+
+
+def guard_workflow_question(data, item, args):
+    target = args.question_id if args.verb == 'resolve' else getattr(args, 'supersedes', None)
+    if target:
+        question = find(item['questions'], target, 'question')
+        if workflow := store.unanswered_question_workflow(data, item['deliverable'], question):
+            raise ValueError(f'an unanswered {workflow} question requires a decision through its workflow')
 
 
 def mutate(args, directory, root, common, repo):
@@ -932,6 +1114,7 @@ def mutate(args, directory, root, common, repo):
     args.preview_repository = repo['repository_key']
     args.preview_path = preview.directory() if getattr(args, 'preview_port', None) is not None else None
     share_lock = preview.ledger(args.preview_path) if args.preview_path else nullcontext()
+    pending_checks = False
     with share_lock as args.preview_entries, store.transaction(directory, repo, root, common) as data:
         items = data['items']
         stamp = store.iso(store.now())
@@ -971,8 +1154,15 @@ def mutate(args, directory, root, common, repo):
             goal = data['goals'].get(store.goal_id(item))
             if goal is None:
                 raise ValueError('deliverable has no saved goal; use board goal attach first')
+            guard_workflow_question(data, item, args)
             before = deepcopy(item)
             note, extras = args.handler(item, args, stamp, by)
+            triggers_check = args.verb in ('ask', 'waiting', 'answer', 'with-owner')
+            if triggers_check or before['owner_wait'] != item['owner_wait'] or before['owner'] != item['owner']:
+                changed, pending_checks = board_question_check.reconcile(
+                    item, datetime.fromisoformat(stamp), board_question_check.timeout(), begin=triggers_check)
+                if changed and note is None:
+                    note = 'Checked conflicting owner questions'
             if item['status'] in store.RUNNING:
                 require_open_goal(goal)
             if deliverable_moved(before, item, note, by, args.verb):
@@ -986,7 +1176,9 @@ def mutate(args, directory, root, common, repo):
             store.refresh_design(item, repo)
             item['updated_at'] = stamp
             item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
-    if args.verb in ('answer', 'resolve', 'done') or (args.verb == 'ask' and args.follow_up):
+    if pending_checks:
+        launch_question_checks(root, repo['repository_key'])
+    if args.verb in ('answer', 'resolve', 'done') or (args.verb == 'ask' and (args.follow_up or args.supersedes)):
         try:
             # Work Board has a short CLI deadline for receiving the saved delivery receipt.
             preview.schedule_sweep()
@@ -1010,6 +1202,9 @@ def sweep_previews():
 
 
 def display_state(row, state):
+    if row and (check := row.get('agent_check')):
+        return {'checking': 'checking with agent', 'confirmed': state+' · Still needed',
+                'unconfirmed': state+' · Agent did not confirm', 'no_agent': state+' · No agent'}[check['state']]
     if row and store.is_scheduled(row):
         return 'later (from '+row['derived']['activation_input']+')'
     return state
@@ -1023,6 +1218,15 @@ def display_status(item):
 def emit_questions(questions):
     for question in questions:
         print(f"  {question['id']} · {display_state(question, question['state'])} · {question['text']}")
+        emit_other_answer(question)
+        if (resolution := question.get('resolution')) and resolution.get('superseded_by'):
+            print('    '+resolution['note'])
+
+
+def emit_other_answer(question):
+    answer = question.get('answer') or {}
+    if answer.get('other') is True:
+        print('    Other: '+answer['text'])
 
 
 def emit(result, as_json, *, show_history=False):
@@ -1061,6 +1265,7 @@ def emit(result, as_json, *, show_history=False):
         if 'question' in result:
             question = result['question']
             print(f"Question: {question['id']} · {display_state(question, question['state'])}")
+            emit_other_answer(question)
             if 'preview' in question:
                 print('\n'.join(preview.link_lines(question['preview'])))
             if question.get('resolution') is not None:
@@ -1081,12 +1286,17 @@ def parse_cli(argv):
     args, extra = cli.parse_known_args(argv)
     if extra:
         if args.verb == 'answer':
-            args._answer_parser.error('unexpected arguments. Supply answer text with --text.')
+            args._answer_parser.error('unexpected arguments. Supply answer text with --text or --other.')
         cli.error('unrecognized arguments: '+' '.join(extra))
-    if args.verb == 'answer' and args.text is None and not getattr(args, 'payload_stdin', False):
-        args._answer_parser.error('answer requires --text')
-    if args.verb == 'list' and args.attention_counts and (not args.all or args.deliverable):
-        cli.error('--attention-counts requires --all and cannot be combined with --deliverable')
+    if args.verb == 'answer':
+        args.other = args.other_text is not None
+        if args.other and not args.payload_stdin:
+            args.text = args.other_text
+        if args.text is None and not args.payload_stdin:
+            args._answer_parser.error('answer requires --text or --other')
+    if args.verb == 'list' and (args.attention_counts or args.queue) and (not args.all or args.deliverable):
+        flag = '--queue' if args.queue else '--attention-counts'
+        cli.error(flag+' requires --all and cannot be combined with --deliverable')
     return args
 
 
@@ -1096,7 +1306,7 @@ def main(argv=None):
         if getattr(args, 'payload_stdin', False):
             load_plugin_payload(args)
         if args.verb == 'answer' and args.text is None:
-            args._answer_parser.error('answer requires --text')
+            args._answer_parser.error('answer requires --text or --other')
         if args.verb == 'delivery' and (args.agent_id is None or args.outcome is None):
             raise ValueError('delivery requires a recipient and outcome')
         if args.verb == 'identity':

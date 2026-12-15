@@ -1,7 +1,7 @@
 import { useWorkspace, type PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { useBoardAttention } from "./data";
-import { ownerWaitBadge, ownerWaitWorkspace } from "./owner-wait-data";
+import { ownerWaitCountLabel, ownerWaitWorkspace } from "./owner-wait-data";
+import { useQueueSource } from "./queue-source";
 
 export const ownerWaitIcon = "MessageCircle";
 
@@ -11,8 +11,8 @@ export function OwnerWaitBadge({ host, workspaceId }: PluginWorkspaceRowBadgeIte
 }
 
 function WorkspaceOwnerWaitBadge({ hostId, workspaceId }: { hostId: string; workspaceId: string }) {
-  const board = useBoardAttention(hostId);
-  const badge = board.isSuccess ? ownerWaitBadge(board.data.workspaces, workspaceId) : null;
+  const { attention } = useQueueSource(hostId);
+  const badge = ownerWaitCountLabel(attention.byWorkspace.get(workspaceId));
   if (!badge) return null;
 
   return <WorkspaceRowBadge icon={ownerWaitIcon} label={badge.label} tone="warning"

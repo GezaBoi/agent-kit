@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -88,6 +89,51 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.proposal('proposal-apply', first)
         self.assertEqual((self.root/'AGENTS.md').read_text(), 'Updated\n')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+
+    def test_instruction_proposals_reconcile_atomically_and_keep_their_approval_gate(self):
+        bin_path = self.base/'bin'
+        bin_path.mkdir()
+        paseo = bin_path/'paseo'
+        paseo.write_text('''#!/bin/sh
+case "$1" in
+  inspect) printf '%s' '{"Id":"review-agent"}' ;;
+  send) [ "$4" = --behavior ] && [ "$5" = queue ] && printf '%s' "$3" > "$PROPOSAL_TEST_SEND" ;;
+  *) exit 99 ;;
+esac
+''')
+        paseo.chmod(0o700)
+        sent = self.base/'sent'
+        self.env.update(PATH=str(bin_path)+os.pathsep+self.env['PATH'], PROPOSAL_TEST_SEND=str(sent),
+                        PASEO_AGENT_ID='review-agent')
+        self.change_state(lambda state: state['items']['review'].update(owner='review-agent'))
+        self.board('ask', 'review', 'Choose the active scope?')
+        self.board('with-owner', 'review', 'q-1')
+        self.board('waiting', 'review', '--reason', 'Current scope decision', '--question', 'q-1')
+        first = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'), source='friction', ref='event-7')
+        self.proposal('proposal-next', '--by', 'review-agent')
+        item = self.board('show', 'review')['item']
+        question = next(row for row in item['questions'] if row['id'] == first)
+        self.assertEqual(question['agent_check']['state'], 'checking')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (not sent.exists() or not sent.stat().st_size):
+            time.sleep(.025)
+        self.assertIn('owner can decide the instruction proposal', sent.read_text())
+        for action in (('ask', 'review', 'Replace it?', '--supersedes', first),
+                       ('resolve', 'review', first, '--note', 'Replaced')):
+            self.assertIn('requires a decision through its workflow',
+                          self.command(SOURCE/'agent-kit', 'board', *action, ok=False))
+        self.board('confirm', 'review', first)
+        self.reply(first)
+        self.proposal('proposal-apply', first)
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Updated\n')
+
+    def test_other_text_matching_yes_does_not_approve_an_instruction_proposal(self):
+        first = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
+        self.next()
+        self.board('answer', 'review', first, '--other', 'Yes', '--by', 'Project Owner')
+        self.assertIn('requires Yes', self.proposal('proposal-apply', first, ok=False))
+        self.assertEqual((self.root/'AGENTS.md').read_text(), 'Original\n')
+        self.proposal('proposal-discard', first)
 
     def test_regular_agent_and_unconfigured_display_name_cannot_approve(self):
         identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))

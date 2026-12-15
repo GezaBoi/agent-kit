@@ -54,16 +54,28 @@ function codeSpans(text: string) {
 
 // Inline links as written by board agents. Angle destinations support literal spaces;
 // parentheses inside bare destinations may be escaped or balanced.
-export function parseBoardLinks(value: string): BoardLinkPart[] {
+function* inlineLinks(value: string, spans = codeSpans(value)) {
   const pattern = /\[((?:\\[\[\]\\]|\\(?![\[\]\\])|[^\[\]\\\r\n])+)\]\((?:<([^<>\r\n]+)>|((?:\\[()]|\\(?![()])|\([^()\s]*\)|[^()\\\s])+))(?:[ \t]+"[^"\r\n]*")?\)/gu;
-  const spans = codeSpans(value);
   let span = 0;
-  let end = 0;
-  const parts: BoardLinkPart[] = [];
   for (const match of value.matchAll(pattern)) {
     if (match.index && /[!\\]/.test(value[match.index - 1])) continue;
     while (spans[span] && spans[span].end <= match.index) span++;
     if (spans[span]?.start <= match.index) continue;
+    yield match;
+  }
+}
+
+export function boardCodeAndLinkSpans(value: string) {
+  const spans = codeSpans(value);
+  return [...spans, ...Array.from(inlineLinks(value, spans), (match) => ({
+    start: match.index, end: match.index + match[0].length,
+  }))];
+}
+
+export function parseBoardLinks(value: string): BoardLinkPart[] {
+  let end = 0;
+  const parts: BoardLinkPart[] = [];
+  for (const match of inlineLinks(value)) {
     if (match.index > end) parts.push({ text: value.slice(end, match.index) });
     const label = match[1].replace(/\\([\[\]\\])/g, "$1");
     parts.push(destination(label, (match[2] ?? match[3]).replace(/\\([()])/g, "$1")));

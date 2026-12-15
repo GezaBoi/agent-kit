@@ -19,11 +19,12 @@ export function useBoardActions() {
   return actions;
 }
 
-export function ChatButton({ target, destination, label = "Open chat", disabled }: {
+export function ChatButton({ target, destination, label = "Open chat", disabled, quiet }: {
   target: Target | null;
   destination: RpcInput<typeof boardChatRpc>["destination"];
   label?: string;
   disabled?: boolean;
+  quiet?: boolean;
 }) {
   const { host, navigation } = useBoardActions();
   const chat = useRpc(boardChatRpc);
@@ -34,7 +35,7 @@ export function ChatButton({ target, destination, label = "Open chat", disabled 
   });
   if (!target || !navigation) return null;
   return <View style={styles.stack}>
-    <Button label={lookup.isPending ? "Finding chat…" : label} disabled={disabled || lookup.isPending}
+    <Button quiet={quiet} label={lookup.isPending ? "Finding chat…" : label} disabled={disabled || lookup.isPending}
       press={() => lookup.mutate({ ...target, destination })} />
     {lookup.isError && <Copy tone="warning">{errorText(lookup.error)}</Copy>}
   </View>;
@@ -125,7 +126,9 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const [custom, setCustom] = useState(false);
   const [draft, setDraft] = useState("");
   const [responding, setResponding] = useState(false);
-  const input = responding && target && !question.answer
+  const checking = question.agent_check?.state === "checking";
+  const closed = Boolean(question.answer || question.resolution);
+  const input = responding && target && !closed && !checking
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
   const preview = usePreview(input);
@@ -143,24 +146,24 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
       <Copy tone="muted">{askMeta}{question.id} · Asked {age(question.asked_at, now)}</Copy>
       {state === "open" && <Chip>Open</Chip>}
       {state === "seen" && <Chip>Seen</Chip>}
-      {state === "with_owner" && <Chip tone="warning">With owner</Chip>}
+      {state === "with_owner" && <Chip tone="warning">{checking ? "Being checked" : "With owner"}</Chip>}
       {state === "waiting" && <Chip>Answered · Waiting for agent</Chip>}
       {state === "overdue" && <Chip tone="warning">Answered · Waiting for agent</Chip>}
-      {state === "resolved" && <Chip tone="success">Resolved</Chip>}
+      {state === "resolved" && <Chip tone="success">{question.resolution?.superseded_by ? "Superseded" : "Resolved"}</Chip>}
       {state === "followed-up" && <Chip>Resolved · Followed up</Chip>}
     </View>
     <Copy heading="item"><BoardLinks text={question.text} target={files} /></Copy>
-    {question.answer ? <>
-      <Copy tone="muted">{question.answer.by} · <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
-      {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
-    </>
-      : <>
+    {question.answer && <>
+      <Copy tone="muted">{question.answer.by} · {question.answer.other && "Other: "}
+        <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
+    </>}
+    {!closed && !checking && <>
         {target && !responding ? <Button label="Answer…" press={() => setResponding(true)} /> : target ? <>
           {question.choices.length > 0 && <View accessibilityRole="radiogroup" style={styles.row}>
             {question.choices.map((label, index) => <Choice key={index} text={label} target={files} radio
               selected={!custom && choice === index} disabled={mutation.isPending}
               press={() => { setChoice(index); setCustom(false); }} />)}
-            {question.free_text_allowed && <Button label="Write an answer" radio selected={custom}
+            {question.free_text_allowed && <Button label="Other…" radio selected={custom}
               press={() => setCustom(true)} disabled={mutation.isPending} />}
           </View>}
           {question.free_text_allowed && (custom || !question.choices.length) &&
@@ -169,10 +172,15 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
           <View style={styles.row}>
             <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary
               disabled={disabled || !answer || answer.length > 4000 || answer.includes("\0")}
-              press={() => { if (input && confirmedRecipients) mutation.mutate({ ...input, text: answer, confirmedRecipients }); }} />
+              press={() => {
+                if (input && confirmedRecipients) mutation.mutate({
+                  ...input, text: answer, other: custom && question.choices.length ? true : undefined, confirmedRecipients,
+                });
+              }} />
           </View>
         </> : <Copy tone="muted">Open the work board from the intended workspace’s Command Center to answer.</Copy>}
       </>}
+    {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
     <DeliveryStatus item={item} questionId={question.id} />
   </Card>;

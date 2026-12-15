@@ -47,16 +47,29 @@ export const boardQuestion = z.object({
   ...schedule,
   id: slug,
   text: z.string(),
+  headline: z.string().optional(),
   choices: z.array(z.string()),
+  choice_details: z.array(z.object({
+    recommended: z.boolean().optional(),
+    consequence: z.string().optional(),
+  })).optional(),
   free_text_allowed: z.boolean(),
   asked_by: z.string(),
   asked_at: timestamp,
   state: z.enum(["open", "seen", "with_owner", "answered", "resolved"]).optional(),
   seen_at: timestamp.optional(),
   with_owner_at: timestamp.optional(),
-  answer: z.object({ text: z.string(), by: z.string(), at: timestamp }).nullable(),
+  answer: z.object({ text: z.string(), by: z.string(), at: timestamp, other: z.literal(true).optional() }).nullable(),
   follow_up_to: slug.optional(),
-  resolution: z.object({ note: z.string(), at: timestamp }).optional(),
+  supersedes: slug.optional(),
+  resolution: z.object({ note: z.string(), at: timestamp, superseded_by: slug.optional() }).optional(),
+  agent_check: z.object({
+    state: z.enum(["checking", "confirmed", "unconfirmed", "no_agent"]),
+    reference: slug,
+    since: timestamp,
+    deadline: timestamp,
+    note: z.string().optional(),
+  }).optional(),
 }).transform(({ state, ...question }) => ({
   ...question,
   state: state ?? (question.resolution ? "resolved" : question.answer ? "answered" : "open"),
@@ -254,9 +267,11 @@ export const boardListRpc = defineRpc({
   input: z.strictObject({
     scope: boardScope,
     deliverable: slug.optional(),
+    queue: z.boolean().optional(),
   }),
   output: z.object({
     repositories: z.array(boardRepository.extend({ projectId: id.nullable() })),
+    workspaces: z.array(z.object({ workspaceId: id, repositoryKey, cwd: z.string() })).optional(),
     ownerTimezone: z.string().nullable().optional(),
   }),
 });
@@ -295,7 +310,7 @@ export const boardPreviewRpc = defineRpc({
 export const boardActionRpc = defineRpc({
   name: "board.action",
   input: z.discriminatedUnion("kind", [
-    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText }),
+    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText, other: z.literal(true).optional() }),
     z.strictObject({ ...actionTarget, ...claim, ...confirmation, note: actionText.optional() }),
     z.strictObject({ ...actionTarget, ...resume, ...confirmation, note: actionText.optional() }),
   ]),

@@ -30,9 +30,14 @@ class BoardTest(unittest.TestCase):
                     'PATH': str(self.bin)+os.pathsep+os.environ['PATH']}
         paseo = self.bin/'paseo'
         paseo.write_text("""#!/bin/sh
+if [ "$1" = send ]; then
+  [ "$4" = --behavior ] && [ "$5" = queue ] && [ "$6" = --no-wait ] || exit 99
+  printf '%s\t%s\n' "$2" "$3" >> "$BOARD_TEST_SENDS"
+  exit 0
+fi
 [ "$1" = inspect ] && [ "$3" = --json ] || exit 99
 case "$2" in
-  lead) printf '%s' '{"Id":"lead-full","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' ;;
+  lead|lead-full) printf '%s' '{"Id":"lead-full","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' ;;
   reviewer) printf '%s' '{"Id":"reviewer-full","Labels":{"role":"Reviewer","deliverable":"work"}}' ;;
   slow) sleep 5 ;;
   malformed) printf 'not json' ;;
@@ -40,6 +45,8 @@ case "$2" in
   *) exit 99 ;;
 esac
 """)
+        self.sends = self.base/'sends'
+        self.env['BOARD_TEST_SENDS'] = str(self.sends)
         paseo.chmod(0o700)
         self.repo = self.make_repo('repo')
 
@@ -179,6 +186,11 @@ esac
         self.assertEqual(wait['question_id'], second)
         self.board('with-owner', 'work', first)
         self.board('with-owner', 'work', second)
+        goals = self.board('goal', 'list')['goals']
+        waits = next(goal['owner_waits'] for goal in goals if goal['title'] == 'Work')
+        self.assertEqual([wait['question_id'] for wait in waits], [second])
+        self.wait_for_sends(1)
+        self.board('confirm', 'work', first)
         goals = self.board('goal', 'list')['goals']
         waits = next(goal['owner_waits'] for goal in goals if goal['title'] == 'Work')
         self.assertEqual([wait['question_id'] for wait in waits], [first, second])
@@ -1308,7 +1320,8 @@ elif verb == 'logs':
         self.assertEqual(response['item']['derived']['open_question_count'], 0)
         self.assertIn('already answered', self.rejected('answer', 'work', 'q-options', '--text', 'B'))
         free = self.board('ask', 'Which more?', '--choice', 'A', '--free-text', env=reviewer)['question']
-        self.board('answer', 'work', free['id'], '--text', 'C')
+        self.assertIn('recorded choices', self.rejected('answer', 'work', free['id'], '--text', 'C'))
+        self.board('answer', 'work', free['id'], '--other', 'C')
         row = self.board('claim', 'work', '--by', 'Casey', '--note', 'Reading logs')['item']
         self.assertTrue(row['derived']['attention_suppressed'])
         self.assertIn('already claimed', self.rejected('claim', 'work', '--by', 'Casey'))
@@ -1317,6 +1330,20 @@ elif verb == 'logs':
         self.assertIsNone(response['item']['claim'])
         self.assertFalse(response['item']['derived']['attention_suppressed'])
         self.assertIn('no claim', self.rejected('resume', 'work'))
+
+    def test_other_answer_is_distinct_from_a_choice_and_allows_follow_up(self):
+        self.board('add', 'Implement board')
+        self.board('ask', 'work', 'Choose scope', '--choice', 'Approve', '--choice', 'Decline')
+        self.assertIn('recorded choices', self.rejected('answer', 'work', 'q-1', '--text', 'Approve a subset'))
+        self.assertIn('not allowed with', self.rejected('answer', 'work', 'q-1', '--text', 'Approve', '--other', 'Subset'))
+        result = self.run_cmd(CLI, 'board', 'answer', 'work', 'q-1', '--other', 'Approve a subset', '--by', 'Project Owner')
+        self.assertIn('Other: Approve a subset', result.stdout)
+        answer = self.board('show', 'work')['item']['questions'][0]['answer']
+        self.assertEqual((answer['text'], answer['by'], answer['other']), ('Approve a subset', 'Project Owner', True))
+        self.board('ask', 'work', 'Which subset?', '--follow-up', 'q-1', '--choice', 'First only')
+        self.assertIn('Other: Approve a subset', self.run_cmd(CLI, 'board', 'show', 'work').stdout)
+        answer = self.board('answer', 'work', 'q-2', '--text', 'First only')['question']['answer']
+        self.assertNotIn('other', answer)
 
     def test_question_thread_can_continue_and_resolve_across_worktrees(self):
         self.board('add', 'Implement board')
@@ -1392,6 +1419,190 @@ elif verb == 'logs':
         self.assertEqual(parent['resolution']['note'], 'follow-up q-2')
         self.assertEqual(child['follow_up_to'], parent['id'])
 
+    def test_choice_annotations_and_supersession_preserve_question_history(self):
+        self.board('add', 'Implement board')
+        old = self.board('ask', 'work', 'Original?', '--choice', 'Keep', '--choice', 'Change')['question']
+        self.assertNotIn('choice_details', old)
+        self.board('with-owner', 'work', old['id'])
+        self.board('waiting', 'work', '--reason', 'Original?', '--question', old['id'])
+        before = self.state_file().read_bytes()
+        self.assertIn('nonexistent choice', self.rejected('ask', 'work', 'Bad?', '--choice', 'Keep',
+                                                          '--recommend-choice', '2', '--supersedes', old['id']))
+        self.assertEqual(self.state_file().read_bytes(), before)
+
+        updated = self.board('ask', 'work', 'Full replacement question?', '--headline', 'Change now?',
+                             '--choice', 'Keep', '--choice', 'Change', '--recommend-choice', '2',
+                             '--choice-consequence', '1=Keep current settings.',
+                             '--choice-consequence', '2=Apply new settings.', '--supersedes', old['id'])
+        original, replacement = updated['item']['questions']
+        self.assertEqual(replacement['headline'], 'Change now?')
+        self.assertEqual(replacement['text'], 'Full replacement question?')
+        self.assertEqual(replacement['choices'], ['Keep', 'Change'])
+        self.assertEqual(replacement['choice_details'], [
+            {'consequence': 'Keep current settings.'}, {'recommended': True, 'consequence': 'Apply new settings.'},
+        ])
+        self.assertEqual(replacement['supersedes'], original['id'])
+        self.assertEqual(original['state'], 'resolved')
+        self.assertEqual(original['resolution']['superseded_by'], replacement['id'])
+        self.assertIsNone(updated['item']['owner_wait'])
+        self.assertIn('already closed', self.rejected('answer', 'work', old['id'], '--text', 'Keep'))
+        self.assertEqual(self.board('answer', 'work', replacement['id'], '--text', 'Change')['question']['answer']['text'],
+                         'Change')
+
+    def conflicting_questions(self):
+        self.board('add', 'Implement board')
+        for i in range(1, 4):
+            self.board('ask', 'work', f'Decision {i}?')
+            self.board('with-owner', 'work', f'q-{i}')
+        self.board('waiting', 'work', '--reason', 'Current decision', '--question', 'q-3')
+
+    def wait_for_sends(self, count):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.sends.exists() and len(self.sends.read_text().splitlines()) >= count:
+                return self.sends.read_text().splitlines()
+            time.sleep(.025)
+        self.fail(f'expected {count} queued checks')
+
+    def test_checks_are_queued_once_and_only_assigned_agent_can_finish(self):
+        self.conflicting_questions()
+        sends = self.wait_for_sends(2)
+        self.assertTrue(all(row.startswith('lead-full\t') for row in sends))
+        self.assertIn('q-1 is open but you are waiting on q-3', sends[0])
+        self.assertIn('board resolve work q-1 --note', sends[0])
+        self.assertIn('board confirm work q-1', sends[0])
+        self.assertEqual(sends[0].count('--if-check'), 2)
+        questions = self.board('show', 'work')['item']['questions']
+        self.assertEqual([row.get('agent_check', {}).get('state') for row in questions],
+                         ['checking', 'checking', None])
+        self.assertEqual(self.board('list', '--all', '--attention-counts')['repositories'][0]['count'], 1)
+        reviewer = {**self.env, 'PASEO_AGENT_ID': 'reviewer'}
+        self.assertIn('owner agent', self.rejected('confirm', 'work', 'q-1', env=reviewer))
+        self.assertIn('owner agent', self.rejected('ask', 'work', 'Replace it?', '--supersedes', 'q-1', env=reviewer))
+        self.assertIn('being checked', self.rejected('answer', 'work', 'q-1', '--text', 'Yes'))
+        self.assertIn('being checked', self.rejected('defer', 'work', '--question', 'q-1', '--not-before', '2099-01-01'))
+        confirmed = self.board('confirm', 'work', 'q-1')['question']['agent_check']
+        self.assertEqual((confirmed['state'], confirmed['note']), ('confirmed', 'Still needed'))
+        self.board('defer', 'work', '--question', 'q-1', '--not-before', '2099-01-01')
+        generation = sends[0].split('--if-check ')[1].split('`')[0]
+        self.assertIn('check changed', self.rejected('resolve', 'work', 'q-1', '--note', 'Older discussion',
+                                                    '--if-check', generation))
+        self.assertTrue(self.board('show', 'work')['item']['questions'][0]['derived']['scheduled'])
+        closed = self.board('resolve', 'work', 'q-2', '--note', 'Covered by the current decision')['question']
+        self.assertEqual(closed['state'], 'resolved')
+        self.board('answer', 'work', 'q-3', '--text', 'Proceed')
+        self.board('check', '--stale')
+        self.assertEqual(len(self.sends.read_text().splitlines()), 2)
+
+    def test_concurrent_check_triggers_reserve_one_delivery_and_keep_internal_questions_private(self):
+        self.board('add', 'Implement board')
+        for i in range(1, 4):
+            self.board('ask', 'work', f'Decision {i}?')
+        self.board('with-owner', 'work', 'q-1')
+        self.board('with-owner', 'work', 'q-3')
+        linked = self.linked()
+
+        def wait(cwd):
+            return self.board('waiting', 'work', '--reason', 'Current decision', '--question', 'q-3', cwd=cwd)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(wait, (self.repo, linked)))
+        self.wait_for_sends(1)
+        internal = self.board('show', 'work')['item']['questions'][1]
+        self.assertEqual(internal['state'], 'open')
+        self.assertNotIn('agent_check', internal)
+        self.board('ask', 'work', 'An independent follow-up?')
+        self.board('answer', 'work', 'q-3', '--text', 'Proceed')
+        self.board('check', '--stale')
+        self.assertEqual(len(self.sends.read_text().splitlines()), 1)
+
+    def test_check_reentry_retires_old_prompts_and_ignores_answered_wait_targets(self):
+        self.conflicting_questions()
+        sends = self.wait_for_sends(2)
+        generation = sends[0].split('--if-check ')[1].split('`')[0]
+        self.board('confirm', 'work', 'q-1', '--if-check', generation)
+        self.board('start', 'work', '--next', 'Reassess')
+        self.board('waiting', 'work', '--reason', 'New discussion', '--question', 'q-3')
+        self.wait_for_sends(4)
+        self.assertIn('check changed', self.rejected('confirm', 'work', 'q-1', '--if-check', generation))
+        self.assertIn('check changed', self.rejected('resolve', 'work', 'q-1', '--note', 'Older discussion',
+                                                    '--if-check', generation))
+        self.board('answer', 'work', 'q-3', '--text', 'Proceed')
+        self.board('ask', 'work', 'Additional decision?')
+        self.board('with-owner', 'work', 'q-4')
+        questions = self.board('show', 'work')['item']['questions']
+        self.assertTrue(all('agent_check' not in row for row in questions))
+        self.assertEqual(len(self.sends.read_text().splitlines()), 4)
+
+    def test_bad_optional_check_returns_visible_question_and_sweep_recovers(self):
+        self.conflicting_questions()
+        self.wait_for_sends(2)
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        first, second, _ = data['items']['work']['questions']
+        del first['agent_check']['reference']
+        second['agent_check']['deadline'] = '2099-01-01T10:00:00'
+        path.write_text(json.dumps(data))
+        for read in (lambda: self.board('show', 'work')['item']['questions'],
+                     lambda: self.board('list', '--all')['repositories'][0]['items'][0]['questions']):
+            self.assertEqual([row['agent_check']['state'] for row in read()[:2]], ['unconfirmed', 'unconfirmed'])
+        self.board('check', '--stale', '--all')
+        saved = json.loads(path.read_text())['items']['work']['questions']
+        self.assertEqual([row['agent_check']['state'] for row in saved[:2]], ['unconfirmed', 'unconfirmed'])
+        self.assertEqual(len(self.sends.read_text().splitlines()), 2)
+
+    def test_queue_list_keeps_checking_and_later_with_recent_answers_and_omits_old_history(self):
+        self.conflicting_questions()
+        self.wait_for_sends(2)
+        self.board('ask', 'work', 'Private working question?')
+        self.board('ask', 'work', 'Read later?', '--not-before', '2099-01-01')
+        self.board('ask', 'work', 'Recently answered?')
+        self.board('answer', 'work', 'q-6', '--text', 'Yes')
+        self.board('add', 'Earlier work', '--deliverable', 'earlier')
+        self.board('ask', 'earlier', 'Past decision?')
+        self.board('answer', 'earlier', 'q-1', '--text', 'Done')
+        self.board('done', 'earlier')
+        self.board('add', 'Delivered today', '--deliverable', 'today')
+        self.board('done', 'today')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        data['items']['earlier']['questions'][0]['answer']['at'] = '2000-01-01T10:00:00Z'
+        data['items']['earlier']['done_at'] = '2000-01-01T10:00:00Z'
+        path.write_text(json.dumps(data))
+        compact = self.board('list', '--all', '--queue')['repositories'][0]['items']
+        self.assertEqual([item['deliverable'] for item in compact], ['today', 'work'])
+        self.assertEqual([row['id'] for row in compact[1]['questions']], ['q-1', 'q-2', 'q-3', 'q-5', 'q-6'])
+        self.assertEqual(compact[1]['questions'][0]['agent_check']['state'], 'checking')
+        self.assertEqual([item['deliverable'] for item in self.board('list', '--all')['repositories'][0]['items']],
+                         ['earlier', 'today', 'work'])
+
+    def test_stale_check_backfills_and_exposes_a_no_agent_or_timeout_outcome(self):
+        path = self.base/'config'/'machine.toml'
+        path.parent.mkdir()
+        path.write_text('[board]\nquestion_check_minutes = 15\n')
+        self.conflicting_questions()
+        self.wait_for_sends(2)
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        first, second, _ = data['items']['work']['questions']
+        check = first['agent_check']
+        self.assertEqual(datetime.fromisoformat(check['deadline']) - datetime.fromisoformat(check['since']),
+                         timedelta(minutes=15))
+        check['deadline'] = '2000-01-01T00:00:00.000000Z'
+        del second['agent_check']
+        path.write_text(json.dumps(data))
+        projected = self.board('show', 'work')['item']['questions']
+        self.assertEqual(projected[0]['agent_check']['state'], 'unconfirmed')
+        self.assertNotIn('agent_check', projected[1])
+        self.board('check', '--stale')
+        self.wait_for_sends(3)
+        self.agent_record('lead-full', archived=True)
+        self.board('check', '--stale', '--all')
+        projected = self.board('show', 'work')['item']['questions']
+        self.assertEqual([row.get('agent_check', {}).get('state') for row in projected],
+                         ['unconfirmed', 'no_agent', None])
+        self.assertEqual(len(self.sends.read_text().splitlines()), 3)
+
     def test_ask_binds_to_the_calling_agent_and_accepts_explicit_offline_identity(self):
         self.board('add', 'Implement board')
         reviewer = {**self.env, 'PASEO_AGENT_ID': 'reviewer'}
@@ -1421,13 +1632,15 @@ elif verb == 'logs':
         for invalid in ('', valid[:-1], valid+' {}', 'x'*65537,
                         valid.replace('"text":', '"text": "duplicate", "text":'), json.dumps({**payload, 'note': 'extra'}),
                         json.dumps({**payload, 'text': 42}), json.dumps({**payload, 'delivery_plan': [{}]}),
-                        json.dumps({**payload, 'text': '\ud800'})):
+                        json.dumps({**payload, 'text': '\ud800'}), json.dumps({**payload, 'other': 'true'}),
+                        json.dumps({**payload, 'other': False})):
             self.assertIn('stdin payload', self.rejected(*command, input=invalid))
         invalid_bytes = subprocess.run([CLI, 'board', *command], cwd=self.repo, env=self.env,
                                        input=b'\xff', capture_output=True, timeout=8)
         self.assertEqual(invalid_bytes.returncode, 2)
         self.assertIn(b'stdin payload', invalid_bytes.stderr)
         self.assertIn('stdin payload', self.rejected(*command, '--text=direct', input=valid))
+        self.assertIn('stdin payload', self.rejected(*command, '--other=direct', input=valid))
         with subprocess.Popen([CLI, 'board', *command], cwd=self.repo, env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
             held.stdin.write(valid.encode())
@@ -1439,6 +1652,23 @@ elif verb == 'logs':
         self.assertEqual(result['question']['answer']['text'], payload['text'])
         self.assertEqual(result['item']['delivery_receipts'][0]['recipients'][0]['message'],
                          payload['delivery_plan'][0]['message'])
+
+    def test_plugin_stores_explicit_and_legacy_other_answers_with_normal_receipts(self):
+        self.board('add', 'Implement board')
+        for options, flag in (((), {'other': True}), (('--free-text',), {})):
+            ask = self.board('ask', 'work', 'Choose scope', '--choice', 'Approve', '--choice', 'Decline', *options)
+            item, question = ask['item'], ask['question']
+            command = ('answer', 'work', question['id'], '--payload-stdin', '--repository-key', item['repository_key'],
+                       '--if-updated-at', item['updated_at'])
+            payload = {'text': 'Small subset', 'by': 'Project Owner', 'delivery_plan': [
+                {'kind': 'primary', 'agentId': 'lead-full', 'workspaceId': 'workspace', 'title': 'Lead',
+                 'message': 'Other: Small subset'},
+            ], **flag}
+            result = self.board(*command, input=json.dumps(payload))
+            self.assertIs(result['question']['answer']['other'], True)
+            receipt = result['item']['delivery_receipts'][-1]
+            self.assertEqual((receipt['question_id'], receipt['recipients'][0]['message']),
+                             (question['id'], 'Other: Small subset'))
 
     def test_local_show_and_list_persist_detected_canvas_without_revising_item(self):
         linked = self.linked()

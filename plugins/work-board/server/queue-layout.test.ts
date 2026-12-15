@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
 import type { ReactElement } from "react";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
 import type { BoardGoal } from "../shared/board";
 
@@ -21,6 +22,12 @@ const loader = `
     if (specifier === "react-native") {
       return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativeMock))}, shortCircuit: true };
     }
+    if (specifier === "@getpaseo/plugin/client/ui") {
+      return {
+        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent('export const Icon = "Icon";'))},
+        shortCircuit: true,
+      };
+    }
     if (specifier === "@getpaseo/plugin/client") {
       return {
         url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(pluginMock))},
@@ -31,14 +38,16 @@ const loader = `
   }
 `;
 
+register("data:text/javascript," + encodeURIComponent(loader));
+
 test("compact Queue renders one column with numbered choices and disables unavailable options", async () => {
-  register("data:text/javascript," + encodeURIComponent(loader));
   const { QueueChoices, QueueLayout } = await import("../client/queue-layout");
   const { Button } = await import("../client/ui");
   const { Choice } = await import("../client/board-links");
   const selected: string[] = [];
   const renderChoices = (disabled: boolean) => QueueChoices({
     choices: ["Approve", "Request changes"],
+    details: [{ recommended: true, consequence: "Start the rollout" }, {}],
     disabled,
     answer: (choice) => selected.push(choice),
   });
@@ -54,6 +63,9 @@ test("compact Queue renders one column with numbered choices and disables unavai
   const buttons = options.map(({ props }) => Choice(props));
   assert.deepEqual(buttons.map(({ type }) => type), [Button, Button]);
   assert.deepEqual(buttons.map(({ props }) => props.label), ["1. Approve", "2. Request changes"]);
+  assert.deepEqual(buttons.map(({ props }) => [props.badge, props.note]), [
+    ["Recommended", "Start the rollout"], [undefined, undefined],
+  ]);
   buttons[1].props.press();
   assert.deepEqual(selected, ["Request changes"]);
   assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
@@ -61,7 +73,6 @@ test("compact Queue renders one column with numbered choices and disables unavai
 });
 
 test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {
-  register("data:text/javascript," + encodeURIComponent(loader));
   const { LaterRow } = await import("../client/later");
   const { BoardLinks } = await import("../client/board-links");
   const theme = { colors: { foreground: "#fff", foregroundMuted: "#ddd", surface1: "#111" } } as PluginScreenProps["theme"];
@@ -79,7 +90,6 @@ test("Later navigation has a plain title while non-navigable titles keep their f
 });
 
 test("Goal overview title links are siblings of the goal navigation control", async () => {
-  register("data:text/javascript," + encodeURIComponent(loader));
   const { GoalRow } = await import("../client/goals-sidebar");
   const { BoardLinks } = await import("../client/board-links");
   const stamp = "2026-01-01T00:00:00Z";
@@ -110,4 +120,34 @@ test("Goal overview title links are siblings of the goal navigation control", as
   const [plainTitle, plainButton] = GoalRow({ ...props, goal: { ...goal, title: "Review Draft" } }).props.children;
   assert.equal(plainTitle, false);
   assert.equal(plainButton.props.children[0].props.children[0].props.text, "Review Draft");
+});
+
+test("Queue observers share a global board read across workspace mount and remount", async (t) => {
+  const { boardListOptions } = await import("../client/data");
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  let reads = 0;
+  let finish: (() => void) | undefined;
+  const response = new Promise<void>((resolve) => { finish = resolve; });
+  const options = boardListOptions("fixture-host", async ({ queue }) => {
+    assert.equal(queue, true);
+    reads++;
+    await response;
+    return { repositories: [] };
+  }, { kind: "global" }, undefined, { queue: true });
+  const history = boardListOptions("fixture-host", async () => {
+    assert.fail("Collapsed history started a full Board read");
+  }, { kind: "global" }, undefined, { enabled: false });
+  const unsubscribeHistory = new QueryObserver(cache, history).subscribe(() => {});
+  t.after(unsubscribeHistory);
+  assert.notDeepEqual(options.queryKey, history.queryKey);
+  const mount = () => new QueryObserver(cache, options).subscribe(() => {});
+  const listeners = Array.from({ length: 10 }, mount);
+  const loaded = cache.fetchQuery(options);
+  finish!();
+  await loaded;
+  listeners.forEach((unsubscribe) => unsubscribe());
+  const again = mount();
+  assert.equal(reads, 1);
+  again();
 });

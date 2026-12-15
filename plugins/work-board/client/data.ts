@@ -1,57 +1,58 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import type { QueryClient } from "@tanstack/react-query";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import type { output } from "zod";
-import { boardAttentionRpc, boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
+import { boardGoalListRpc, boardListRpc, boardShowRpc, type BoardItem } from "../shared/board";
 import { useBoardQuery } from "./query";
 import { boardRefreshDelay, earliestActivation, itemActivationTimes } from "./refresh";
 import { boardRefreshMs } from "./scope";
 
-export type Repository = output<typeof boardListRpc.output>["repositories"][number];
+export type BoardList = output<typeof boardListRpc.output>;
+export type Repository = BoardList["repositories"][number];
+export type QueueWorkspace = NonNullable<BoardList["workspaces"]>[number];
 export type Target = RpcInput<typeof boardShowRpc>;
 
 export const boardKey = (hostId: string) => ["work-board", hostId] as const;
-export const attentionKey = (hostId: string) => [...boardKey(hostId), "attention"] as const;
 // The SDK isolates the query cache per host installation, including sidebar views.
 export const goalKey = ["work-board-goals"] as const;
 
 export function refreshBoardLists(cache: QueryClient, hostId: string) {
   void cache.invalidateQueries({ queryKey: [...boardKey(hostId), "list"] });
-  void cache.invalidateQueries({ queryKey: attentionKey(hostId) });
   void cache.invalidateQueries({ queryKey: goalKey });
 }
 
-export function useGoalList(input: RpcInput<typeof boardGoalListRpc>, hostId?: string) {
+export function useGoalList(input: RpcInput<typeof boardGoalListRpc>, hostId?: string, enabled = true) {
   const list = useRpc(boardGoalListRpc);
   return useBoardQuery(hostId, {
     queryKey: [...goalKey, "list", input],
     queryFn: () => list(input),
+    enabled,
     refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
       (repo) => repo.goals.flatMap((goal) => goal.status === "done" ? [] : itemActivationTimes(goal.deliverables)),
     ) ?? []), Date.now()),
   });
 }
 
-export function useBoardList(hostId: string, scope: RpcInput<typeof boardListRpc>["scope"], deliverable?: string) {
-  const list = useRpc(boardListRpc);
-  return useBoardQuery(hostId, {
-    queryKey: [...boardKey(hostId), "list", scope, deliverable],
-    queryFn: () => list({ scope, deliverable }),
+type BoardListInput = RpcInput<typeof boardListRpc>;
+type BoardListOptions = { queue?: true; enabled?: boolean };
+
+export function boardListOptions(
+  hostId: string, list: (input: BoardListInput) => Promise<BoardList>, scope: BoardListInput["scope"], deliverable?: string,
+  { queue, enabled }: BoardListOptions = {},
+) {
+  return queryOptions({
+    queryKey: [...boardKey(hostId), "list", scope, deliverable, queue ? "queue" : "full"],
+    queryFn: () => list({ scope, deliverable, queue }),
+    enabled,
+    staleTime: scope.kind === "global" ? boardRefreshMs : 0,
     refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
       (repo) => itemActivationTimes(repo.items),
     ) ?? []), Date.now()),
   });
 }
 
-export function useBoardAttention(hostId: string) {
-  const attention = useRpc(boardAttentionRpc);
-  return useBoardQuery(hostId, {
-    queryKey: attentionKey(hostId),
-    queryFn: () => attention({}),
-    // Keep sidebar rows on one poll schedule, even when they mount at different times.
-    staleTime: boardRefreshMs,
-    refetchInterval: (query) => boardRefreshDelay(query, earliestActivation([query.state.data?.next_activation]), Date.now()),
-  });
+export function useBoardList(hostId: string, scope: BoardListInput["scope"], deliverable?: string, options?: BoardListOptions) {
+  return useBoardQuery(hostId, boardListOptions(hostId, useRpc(boardListRpc), scope, deliverable, options));
 }
 
 export function updateBoardItem(cache: QueryClient, hostId: string, item: BoardItem) {

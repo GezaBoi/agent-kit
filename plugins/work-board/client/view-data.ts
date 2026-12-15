@@ -22,7 +22,8 @@ export function questionState(question: Question, now: number, followedUp = fals
 }
 
 export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state, derived }) => state === "with_owner" && !derived?.scheduled);
+  return item.questions.filter(({ state, derived, agent_check }) =>
+    state === "with_owner" && !derived?.scheduled && agent_check?.state !== "checking");
 }
 
 export function visibleOwnerWait(item: BoardItem) {
@@ -67,7 +68,7 @@ export function laterRows(item: BoardItem) {
   const rows = [];
   for (const question of item.questions) {
     const schedule = question.derived;
-    if (schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
+    if (question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
       rows.push({ key: questionKey(item, question.id), text: question.text,
         at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
     }
