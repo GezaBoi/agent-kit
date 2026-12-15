@@ -108,7 +108,14 @@ const recipient = confirmedRecipient.extend({ workspaceId: id, title: z.string()
 const deliveryStatus = z.enum(["pending", "accepted", "unconfirmed"]);
 const delivery = z.object({ ...recipient.shape, status: deliveryStatus });
 
+const aboutPoint = z.string().trim().min(1).refine(
+  (point) => [...point].length <= 240 && !/[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/.test(point),
+  "About points must be one line of at most 240 characters",
+);
+const about = z.array(aboutPoint).max(4).optional();
+
 export const boardItem = z.object({
+  about,
   repository_key: repositoryKey,
   project: z.string(),
   deliverable: slug,
@@ -210,6 +217,7 @@ const goalStatus = z.enum(["active", "waiting_on_owner", "scheduled", "blocked",
 const compareTimestamps = (a: string, b: string) => Date.parse(a) - Date.parse(b);
 
 const boardGoal = z.object({
+  about,
   id: slug,
   aliases: z.array(slug).optional(),
   title: z.string(),

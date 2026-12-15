@@ -1,18 +1,21 @@
-import { useAgent } from "@getpaseo/plugin/client";
 import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
+import { AgentName, useAgentName } from "./agent-name";
+import { About, Disclosure, ProgressLine } from "./board-summary";
+import { deliverableAbout, deliverableHistory, deliverableNext, deliverableProgress, lifecycle } from "./deliverable-data";
 import { ScrollView, View } from "react-native";
-import type { BoardItem, BoardScope } from "../shared/board";
+import type { BoardGoal, BoardItem, BoardScope } from "../shared/board";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import {
   activeSince, answerFeedback, hasCurrentWork, laterRows, ownerQuestions, ownerQuestionOrder, overdueThreads,
-  overviewAnswerMutationKey, projectItems, questionKey, recentlyDone,
+  overviewAnswerMutationKey, projectItems, questionKey, questionThreads, recentlyDone,
   urgentItemOrder, visibleOwnerWait,
 } from "./view-data";
 import type { Repository, Target } from "./data";
 import type { RefreshProject } from "./orchestrators";
 import { age, Button, Card, Chip, Copy, styles, useAppearance, useColors } from "./ui";
 import { BoardLinks, itemFileTarget } from "./board-links";
+import { boardLinkLabels } from "../shared/board-links";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 
@@ -41,20 +44,14 @@ function StatusChips({ item }: { item: BoardItem }) {
   </View>;
 }
 
-function OwnerName({ id, role }: { id: string; role: string | null }) {
-  const title = useAgent(id, (agent) => agent.title);
-  return <Copy tone="muted">{title || role || "Owner"} · {id.slice(0, 8)}</Copy>;
-}
-
-function Summary({ item, scope, detailed }: { item: BoardItem; scope?: BoardScope; detailed?: boolean }) {
+function Summary({ item, scope }: { item: BoardItem; scope?: BoardScope }) {
   const files = itemFileTarget(item, scope);
   const wait = visibleOwnerWait(item);
   const criteria = item.checklist.filter(({ kind }) => kind === "acceptance");
   const done = criteria.filter(({ status }) => status === "done").length;
   return <>
-    {detailed && item.goal && <Copy><BoardLinks text={item.goal} target={files} /></Copy>}
     <View style={styles.row}>
-      {item.owner ? <OwnerName id={item.owner} role={item.role} /> : <Copy tone="muted">No Lead assigned</Copy>}
+      {item.owner ? <AgentName id={item.owner} role={item.role} fallback="Deliverable owner" /> : <Copy tone="muted">No Lead assigned</Copy>}
       {criteria.length > 0 && <Copy tone="muted">{done}/{criteria.length} criteria</Copy>}
       <Copy tone="muted">Updated {age(item.updated_at)}</Copy>
     </View>
@@ -65,13 +62,11 @@ function Summary({ item, scope, detailed }: { item: BoardItem; scope?: BoardScop
     </View>}
     {wait && <Copy tone="muted">Waiting on {wait.for} · <BoardLinks text={wait.reason} target={files} /></Copy>}
     {item.next && <View style={styles.stack}>
-      {detailed && <Copy heading="item">Next action</Copy>}
-      <Copy>{detailed ? "" : "Next · "}<BoardLinks text={item.next} target={files} /></Copy>
+      <Copy>Next · <BoardLinks text={item.next} target={files} /></Copy>
     </View>}
     {item.blockers.length > 0 && <View style={styles.stack}>
-      {detailed && <Copy heading="item">Blockers</Copy>}
       {item.blockers.map((blocker, index) => <Copy key={index} tone="warning">
-        {detailed ? "" : "Blocker · "}<BoardLinks text={blocker.text} target={files} /> · {blocker.severity} · {age(blocker.since)}
+        Blocker · <BoardLinks text={blocker.text} target={files} /> · {blocker.severity} · {age(blocker.since)}
       </Copy>)}
     </View>}
     {item.jobs.map((job, index) => <Copy key={index} tone="muted">
@@ -80,15 +75,25 @@ function Summary({ item, scope, detailed }: { item: BoardItem; scope?: BoardScop
   </>;
 }
 
-function Details({ item, target, highlight }: { item: BoardItem; target: Target | null; highlight?: string }) {
+function Assignee({ id }: { id: string }) {
+  const name = useAgentName(id, null, "Assignee");
+  return <Copy tone="muted">{name}</Copy>;
+}
+
+function Checklist({ item, target, highlight }: { item: BoardItem; target: Target | null; highlight?: string }) {
   const files = itemFileTarget(item, target?.scope);
-  return <>
-    <View style={styles.section}>
-      <Copy heading="section">Checklist · {item.checklist.filter(({ status }) => status === "done").length}/{item.checklist.length}</Copy>
-      {item.checklist.length === 0 && <Copy tone="muted">No checklist items.</Copy>}
-      {item.checklist.map((check) => {
+  const colors = useColors();
+  if (!item.checklist.length) return null;
+  const done = item.checklist.filter(({ status }) => status === "done").length;
+  return <View style={styles.section}>
+    <Copy heading="section">Checklist · {done} of {item.checklist.length} done</Copy>
+    <ProgressLine done={done} total={item.checklist.length} label="Checklist items done" />
+    <View role="list" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 8 }}>
+      {item.checklist.map((check, index) => {
         const mine = Boolean(highlight && check.assignee === highlight);
-        return <Card key={check.id} highlighted={mine}>
+        return <View key={check.id} role="listitem" style={{ ...styles.stack, padding: 8,
+          borderTopWidth: index ? 1 : 0, borderColor: colors.border,
+          backgroundColor: mine ? colors.surface2 : colors.surface1 }}>
           <View style={styles.row}>
             <Chip tone={check.status === "done" ? "success" : check.status === "flagged" ? "warning" : "muted"}>
               {check.status === "done" ? "Done" : check.status === "flagged" ? "Flagged" : "Open"}
@@ -99,22 +104,49 @@ function Details({ item, target, highlight }: { item: BoardItem; target: Target 
           <Copy heading="item"><BoardLinks text={check.text} target={files} /></Copy>
           {check.note && <Copy><BoardLinks text={check.note} target={files} /></Copy>}
           {check.assignee && <View style={styles.row}>
-            <Copy tone="muted">Assignee · {check.assignee.slice(0, 8)}</Copy>
+            <Assignee id={check.assignee} />
             <ChatButton target={target} destination={{ kind: "checklist", checkId: check.id }}
               label="Open assignee chat" />
           </View>}
-        </Card>;
+        </View>;
       })}
     </View>
-    <View style={styles.section}>
-      <Copy heading="section">Activity</Copy>
-      {item.activity.length === 0 && <Copy tone="muted">No board activity recorded.</Copy>}
-      {item.activity.map((event, index) => <View key={index} style={styles.stack}>
-        <Copy><BoardLinks text={event.text} target={files} /></Copy>
-        <Copy tone="muted">{event.agent ? `${event.agent.slice(0, 8)} · ` : ""}{age(event.at)}</Copy>
+  </View>;
+}
+
+function ActivityRow({ event, item, scope, now, heading }: {
+  event: BoardItem["activity"][number]; item: BoardItem; scope?: BoardScope; now: number; heading?: string;
+}) {
+  const author = useAgentName(event.agent, event.agent === item.owner ? item.role : null, "Board agent");
+  const files = itemFileTarget(item, scope);
+  return <View style={styles.stack}>
+    {heading ? <Copy heading="item">{heading}</Copy> : <Copy><BoardLinks text={event.text} target={files} /></Copy>}
+    <Copy tone="muted">{event.agent ? `${author} · ` : ""}{age(event.at, now)}</Copy>
+    {heading && <Disclosure label="Activity evidence"><Copy><BoardLinks text={event.text} target={files} /></Copy></Disclosure>}
+  </View>;
+}
+
+function Activity({ item, scope, now }: { item: BoardItem; scope?: BoardScope; now: number }) {
+  const { featured, entries } = deliverableHistory(deliverableProgress(item).events);
+  if (!featured) return null;
+  const heading = /^Approved\b/i.test(featured.text) ? "Review approved"
+    : /^Release integration started\b/i.test(featured.text) ? "Release integration started" : undefined;
+  const days = new Map<string, typeof entries>();
+  for (const event of entries) {
+    const day = new Date(event.at).toLocaleDateString();
+    days.set(day, [...(days.get(day) ?? []), event]);
+  }
+  return <View style={styles.section}>
+    <Copy heading="section">Activity</Copy>
+    <ActivityRow event={featured} item={item} scope={scope} now={now} heading={heading} />
+    {entries.length > 0 && <Disclosure label={`Earlier activity · ${entries.length}`}>
+      {[...days].map(([day, events]) => <View key={day} style={styles.section}>
+        <Copy heading="item">{day}</Copy>
+        {events.map((event) => <ActivityRow key={JSON.stringify([event.at, event.agent, event.text])}
+          event={event} item={item} scope={scope} now={now} />)}
       </View>)}
-    </View>
-  </>;
+    </Disclosure>}
+  </View>;
 }
 
 function canClaim(item: BoardItem) {
@@ -147,34 +179,93 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
     </View>
     {expanded && <>
       {item.goal && <Copy><BoardLinks text={item.goal} target={files} /></Copy>}
-      <Details item={item} target={target} />
+      <Checklist item={item} target={target} />
+      <Activity item={item} scope={target?.scope} now={now} />
     </>}
   </Card>;
 }
 
-export function DeliverableView({ repo, item, scope, now, highlight }: {
-  repo: Pick<Repository, "projectId" | "repository_key" | "project">; item: BoardItem; scope?: BoardScope; now: number; highlight?: string;
+export function DeliverableView({ repo, item, scope, now, highlight, goal, openGoal }: {
+  repo: Pick<Repository, "projectId" | "repository_key" | "project">; item: BoardItem; scope?: BoardScope; now: number;
+  highlight?: string; goal?: BoardGoal; openGoal?: (stepId?: string) => void;
 }) {
   const target = scopedTarget(repo, item, scope);
   const files = itemFileTarget(item, scope);
-  const { theme } = useAppearance();
+  const { theme, layout } = useAppearance();
+  const colors = theme.colors;
+  const [width, setWidth] = useState(0);
+  const progress = deliverableProgress(item);
+  const owner = useAgentName(item.owner, item.role, item.owner ? "Deliverable owner" : "Unassigned");
+  const about = deliverableAbout(item);
+  const next = deliverableNext(item);
+  const compact = layout.compact || width < 500;
+  const lifecycleTone = progress.attention === "Blocked" ? "danger" : progress.attention ? "warning"
+    : progress.stage === "Approved" || progress.stage === "Done" ? "success" : "muted";
+  const stageLabel = progress.attention && progress.stage ? `${progress.stage} · ${progress.attention}` : progress.label;
+  const threads = questionThreads(item.questions);
+  const open = threads.filter((thread) => {
+    const latest = thread.at(-1)!;
+    return !latest.resolution;
+  });
+  const history = threads.filter((thread) => !open.includes(thread));
+  const remainingBlockers = item.blockers.filter((block) => block !== progress.reason);
+  const linked = goal?.deliverables.some(({ repository_key, deliverable: slug }) =>
+    repository_key === item.repository_key && slug === item.deliverable)
+    ? goal.steps.filter(({ deliverable }) => deliverable === item.deliverable) : [];
   return <>
-    <View style={styles.stack}>
+    <View style={styles.stack} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
       <Copy tone="muted">{repo.project}</Copy>
-      <StatusChips item={item} />
       <Copy heading="page"><BoardLinks text={item.title} target={files} /></Copy>
-      <Summary item={item} scope={scope} detailed />
-      <View style={styles.row}><ChatButton target={target} destination={{ kind: "owner" }} /></View>
+      {progress.reason && <Card highlighted>
+        <Copy heading="item">{"person" in progress.reason ? `Waiting on ${progress.reason.person}` : "Blocker"}</Copy>
+        <Copy><BoardLinks text={progress.reason.text} target={files} /></Copy>
+        <Copy tone="muted">Since {new Date(progress.reason.since).toLocaleString(undefined, {
+          month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+        })}</Copy>
+      </Card>}
+      <Copy tone="muted">{owner}</Copy>
+      {compact || !progress.stage ? <View style={styles.row}><Chip tone={lifecycleTone}>{stageLabel}</Chip></View>
+        : <View accessibilityLabel="Deliverable lifecycle" style={styles.row}>
+          {lifecycle.map((stage) => stage === progress.stage
+            ? <Chip tone={lifecycleTone} key={stage}>{stageLabel === "In progress" ? stage : stageLabel}</Chip>
+            : <View key={stage} style={{ borderColor: colors.border, borderWidth: 1, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 2 }}>
+              <Copy tone="muted">{stage}</Copy>
+            </View>)}
+        </View>}
+      <About points={about} title={item.title} target={files} />
+      {openGoal && goal && (linked.length ? linked.map((step) => <Button key={step.id} quiet
+        label={`Goal step · ${boardLinkLabels(step.text)}`} press={() => openGoal(step.id)} />)
+        : !goal.implicit && <Button quiet label={`Goal · ${boardLinkLabels(goal.title)}`} press={() => openGoal()} />)}
+      {item.owner && <View style={styles.row}><ChatButton target={target} destination={{ kind: "owner" }}
+        label={`Open ${owner} chat`} /></View>}
     </View>
+    <Checklist item={item} target={target} highlight={highlight} />
+    {next && next !== progress.reason?.text && <View style={styles.stack}>
+      <Copy heading="item">Next</Copy>
+      <Copy><BoardLinks text={next} target={files} /></Copy>
+    </View>}
     <Mockups item={item} target={target} />
     <ClaimControl item={item} target={target} canClaim={canClaim(item)} />
     <View style={styles.section}>
-      <Copy heading="section">Questions · {item.derived.open_question_count} open</Copy>
-      {!item.questions.length && <Copy tone="muted">No questions recorded.</Copy>}
-      <QuestionThreads item={item} target={target} now={now} />
+      <Copy heading="section">Board questions · {item.derived.open_question_count} open</Copy>
+      {progress.attention === "Waiting on others" && !item.derived.open_question_count &&
+        <Copy tone="muted">The outside reply is tracked separately.</Copy>}
+      <QuestionThreads item={item} target={target} now={now} threads={open} />
+      {history.length > 0 && <Disclosure label={`Question history · ${history.length}`}>
+        <QuestionThreads item={item} target={target} now={now} threads={history} />
+      </Disclosure>}
     </View>
     <Later rows={laterRows(item).map((row) => ({ ...row, target: files }))} theme={theme} />
-    <Details item={item} target={target} highlight={highlight} />
+    {(item.pr || item.jobs.length > 0 || remainingBlockers.length > 0) &&
+      <Disclosure label="Technical details">
+        {item.pr && <Copy>PR #{item.pr.number}{item.pr.ci ? ` · CI ${item.pr.ci}` : ""}
+          {item.pr.review ? ` · Review ${item.pr.review}` : ""}</Copy>}
+        {item.jobs.map((job, index) => <Copy key={index}>{job.label} · {job.kind} · {job.status}</Copy>)}
+        {remainingBlockers.map((block, index) => <Copy key={index}>
+          <BoardLinks text={block.text} target={files} /> · {block.severity} · {age(block.since, now)}
+        </Copy>)}
+      </Disclosure>}
+    <Activity item={item} scope={scope} now={now} />
   </>;
 }
 

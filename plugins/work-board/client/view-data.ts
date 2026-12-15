@@ -34,6 +34,14 @@ export function hasCurrentWork(item: BoardItem) {
   return !item.derived.scheduled_only;
 }
 
+export function currentAgentWork(agent: { id: string; labels: Readonly<Record<string, string>> }, items: BoardItem[]) {
+  const active = items.filter(({ status }) => status !== "done");
+  const claimed = active.filter(({ claim }) => claim?.by === agent.id);
+  if (claimed.length === 1) return claimed[0];
+  const linked = active.filter(({ deliverable }) => deliverable === agent.labels.deliverable);
+  return linked.length === 1 ? linked[0] : undefined;
+}
+
 export function activeSince(since: string, activation?: string) {
   return activation && Date.parse(activation) > Date.parse(since) ? activation : since;
 }

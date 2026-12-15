@@ -428,7 +428,7 @@ For machine-wide kit coordination, see [Main Orchestrator setup](docs/main-orche
 ## Work board
 
 `agent-kit board` records project deliverables, status, next action, blockers,
-checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
+checklists, questions and linked design. Its verbs include `list`, `show`, `add`, `about`,
 `start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `lint`, `ask`, `answer`,
 `resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
 The plugin also uses `identity` for Git verification and `delivery` to record
@@ -446,7 +446,8 @@ recorded before assigning any work. For example, run these from your repository.
 
 ```sh
 agent-kit board goal create "Make onboarding easier" --id onboarding --step "Review the setup guide"
-agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding
+agent-kit board goal about onboarding --about "A new contributor can set up without help." --about "Done when a first-time contributor can run the sample."
+agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding --about "Give new contributors one path from checkout to a working example."
 agent-kit board goal attach onboarding existing-deliverable
 agent-kit board goal step add onboarding "Get feedback" --phase "Review"
 agent-kit board goal step add onboarding "Publish the guide" --deliverable guide
@@ -469,12 +470,36 @@ completion state. Unlink or remove any referencing steps before moving a
 deliverable to another goal. `board add --goal "legacy text"` still sets the
 deliverable's goal text and can be combined with `--goal-id`.
 
-A goal shows **Done** once all attached deliverables and steps are complete and
-there is at least one deliverable or step. Adding or reopening work can change
-that projected status. Explicit closure takes precedence and requires no
-running deliverables. Reopen an explicitly closed goal before editing its steps,
+A goal projects as **Done** once all attached deliverables and steps are complete
+and there is at least one deliverable or step. In the plugin, a named goal with
+completed steps shows **Ready to close** until someone records its closure.
+Adding or reopening work can change the projected status. Explicit closure
+takes precedence and requires no running deliverables. Reopen an explicitly closed goal before editing its steps,
 starting or moving its deliverables, or adding work to it. Reopening retains
 earlier closure records.
+
+### Writing for the Work Board
+
+- Give goals two to four short About points covering the outcome, why it matters,
+  and what counts as finished. Give a deliverable one sentence about what it
+  changes and why. Use About to add context beyond the title.
+- About is optional. Pass `--about` once per point when creating goals or
+  deliverables. Use `board goal about GOAL --about "…"` or
+  `board about DELIVERABLE --about "…"` to replace the list, or `--clear` to
+  remove it. Each record accepts up to four one-line points of 240 characters each.
+  Existing entries without About still work.
+- Write the next action in human terms with a verb and the person or role who
+  acts. For example, “Release lead adds this to the next release.” Keep remaining
+  scope in the checklist. Put commit hashes, PR numbers, paths and other
+  evidence after the summary or in the activity log. If a blocker needs an
+  explanation, say who can unblock it and what they need.
+- Lead owner questions with one line stating the decision. Set it with
+  `board ask --headline`. Give two or three key points in the body marked
+  `(a)`, `(b)` and, if needed, `(c)`. Put longer context in its own paragraph
+  before the points and use descriptive link labels for evidence.
+- Record milestones as they happen. Start a log entry with “Approved after
+  review” or “Release integration started” when that step actually happened.
+  Mark the deliverable done once its promised outcome is complete.
 
 Open goals show **Active** when an open deliverable's owner was last known to be
 running or initializing, then **Waiting on owner** for an actionable owner wait.
@@ -503,7 +528,7 @@ Local goal JSON has `repository_key`, `project`, `project_owner`, `cwd`,
 `workspace_root` and `goals`. Global JSON wraps repository entries in
 `repositories` and omits `workspace_root`. Identify a goal by the repository
 key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
-`created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
+`created_at`, `updated_at` and `done_at`, optional `about` points, `steps`, `remaining_steps`, the current
 `closure`, `prior_closures`, and the last `parked` note. Grouped goals include
 `aliases`. Scheduled goals report `activation_at`, and idle goals report
 `idle_hours`. Step records have `id`, `text`, `created_at`, nullable

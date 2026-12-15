@@ -16,6 +16,9 @@ const pluginMock = `
   export function useRpc() {}
   export function usePaseo() {}
   export function useHosts() { return []; }
+  export function useAgent() {}
+  export function useAgents() { return []; }
+  export function useWorkspaces() { return []; }
 `;
 const loader = `
   export function resolve(specifier, context, next) {

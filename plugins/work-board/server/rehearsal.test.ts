@@ -154,25 +154,72 @@ test("global goals batch checkout validation and use no per-goal Paseo reads", a
   assert.equal(argv.filter((arg) => arg === "identity").length, 0);
 });
 
-test("goal progress uses the first open step and counts distinct phases in step order", async () => {
-  const { goalProgress } = await import("../client/goal-data");
-  const done = "2024-01-01T00:00:00Z";
-  const steps = [
-    { id: "s1", text: "Define", created_at: done, completed_at: done, phase: "Plan" },
-    { id: "s2", text: "Build", created_at: done, completed_at: null, phase: "Build" },
-    { id: "s3", text: "More build", created_at: done, completed_at: null, phase: "Build" },
-    { id: "s4", text: "Verify", created_at: done, completed_at: null, phase: "Verify" },
-  ];
-  assert.equal(goalProgress(steps).chip, "Build · 2/3");
-  assert.deepEqual(goalProgress(steps).phases, [
-    { label: "Plan", state: "done" }, { label: "Build", state: "current" }, { label: "Verify", state: "pending" },
+test("goal progress uses linked deliverables and routes each design wait once", async (t) => {
+  const { goalAsks, goalProgress, goalStatusLabel, readyToClose } = await import("../client/goal-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release", "--about", "One supported setup path");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "goal", "step", "add", "release", "Review the design", "--deliverable", "work");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
+    "--design-url", "http://127.0.0.1:8401/preview", "--design-workspace", "main");
+  f.cli(f.repo, "add", "Build the guide", "--deliverable", "guide", "--goal-id", "release", "--about", "Explain setup");
+  f.cli(f.repo, "goal", "step", "add", "release", "Write the guide", "--deliverable", "guide");
+  f.cli(f.repo, "start", "guide", "--next", "Draft the first example");
+  f.cli(f.repo, "goal", "step", "add", "release", "Announce the change");
+  const load = async () => {
+    const { repositories: [repo] } = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
+    const goal = repo.goals.find(({ id }) => id === "release")!;
+    return { goal, asks: goalAsks(repo, goal, Date.now()) };
+  };
+
+  const { goal, asks } = await load();
+  assert.deepEqual(goal.about, ["One supported setup path"]);
+  assert.deepEqual(asks.map(({ question }) => question?.id), ["q-rate"]);
+  assert.deepEqual(goalProgress(goal, asks).groups.map(({ state, steps }) =>
+    [state, steps.map(({ step }) => step.text)]), [
+    ["Needs you", ["Review the design"]],
+    ["Underway", ["Write the guide"]],
+    ["Not started", ["Announce the change"]],
   ]);
-  const unlabeled = { id: "s0", text: "Find a tester", created_at: done, completed_at: null };
-  assert.equal(goalProgress([steps[0], unlabeled, ...steps.slice(1)]).chip, "2 of 5 steps");
-  assert.equal(goalProgress([steps[0], steps[2], steps[3]]).chip, "Build · 2/3");
-  assert.equal(goalProgress([steps[0], steps[3]]).chip, "Verify · 2/2");
-  assert.equal(goalProgress([steps[0], steps[3]].map(({ phase: _phase, ...step }) => step)).chip, "2 of 2 steps");
-  assert.equal(goalProgress([steps[0]]).chip, null);
+  assert.equal(readyToClose(goal), false);
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  f.cli(f.repo, "done", "work");
+  f.cli(f.repo, "done", "guide");
+  f.cli(f.repo, "goal", "step", "complete", "release", goal.steps[2].id);
+  const completed = await load();
+  assert.equal(completed.asks.length, 0);
+  assert.equal(goalProgress(completed.goal).done, 3);
+  assert.equal(goalStatusLabel(completed.goal), "Ready to close");
+  f.cli(f.repo, "goal", "done", "release", "--as-owner");
+  assert.equal(goalStatusLabel((await load()).goal), "Done");
+});
+
+test("deliverable summaries derive milestones, unblockers and verified agent work", async (t) => {
+  const { deliverableAbout, deliverableHistory, deliverableNext, deliverableProgress } = await import("../client/deliverable-data");
+  const { currentAgentWork } = await import("../client/view-data");
+  const f = await fixture(t);
+  const read = async () => (await f.rpc(boardShowRpc, f.target)).item;
+  const item = await read();
+  assert.equal(deliverableProgress(item).label, "Planned");
+  assert.equal(currentAgentWork({ id: "lead", labels: {} }, [item]), undefined);
+  assert.equal(currentAgentWork({ id: "lead", labels: { deliverable: "work" } }, [item]), item);
+  assert.deepEqual(deliverableAbout({ ...item, about: [item.title, "Keep setup short"] }), ["Keep setup short"]);
+  assert.equal(deliverableNext({ ...item, about: ["Keep setup short."], next: "Keep setup short" }), undefined);
+
+  f.cli(f.repo, "log", "work", "Approved after review. Examples checked.");
+  f.cli(f.repo, "next", "work", "--next", "Reviewed and approved. Include the guide in the next release.");
+  const approved = await read();
+  assert.equal(deliverableProgress(approved).label, "Approved");
+  assert.equal(deliverableNext(approved), "Include the guide in the next release.");
+  assert.equal(deliverableHistory(deliverableProgress(approved).events).featured?.text,
+    "Approved after review. Examples checked.");
+  f.cli(f.repo, "log", "work", "Release integration started");
+  assert.equal(deliverableProgress(await read()).label, "In release");
+  f.cli(f.repo, "waiting", "work", "--waiting-on", "Release lead", "--check-in", "1d", "--reason", "Confirm the guide can ship");
+  const waiting = deliverableProgress(await read());
+  assert.equal(waiting.reason?.text, "Confirm the guide can ship");
+  assert.equal(waiting.label, "Waiting on others");
 });
 
 test("goal sidebar keeps one row per goal and one oldest-first row per actionable ask", async (t) => {
@@ -255,7 +302,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });
 
-test("goal sidebar groups parked goals and omits only empty parked implicit goals", async (t) => {
+test("goal sidebar hides empty implicit goals and preserves deliberately parked work", async (t) => {
   const { goalOverview } = await import("../client/goal-data");
   const { boardGoalListRpc } = await import("../shared/board");
   const f = await fixture(t);
@@ -279,7 +326,7 @@ test("goal sidebar groups parked goals and omits only empty parked implicit goal
 
   const before = goalOverview(await list(true), Date.now());
   const beforeLocal = before.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
-  assert.ok(beforeLocal.rows.some(({ goal }) => goal.id === leftover.id));
+  assert.ok(!beforeLocal.rows.some(({ goal }) => goal.id === leftover.id));
   f.cli(f.repo, "goal", "park", leftover.id, "--reason", "Superseded");
   assert.ok(localRepo(await list()).goals.some(({ id }) => id === leftover.id));
   const sidebar = await list(true);
@@ -1115,6 +1162,12 @@ test("Queue headings keep legacy text and render sequential lettered parts", () 
     parts: ["Check [part (b) evidence](evidence.md)", "Confirm [the logs](logs.md)"] });
   assert.deepEqual(questionCopy({ text: "Preserve item (a) for later." }),
     { headline: "Preserve item (a) for later.", details: "", parts: [] });
+  assert.deepEqual(questionCopy({ headline: "Approve the layout?", text:
+    "Compare the options. (a) Start here (b) Check this (c) Confirm timing (d) Extra evidence\n\nLocal preview: http://127.0.0.1:8401" }),
+  { headline: "Approve the layout?", details: "Compare the options.\n\n(d) Extra evidence\n\nLocal preview: http://127.0.0.1:8401",
+    parts: ["Start here", "Check this", "Confirm timing"] });
+  assert.deepEqual(questionCopy({ text: "Approve the layout. Evidence is at file:///tmp/example." }),
+    { headline: "Approve the layout.", details: "Evidence is at file:///tmp/example.", parts: [] });
 });
 
 test("outside waits stay visible in compact Queue data and reject owner actions", async (t) => {

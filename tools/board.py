@@ -40,6 +40,36 @@ def one_line(value):
     return clean
 
 
+def about_point(value):
+    point = one_line(value)
+    if len(point) > 240:
+        raise argparse.ArgumentTypeError('About points must be at most 240 characters')
+    return point
+
+
+def set_about(row, points):
+    if len(points) > 4:
+        raise ValueError('About accepts up to four points')
+    if points:
+        row['about'] = points
+    else:
+        row.pop('about', None)
+
+
+def about_options(command, *, edit=False):
+    target = command.add_mutually_exclusive_group(required=True) if edit else command
+    target.add_argument('--about', type=about_point, action='append', default=[],
+                        metavar='POINT', help='short context point, repeat up to four times')
+    if edit:
+        target.add_argument('--clear', action='store_true', help='remove About')
+
+
+def describe(item, args, stamp, by):
+    before = item.get('about')
+    set_about(item, args.about)
+    return ('Updated About' if before != item.get('about') else None), {}
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
@@ -143,7 +173,7 @@ def add(args, owner, role, root, stamp, deliverable):
     branch = store.git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD') or 'HEAD'
     if '\n' in args.title or '\r' in args.title:
         raise ValueError('title must be one line')
-    return {
+    item = {
         'deliverable': deliverable, 'title': args.title, 'goal': args.goal or args.title,
         'owner': owner, 'role': role, 'worktree': str(root), 'branch': branch,
         'status': 'planned', 'next': args.next or store.DEFAULT_NEXT, 'done_at': None,
@@ -151,6 +181,8 @@ def add(args, owner, role, root, stamp, deliverable):
         'questions': [], 'claim': None, 'design': None, 'created_at': stamp, 'activity': [],
         '_explicit_goal': args.goal is not None, '_next_at': stamp if args.next else None,
     }
+    set_about(item, args.about)
+    return item
 
 
 def transition(item, status, stamp):
@@ -749,6 +781,7 @@ def parser():
     create.add_argument('--goal', type=nonempty)
     create.add_argument('--goal-id', type=slug, help='attach to an existing goal')
     create.add_argument('--next', type=nonempty)
+    about_options(create)
 
     def mutation(name, handler, parent=verbs):
         cmd = command(name, parent)
@@ -757,6 +790,7 @@ def parser():
         cmd.add_argument('--repository-key', help='fail if the current repository key differs')
         return cmd
 
+    about_options(mutation('about', describe), edit=True)
     command('reminders').add_argument('--wake', action='store_true', help='start background delivery for pending waits')
     mutation('start', start).add_argument('--next', type=nonempty, required=True)
     mutation('next', mark_next).add_argument('--next', type=nonempty, required=True)
@@ -817,6 +851,7 @@ def parser():
     goal_create.add_argument('title', type=one_line)
     goal_create.add_argument('--id', type=slug)
     goal_create.add_argument('--step', type=one_line, action='append', default=[])
+    about_options(goal_create)
 
     def goal_command(name, parent=goals):
         cmd = command(name, parent)
@@ -837,6 +872,7 @@ def parser():
     goal_command('attach').add_argument('deliverable', type=slug)
     goal_command('park').add_argument('--reason', type=one_line, required=True)
     goal_command('reopen')
+    about_options(goal_command('about'), edit=True)
     goal_done = goal_command('done')
     authority = goal_done.add_mutually_exclusive_group(required=True)
     authority.add_argument('--as-owner', action='store_true', help='record a direct owner decision')
@@ -1044,12 +1080,20 @@ def change_goal(data, args, repo, stamp):
             raise ValueError('goal already exists: '+identifier)
         goal = store.new_goal(identifier, args.title, stamp, stamp)
         goal['steps'] = [goal_step(description, stamp) for description in args.step]
+        set_about(goal, args.about)
         data['goals'][identifier] = goal
         return identifier
 
     identifier = args.goal_id
     members, items = locate_goal(data, identifier)
     goal = data['goals'][identifier]
+    if args.goal == 'about':
+        canonical = members[0]
+        before = canonical.get('about')
+        set_about(canonical, args.about)
+        if canonical.get('about') != before:
+            canonical['updated_at'] = stamp
+        return identifier
     if args.goal == 'reopen':
         for member in members:
             if member['closure']:

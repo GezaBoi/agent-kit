@@ -336,6 +336,26 @@ esac
         self.assertEqual(reopened['id'], goal['id'])
         self.assertEqual(reopened['status'], 'active')
 
+    def test_optional_about_can_be_set_replaced_and_cleared(self):
+        points = ('Explain the change', 'Define finished work')
+        self.board('goal', 'create', 'Improve setup', '--id', 'setup',
+                   '--about', points[0], '--about', points[1])
+        self.board('add', 'Install kit', '--deliverable', 'install', '--goal-id', 'setup')
+        goal = next(g for g in self.board('goal', 'list')['goals'] if g['id'] == 'setup')
+        self.assertEqual(goal['about'], list(points))
+        self.assertNotIn('about', goal['deliverables'][0])
+        self.board('goal', 'about', 'setup', '--about', 'Verify a fresh install')
+        self.board('about', 'install', '--about', 'Make setup repeatable')
+        goal = next(g for g in self.board('goal', 'list')['goals'] if g['id'] == 'setup')
+        self.assertEqual(goal['about'], ['Verify a fresh install'])
+        self.assertEqual(goal['deliverables'][0]['about'], ['Make setup repeatable'])
+        self.assertIn('up to four', self.rejected('about', 'install', *('--about', 'Point') * 5))
+        self.board('goal', 'about', 'setup', '--clear')
+        self.board('about', 'install', '--clear')
+        goal = next(g for g in self.board('goal', 'list')['goals'] if g['id'] == 'setup')
+        self.assertNotIn('about', goal)
+        self.assertNotIn('about', goal['deliverables'][0])
+
     def test_goal_steps_waits_and_explicit_closure_across_writes(self):
         def onboarding():
             return next(goal for goal in self.board('goal', 'list')['goals'] if goal['id'] == 'onboarding')

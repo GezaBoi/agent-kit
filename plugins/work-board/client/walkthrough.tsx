@@ -1,7 +1,8 @@
 import { usePaseo, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRef, useState } from "react";
 import { View } from "react-native";
-import { boardKey, errorText, recipientName, type Repository } from "./data";
+import { readableAgentName } from "./agent-name";
+import { boardKey, errorText, type Repository } from "./data";
 import { listProjectOrchestrators, startOwnerWalkthrough, type RefreshProject } from "./orchestrators";
 import { useBoardQuery } from "./query";
 import { boardRefreshMs } from "./scope";
@@ -70,13 +71,13 @@ export function ProjectWalkthrough({ host, navigation, repo, refreshProject, com
           if (candidates.length === 1) void start(first.agentId, false);
           else setChoosing(!choosing);
         }} />
-      {candidates.length === 1 && <Copy tone="muted">Orchestrator · {recipientName(first)}</Copy>}
+      {candidates.length === 1 && <Copy tone="muted">{readableAgentName(first.title, first.agentId, "Project Orchestrator")}</Copy>}
     </View>
     {reason && <Copy tone="muted">{reason}</Copy>}
     {choosing && !reason && candidates.length > 1 && <View style={styles.stack}>
       <Copy>Choose a project orchestrator</Copy>
       <View style={compact ? styles.stack : styles.row}>
-        {candidates.map((candidate) => <Button key={candidate.agentId} label={recipientName(candidate)}
+        {candidates.map((candidate) => <Button key={candidate.agentId} label={readableAgentName(candidate.title, candidate.agentId, "Project Orchestrator")}
           disabled={sending} press={() => { void start(candidate.agentId, true); }} />)}
       </View>
     </View>}

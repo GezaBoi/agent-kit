@@ -1,6 +1,7 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
-import { boardCodeAndLinkSpans } from "../shared/board-links";
+import { ownerRequestCopy, questionCopy } from "./question-copy";
+export { questionCopy } from "./question-copy";
 import type { FileTarget } from "../shared/file-preview";
 import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
@@ -227,26 +228,6 @@ export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirect
   return model;
 }
 
-export function questionCopy({ headline, text }: Pick<Question, "headline" | "text">) {
-  const plain = { headline: headline || text, details: headline && headline !== text ? text : "", parts: [] };
-  const spans = boardCodeAndLinkSpans(text);
-  const marks = [...text.matchAll(/(?:^|\s)\(([a-z])\)\s+/gi)].filter((mark) => {
-    const marker = mark.index + mark[0].indexOf("(");
-    return !spans.some(({ start, end }) => marker >= start && marker < end);
-  });
-  const sequential = marks.length >= 2 && marks.every((mark, index) =>
-    mark[1].toLowerCase().charCodeAt(0) === 97 + index);
-  if (!sequential) return plain;
-  const parts = marks.map((mark, index) => {
-    const next = marks[index + 1]?.index;
-    const part = text.slice(mark.index + mark[0].length, next).trim();
-    return next === undefined ? part : part.replace(/\s+and$/i, "").replace(/;$/, "");
-  });
-  if (parts.some((part) => !part)) return plain;
-  const intro = text.slice(0, marks[0].index).trim();
-  return { headline: headline || intro || "Review this request", details: headline && intro !== headline ? intro : "", parts };
-}
-
 export const checkOutcome: Record<NonNullable<Question["agent_check"]>["state"], string> = {
   checking: "Being checked",
   confirmed: "Still needed",
@@ -257,7 +238,7 @@ export const checkOutcome: Record<NonNullable<Question["agent_check"]>["state"],
 export function queueCardTitle(card: ActiveQueueCard) {
   if (card.kind === "live") return card.form?.fields[0]?.question ?? card.title;
   if (card.kind === "merge-approval") return "Approve merge";
-  if (card.kind === "wait") return card.wait.reason;
+  if (card.kind === "wait") return ownerRequestCopy(card.wait.reason).headline;
   return questionCopy(card.question).headline;
 }
 

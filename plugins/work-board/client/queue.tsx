@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
+import { readableAgentName } from "./agent-name";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
 import { linkedDesignReview, openDesignReview } from "./design-review";
@@ -14,7 +15,8 @@ import { LaterRow } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
-import { OutsideAnswers, QuestionBlocks, QuestionDetails } from "./question-details";
+import { ownerRequestCopy } from "./question-copy";
+import { OutsideAnswers, QuestionBlocks, QuestionSummary, QuestionDetails } from "./question-details";
 import {
   checkOutcome, choiceActions, mergeQueue, projectQueue, questionCopy, queueActionScope, queueConnectionState,
   queueItemSummary, queueProjectFor, queueToday,
@@ -324,7 +326,7 @@ function OutsideRow({ row, compact }: { row: QueueOutside; compact: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const { item, question, project, wait } = row;
   const target = itemFileTarget(item);
-  const title = question ? questionCopy(question).headline : wait.reason;
+  const content = ownerRequestCopy(wait.reason, "Outside reply needed");
   const due = Date.parse(wait.next_check_in_at) <= Date.now();
   const next = new Date(wait.next_check_in_at).toLocaleString(undefined, {
     weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
@@ -333,7 +335,8 @@ function OutsideRow({ row, compact }: { row: QueueOutside; compact: boolean }) {
     <View style={compact ? styles.stack : { flexDirection: "row", alignItems: "center", gap: 16 }}>
       <View style={compact ? styles.stack : { flex: 2, minWidth: 0, gap: 4 }}>
         <ProjectLabel project={project} />
-        <Copy heading="item"><BoardLinks text={title} target={target} /></Copy>
+        {question ? <QuestionSummary question={question} target={target} />
+          : <Copy heading="item"><BoardLinks text={content.headline} target={target} /></Copy>}
       </View>
       <View style={compact ? styles.stack : { flex: 1, minWidth: 0, gap: 4 }}>
         <Copy>{wait.person}</Copy>
@@ -347,6 +350,7 @@ function OutsideRow({ row, compact }: { row: QueueOutside; compact: boolean }) {
       <QuestionDetails question={question} target={target} />
     </> : <QueueDisclosure label="Wait details" expanded={expanded} press={() => setExpanded(!expanded)}>
       <Copy tone="muted"><BoardLinks text={item.title} target={target} /></Copy>
+      {content.details && <Copy><BoardLinks text={content.details} target={target} /></Copy>}
       <OutsideAnswers answers={item.outside_answers} target={target} />
     </QueueDisclosure>}
   </Card>;
@@ -364,7 +368,7 @@ function AskingAgent({ agentId, fallbackRole, title, since }: {
 }) {
   const name = useAgent(agentId, (agent) => agent.title);
   const role = useAgent(agentId, (agent) => agent.labels.role);
-  return <Copy tone="muted">{title || name || role || fallbackRole || "Board agent"} · {age(since)}</Copy>;
+  return <Copy tone="muted">{readableAgentName(title || name, agentId, role || fallbackRole || "Board agent")} · {age(since)}</Copy>;
 }
 
 function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, busy, readOnly, act, skip, answering }: {
@@ -421,9 +425,10 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
   const linked = question?.id === item.owner_wait?.question_id ? item.owner_wait : null;
   const otherWait = Boolean(question && item.owner_wait?.question_id && !linked);
   const check = question?.agent_check;
-  const content = question ? questionCopy(question) : { headline: card.kind === "wait" ? card.wait.reason : "", details: "", parts: [] };
-  const context = [...new Set([linked?.reason, otherWait ? undefined : item.next, item.goal !== item.title ? item.goal : undefined])]
-    .filter((text): text is string => Boolean(text && text !== content.headline && text !== question?.text));
+  const waitCopy = card.kind === "wait" ? ownerRequestCopy(card.wait.reason) : null;
+  const context = [...new Set([waitCopy?.details, linked?.reason,
+    otherWait ? undefined : item.next, item.goal !== item.title ? item.goal : undefined])]
+    .filter((text): text is string => Boolean(text && text !== waitCopy?.headline && text !== question?.text));
   const notBefore = date.trim();
   const validDate = boardNotBefore.safeParse(notBefore).success;
 
@@ -465,15 +470,9 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
         target={{ scope: globalQueueScope, goalId: goal.goalId, repositoryKey: goal.repositoryKey }} /> › </>}
       <BoardLinks text={item.title} target={files} />
     </Copy>
-    <Copy heading="section"><BoardLinks text={content.headline} target={files} /></Copy>
+    {question && <QuestionSummary question={question} target={files} heading="section" />}
+    {waitCopy && <Copy heading="section"><BoardLinks text={waitCopy.headline} target={files} /></Copy>}
     {question && <QuestionBlocks text={question.blocks} target={files} />}
-    {content.details && <Copy><BoardLinks text={content.details} target={files} /></Copy>}
-    {content.parts.length > 0 && <View role="list" style={styles.stack}>
-      {content.parts.map((part, partIndex) => <View role="listitem" key={partIndex} style={{ flexDirection: "row", gap: 6 }}>
-        <Copy>{String.fromCharCode(97 + partIndex)}.</Copy>
-        <View style={{ flex: 1, minWidth: 0 }}><Copy><BoardLinks text={part} target={files} /></Copy></View>
-      </View>)}
-    </View>}
     {check && <Copy tone={check.state === "confirmed" ? "success" : "warning"}>{checkOutcome[check.state]}
       {check.note && check.note !== checkOutcome[check.state] && <> · <BoardLinks text={check.note} target={files} /></>}
     </Copy>}

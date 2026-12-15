@@ -8,7 +8,8 @@ import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
 import { boardKey, errorText, goalKey, recipientName, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
-import { QuestionBlocks, QuestionDetails } from "./question-details";
+import { linkedDesignReview, openDesignReview } from "./design-review";
+import { QuestionBlocks, QuestionDetails, QuestionSummary } from "./question-details";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
@@ -123,6 +124,8 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; overview?: boolean;
   now: number; followedUp?: boolean;
 }) {
+  const { host, navigation } = useBoardActions();
+  const [reviewError, setReviewError] = useState<string>();
   const [choice, setChoice] = useState<number | null>(null);
   const [custom, setCustom] = useState(false);
   const [draft, setDraft] = useState("");
@@ -130,6 +133,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const checking = question.agent_check?.state === "checking";
   const outside = question.outside_wait;
   const closed = Boolean(question.answer || question.resolution);
+  const review = !closed && linkedDesignReview(question.id, item.owner_wait);
   const input = responding && target && !closed && !checking && !outside
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
@@ -144,8 +148,9 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const files = itemFileTarget(item, target?.scope);
 
   return <Card muted={Boolean(question.answer)}>
+    <QuestionSummary question={question} target={files} />
     <View style={styles.row}>
-      <Copy tone="muted">{askMeta}{question.id} · Asked {age(question.asked_at, now)}</Copy>
+      <Copy tone="muted">{askMeta}Asked {age(question.asked_at, now)}</Copy>
       {outside && <Chip>Waiting on others</Chip>}
       {!outside && state === "open" && <Chip>Open</Chip>}
       {!outside && state === "seen" && <Chip>Seen</Chip>}
@@ -155,7 +160,17 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
       {state === "resolved" && <Chip tone="success">{question.withdrawal ? "Withdrawn" : question.resolution?.superseded_by ? "Superseded" : "Resolved"}</Chip>}
       {state === "followed-up" && <Chip>Resolved · Followed up</Chip>}
     </View>
-    <Copy heading="item"><BoardLinks text={question.text} target={files} /></Copy>
+    {!closed && item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
+      <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
+    {review && navigation?.openBrowser && <Button label="Review design" press={() => {
+      try {
+        openDesignReview(navigation, review, host.id);
+        setReviewError(undefined);
+      } catch (error) {
+        setReviewError(errorText(error));
+      }
+    }} />}
+    {reviewError && <Copy tone="warning">{reviewError}</Copy>}
     <QuestionBlocks text={question.blocks} target={files} />
     {outside && <Copy tone="muted">{outside.person} · Check-in {new Date(outside.next_check_in_at).toLocaleString()}</Copy>}
     {question.answer && <>
