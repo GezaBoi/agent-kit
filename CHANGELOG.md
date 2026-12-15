@@ -1,3 +1,8 @@
+# Unreleased
+
+- Scheduled worktree cleanup applies repository modes and archives eligible worktrees with recovery refs. Archive verifies the actual origin default branch, published commits, workspace identity, agents, terminals, and processes. Review previews include affected agents, and explicit archive can evacuate ignored data with a manifest.
+- Paseo agent archive recognizes closed descendants and can proceed when all descendants are closed.
+
 # 0.9.12
 
 - Usage reports and context audits: count each Claude Code, Codex and OpenCode call once by its immutable identity across replays and rollout formats, reconcile cached Codex usage per call, price usage with component-aware rates that report gaps instead of guessing, attribute tool output and context carry to the right calls, align weekly report windows, and read transcripts with bounded memory without exposing private content.

@@ -363,6 +363,16 @@
       "minLength": 1,
       "pattern": "^(?:/|~/|.*\\$\\{[^}]+\\})"
     },
+    "worktree_cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": ["auto", "report-only", "off"],
+          "default": "auto"
+        }
+      }
+    },
     "auto_evacuate": {
       "type": "boolean"
     },

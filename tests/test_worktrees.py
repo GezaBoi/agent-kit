@@ -43,6 +43,8 @@ class WorktreeTests(unittest.TestCase):
         self.bin.mkdir()
         self.prs = self.base/'prs.json'; self.prs.write_text('[]')
         self.spaces = self.base/'spaces.json'; self.spaces.write_text('[]')
+        self.terminals = self.base/'terminals.json'; self.terminals.write_text('[]')
+        self.live_overrides = self.base/'live-overrides.json'; self.live_overrides.write_text('{}')
         self.calls = self.base/'calls.jsonl'
         self.gh_targets = self.base/'gh-targets.jsonl'
         self.binary('gh', """import os, pathlib
@@ -61,17 +63,35 @@ print(json.dumps(rows))
         self.binary('paseo', """import json, os, pathlib, sys
 with pathlib.Path(os.environ['FAKE_CALLS']).open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
 if sys.argv[1:3]==['workspace','ls']: print(pathlib.Path(os.environ['FAKE_SPACES']).read_text())
+elif sys.argv[1:] == ['terminal', 'ls', '--all', '--json']:
+    print(pathlib.Path(os.environ['FAKE_TERMINALS']).read_text())
+elif sys.argv[1:] == ['ls', '--global', '--background', '--json']:
+    homes = pathlib.Path(os.environ['PASEO_HOME'])/'agents'
+    owners = json.loads(pathlib.Path(os.environ['FAKE_SPACES']).read_text())
+    overrides = json.loads(pathlib.Path(os.environ['FAKE_LIVE_OVERRIDES']).read_text())
+    rows = []
+    for path in homes.rglob('*.json'):
+        record = json.loads(path.read_text())
+        if any(record.get(key) for key in ('archived', 'archivedAt', 'archived_at')):
+            continue
+        cwd = pathlib.Path(record['cwd'])
+        mapped = next((w['workspaceId'] for w in owners if cwd.is_relative_to(w['cwd'])), None)
+        rows.append(dict(record, status=record.get('lastStatus'), workspaceId=record.get('workspaceId', mapped)))
+        rows[-1].update(overrides.get(record['id'], {}))
+    print(json.dumps(list({row['id']: row for row in rows}.values())))
 else: raise SystemExit(0)
 """)
         self.binary('mount', "print("+repr('/dev/local on / (apfs, local)' if sys.platform == 'darwin'
                                          else '/dev/local on / type ext4 (rw)')+")")
-        self.binary('lsof', "print('p1\\0\\nfcwd\\0n/\\0')")
+        self.binary('lsof', "import sys; sys.exit(1) if '+D' in sys.argv else print('p1\\0\\nfcwd\\0n/\\0')")
         self.env = {**os.environ, 'PASEO_HOME': str(self.paseo), 'PATH': f'{self.bin}:{os.environ["PATH"]}',
                     'FAKE_PRS': str(self.prs), 'FAKE_SPACES': str(self.spaces), 'FAKE_CALLS': str(self.calls),
+                    'FAKE_TERMINALS': str(self.terminals), 'FAKE_LIVE_OVERRIDES': str(self.live_overrides),
                     'FAKE_GH_TARGETS': str(self.gh_targets),
                     'AGENT_KIT_CONFIG_HOME': str(self.base/'config'), 'PASEO_AGENT_ID': 'test-actor',
                     'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@example.test',
                     'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+        self.env.pop('PASEO_HOST', None)
         self.audit = self.base/'audit.jsonl'
 
     def binary(self, name, source):
@@ -90,11 +110,11 @@ else: raise SystemExit(0)
         git(path, 'commit', '-qm', text, env=self.old_env if old else None)
         return git(path, 'rev-parse', 'HEAD')
 
-    def agent(self, identifier, path, status='closed', hours_ago=48, **labels):
+    def agent(self, identifier, path, status='closed', hours_ago=48, *, workspace=None, **labels):
         seen = (dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=hours_ago)).isoformat()
         (self.paseo/f'agents/{identifier}.json').write_text(json.dumps(
             {'id': identifier, 'cwd': str(path), 'lastStatus': status, 'lastActivityAt': seen,
-             'title': identifier, 'labels': labels}))
+             'title': identifier, 'labels': labels, **({'workspaceId': workspace} if workspace else {})}))
 
     def cli(self, *args, ok=True):
         result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'worktrees', *map(str, args)],
@@ -169,11 +189,12 @@ else: raise SystemExit(0)
         self.assertNotIn('action', rows[reasonless.name])
 
     def test_auto_only_archives_positively_integrated_and_selected_worktree(self):
-        tree = self.worktree('integrated', detached=True)
+        tree = self.worktree('integrated')
         other = self.worktree('also-integrated')
         pushed = self.worktree('pushed-only')
         self.commit(pushed)
         git(pushed, 'push', '-q', 'origin', 'HEAD:pushed-only')
+        detached = self.worktree('detached', detached=True)
         claimed = self.worktree('claimed-merged')
         self.pr(claimed, 'MERGED', self.commit(claimed, 'unique work'))
         running = self.worktree('running')
@@ -183,7 +204,7 @@ else: raise SystemExit(0)
         rows = self.rows(*flags, '--dry-run')
         self.assertEqual(rows[tree.name]['action'], 'would-archive')
         self.assertNotIn('action', rows[other.name])
-        for path in (pushed, claimed, running):
+        for path in (pushed, claimed, running, detached):
             self.assertNotEqual(rows[path.name]['verdict'], 'auto')
         self.assertFalse(self.audit.exists())
         self.assertEqual(git(self.repo, 'for-each-ref', 'refs/agent-kit/auto/'), '')
@@ -192,18 +213,244 @@ else: raise SystemExit(0)
         self.assertEqual(archived['action'], 'archived')
         self.assertEqual(git(self.repo, 'rev-parse', archived['recovery_ref']), head)
         self.assertFalse(tree.exists())
-        for path in (other, pushed, claimed, running):
+        for path in (other, pushed, claimed, running, detached):
             self.assertTrue(path.is_dir())
 
     def test_auto_only_does_not_treat_whitespace_blind_patch_match_as_merge(self):
         tree = self.worktree('different-indentation')
         head = self.commit(tree, 'if enabled:\n    run()\nnotify()')
+        git(tree, 'push', '-q', 'origin', 'HEAD:different-indentation')
         self.commit(self.repo, 'if enabled:\n    run()\n    notify()')
         git(self.repo, 'push', '-q', 'origin', 'HEAD:main')
         self.assertEqual(git(tree, 'cherry', 'origin/main', 'HEAD'), '- '+head)
         rows = self.rows('--archive', '--auto-only', '--dry-run')
         self.assertNotEqual(rows[tree.name]['verdict'], 'auto')
         self.assertNotIn('action', rows[tree.name])
+
+    def test_project_cleanup_modes_gate_automatic_work(self):
+        tree = self.worktree('policy')
+        overlay = self.repo/'agent-kit.toml'
+        overlay.write_text('[worktree_cleanup]\nmode = "off"\n')
+        report = self.scan('--archive')
+        self.assertEqual(report['cleanup_mode'], 'off')
+        self.assertEqual(report['worktrees'], [])
+        self.assertFalse(self.calls.exists())
+        self.assertTrue(tree.is_dir())
+        overlay.write_text('[worktree_cleanup]\nmode = "report-only"\n')
+        report = self.scan('--archive')
+        self.assertEqual(report['cleanup_mode'], 'report-only')
+        row, = report['worktrees']
+        self.assertEqual(row['verdict'], 'auto')
+        self.assertNotIn('action', row)
+        self.assertTrue(tree.is_dir())
+        self.assertFalse(self.audit.exists())
+        self.assertEqual(self.abandon(tree, '--dry-run').returncode, 0)
+        overlay.write_text('[worktree_cleanup]\nmode = "invalid"\n')
+        self.assertNotEqual(self.cli(self.repo, '--json', ok=False).returncode, 0)
+
+    def test_live_archive_rejects_preview_identity_mismatch(self):
+        tree = self.worktree('preview-changed')
+        row = self.rows('--archive', '--dry-run')[tree.name]
+        expected = {key: row[key] for key in ('path', 'head', 'branch', 'workspace')}
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_new_owner'}]))
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit,
+                          '--expect-worktree', json.dumps(expected), ok=False)
+        row, = json.loads(result.stdout)['worktrees']
+        self.assertIn('preview identity', ' '.join(row['reasons']))
+        self.assertNotIn('recovery_ref', row)
+        self.assertFalse(self.audit.exists())
+        self.assertTrue(tree.is_dir())
+        self.assertNotIn('["workspace", "archive", "wks_new_owner"]', self.calls.read_text())
+
+    def test_live_archive_rejects_preview_agent_set_change(self):
+        tree = self.worktree('preview-agents')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_agents'}]))
+        self.agent('previous', tree, status='idle', hours_ago=240, workspace='wks_agents')
+        row = self.rows('--archive', '--dry-run')[tree.name]
+        expected = {key: row[key] for key in ('path', 'head', 'branch', 'workspace')}
+        expected['agent_ids'] = [agent['id'] for agent in row['archive_agents']]
+        self.agent('new', tree, status='idle', hours_ago=240, workspace='wks_agents')
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit,
+                          '--expect-worktree', json.dumps(expected), ok=False)
+        row, = json.loads(result.stdout)['worktrees']
+        self.assertIn('preview identity', ' '.join(row['reasons']))
+        self.assertTrue(tree.is_dir())
+        self.assertFalse(self.audit.exists())
+        self.assertNotIn('["workspace", "archive", "wks_agents"]', self.calls.read_text())
+
+    def test_bare_repository_honors_registered_private_cleanup_policy(self):
+        import hashlib
+        bare = self.base/'origin.git'
+        tree = self.base/'bare-linked'
+        git(bare, 'worktree', 'add', '-q', '-b', 'bare-topic', str(tree), 'HEAD')
+        config = self.base/'config'
+        config.mkdir()
+        (config/'repos.toml').write_text(f'[repos.{json.dumps(str(bare))}]\nmode = "private"\n')
+        directory = config/'overlays'
+        directory.mkdir()
+        name = hashlib.sha256(str(bare).encode()).hexdigest()[:24]+'.toml'
+        (directory/name).write_text('[worktree_cleanup]\nmode = "off"\n')
+        report = json.loads(self.cli(bare, '--archive', '--json').stdout)
+        self.assertEqual(report['cleanup_mode'], 'off')
+        self.assertEqual(report['worktrees'], [])
+        self.assertFalse(self.calls.exists())
+        self.assertTrue(tree.is_dir())
+
+    def test_linked_checkout_cannot_override_primary_cleanup_policy(self):
+        tree = self.worktree('linked-policy')
+        (self.repo/'agent-kit.toml').write_text('[worktree_cleanup]\nmode = "off"\n')
+        (tree/'agent-kit.toml').write_text('[worktree_cleanup]\nmode = "auto"\n')
+        report = json.loads(self.cli(tree, '--archive', '--json').stdout)
+        self.assertEqual(report['cleanup_mode'], 'off')
+        self.assertEqual(report['worktrees'], [])
+        self.assertFalse(self.calls.exists())
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_refuses_registered_shared_policy_from_linked_checkout(self):
+        tree = self.worktree('unavailable-policy')
+        (tree/'agent-kit.toml').write_text('[worktree_cleanup]\nmode = "auto"\n')
+        config = self.base/'config'
+        config.mkdir()
+        (config/'repos.toml').write_text(
+            f'[repos.{json.dumps(str(self.repo/".git"))}]\nmode = "shared"\nrepo = {json.dumps(str(tree))}\n')
+        result = self.cli(tree, '--archive', '--json', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('primary shared project overlay is missing', result.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_blocks_nested_paseo_workspace_without_exact_owner(self):
+        tree = self.worktree('nested-workspace')
+        child = tree/'subdirectory'
+        child.mkdir()
+        self.spaces.write_text(json.dumps([{'cwd': str(child), 'workspaceId': 'wks_nested'}]))
+        row = self.rows('--archive', '--audit-log', self.audit)[tree.name]
+        self.assertNotEqual(row['verdict'], 'auto')
+        self.assertTrue(any('workspace' in reason for reason in row['reasons']))
+        self.assertFalse(self.audit.exists())
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_preserves_local_text_inside_a_synced_instruction_file(self):
+        import hashlib
+        from generate import section
+        from sync import state_path
+        tree = self.worktree('local-instructions')
+        state = state_path(self.repo/'.git', tree)
+        state.parent.mkdir()
+        path = tree/'CLAUDE.local.md'
+        for local, disposition in (('', 'auto'), ('Local research notes', 'review')):
+            path.write_text(section(local, 'Generated rules'))
+            outputs = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()}
+            state.write_text(json.dumps({'outputs': outputs}))
+            row = self.rows('--auto-only')[tree.name]
+            self.assertEqual(row['verdict'], disposition)
+
+    def test_auto_keeps_custom_disposable_and_identical_data_for_review(self):
+        tree = self.worktree('custom-disposal')
+        config = self.repo/'agent-kit.toml'
+        config.write_text('disposable = ["logs/**"]\ndisposable_if_identical = [".env.local"]\n')
+        (tree/'logs').mkdir()
+        (tree/'logs/run.log').write_text('only copy')
+        for path in (tree, self.repo):
+            (path/'.env.local').write_text('matching fixture')
+        self.assertEqual(self.rows()[tree.name]['verdict'], 'auto')
+        for flags in (('--auto-only',), ('--archive', '--dry-run')):
+            row = self.rows(*flags)[tree.name]
+            self.assertEqual(row['verdict'], 'review')
+            self.assertEqual(row['ignored_data'], ['.env.local', 'logs/run.log'])
+            self.assertNotIn('action', row)
+        self.abandon(tree, '--dry-run')
+        self.assertTrue((tree/'logs/run.log').exists())
+
+    def test_auto_proves_real_remote_default_instead_of_local_tracking_ref(self):
+        tree = self.worktree('remote-default')
+        origin = git(self.repo, 'remote', 'get-url', 'origin')
+        git(self.repo, 'push', '-q', 'origin', 'HEAD:release')
+        git(origin, 'symbolic-ref', 'HEAD', 'refs/heads/release')
+        self.commit(self.repo, 'only in obsolete main')
+        git(self.repo, 'push', '-q', 'origin', 'HEAD:main')
+        git(tree, 'reset', '--hard', 'origin/main')
+        report = self.scan('--archive', '--dry-run')
+        self.assertEqual(report['base'], 'origin/release')
+        row, = report['worktrees']
+        self.assertNotEqual(row['verdict'], 'auto')
+
+    def test_auto_accepts_pushed_verbatim_patch_match_only(self):
+        tree = self.worktree('equivalent')
+        self.commit(tree, 'if enabled:\n    run()')
+        self.commit(self.repo, 'if enabled:\n    run()')
+        git(self.repo, 'commit', '--amend', '-qm', 'rebased with different metadata', env=self.old_env)
+        git(self.repo, 'push', '-q', 'origin', 'HEAD:main')
+        self.assertNotEqual(self.rows('--archive', '--dry-run')[tree.name]['verdict'], 'auto')
+        git(tree, 'push', '-q', 'origin', 'HEAD:equivalent')
+        self.assertEqual(self.rows('--archive', '--dry-run')[tree.name]['action'], 'would-archive')
+        git(tree, 'push', '-q', 'origin', ':equivalent')
+        git(tree, 'update-ref', 'refs/remotes/origin/equivalent', 'HEAD')
+        # The stale local tracking ref does not prove the branch still exists remotely.
+        self.assertNotEqual(self.rows('--archive', '--dry-run')[tree.name]['verdict'], 'auto')
+
+    def test_auto_refuses_terminal_by_workspace_id_or_cwd_and_unknown_proof(self):
+        tree = self.worktree('terminal')
+        other = self.worktree('elsewhere')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_terminal'}]))
+        for terminal in ({'id': 'term1', 'workspaceId': 'wks_terminal', 'cwd': str(other)},
+                         {'id': 'term2', 'workspaceId': 'wks_foreign', 'cwd': str(tree/'nested')},
+                         {'id': 'term3'}):
+            with self.subTest(terminal=terminal['id']):
+                self.terminals.write_text(json.dumps([terminal]))
+                row = self.rows('--archive', '--dry-run')[tree.name]
+                self.assertNotEqual(row['verdict'], 'auto')
+                self.assertTrue(any('terminal' in reason for reason in row['reasons']))
+                self.assertNotIn('action', row)
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_accepts_owned_idle_agent_and_refuses_foreign_or_unknown_agents(self):
+        tree = self.worktree('idle-agents')
+        other = self.worktree('foreign-agents')
+        both = [{'cwd': str(tree), 'workspaceId': 'wks_owned'},
+                {'cwd': str(other), 'workspaceId': 'wks_other'}]
+        self.spaces.write_text(json.dumps(both))
+        self.agent('agent-one', tree, status='idle', hours_ago=240, workspace='wks_owned')
+        self.assertEqual(self.rows('--archive', '--dry-run')[tree.name]['action'], 'would-archive')
+        self.agent('agent-one', tree, status='idle', hours_ago=240, workspace='wks_other')
+        self.assertNotEqual(self.rows('--archive', '--dry-run')[tree.name]['verdict'], 'auto')
+        self.agent('agent-one', tree, status='unknown', hours_ago=240, workspace='wks_owned')
+        self.assertNotEqual(self.rows('--archive', '--dry-run')[tree.name]['verdict'], 'auto')
+
+    def test_auto_protects_orchestrator_identified_only_by_live_agent_record(self):
+        tree = self.worktree('live-orchestrator')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_live'}]))
+        self.agent('agent-one', tree, status='idle', hours_ago=240, workspace='wks_live')
+        for fields in ({'labels': {'role': 'orchestrator'}}, {'name': 'Project Orchestrator'}):
+            with self.subTest(fields=fields):
+                self.live_overrides.write_text(json.dumps({'agent-one': fields}))
+                row = self.rows('--archive', '--audit-log', self.audit)[tree.name]
+                self.assertIn('orchestrator', row['blockers'])
+                self.assertNotIn('["workspace", "archive", "wks_live"]', self.calls.read_text())
+                self.assertFalse(self.audit.exists())
+                self.assertTrue(tree.is_dir())
+
+    def test_auto_preserves_old_idle_or_closed_children_in_other_workspaces(self):
+        tree = self.worktree('archive-parent')
+        foreign = self.base/'external-workspace'
+        foreign.mkdir()
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_parent'},
+                                          {'cwd': str(foreign), 'workspaceId': 'wks_foreign'}]))
+        self.agent('parent-agent', tree, status='idle', hours_ago=240, workspace='wks_parent')
+        for status in ('idle', 'closed'):
+            with self.subTest(status=status):
+                labels = {'paseo.parent-agent-id': 'parent-agent'}
+                active_labels = {'child-agent': {'labels': labels}} if status == 'closed' else {}
+                self.live_overrides.write_text(json.dumps(active_labels))
+                self.agent('child-agent', foreign, status=status, hours_ago=240, workspace='wks_foreign',
+                           **(labels if status == 'idle' else {}))
+                row = self.rows('--archive', '--audit-log', self.audit)[tree.name]
+                self.assertIn('children outside the archive workspace', ' '.join(row['reasons']))
+                self.assertNotIn('["workspace", "archive", "wks_parent"]', self.calls.read_text())
+                self.assertTrue(tree.is_dir())
+                self.assertFalse(self.audit.exists())
+        result = json.loads(self.abandon(tree, '--dry-run', '--json').stdout)
+        self.assertEqual(result['worktrees'][0]['action'], 'would-archive')
 
     def test_auto_only_reports_when_workspace_archive_leaves_directory(self):
         tree = self.worktree('left-behind')
@@ -216,6 +463,115 @@ else: raise SystemExit(0)
         self.assertIn('worktree directory remains', ' '.join(row['reasons']))
         self.assertEqual(git(self.repo, 'rev-parse', row['recovery_ref']), head)
         self.assertTrue(tree.is_dir())
+
+    def test_auto_refuses_process_with_file_open_and_external_cwd(self):
+        tree = self.worktree('open-file')
+        self.binary('lsof', f"""
+import sys
+if '+D' in sys.argv:
+    print('p123\\0\\nn' + {str(tree/'tracked.txt')!r} +'\\0')
+else:
+    print('p123\\0\\nfcwd\\0n/\\0')
+""")
+        inventory = self.rows('--auto-only')[tree.name]
+        self.assertIn('open file', ' '.join(inventory['reasons']))
+        preview = self.rows('--archive', '--dry-run')[tree.name]
+        self.assertIn('open file', ' '.join(preview['reasons']))
+        self.assertNotEqual(preview.get('action'), 'would-archive')
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit, ok=False)
+        self.assertIn('open file', result.stdout)
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_refuses_local_mount_inside_regenerable_cache(self):
+        tree = self.worktree('nested-mount')
+        mount = tree/'.venv'
+        mount.mkdir()
+        rows = (f'/dev/root on / (apfs, local)\n/dev/volume on {mount} (apfs, local)' if sys.platform == 'darwin'
+                else f'/dev/root on / type ext4 (rw)\n/dev/volume on {mount} type ext4 (rw)')
+        self.binary('mount', f'print({rows!r})')
+        row = self.rows('--archive', '--dry-run')[tree.name]
+        self.assertIn('mounted filesystem', ' '.join(row['reasons']))
+        self.assertNotEqual(row.get('action'), 'would-archive')
+        self.assertTrue(mount.is_dir())
+
+    def test_auto_checks_new_lock_after_final_runtime_queries(self):
+        tree = self.worktree('last-minute-lock')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_locked'}]))
+        counter = self.base/'cwd-count'
+        self.binary('lsof', f"""
+import pathlib, subprocess, sys
+if '+D' in sys.argv:
+    raise SystemExit(1)
+counter = pathlib.Path({str(counter)!r})
+if counter.exists():
+    subprocess.run(['git', '-C', {str(self.repo)!r}, 'worktree', 'lock', {str(tree)!r}], check=True)
+else:
+    counter.touch()
+print('p1\\0\\nfcwd\\0n/\\0')
+""")
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit, ok=False)
+        self.assertEqual(result.returncode, 1)
+        row, = json.loads(result.stdout)['worktrees']
+        self.assertIn('became locked', ' '.join(row['reasons']))
+        self.assertEqual(git(self.repo, 'rev-parse', row['recovery_ref']), row['head'])
+        self.assertNotIn('["workspace", "archive", "wks_locked"]', self.calls.read_text())
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_refuses_ambiguous_persisted_agent_id(self):
+        tree = self.worktree('ambiguous-agent')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_agents'}]))
+        self.agent('agent-one', tree, status='idle', hours_ago=240, workspace='wks_agents')
+        other = self.paseo/'agents/duplicate'
+        other.mkdir()
+        (other/'agent-one.json').write_bytes((other.parent/'agent-one.json').read_bytes())
+        row = self.rows('--archive', '--dry-run')[tree.name]
+        self.assertNotEqual(row['verdict'], 'auto')
+        self.assertTrue(any('agent discovery failed' in reason for reason in row['reasons']))
+
+    def test_auto_rechecks_terminals_after_writing_recovery_ref(self):
+        tree = self.worktree('late-terminal')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_late'}]))
+        real_git = shutil.which('git')
+        self.binary('git', f"""
+import json, pathlib, subprocess, sys
+result = subprocess.run([{real_git!r}, *sys.argv[1:]])
+if result.returncode == 0 and 'update-ref' in sys.argv and any('refs/agent-kit/auto/' in a for a in sys.argv):
+    pathlib.Path({str(self.terminals)!r}).write_text(json.dumps([
+        {{'id': 'term_late', 'workspaceId': 'wks_late', 'cwd': {str(tree)!r}}}
+    ]))
+raise SystemExit(result.returncode)
+""")
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit, ok=False)
+        self.assertEqual(result.returncode, 1)
+        row, = json.loads(result.stdout)['worktrees']
+        self.assertIn('open Paseo terminal', ' '.join(row['reasons']))
+        self.assertEqual(git(self.repo, 'rev-parse', row['recovery_ref']), row['head'])
+        self.assertNotIn('["workspace", "archive", "wks_late"]', self.calls.read_text())
+        self.assertTrue(tree.is_dir())
+
+    def test_auto_refuses_tracked_submodule_with_private_branch(self):
+        source = self.base/'submodule-source'
+        git(self.base, 'init', '-q', str(source))
+        (source/'tracked.txt').write_text('baseline')
+        git(source, 'add', 'tracked.txt')
+        git(source, 'commit', '-qm', 'submodule baseline', env=self.old_env)
+        baseline = git(source, 'rev-parse', 'HEAD')
+        git(self.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(source), 'subproject')
+        git(self.repo, 'commit', '-qm', 'track submodule', env=self.old_env)
+        git(self.repo, 'push', '-q', 'origin', 'main')
+        tree = self.worktree('submodule-checkout')
+        child = tree/'subproject'
+        git(tree, 'clone', '-q', '--no-hardlinks', str(source), str(child))
+        git(child, 'checkout', '-qb', 'private-submodule')
+        private = self.commit(child, 'submodule private work')
+        git(child, 'checkout', '-q', '--detach', baseline)
+        self.assertEqual(git(tree, 'status', '--porcelain', '--ignore-submodules=none'), '')
+        self.spaces.write_text(json.dumps([{'cwd': str(tree), 'workspaceId': 'wks_submodule'}]))
+        row = self.rows('--archive', '--audit-log', self.audit)[tree.name]
+        self.assertIn('tracked submodule', ' '.join(row['reasons']))
+        self.assertNotIn('["workspace", "archive", "wks_submodule"]', self.calls.read_text())
+        self.assertEqual(git(child, 'rev-parse', 'private-submodule'), private)
+        self.assertFalse(self.audit.exists())
 
     def test_auto_archive_protects_nested_git_inside_disposable_cache(self):
         tree = self.worktree('nested-git')
@@ -505,6 +861,9 @@ sys.stderr.write({diagnostic!r})
             with self.subTest(abandoned=abandoned, late=late):
                 counter.unlink(missing_ok=True)
                 self.binary('lsof', f"""from pathlib import Path
+import sys
+if '+D' in sys.argv:
+    sys.exit(1)
 p = Path({str(counter)!r})
 count = int(p.read_text()) + 1 if p.exists() else 1
 p.write_text(str(count))
@@ -558,11 +917,14 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
     def test_workspace_uses_paseo_and_audits(self):
         wt=self.worktree('owned')
         self.spaces.write_text(json.dumps([{'cwd':str(wt),'workspaceId':'wks_fixture'}]))
-        self.scan('--archive','--audit-log',self.audit)
-        calls=self.calls.read_text()
-        self.assertIn('["workspace", "archive", "wks_fixture"]',calls)
+        self.agent('idle-worker', wt, status='idle', hours_ago=240, workspace='wks_fixture')
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit, ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('["workspace", "archive", "wks_fixture"]', self.calls.read_text(), result.stdout)
         self.assertTrue(wt.exists())  # Fake archive records argv, deliberately never deletes.
-        self.assertTrue(self.audit.exists())
+        action = json.loads(self.audit.read_text().splitlines()[-1])
+        self.assertEqual(action['archive_agents'], [{'id': 'idle-worker', 'title': 'idle-worker'}])
+        self.assertIn(action['recovery_ref'], action['recovery'])
 
     def test_abandoned_snapshot_recovers_staged_unstaged_untracked_without_head_move(self):
         wt=self.worktree('snapshot'); before=git(wt,'rev-parse','HEAD')

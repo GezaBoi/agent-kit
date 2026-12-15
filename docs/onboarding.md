@@ -226,3 +226,20 @@ The manual kickoff checks the machine settings. If it finds pending changes, it 
 them and asks the person responsible for the machine to approve the plan before applying
 it. It then checks the project and reports its findings. Continue in the chat with the
 [first conversation](#meet-your-orchestrator).
+
+
+### Choose the repository cleanup mode
+
+Scheduled worktree cleanup defaults to `auto` for enrolled repositories when the
+machine runs a cleanup schedule. It can archive an older linked checkout after
+verifying its commits, local files, workspace, agents, and terminals. It leaves
+ambiguous worktrees for review and keeps a Git recovery ref for every automatic
+archive. Before acting, the runner writes and prints the exact worktree and
+agent preview on every scheduled run, including the first after an upgrade.
+The archive audit records the recovery ref and restore command. The primary
+checkout stays in place.
+
+Set the project overlay to `report-only` for reports without automatic archive,
+or `off` to skip cleanup entirely. Preview the current results with
+`agent-kit worktrees /path/to/repo --archive --dry-run --json`. Explicit cleanup
+remains available in every mode. See the [worktree cleanup guide](../README.md#worktree-cleanup).

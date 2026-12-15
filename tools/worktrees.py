@@ -15,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 
-from generate import GUIDE, is_generated_guide
-from .machine import disposable, janitor_paths, project_context
+from generate import BEGIN, END, GUIDE, is_generated_guide
+from .machine import disposable, janitor_paths, project_context, worktree_cleanup_mode
+from .worktree_merge import OBJECT_ID, archive_blocker, origin_snapshot
 
 REGENERABLE = {'.venv', 'venv', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache',
                '.mypy_cache', '.next', '.turbo', 'dist', 'build', 'coverage', '.DS_Store',
@@ -28,6 +29,8 @@ RECENT_HOURS = 24
 PR_LIMIT = 1000
 PR_TARGET_LIMIT = 50
 TIMEOUT = 30
+ARCHIVE_IDENTITY = ('path', 'head', 'branch', 'workspace')
+PARENT_AGENT_ID = 'paseo.parent-agent-id'
 
 
 class PullRequests(list):
@@ -37,17 +40,22 @@ class PullRequests(list):
         self.complete = complete
 
 
-def run(command, *, env=None, input=None, check=True, timeout=TIMEOUT, cwd=None):
-    result = subprocess.run(command, capture_output=True, text=True, env=env, input=input, timeout=timeout, cwd=cwd)
+def run(command, *, env=None, input=None, check=True, timeout=TIMEOUT, cwd=None, text=True):
+    result = subprocess.run(command, capture_output=True, text=text, env=env, input=input, timeout=timeout, cwd=cwd)
     if check and result.returncode:
         # Diagnostics can contain private paths or file contents; keep errors bounded.
         raise ValueError(f'{command[0]} {command[1] if len(command) > 1 else ""} failed (exit {result.returncode})')
     return result
 
 
-def git(path, *args, check=True, env=None, input=None):
-    return run(['git', '-C', str(path), *args], check=check,
-               env=env if env is not None else {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}, input=input)
+def git_environment(env=None):
+    return {**(os.environ if env is None else env), 'GIT_OPTIONAL_LOCKS': '0',
+            'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_NO_LAZY_FETCH': '1'}
+
+
+def git(path, *args, check=True, env=None, input=None, timeout=TIMEOUT, text=True):
+    return run(['git', '-C', str(path), *args], check=check, env=git_environment(env), input=input,
+               timeout=timeout, text=text)
 
 
 def worktrees(repo, *, include_main=False):
@@ -65,6 +73,21 @@ def worktrees(repo, *, include_main=False):
     return rows if include_main else rows[1:]  # The first entry is the main checkout or bare repo.
 
 
+def repository_overlay(repo):
+    # A branch-local shared configuration cannot opt the repository back in.
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()).resolve()
+    if git(common, 'rev-parse', '--is-bare-repository').stdout.strip() == 'true':
+        root = common
+    elif common.name == '.git' and (common.parent/'.git').is_dir():
+        root = common.parent
+    else:
+        root = Path(worktrees(repo, include_main=True)[0]['worktree']).resolve()
+    context = project_context(root, check_evidence=False, primary_only=True)
+    if context['id'] != str(common):
+        raise ValueError('cannot verify the primary repository cleanup policy')
+    return root, common, context['overlay']
+
+
 def kit_paths(common):
     exclude = Path(common)/'info/exclude'
     lines = exclude.read_text().splitlines() if exclude.exists() else []
@@ -79,6 +102,49 @@ def kit_paths(common):
             if known.fullmatch(line.lstrip('/'))}
 
 
+def verified_kit_paths(path, kit):
+    if not kit:
+        return set()
+    from sync import state_path
+    common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
+    try:
+        state = json.loads(state_path(common, path).read_text())
+        recorded = state.get('outputs', {})
+        if not isinstance(recorded, dict):
+            return set()
+    except (OSError, ValueError, AttributeError):
+        return set()
+    verified = set()
+    for name in kit & recorded.keys():
+        target = safe_ignored_target(path, name)
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    continue
+                data = stream.read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024 or hashlib.sha256(data).hexdigest() != recorded[name]:
+                continue
+            if name in ('CLAUDE.local.md', 'AGENTS.override.md'):
+                start, marker, managed = data.partition(BEGIN.encode())
+                _, end, tail = managed.rpartition(END.encode())
+                if not marker or not end or tail.strip():
+                    continue
+                if name == 'CLAUDE.local.md' and start.strip() not in (b'', b'@AGENTS.md'):
+                    continue
+                if name == 'AGENTS.override.md':
+                    source = path/'AGENTS.md'
+                    if source.is_symlink() or (source.exists() and not source.is_file()):
+                        continue
+                    original = source.read_bytes().rstrip() if source.exists() else b''
+                    if start.rstrip() != original:
+                        continue
+            verified.add(name)
+        except OSError:
+            continue
+    return verified
+
+
 def timestamp(value):
     if not isinstance(value, str):
         raise ValueError('invalid agent activity timestamp')
@@ -88,7 +154,7 @@ def timestamp(value):
     return parsed.timestamp()
 
 
-def agents_by_path(now=None, workspaces=None, auto_hours=RECENT_HOURS):
+def agents_by_path(now=None, workspaces=None, auto_hours=RECENT_HOURS, live=None):
     """Include archived agents' activity, but only active records can block removal."""
     directory = Path(os.environ.get('PASEO_HOME') or Path.home()/'.paseo')/'agents'
     if not directory.is_dir():
@@ -99,18 +165,40 @@ def agents_by_path(now=None, workspaces=None, auto_hours=RECENT_HOURS):
             row = json.loads(path.read_text())
             if not isinstance(row, dict) or not isinstance(row.get('labels') or {}, dict):
                 raise ValueError()
+            archived = any(row.get(k) for k in ('archived', 'archivedAt', 'archived_at'))
             if not row.get('cwd'):
+                if live is not None and not archived:
+                    raise ValueError()
                 continue
             if not isinstance(row['cwd'], str) or any(row.get(key) is not None and not isinstance(row[key], str)
                     for key in ('id', 'status', 'lastStatus')):
                 raise ValueError()
             row = dict(row)
-            row['_archived'] = any(row.get(k) for k in ('archived', 'archivedAt', 'archived_at'))
+            row['_archived'] = archived
             row['_seen'] = max((timestamp(row[k]) for k in
                                 ('lastActivityAt', 'updatedAt', 'createdAt') if row.get(k)), default=None)
             rows.append(row)
         except (OSError, ValueError, TypeError):
             raise ValueError('unreadable agent record: '+str(path)) from None
+    if live is not None:
+        active = [row for row in rows if not row['_archived']]
+        if any(not valid_paseo_id(row.get('id')) for row in active):
+            raise ValueError('persisted active agent ID is missing or invalid')
+        persisted = {row['id']: row for row in active}
+        if len(persisted) != len(active):
+            raise ValueError('duplicate persisted active agent IDs')
+        for row in persisted.values():
+            row['_unknown'] = True
+        for item in live:
+            row = persisted.get(item['id'])
+            same_cwd = row and Path(row['cwd']).resolve() == Path(item['cwd']).resolve()
+            saved_workspace = row and (row.get('workspaceId') or row.get('workspace_id'))
+            if same_cwd and (not saved_workspace or saved_workspace == item.get('workspaceId')):
+                row.update(status=item.get('status'), workspaceId=item.get('workspaceId'),
+                           _live_labels=item.get('labels'), _live_title=item.get('title'),
+                           _live_name=item.get('name'), _unknown=False)
+            else:
+                rows.append(dict(item, _archived=False, _unknown=bool(row), _seen=None))
     workspaces = workspaces or {}
     now_seconds = (now or dt.datetime.now(dt.timezone.utc)).timestamp()
     identity_cache = {}
@@ -127,6 +215,8 @@ def agents_by_path(now=None, workspaces=None, auto_hours=RECENT_HOURS):
         explicit = row.get('workspaceId') or row.get('workspace_id')
         if explicit:
             return str(explicit)
+        if live is not None:
+            return None
         cwd = Path(row['cwd']).resolve()
         if cwd not in identity_cache:
             containing = [(Path(directory), identifiers) for directory, identifiers in workspaces.items()
@@ -147,21 +237,28 @@ def agents_by_path(now=None, workspaces=None, auto_hours=RECENT_HOURS):
         return ('path', worktree_root(row))
 
     def orchestrator(row):
-        role = str((row.get('labels') or {}).get('role', ''))+' '+str(row.get('title', ''))
-        return 'orchestrat' in role.lower()
+        names = [row.get(key) for key in ('title', 'name', '_live_title', '_live_name')]
+        roles = [(row.get(key) or {}).get('role') for key in ('labels', '_live_labels')]
+        return any(isinstance(value, str) and 'orchestrat' in value.lower() for value in names+roles)
 
     children = {}
     for child in rows:
-        parent = (child.get('labels') or {}).get('paseo.parent-agent-id')
-        if parent and not child['_archived']:
-            children.setdefault(str(parent), []).append(child)
+        if child['_archived']:
+            continue
+        labels = (child.get('labels') or {}, child.get('_live_labels') or {})
+        parents = [entry[PARENT_AGENT_ID] for entry in labels if entry.get(PARENT_AGENT_ID)]
+        if live is not None and not all(valid_paseo_id(parent) for parent in parents):
+            raise ValueError('invalid Paseo parent agent ID')
+        for parent in {str(parent) for parent in parents}:
+            children.setdefault(parent, []).append(child)
 
     def live_elsewhere(parent, child):
         parent_identity, child_identity = identity(parent), identity(child)
         if (parent_identity == child_identity or
                 ('path' in (parent_identity[0], child_identity[0]) and worktree_root(parent) == worktree_root(child))):
             return False
-        return (orchestrator(child) or bool({'running', 'initializing'} & {child.get('status'), child.get('lastStatus')})
+        return (orchestrator(child) or child.get('_unknown') or
+                bool({'running', 'initializing'} & {child.get('status'), child.get('lastStatus')})
                 or child['_seen'] is None or now_seconds-child['_seen'] < auto_hours*3600)
 
     found = {}
@@ -169,19 +266,27 @@ def agents_by_path(now=None, workspaces=None, auto_hours=RECENT_HOURS):
         blockers = []
         if not row['_archived']:
             statuses = {row.get('status'), row.get('lastStatus')}
+            if live is not None and (row.get('_unknown') or row.get('status') not in ('idle', 'closed', 'running', 'initializing')):
+                blockers.append('agent status cannot be verified')
             for state in ('running', 'initializing'):
                 if state in statuses:
                     blockers.append('agent '+state)
             if orchestrator(row):
                 blockers.append('orchestrator')
-            if any(live_elsewhere(row, child) for child in children.get(row.get('id'), [])):
+            dependents = children.get(row.get('id'), [])
+            if live is not None and dependents:
+                owner = workspace_identity(row)
+                if not owner or any(workspace_identity(child) != owner for child in dependents):
+                    blockers.append('agent has children outside the archive workspace')
+            elif any(live_elsewhere(row, child) for child in dependents):
                 blockers.append('agent with live children')
             if row['_seen'] is None:
                 blockers.append('agent activity time unknown')
+        title = row.get('_live_title') or row.get('_live_name') or row.get('title') or row.get('name')
         found.setdefault(str(Path(row['cwd']).resolve()), []).append({
             'seen': row['_seen'], 'blockers': blockers, 'active': not row['_archived'],
             'workspace': workspace_identity(row) if not row['_archived'] else None,
-            'id': row.get('id'), 'title': row.get('title') if isinstance(row.get('title'), str) else None,
+            'id': row.get('id'), 'title': title if isinstance(title, str) else None,
         })
     return found
 
@@ -194,13 +299,14 @@ def workspaces_by_path():
             rows = rows['workspaces']
         if not isinstance(rows, list):
             raise ValueError()
-        found = {}
+        found, seen = {}, set()
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get('cwd'), str) or not row['cwd']:
+            if not isinstance(row, dict) or not isinstance(row.get('cwd'), str) or not Path(row['cwd']).is_absolute():
                 raise ValueError()
             identifier = row.get('workspaceId')
-            if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', identifier):
+            if not valid_paseo_id(identifier) or identifier in seen:
                 raise ValueError()
+            seen.add(identifier)
             found.setdefault(str(Path(row['cwd']).resolve()), []).append(identifier)
         return found
     except (KeyError, TypeError, ValueError):
@@ -220,6 +326,61 @@ def discover(auto_hours=RECENT_HOURS):
         agents = {}
         errors.append('agent discovery failed: '+str(exc))
     return agents, owners, errors
+
+
+def paseo_rows(command):
+    rows = json.loads(run(['paseo', *command], timeout=10).stdout)
+    if not isinstance(rows, list) or len(rows) > 20_000:
+        raise ValueError('invalid Paseo list response')
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not valid_paseo_id(row.get('id')) or row['id'] in seen:
+            raise ValueError('invalid or ambiguous Paseo record')
+        cwd = row.get('cwd')
+        if not isinstance(cwd, str):
+            raise ValueError('missing Paseo working directory')
+        # The installed agent list abbreviates paths under the local home.
+        path = Path(cwd).expanduser() if cwd == '~' or cwd.startswith('~/') else Path(cwd)
+        if not path.is_absolute():
+            raise ValueError('Paseo working directory is not absolute')
+        row['cwd'] = str(path)
+        workspace = row.get('workspaceId')
+        if workspace is not None and not valid_paseo_id(workspace):
+            raise ValueError('invalid Paseo workspace ID')
+        seen.add(row['id'])
+    return rows
+
+
+def valid_paseo_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'[A-Za-z0-9_.-]+', value))
+
+
+def automatic_runtime(auto_hours):
+    errors = []
+    if os.environ.get('PASEO_HOST'):
+        return {}, {}, [], ['automatic cleanup requires the local Paseo daemon']
+    try:
+        owners = workspaces_by_path()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        owners = {}
+        errors.append('ownership discovery failed: '+str(exc))
+    try:
+        live = paseo_rows(['ls', '--global', '--background', '--json'])
+        if any(not isinstance(row.get('labels') or {}, dict)
+               or not isinstance(row.get('status'), str) for row in live):
+            raise ValueError('invalid live agent state')
+        agents = agents_by_path(workspaces=owners, auto_hours=auto_hours, live=live)
+    except (OSError, TypeError, ValueError, subprocess.TimeoutExpired) as exc:
+        agents = {}
+        errors.append('agent discovery failed: '+str(exc))
+    try:
+        terminals = paseo_rows(['terminal', 'ls', '--all', '--json'])
+        if any(row.get('workspaceId') is None for row in terminals):
+            raise ValueError('terminal workspace is missing')
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        terminals = []
+        errors.append('terminal discovery failed: '+str(exc))
+    return agents, owners, terminals, errors
 
 
 def pull_requests(repo, warnings, branches=()):
@@ -278,7 +439,7 @@ def ancestor(path, head, other):
     return result.returncode == 0
 
 
-def integrated(path, head, base, *, require_base=False, allow_patch=True):
+def integrated(path, head, base, *, require_base=False):
     resolved = git(path, 'rev-parse', '--verify', '--quiet', '--end-of-options', base+'^{commit}', check=False)
     if resolved.returncode not in (0, 1) or resolved.returncode and require_base:
         raise ValueError('cannot verify base commit')
@@ -287,9 +448,8 @@ def integrated(path, head, base, *, require_base=False, allow_patch=True):
     base_commit = resolved.stdout.strip()
     if ancestor(path, head, base_commit):
         return True
-    # Git cherry ignores whitespace and omits merge commits. Automatic
-    # cleanup requires actual ancestry to avoid mistaking semantic edits.
-    if not allow_patch or git(path, 'rev-list', '--merges', '-1', base_commit+'..'+head).stdout:
+    # Exploratory inventory retains the traditional Git-only fallback.
+    if git(path, 'rev-list', '--merges', '-1', base_commit+'..'+head).stdout:
         return False
     return not any(line.startswith('+') for line in git(path, 'cherry', base_commit, head).stdout.splitlines())
 
@@ -491,20 +651,73 @@ def process_cwds():
                 cwd = Path(os.fsdecode(name))
                 if not any(cwd.is_relative_to(mount) for mount in excluded):
                     paths.add(cwd.resolve())
-        return (paths, excluded) if end == len(result.stdout) else None
+        mountpoints = {Path(os.fsdecode(name)) for _, name, _ in mounts}
+        return (paths, excluded, mountpoints) if end == len(result.stdout) else None
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
         return None
 
 
-def process_blocker(path, cwds):
+def process_blocker(path, cwds, *, mount_sensitive=False):
     if cwds is None:
         return 'cannot verify processes'
-    paths, excluded = cwds
+    paths, excluded, mountpoints = cwds
+    if mount_sensitive and any(mount.is_relative_to(path) for mount in mountpoints):
+        return 'mounted filesystem at or inside worktree'
     if any(path.is_relative_to(mount) or mount.is_relative_to(path) for mount in excluded):
         return 'cannot verify processes'
     if any(cwd.is_relative_to(path) for cwd in paths):
         return 'process cwd inside worktree'
     return None
+
+
+def open_file_blocker(path):
+    try:
+        # Keep the recursive lookup away from remote mount points.
+        mounts = mounted_filesystems()
+        for _, name, kind in mounts:
+            mount = Path(os.fsdecode(name))
+            if mount.is_relative_to(path):
+                return 'mounted filesystem at or inside worktree'
+            if kind in REMOTE_FILESYSTEMS and path.is_relative_to(mount):
+                return 'cannot verify open files'
+        result = subprocess.run(['lsof', '-nP', '-F0pn', '+D', str(path)],
+                                cwd='/', capture_output=True, timeout=5)
+        if result.returncode == 1 and not result.stdout and not result.stderr:
+            return None
+        if result.stderr or result.returncode != 0:
+            return 'cannot verify open files'
+        identifiers = re.findall(rb'(?:^|\n)p([0-9]+)\0', result.stdout)
+        if not identifiers:
+            return 'cannot verify open files'
+        if any(int(pid) != os.getpid() for pid in identifiers):
+            return 'process has an open file inside worktree'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 'cannot verify open files'
+    return None
+
+
+def workspace_activity(path, agents, workspaces, terminals=None):
+    blockers = []
+    owners = workspaces.get(str(path), [])
+    if isinstance(owners, str):
+        owners = [owners]
+    if len(owners) > 1:
+        blockers.append('multiple workspace references; ownership ambiguous')
+    workspace = owners[0] if len(owners) == 1 else None
+    related = [(Path(cwd), state) for cwd, rows in agents.items() for state in rows
+               if Path(cwd).is_relative_to(path) or state['workspace'] in owners]
+    states = [state for _, state in related]
+    if terminals is not None:
+        if any(other != path and (other.is_relative_to(path) or path.is_relative_to(other))
+               for other in map(Path, workspaces)):
+            blockers.append('overlapping Paseo workspace directory')
+        if any(state['active'] and (not state['workspace'] or state['workspace'] not in owners
+                                    or not cwd.is_relative_to(path)) for cwd, state in related):
+            blockers.append('agent workspace and cwd do not agree')
+        if any(row['workspaceId'] in owners or Path(row['cwd']).resolve().is_relative_to(path) for row in terminals):
+            blockers.append('open Paseo terminal')
+    blockers.extend(why for state in states for why in state['blockers'])
+    return workspace, states, blockers
 
 
 def empty_info(row):
@@ -516,10 +729,19 @@ def empty_info(row):
             'lock_reason': ('' if row['locked'] is True else row['locked']) if 'locked' in row else None}
 
 
+def index_blocker(path, *, automatic=False):
+    index = git(path, 'ls-files', '-v', '--stage', '-z').stdout.split('\0')
+    if any(entry and (entry[0] == 'S' or entry[0].islower()) for entry in index):
+        return 'index has skip-worktree or assume-unchanged entries; hidden changes cannot be verified'
+    if automatic and any(entry[2:9] == '160000 ' for entry in index):
+        return 'tracked submodule needs explicit review for independent Git data'
+    return None
+
+
 def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra=(), errors=(),
              auto_hours=24, no_pr_days=7, review_days=3,
              preserve=(), identical=(), main=None, cwds=None, abandoned=False,
-             default_discard=True, auto_only=False):
+             default_discard=True, auto_only=False, remote=None, terminals=()):
     info = empty_info(row)
     if 'prunable' in row:
         reason = row['prunable']
@@ -533,29 +755,30 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     info['head'] = head
     if head != row.get('HEAD'):
         raise ValueError('worktree HEAD changed during discovery')
+    if auto_only:
+        symbolic = git(path, 'symbolic-ref', '--quiet', 'HEAD', check=False)
+        if symbolic.returncode not in (0, 1) or symbolic.stdout.strip() != row.get('branch', ''):
+            raise ValueError('worktree branch changed during discovery')
     blockers = list(errors)
-    if blocker := process_blocker(path, cwds):
+    if blocker := process_blocker(path, cwds, mount_sensitive=auto_only):
         blockers.append(blocker)
     if 'locked' in row:
         blockers.append('worktree locked')
-    index = git(path, 'ls-files', '-v', '-z').stdout.split('\0')
-    if any(entry and (entry[0] == 'S' or entry[0].islower()) for entry in index):
-        blockers.append('index has skip-worktree or assume-unchanged entries; hidden changes cannot be verified')
-    owners = workspaces.get(str(path), [])
-    if isinstance(owners, str):
-        owners = [owners]
-    if len(owners) > 1:
-        blockers.append('multiple workspace references; ownership ambiguous')
-    info['workspace'] = owners[0] if len(owners) == 1 else None
-    states = [state for cwd, rows in agents.items() for state in rows
-              if Path(cwd) == path or path in Path(cwd).parents or state['workspace'] in owners]
+    if blocker := index_blocker(path, automatic=auto_only):
+        blockers.append(blocker)
+    workspace, states, activity_blockers = workspace_activity(path, agents, workspaces,
+                                                             terminals if auto_only else None)
+    info['workspace'] = workspace
     info['agents'] = sum(state['active'] for state in states)
-    blockers += [why for state in states for why in state['blockers']]
+    blockers.extend(activity_blockers)
     seen = float(git(path, 'show', '-s', '--format=%ct', 'HEAD').stdout.strip())
     seen = max([seen]+[state['seen'] for state in states if state['seen'] is not None])
     info['quiet_hours'] = max(0, (dt.datetime.now(dt.timezone.utc).timestamp()-seen)/3600)
     changed, ignored = status_paths(path)
-    data, regenerated = ignored_paths(path, ignored, kit, extra, preserve=preserve, identical=identical,
+    # Project-specific disposal overrides apply only to reviewed operations.
+    disposable_kit = verified_kit_paths(path, kit) if auto_only else kit
+    data, regenerated = ignored_paths(path, ignored, disposable_kit, () if auto_only else extra,
+                                      preserve=preserve, identical=() if auto_only else identical,
                                       main=main, default_discard=default_discard)
     info.update(ignored_data=data, disposable_ignored=regenerated,
                 disposable_ignored_count=sum(name.rstrip('/') not in kit for name in regenerated))
@@ -572,8 +795,9 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     open_branch = any(pr['headRefName'] == info['branch'] and pr['state'] == 'OPEN' for pr in prs or [])
     if state == 'OPEN' or open_branch:
         reasons.append('open PR on branch')
-    elif auto_only and not integrated(path, head, base, allow_patch=False):
-        reasons.append(f'commits not verified in {base}')
+    elif auto_only:
+        if not reasons and not blockers and (proof_error := archive_blocker(path, head, row.get('branch'), remote)):
+            reasons.append(proof_error)
     elif not abandoned and not auto_only and (state == 'unavailable' or
                             (state is None and not any(ref.startswith('refs/remotes/') for ref in reachable))):
         if not integrated(path, head, base, require_base=state == 'unavailable'):
@@ -584,6 +808,8 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     if not blockers and (abandoned or not reasons):
         if nested := nested_ignored_repository(path, regenerated):
             blockers.append('nested Git repository in disposable ignored data: '+nested)
+        elif auto_only and (blocker := open_file_blocker(path)):
+            blockers.append(blocker)
     info['blockers'] = sorted(set(blockers))
     info['reasons'] = reasons+info['blockers']
     info['verdict'] = ('auto' if not info['reasons'] else
@@ -694,8 +920,25 @@ def discard_ignored(path, names):
             shutil.rmtree(target)
 
 
+def archive_agents(info, agents):
+    if not info['workspace']:
+        return []
+    affected = [{'id': state['id'], 'title': state['title']} for rows in agents.values() for state in rows
+                if state['active'] and state['workspace'] == info['workspace']]
+    return sorted(affected, key=lambda agent: agent['id'] or '')
+
+
+def matches_preview(info, approved, agents):
+    if any(info[key] != approved[key] for key in ARCHIVE_IDENTITY):
+        return False
+    if 'agent_ids' not in approved:
+        return True
+    identifiers = [agent['id'] for agent in archive_agents(info, agents)]
+    return all(valid_paseo_id(identifier) for identifier in identifiers) and identifiers == approved['agent_ids']
+
+
 def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
-                abandoned=False, **ignored_policy):
+                abandoned=False, approved=None, **ignored_policy):
     info = empty_info(original)
     log = audit_path(args.audit_log)
     auto_only = getattr(args, 'auto_only', False)
@@ -708,11 +951,21 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
 
         def inspect():
             current = linked_row(common, original['worktree'])
-            agents, owners, errors = discover(auto_hours=auto_hours)
+            remote, terminals = None, []
+            if auto_only:
+                if repository_overlay(repo)[2] != overlay:
+                    raise ValueError('repository cleanup policy changed before archive')
+                remote = origin_snapshot(repo, [current.get('branch', '')])
+                agents, owners, terminals, errors = automatic_runtime(auto_hours)
+            else:
+                agents, owners, errors = discover(auto_hours=auto_hours)
             candidate = classify(current, base, kit, agents, owners, prs=prs, extra=extra, errors=errors,
-                                 cwds=cwds, abandoned=abandoned, auto_only=auto_only, **ignored_policy,
+                                 cwds=cwds, abandoned=abandoned, auto_only=auto_only, remote=remote,
+                                 terminals=terminals, **ignored_policy,
                                  auto_hours=auto_hours, no_pr_days=getattr(args, 'no_pr_days', 7),
                                  review_days=getattr(args, 'review_days', 3))
+            if approved is not None and not matches_preview(candidate, approved, agents):
+                raise ValueError('worktree differs from the approved preview identity')
             return candidate, agents
 
         def verify():
@@ -724,6 +977,45 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             if not abandoned and candidate['verdict'] != 'auto':
                 raise ValueError('worktree is no longer an auto candidate: '+'; '.join(candidate['reasons']))
             return candidate
+
+        def check_automatic_runtime():
+            if blocker := open_file_blocker(path):
+                raise ValueError('archive blocked: '+blocker)
+            agents, owners, terminals, errors = automatic_runtime(auto_hours)
+            owner, states, blockers = workspace_activity(path, agents, owners, terminals)
+            errors.extend(blockers)
+            if errors:
+                raise ValueError('archive blocked: '+'; '.join(dict.fromkeys(errors)))
+            current = dict(info, workspace=owner)
+            if approved is not None and not matches_preview(current, approved, agents):
+                raise ValueError('worktree differs from the approved preview identity')
+            quiet_since = max((state['seen'] for state in states if state['seen'] is not None), default=0)
+            required = args.no_pr_days*24 if info['pr_state'] is None else auto_hours
+            if dt.datetime.now(dt.timezone.utc).timestamp()-quiet_since < required*3600:
+                raise ValueError('agent activity changed before archive')
+
+        def check_automatic_checkout():
+            if repository_overlay(repo)[2] != overlay:
+                raise ValueError('repository cleanup policy changed before archive')
+            current = linked_row(common, path)
+            if 'locked' in current:
+                raise ValueError('worktree became locked before archive')
+            branch = 'refs/heads/'+info['branch']
+            if (current.get('HEAD') != info['head'] or current.get('branch') != branch
+                    or git(path, 'rev-parse', '--verify', 'HEAD').stdout.strip() != info['head']
+                    or git(path, 'symbolic-ref', '--quiet', 'HEAD', check=False).stdout.strip() != branch):
+                raise ValueError('HEAD or branch changed before archive')
+            changed, ignored = status_paths(path)
+            if changed:
+                raise ValueError('worktree or index changed before archive')
+            if blocker := index_blocker(path, automatic=True):
+                raise ValueError('archive blocked: '+blocker)
+            data, regenerated = ignored_paths(path, ignored, verified_kit_paths(path, kit), (),
+                                              preserve=ignored_policy.get('preserve', ()))
+            if data or set(regenerated) - set(verified['disposable_ignored']):
+                raise ValueError('ignored data changed before archive')
+            if nested := nested_ignored_repository(path, regenerated):
+                raise ValueError('nested Git repository in disposable ignored data: '+nested)
 
         def unmatched(candidate):
             return [name for name in candidate['ignored_data'] if not matches(name, discard)]
@@ -763,14 +1055,12 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
         elif info['verdict'] != 'auto':
             info['action'] = 'skipped'
             return info
+        if args.dry_run or auto_only:
+            info['archive_agents'] = archive_agents(info, agents)
         if args.dry_run:
             if abandoned and args.evacuate and unmatched(info):
                 evacuate_for_archive()
             info['action'] = 'would-archive'
-            info['archive_agents'] = sorted(
-                ({key: state[key] for key in ('id', 'title')} for rows in agents.values() for state in rows
-                 if state['active'] and info['workspace'] and state['workspace'] == info['workspace']),
-                key=lambda agent: agent['id'] or '')
             return info
         audit(log, info, 'started', reason, discard)
         if abandoned:
@@ -808,8 +1098,12 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             git(path, 'restore', '--source=HEAD', '--staged', '--worktree', '--', '.')
             git(path, 'clean', '-fd', '--')
             discard_ignored(path, info['ignored_data'])
-        if blocker := process_blocker(path, process_cwds()):
+        if auto_only:
+            check_automatic_runtime()
+        if blocker := process_blocker(path, process_cwds(), mount_sensitive=auto_only):
             raise ValueError('archive blocked: '+blocker)
+        if auto_only:
+            check_automatic_checkout()
         if info['workspace']:
             run(['paseo', 'workspace', 'archive', info['workspace']])
             if auto_only and os.path.lexists(path):
@@ -821,8 +1115,12 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                 git(path, 'clean', '-fdX', '--',
                     *(name.rstrip('/') for name in verified['disposable_ignored']),
                     env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_LITERAL_PATHSPECS': '1'})
-                if blocker := process_blocker(path, process_cwds()):
+                if auto_only:
+                    check_automatic_runtime()
+                if blocker := process_blocker(path, process_cwds(), mount_sensitive=auto_only):
                     raise ValueError('archive blocked: '+blocker)
+                if auto_only:
+                    check_automatic_checkout()
             git(common, 'worktree', 'remove', '--', str(path))
             if not auto_only:
                 git(common, 'worktree', 'prune')
@@ -845,6 +1143,32 @@ def positive(value):
     return number
 
 
+def expected_worktree(value):
+    try:
+        row = json.loads(value)
+        if not isinstance(row, dict) or set(row) - {'agent_ids'} != set(ARCHIVE_IDENTITY):
+            raise ValueError()
+        path = row['path']
+        if (not isinstance(path, str) or not Path(path).is_absolute() or str(Path(path)) != path
+                or '..' in Path(path).parts or '\0' in path):
+            raise ValueError()
+        if not isinstance(row['head'], str) or not OBJECT_ID.fullmatch(row['head']):
+            raise ValueError()
+        if not isinstance(row['branch'], str) or not row['branch'] or '\0' in row['branch']:
+            raise ValueError()
+        if row['workspace'] is not None and not valid_paseo_id(row['workspace']):
+            raise ValueError()
+        if 'agent_ids' in row:
+            identifiers = row['agent_ids']
+            if (not isinstance(identifiers, list) or not all(valid_paseo_id(item) for item in identifiers)
+                    or len(set(identifiers)) != len(identifiers)):
+                raise ValueError()
+            row['agent_ids'] = sorted(identifiers)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('expected JSON with absolute path, full head, branch and workspace') from None
+    return row
+
+
 def parser(abandoned=False):
     p = argparse.ArgumentParser(prog='agent-kit worktrees'+(' archive' if abandoned else ''),
                                 description=__doc__, allow_abbrev=False)
@@ -860,13 +1184,15 @@ def parser(abandoned=False):
         p.add_argument('--no-default-discard', action='store_true', help='treat regenerable defaults as ignored data')
         p.add_argument('--evacuate', action='store_true', help='move ignored data to the configured evidence directory')
     else:
-        p.add_argument('--base', help='Git fallback integration ref (default origin/HEAD or origin/main)')
+        p.add_argument('--base', help='fallback integration ref for exploratory inventory')
         p.add_argument('--sizes', action='store_true')
-        p.add_argument('--max-evacuate-bytes', type=positive, default=50*10**9)
+        p.add_argument('--max-evacuate-bytes', type=positive, help=argparse.SUPPRESS)
         p.add_argument('--archive', action='store_true', help='archive auto candidates after immediate reclassification')
-        p.add_argument('--auto-only', action='store_true', help='require integration into the base and skip evacuation')
+        p.add_argument('--auto-only', action='store_true', help='classify using the automatic archive safety checks')
         p.add_argument('--only-worktree', action='append', type=Path, default=[], metavar='PATH',
-                       help='limit auto-only archive attempts to the named linked worktrees (repeatable)')
+                       help='limit archive attempts to the named linked worktrees (repeatable)')
+        p.add_argument('--expect-worktree', action='append', type=expected_worktree, default=[], metavar='JSON',
+                       help='limit archive attempts to an approved path, head, branch and workspace (repeatable)')
         p.add_argument('--limit', type=int, default=20, help='maximum archives (1–20, default 20)')
         p.add_argument('--auto-hours', type=positive, default=24)
         p.add_argument('--no-pr-days', type=positive, default=7)
@@ -908,13 +1234,26 @@ def main(argv=None):
     else:
         if not 1 <= args.limit <= 20:
             p.error('--limit must be between 1 and 20')
-        if args.only_worktree and not (args.archive and args.auto_only):
-            p.error('--only-worktree requires --archive --auto-only')
+        if (args.only_worktree or args.expect_worktree) and not args.archive:
+            p.error('--only-worktree and --expect-worktree require --archive')
+        if args.only_worktree and args.expect_worktree:
+            p.error('choose --only-worktree or --expect-worktree')
+        if len({row['path'] for row in args.expect_worktree}) != len(args.expect_worktree):
+            p.error('--expect-worktree paths must be unique')
+        args.auto_only = args.auto_only or args.archive
     repo = args.repo.resolve()
-    common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
-    base = getattr(args, 'base', None) or (git(repo, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD', check=False).stdout.strip() or 'origin/main')
+    if abandoned:
+        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+        overlay = project_context(repo)['overlay']
+    else:
+        repo, common, overlay = repository_overlay(repo)
+    mode = worktree_cleanup_mode(overlay)
+    if mode == 'off' and not abandoned:
+        if args.json:
+            print(json.dumps({'base': None, 'cleanup_mode': mode, 'worktrees': [],
+                              'warnings': [], 'evacuated_bytes': 0}))
+        return 0
     kit = kit_paths(common)
-    overlay = project_context(repo)['overlay']
     extra = disposable(overlay)
     listed = worktrees(repo, include_main=True)
     main_row = listed[0]
@@ -926,6 +1265,20 @@ def main(argv=None):
     }
     cwds = process_cwds()
     warnings = []
+    strict = not abandoned and args.auto_only
+    remote = None
+    if strict:
+        base = 'origin/HEAD'
+        try:
+            remote = origin_snapshot(repo, [row.get('branch', '') for row in listed[1:]])
+            base = 'origin/'+remote[0].removeprefix('refs/heads/')
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            warnings.append('origin default lookup failed: '+str(exc))
+    elif abandoned:
+        base = 'origin/main'
+    else:
+        base = args.base or (git(repo, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD',
+                                check=False).stdout.strip() or 'origin/main')
     if abandoned:
         # Explicit abandonment does not depend on GitHub or integration history.
         original = linked_row(repo, repo)
@@ -935,61 +1288,46 @@ def main(argv=None):
         # gh operates in the repository cwd; the parent process cwd stays unchanged.
         prs = pull_requests_in(repo, warnings, [str(row.get('branch', '')).removeprefix('refs/heads/')
                                                 for row in listed[1:]])
-        agents, owners, errors = discover(auto_hours=args.auto_hours)
+        if strict:
+            agents, owners, terminals, errors = automatic_runtime(args.auto_hours)
+        else:
+            agents, owners, errors = discover(auto_hours=args.auto_hours)
+            terminals = []
         warnings += errors
         rows = []
         attempted = 0
-        selected = {str(path.resolve()) for path in args.only_worktree}
-        evacuated_bytes = 0
+        expected = {item['path']: item for item in args.expect_worktree}
+        selected = set(expected) or {str(path.resolve()) for path in args.only_worktree}
         args.reason = None
         for row in listed[1:]:
             try:
                 info = classify(row, base, kit, agents, owners, args.sizes, prs=prs, extra=extra, errors=errors, cwds=cwds,
-                                auto_only=args.auto_only, **ignored_policy,
+                                auto_only=strict, remote=remote, terminals=terminals, **ignored_policy,
                                 auto_hours=args.auto_hours, no_pr_days=args.no_pr_days, review_days=args.review_days)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 info = error_info(row, exc)
-            only_data = (info.get('ignored_data') and not info['blockers'] and
-                         all(reason.startswith('ignored data: ') for reason in info['reasons']))
-            if not args.auto_only and only_data and overlay.get('evidence_dir') and overlay.get('auto_evacuate') is True:
-                from .evacuate import evacuate
-                try:
-                    args.evacuate_remaining = args.max_evacuate_bytes - evacuated_bytes
-                    saved_dry = args.dry_run
-                    args.dry_run = args.dry_run or not args.archive
-                    try:
-                        planned = evacuate(repo, row, args, overlay, base=base, kit=kit, prs=prs,
-                                           extra=extra, cwds=cwds, **ignored_policy)
-                    finally:
-                        args.dry_run = saved_dry
-                    evacuated_bytes += planned['evacuated_bytes']
-                    if args.archive and not args.dry_run:
-                        agents, owners, errors = discover(auto_hours=args.auto_hours)
-                        info = classify(row, base, kit, agents, owners, prs=prs, extra=extra,
-                                        errors=errors, cwds=process_cwds(), **ignored_policy,
-                                        auto_hours=args.auto_hours, no_pr_days=args.no_pr_days,
-                                        review_days=args.review_days)
-                        info.update({k: planned[k] for k in ('evidence', 'evacuated_bytes', 'evacuated_files')})
-                    else:
-                        info.update(action=planned['action'], evacuated_bytes=planned['evacuated_bytes'],
-                                    evacuated_files=planned['evacuated_files'])
-                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                    info = error_info(row, exc)
-            if (args.archive and info['verdict'] == 'auto' and attempted < args.limit
+            approved = expected.get(info['path'])
+            if approved is not None and not matches_preview(info, approved, agents):
+                info.update(verdict='error', action='error')
+                info['reasons'].append('worktree differs from the approved preview identity')
+            if (args.archive and mode == 'auto' and info['verdict'] == 'auto' and attempted < args.limit
                     and (not selected or info['path'] in selected)):
                 attempted += 1
-                evidence_metadata = {k: info[k] for k in ('evidence', 'evacuated_bytes', 'evacuated_files') if k in info}
+                if approved is None:
+                    approved = {key: info[key] for key in ARCHIVE_IDENTITY}
+                    approved['agent_ids'] = [agent['id'] for agent in archive_agents(info, agents)]
                 info = archive_one(repo, row, args, base=base, kit=kit, prs=prs, extra=extra, cwds=cwds,
-                                   overlay=overlay, **ignored_policy)
-                info.update(evidence_metadata)
+                                   overlay=overlay, approved=approved, **ignored_policy)
             rows.append(info)
+        reported_paths = {info['path'] for info in rows}
+        for path in sorted(expected.keys() - reported_paths):
+            missing = dict(expected[path], verdict='error', action='error')
+            missing['reasons'] = ['approved preview worktree is no longer registered']
+            rows.append(missing)
     total_evacuated = sum(info.get('evacuated_bytes', 0) for info in rows)
-    if not abandoned and args.archive and not args.dry_run and total_evacuated:
-        audit(audit_path(args.audit_log), {'repo': common, 'evacuated_bytes': total_evacuated,
-              'max_evacuate_bytes': args.max_evacuate_bytes}, 'evacuation-run-summary')
     if args.json:
         print(json.dumps({'base': base, 'worktrees': [public_info(row, args.disposable_details) for row in rows],
-                          'warnings': warnings,
+                          'warnings': warnings, 'cleanup_mode': mode,
                           'evacuated_bytes': total_evacuated}, indent=2))
     else:
         for warning in warnings:
@@ -997,7 +1335,7 @@ def main(argv=None):
         for info in rows:
             print(f"{info['verdict']}\t{info['path']}\t{info['branch']}\t{info.get('action', '')}\t"+
                   ('; '.join(info['reasons']) or 'clean, durable HEAD, quiet long enough'))
-            if info.get('archive_agents'):
+            if info.get('action') == 'would-archive' and info.get('archive_agents'):
                 print('Would archive agents: '+', '.join(
                     f"{agent['title']} ({agent['id']})" if agent['title'] and agent['id'] else
                     agent['title'] or agent['id'] or '(unknown agent)' for agent in info['archive_agents']))
