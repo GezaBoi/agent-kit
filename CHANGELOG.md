@@ -1,3 +1,9 @@
+# Unreleased
+
+- Project independent owner waits and record optional question blockers. Reserve global question IDs, asker and recipient identity, and origin host in the Board 1.0 data contract.
+- Add question notes, reasoned withdrawals, duplicate warnings, and atomic bundled answers.
+- Show outside waits in Work Board and the CLI, queue local check-ins for their assigned agents, and send configurable quiet-hours digests for aging unanswered questions.
+
 # 0.9.13
 
 - Release runs its full unittest gate through the configured heavy scheduler. The 30-minute timeout now starts when the suite starts, not while it waits in the queue. A timed-out suite's process group is terminated. Cancelling a release, whether queued or running, either withdraws its scheduler request or waits until the admitted gate worker has finished cleanup before the release journal is released.

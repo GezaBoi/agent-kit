@@ -25,6 +25,7 @@ class BoardTest(unittest.TestCase):
         self.bin.mkdir()
         self.env = {**os.environ, 'XDG_STATE_HOME': str(self.state),
                     'AGENT_KIT_CONFIG_HOME': str(self.base/'config'),
+                    'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0',
                     'PASEO_HOME': str(self.base/'paseo'), 'PASEO_AGENT_ID': 'lead',
                     'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
                     'PATH': str(self.bin)+os.pathsep+os.environ['PATH']}
@@ -37,7 +38,10 @@ if [ "$1" = send ]; then
 fi
 [ "$1" = inspect ] && [ "$3" = --json ] || exit 99
 case "$2" in
-  lead|lead-full) printf '%s' '{"Id":"lead-full","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' ;;
+  lead|lead-full)
+    [ -z "${BOARD_TEST_PROBE_FAILURE:-}" ] && [ -z "${PASEO_HOST:-}" ] || exit 99
+    printf '%s' '{"Id":"lead-full","Provider":"codex","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' ;;
+  project-orchestrator) printf '%s' '{"Id":"project-orchestrator","Provider":"claude"}' ;;
   reviewer) printf '%s' '{"Id":"reviewer-full","Labels":{"role":"Reviewer","deliverable":"work"}}' ;;
   slow) sleep 5 ;;
   malformed) printf 'not json' ;;
@@ -576,6 +580,243 @@ esac
         self.board('waiting', 'open', '--reason', 'First question?', '--question', 'q-1')
         self.assertEqual(counts('Alex'), {'repositories': [{'repository_key': key, 'count': 1}]})
 
+    def test_owner_waits_project_independent_open_questions(self):
+        self.board('add', 'Two decisions')
+        for description in ('Choose a time', 'Choose a location'):
+            question = self.board('ask', 'work', description)['question']
+            self.board('with-owner', 'work', question['id'])
+
+        item = self.board('show', 'work')['item']
+        self.assertIsNone(item['owner_wait'])
+        self.assertEqual([wait['question_id'] for wait in item['owner_waits']], ['q-1', 'q-2'])
+        self.board('answer', 'work', 'q-1', '--text', 'Morning', '--by', 'Alex')
+
+        updated = self.board('list')['items'][0]
+        self.assertEqual([wait['question_id'] for wait in updated['owner_waits']], ['q-2'])
+        goal = self.board('goal', 'list')['goals'][0]
+        self.assertEqual([wait['question_id'] for wait in goal['owner_waits']], ['q-2'])
+
+    def test_question_identity_and_blocks_are_saved_and_stable_across_worktrees(self):
+        self.board('add', 'First item')
+        question = self.board('ask', 'work', 'Choose a time', '--blocks', 'Booking the room')['question']
+        self.assertEqual(question['id'], 'q-1')
+        self.assertRegex(question['global_id'], r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+        self.assertEqual(question['asker_identity'], {'kind': 'agent', 'id': question['asked_by']})
+        self.assertEqual(question['recipient_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertTrue(question['origin_host'])
+        self.assertEqual(question['blocks'], 'Booking the room')
+
+        persisted = json.loads(self.state_file().read_text())['items']['work']['questions'][0]
+        for field in ('global_id', 'asker_identity', 'recipient_identity', 'origin_host', 'blocks'):
+            self.assertEqual(persisted[field], question[field])
+        linked = self.linked()
+        self.assertEqual(self.board('show', 'work', cwd=linked)['item']['questions'], [question])
+        display = self.run_cmd(CLI, 'board', 'show', 'work', cwd=linked).stdout
+        self.assertIn(question['global_id'], display)
+        self.assertIn('Blocks: Booking the room', display)
+        self.assertIn(question['origin_host'], display)
+
+        sibling = self.make_repo('sibling')
+        self.board('add', 'Second item', cwd=sibling)
+        other = self.board('ask', 'work', 'Choose a time', cwd=sibling)['question']
+        self.assertEqual(other['id'], question['id'])
+        self.assertNotEqual(other['global_id'], question['global_id'])
+        self.assertEqual(other['origin_host'], question['origin_host'])
+        self.assertNotIn('blocks', other)
+
+    def test_notes_withdrawal_and_duplicate_warning_keep_local_question_history(self):
+        self.board('add', 'Schedule a visit')
+        first = self.board('ask', 'work', 'Can we reserve the larger room?')['question']
+        self.board('with-owner', 'work', first['id'])
+        duplicate = self.run_cmd(CLI, 'board', 'ask', 'work', 'Can we reserve the larger room!', '--json')
+        self.assertIn('possible duplicate', duplicate.stderr.lower())
+        self.assertIn(first['id'], duplicate.stderr)
+        self.assertEqual(json.loads(duplicate.stdout)['question']['id'], 'q-2')
+
+        with_note = self.board('question-note', 'work', first['id'], '--note', 'The smaller room is available.')
+        entry = with_note['question']['notes'][0]
+        self.assertEqual((entry['text'], entry['by']), ('The smaller room is available.', 'lead-full'))
+        withdrawn = self.board('withdraw', 'work', first['id'], '--reason', 'The visit moved online')['question']
+        self.assertEqual(withdrawn['state'], 'resolved')
+        self.assertEqual(withdrawn['withdrawal']['reason'], 'The visit moved online')
+        self.assertEqual(withdrawn['notes'], [entry])
+        self.assertIn('closed', self.rejected('question-note', 'work', first['id'], '--note', 'More context'))
+        self.assertIn('closed', self.rejected('answer', 'work', first['id'], '--text', 'Yes'))
+        self.assertEqual(self.board('list', '--all', '--attention-counts')['repositories'][0]['count'], 0)
+
+    def test_bundle_answer_commits_all_or_none_and_preserves_choice_validation(self):
+        self.board('add', 'Two approvals')
+        self.board('ask', 'work', 'Approve the first change?', '--choice', 'Yes')
+        self.board('ask', 'work', 'Approve the second change?', '--choice', 'No')
+        for identifier in ('q-1', 'q-2'):
+            self.board('with-owner', 'work', identifier)
+        path = self.state_file()
+        before = path.read_bytes()
+        self.assertIn('recorded choices', self.rejected('answer', 'work', 'q-1', '--also', 'q-2', '--text', 'Yes'))
+        self.assertEqual(path.read_bytes(), before)
+        result = self.board('answer', 'work', 'q-1', '--also', 'q-2', '--other', 'Use the pilot', '--by', 'Alex')
+        self.assertEqual([q['id'] for q in result['questions']], ['q-1', 'q-2'])
+        self.assertEqual(result['question'], result['questions'][0])
+        self.assertEqual(result['questions'][0]['answer'], result['questions'][1]['answer'])
+        self.assertTrue(result['questions'][1]['answer']['other'])
+        self.assertEqual(result['questions'][1]['answer']['by'], 'Alex')
+
+    def test_outside_question_wait_can_close_or_return_to_the_owner(self):
+        self.board('add', 'Venue review')
+        first = self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue coordinator',
+                           '--check-in', '3d')['question']
+        self.assertEqual(first['outside_wait']['person'], 'Venue coordinator')
+        delay = datetime.fromisoformat(first['outside_wait']['next_check_in_at']) - datetime.fromisoformat(first['asked_at'])
+        self.assertEqual(delay, timedelta(days=3))
+        second = self.board('ask', 'work', 'Select a signage layout')['question']
+        self.board('with-owner', 'work', second['id'])
+        self.board('waiting', 'work', '--question', second['id'], '--waiting-on', 'Print shop', '--check-in', '1d')
+        item = self.board('list')['items'][0]
+        self.assertEqual([wait['question_id'] for wait in item['waiting_on_others']], [first['id'], second['id']])
+        self.assertEqual(item['owner_waits'], [])
+        self.assertEqual(self.board('list', '--all', '--attention-counts')['repositories'][0]['count'], 0)
+        self.assertIn('outside', self.rejected('answer', 'work', second['id'], '--text', 'Use layout A'))
+
+        closed = self.board('outside-answer', 'work', first['id'], '--text', 'The entrance opens at eight')['question']
+        self.assertEqual(closed['state'], 'resolved')
+        self.assertIsNone(closed['answer'])
+        self.assertEqual(closed['outside_answers'][0]['person'], 'Venue coordinator')
+        handed_off = self.board('outside-answer', 'work', second['id'], '--text', 'Layout A is printable',
+                                '--handoff')['question']
+        self.assertEqual(handed_off['state'], 'with_owner')
+        self.assertIsNone(handed_off['answer'])
+        self.assertEqual(handed_off['outside_answers'][0]['text'], 'Layout A is printable')
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['waiting_on_others'], [])
+        self.assertEqual([wait['question_id'] for wait in item['owner_waits']], [second['id']])
+
+    def test_outside_standalone_handoff_preserves_an_independent_owner_wait(self):
+        self.board('add', 'Venue review')
+        self.board('waiting', 'work', '--waiting-on', 'Venue desk', '--check-in', '3d', '--reason', 'Confirm room access')
+        first = self.board('waiting', 'work', '--reason', 'Approve signage')['item']['owner_wait']
+        handed_off = self.board('outside-answer', 'work', '--text', 'The venue can open the side door', '--handoff')
+        self.assertEqual(handed_off['item']['owner_wait'], first)
+        self.assertEqual(handed_off['item']['waiting_on_others'], [])
+        self.assertEqual(len(handed_off['item']['owner_waits']), 2)
+        self.assertEqual(handed_off['question']['text'], 'Confirm room access')
+        self.assertEqual(handed_off['question']['outside_answers'][0]['person'], 'Venue desk')
+
+    def test_outside_handoff_enters_queue_even_with_another_linked_owner_wait(self):
+        self.board('add', 'Venue review')
+        self.board('ask', 'work', 'Approve signage', '--id', 'signage')
+        self.board('with-owner', 'work', 'signage')
+        self.board('waiting', 'work', '--question', 'signage', '--reason', 'Approve signage')
+        self.board('ask', 'work', 'Confirm room access', '--id', 'access',
+                   '--waiting-on', 'Venue desk', '--check-in', '3d')
+        handed_off = self.board('outside-answer', 'work', 'access', '--text', 'Use the side door', '--handoff')
+        self.assertEqual(handed_off['question']['agent_check']['state'], 'confirmed')
+        self.assertEqual([wait['question_id'] for wait in handed_off['item']['owner_waits']], ['signage', 'access'])
+        first = self.board('waiting', 'work', '--waiting-on', 'Print shop', '--check-in', '3d',
+                           '--reason', 'Confirm printing')['item']['owner_wait']
+        additional = self.board('outside-answer', 'work', '--text', 'Printing is possible', '--handoff')
+        self.assertEqual(additional['item']['owner_wait'], first)
+        self.assertEqual(additional['question']['agent_check']['state'], 'confirmed')
+        self.assertEqual(len(additional['item']['owner_waits']), 3)
+
+    def test_standalone_outside_wait_excludes_stall_and_keeps_history(self):
+        self.board('add', 'Book a room')
+        self.board('waiting', 'work', '--reason', 'Find a room')
+        self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d')
+        item = self.board('show', 'work')['item']
+        self.assertIsNone(item['owner_wait'])
+        self.assertEqual(item['waiting_on_others'][0]['person'], 'Booking desk')
+        self.assertEqual(item['waiting_on_others'][0]['reason'], 'Find a room')
+        self.assertFalse(any(finding['code'] == 'goal_without_work' for finding in self.board('lint')['findings']))
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        oldest = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        stored['items']['work']['updated_at'] = oldest
+        for goal in stored['goals'].values():
+            goal['updated_at'] = oldest
+        path.write_text(json.dumps(stored))
+        stale = self.board('check', '--stale')
+        self.assertEqual(stale['goals'], [])
+        self.assertFalse(any(finding.get('deliverable') == 'work' for finding in stale['findings']))
+        result = self.board('outside-answer', 'work', '--text', 'Room two is reserved')['item']
+        self.assertEqual(result['waiting_on_others'], [])
+        self.assertEqual(result['outside_answers'][0]['text'], 'Room two is reserved')
+
+    def test_guarded_done_cannot_hide_active_outside_wait_and_withdrawal_clears_projection(self):
+        self.board('add', 'Venue review')
+        self.board('waiting', 'work', '--reason', 'Approve signage')
+        question = self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue desk',
+                              '--check-in', '3d')['question']
+        item = self.board('show', 'work')['item']
+        self.assertIn('active outside waits', self.rejected('done', 'work',
+                      '--if-owner-wait-since', item['owner_wait']['since'], '--if-updated-at', item['updated_at']))
+        closed = self.board('withdraw', 'work', question['id'], '--reason', 'Unneeded')['question']
+        self.assertNotIn('outside_wait', closed)
+        self.assertEqual(closed['withdrawal']['reason'], 'Unneeded')
+        self.assertEqual(self.board('show', 'work')['item']['waiting_on_others'], [])
+
+    def test_due_outside_check_in_sends_one_queued_prompt_to_assigned_agent(self):
+        self.board('add', 'Venue review')
+        self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue coordinator', '--check-in', '3d')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        wait = data['items']['work']['questions'][0]['outside_wait']
+        wait['next_check_in_at'] = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        path.write_text(json.dumps(data))
+
+        self.board('reminders', env={**self.env, 'BOARD_TEST_PROBE_FAILURE': '1'})
+        self.assertFalse(self.sends.exists())
+        pending = self.board('show', 'work')['item']['waiting_on_others'][0]
+        self.assertEqual(pending['next_check_in_at'], wait['next_check_in_at'])
+        self.assertEqual(pending['last_check_in']['status'], 'unconfirmed')
+        self.board('reminders')
+        sends = self.wait_for_sends(1)
+        self.assertIn('lead-full\t', sends[0])
+        self.assertIn('Venue coordinator', sends[0])
+        self.assertIn('q-1', sends[0])
+        self.board('reminders')
+        self.assertEqual(len(self.sends.read_text().splitlines()), 1)
+        updated = self.board('show', 'work')['item']['waiting_on_others'][0]
+        self.assertEqual(updated['last_check_in']['status'], 'queued')
+        self.assertGreater(datetime.fromisoformat(updated['next_check_in_at']), datetime.now(timezone.utc))
+
+    def test_aged_owner_waits_send_one_digest_after_quiet_hours(self):
+        self.board('add', 'Two approvals')
+        for index, description in enumerate(('Approve delivery timing?', 'Approve the printed guide?')):
+            question = self.board('ask', 'work', description)['question']
+            if not index:
+                self.board('with-owner', 'work', question['id'])
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(days=6)).isoformat()
+        for question in data['items']['work']['questions']:
+            question['asked_at'] = old
+        data['items']['work']['questions'][0]['with_owner_at'] = old
+        path.write_text(json.dumps(data))
+
+        config = Path(self.env['AGENT_KIT_CONFIG_HOME']) / 'machine.toml'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        start = (now - timedelta(minutes=20)).strftime('%H:%M')
+        end = (now + timedelta(minutes=20)).strftime('%H:%M')
+        settings = '[work_board]\nowner_timezone = "UTC"\nquestion_reminder_days = 4\n'
+        config.write_text(settings + f'question_reminder_quiet_hours = ["{start}", "{end}"]\n')
+        self.board('reminders')
+        self.assertFalse(self.sends.exists())
+
+        config.write_text(settings + 'question_reminder_quiet_hours = []\n')
+        self.agent_record('project-orchestrator', 'orchestrator-workspace', labels={'role': 'Orchestrator'})
+        self.agent_record('lead-full', 'lead-workspace', labels={'role': 'Lead', 'paseo.parent-server-id': 'nonlocal-server'})
+        self.board('reminders')
+        self.assertFalse(self.sends.exists())
+        self.agent_record('lead-full', 'lead-workspace', labels={'role': 'Lead'})
+        self.board('reminders', env={**self.env, 'PASEO_HOST': 'unreachable.example.test:1234'})
+        sends = self.wait_for_sends(1)
+        self.assertTrue(sends[0].startswith('project-orchestrator\t'))
+        self.assertIn('q-1', sends[0])
+        self.assertIn('q-2', sends[0])
+        self.board('reminders')
+        self.assertEqual(len(self.sends.read_text().splitlines()), 1)
+
     def test_question_triage_projects_state_and_preserves_first_timestamps(self):
         self.board('add', 'Question triage')
         question = self.board('ask', 'work', 'Choose scope', '--choice', 'A')['question']
@@ -642,10 +883,16 @@ esac
                   'asked_by': 'reviewer', 'asked_at': stamp, 'answer': None}
         data['items']['work']['questions'] = [legacy, {**legacy, 'id': 'q-other'}]
         path.write_text(json.dumps(data))
-        self.assertEqual(self.board('show', 'work')['item']['questions'][0], {**legacy, 'state': 'open'})
+        saved = path.read_bytes()
+        projected = self.board('show', 'work')['item']['questions'][0]
+        self.assertEqual({key: projected[key] for key in legacy}, legacy)
+        self.assertEqual(projected['state'], 'open')
+        self.assertIsNone(projected['origin_host'])
+        self.assertEqual(self.board('list', '--all')['repositories'][0]['items'][0]['questions'][0], projected)
+        self.assertEqual(path.read_bytes(), saved)
         self.assertEqual(self.board('goal', 'list')['goals'][0]['owner_waits'], [])
         answered = self.board('answer', 'work', 'q-legacy', '--text', 'A')['question']
-        self.assertEqual(answered, {**legacy, 'state': 'answered', 'answer': answered['answer']})
+        self.assertEqual(answered, {**projected, 'state': 'answered', 'answer': answered['answer']})
         self.assertEqual(answered['answer']['by'], 'lead-full')
         routed = self.board('with-owner', 'work', 'q-other')['question']
         self.assertEqual(routed['state'], 'with_owner')

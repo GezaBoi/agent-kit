@@ -658,6 +658,22 @@ For long questions, add `--headline "Short decision"` and keep the full context 
 the question text. Add `--recommend-choice N` and repeat `--choice-consequence 'N=TEXT'`
 to annotate the corresponding 1-based `--choice` entries. Existing choice strings
 remain the submitted answer values.
+Use `--blocks "Publish the guide"` to record the work a decision is holding up.
+Route each independent owner decision with `board with-owner`. The item’s
+`owner_waits` lists actionable routed questions and standalone waits. Answers
+and schedules apply to each question independently. The singular `owner_wait`
+continues to reflect the explicit `board waiting` record and existing checkpoint
+behavior.
+
+For the Board 1.0 contract, each question keeps its local `id` (`q-N`) and adds a
+globally unique `global_id`. `asker_identity` records the originating agent and
+`recipient_identity` records the intended recipient. The asker has `kind: "agent"`
+and an `id`. The recipient has `kind: "owner"` or `kind: "outside"` and a `name`.
+`origin_host` is an opaque
+identifier for the local Board state. Legacy questions receive a stable ID on
+read and have a null `origin_host`. These fields are displayed for reference.
+Routing and delivery remain machine-local.
+
 Routing also acknowledges receipt. Repeating either command preserves the first
 timestamps. Use `board answer DELIVERABLE QUESTION_ID --text "ANSWER"` directly
 when the decision is within your authority. If choices exist, `--text` requires an
@@ -665,6 +681,57 @@ exact choice. Record an off-list owner decision with
 `board answer DELIVERABLE QUESTION_ID --other "ANSWER" --by "PROJECT OWNER"`.
 It appears as **Other** in history and supports normal follow-up and resolution.
 On questions with choices, `board ask --free-text` also enables **Other…** in Work Board.
+Add context without changing a question’s state with
+`board question-note DELIVERABLE QUESTION_ID --note "CONTEXT"`. The `notes`
+entries retain their text, author (`by`), and timestamp (`at`).
+Use `board withdraw DELIVERABLE QUESTION_ID --reason "REASON"` to close an
+unanswered question and retain the reason, actor, and timestamp in `withdrawal`.
+The `ask` command warns on stderr when a similar question is still open.
+
+Use `board answer DELIVERABLE q-1 --also q-2 --text "ANSWER"` to record the
+same answer for several questions. Repeat `--also` to add questions from the
+same deliverable. All targets must accept the answer before the Board saves
+the bundle. A bundled response adds `questions` in command order and retains
+the first result in `question`.
+
+For a question waiting on an outside person, use
+`board ask DELIVERABLE "QUESTION" --waiting-on "PERSON" --check-in 3d`.
+Use the same options on `board waiting DELIVERABLE --question q-N` for an
+existing question. Omit `--question` to move an existing standalone owner wait
+outside, or add `--reason "REASON"` to create a standalone wait. Check-in intervals
+accept minutes (`m`), hours (`h`), days (`d`), or weeks
+(`w`). The Board records the person, reason, start, interval and next check-in
+in `outside_wait` as `person`, `reason`, `since`, `interval_seconds`, and
+`next_check_in_at`. The item’s `waiting_on_others` lists active outside waits
+with an optional `question_id`. The Queue shows them in **Waiting on others**.
+When all remaining work is waiting outside, `derived.outside_only` is true
+and the stale sweep skips the deliverable.
+
+Record the reply with `board outside-answer DELIVERABLE q-N --text "REPLY"`.
+Omit `q-N` for a standalone wait. Add `--handoff` to return the decision to
+the owner. If a standalone owner wait already exists, the handoff creates an
+independent owner question. Every reply keeps its person, text, recorder and time in
+`outside_answers` as `person`, `text`, `by`, and `at`. The `answer` field
+continues to record the owner decision.
+
+At each due check-in, the Board queues one prompt for the assigned agent.
+`last_check_in` records the attempt time (`at`) and `status` of `queued`,
+`unconfirmed`, or `no_agent`. Check-ins resume on the configured cadence.
+The Board also groups aged unanswered questions into one local digest per
+owning orchestrator. Each question contributes once. A scheduled question
+starts accruing age at activation, and time waiting outside is excluded.
+The digest follows the assigned agent’s verified local orchestrator ancestry.
+With no verified recipient, a question remains eligible for a later digest.
+
+Set `[work_board].question_reminder_days` in `machine.toml` to change the
+seven-day threshold. A value of `0` disables the digest. The
+`question_reminder_quiet_hours` setting defaults to `["20:00", "08:00"]` in
+the project owner’s time zone. Use two local `HH:MM` times or an empty array
+for all-day delivery. Quiet hours apply to digests. Outside check-ins follow
+their explicit cadence. Board writes and the stale sweep start the local
+reminder worker when pending work exists. `board reminders` processes due
+notifications immediately, and `board reminders --wake` starts the worker.
+
 Answered and resolved questions
 are closed to triage. Board CLI question and claim commands record state.
 After a successful CLI answer, send the asker or their Lead the question ID

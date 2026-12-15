@@ -43,6 +43,20 @@ const schedule = {
   }).optional(),
 };
 
+const outsideWait = z.object({
+  person: z.string(),
+  reason: z.string(),
+  since: timestamp,
+  interval_seconds: z.number().int().positive(),
+  next_check_in_at: timestamp,
+  last_check_in: z.object({ at: timestamp, status: z.enum(["queued", "unconfirmed", "no_agent"]) }).optional(),
+});
+const outsideAnswer = z.object({ person: z.string(), text: z.string(), by: z.string(), at: timestamp });
+const questionIdentity = z.object({ kind: z.string(), id: z.string().optional(), name: z.string().optional() });
+const ownerWaitEntry = z.object({
+  deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
+});
+
 export const boardQuestion = z.object({
   ...schedule,
   id: slug,
@@ -56,6 +70,15 @@ export const boardQuestion = z.object({
   free_text_allowed: z.boolean(),
   asked_by: z.string(),
   asked_at: timestamp,
+  global_id: z.string().optional(),
+  asker_identity: questionIdentity.optional(),
+  recipient_identity: questionIdentity.optional(),
+  origin_host: z.string().nullish(),
+  blocks: z.string().optional(),
+  outside_wait: outsideWait.optional(),
+  outside_answers: z.array(outsideAnswer).optional(),
+  notes: z.array(z.object({ text: z.string(), by: z.string(), at: timestamp })).optional(),
+  withdrawal: z.object({ reason: z.string(), by: z.string(), at: timestamp }).optional(),
   state: z.enum(["open", "seen", "with_owner", "answered", "resolved"]).optional(),
   seen_at: timestamp.optional(),
   with_owner_at: timestamp.optional(),
@@ -104,6 +127,10 @@ export const boardItem = z.object({
     design_url: designReviewUrl.optional(), design_workspace: id.optional(),
     design_preview_status: z.string().optional(),
   }).nullable(),
+  owner_waits: z.array(ownerWaitEntry).optional(),
+  waiting_on_others: z.array(outsideWait.extend({ deliverable: slug, question_id: slug.optional() })).optional(),
+  outside_wait: outsideWait.optional(),
+  outside_answers: z.array(outsideAnswer).optional(),
   blockers: z.array(z.object({ text: z.string(), severity: z.string(), since: timestamp })),
   checklist: z.array(z.object({
     id: slug,
@@ -147,6 +174,7 @@ export const boardItem = z.object({
     scheduled_only: z.boolean().optional(),
     scheduled_count: z.number().int().nonnegative().optional(),
     owner_wait_suppressed: z.boolean().optional(),
+    outside_only: z.boolean().optional(),
     open_question_count: z.number().int().nonnegative(),
     attention_suppressed: z.boolean(),
     active: z.boolean(),
@@ -196,9 +224,7 @@ const boardGoal = z.object({
   activation_at: timestamp.nullable().default(null),
   idle_hours: z.number().int().nonnegative().nullable().default(null),
   deliverables: z.array(boardItem),
-  owner_waits: z.array(z.object({
-    deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
-  })),
+  owner_waits: z.array(ownerWaitEntry),
   running_status: z.enum(["in_progress", "in_review"]).nullish(),
   live_running_status: z.enum(["in_progress", "in_review"]).nullish(),
   wait_since: timestamp.nullable(),

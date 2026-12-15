@@ -7,7 +7,7 @@ import re
 import subprocess
 from time import monotonic
 
-from . import board_store as store
+from . import board_outside, board_store as store
 
 REPO_PATH = r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+'
 PR_URL = re.compile(r'https://github\.com/(' + REPO_PATH + r')/pull/([1-9][0-9]{0,11})(?![\w-])', re.I)
@@ -109,7 +109,7 @@ def wait_findings(item, timestamp, prs):
                        message='Done deliverable has a scheduled wait or unanswered question. Verify where it belongs.',
                        **fields)
     for identifier, question in questions.items():
-        if (question['answer'] is None and question.get('resolution') is None
+        if (question['answer'] is None and question.get('resolution') is None and not board_outside.active(question)
                 and timestamp - datetime.fromisoformat(store.active_since(question, 'asked_at')) > 3*store.DAY):
             routed = store.question_state(question) == 'with_owner'
             follow_up = ('Follow up with the owner.' if routed
@@ -168,11 +168,15 @@ def goal_findings(goal, items, owner):
                    fixes=fixes)
 
     remaining = [step for step in steps if step['completed_at'] is None]
-    if not parked and not remaining and not any(item['status'] in store.RUNNING for item in items):
+    has_owner_question = any(store.question_state(question) == 'with_owner'
+                             for item in active for question in item['questions'])
+    if not parked and not remaining and not any(
+            item['status'] in store.RUNNING or board_outside.pending(item) for item in active) and not has_owner_question:
         yield dict(code='goal_without_work', message='Open goal has no remaining steps or running deliverables.',
                    fixes=[f'agent-kit board goal step add {identifier} "<next step>"'])
 
-    if any(item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold() for item in active):
+    if has_owner_question or any(
+            item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold() for item in active):
         return
     for step in remaining:
         if re.match(owner_action, step['text'], re.I):

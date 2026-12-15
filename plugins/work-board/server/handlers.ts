@@ -97,6 +97,9 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
 
 function actionableQuestion(item: BoardItem, questionId: string) {
   const question = openQuestion(item, questionId);
+  if (question.outside_wait || item.waiting_on_others?.some((wait) => wait.question_id === questionId)) {
+    throw new Error("This question is waiting on someone else. Refresh the board before acting.");
+  }
   if (question.agent_check?.state === "checking") {
     throw new Error("The agent is checking whether this question is still needed. Refresh the board before acting.");
   }
@@ -383,6 +386,9 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       if (item.status === "done" || question.state !== "with_owner" || question.derived?.scheduled) {
         throw new Error("This question is no longer waiting in Queue.");
       }
+    }
+    if (input.kind === "done" && item.waiting_on_others?.length) {
+      throw new Error("This deliverable has active outside waits.");
     }
     return cli.queueAction(location.cwd, input);
   }));

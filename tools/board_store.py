@@ -14,9 +14,11 @@ import subprocess
 import tempfile
 from time import monotonic
 import tomllib
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .agent_liveness import LIVE_STATUSES
+from . import board_outside
 from .machine import config_dir, project_overlay
 
 SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}\Z')
@@ -153,6 +155,40 @@ def board_directory():
 def ensure_private(info, mode, kind):
     if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode or not kind(info.st_mode):
         raise ValueError('board directory and files must be owned by the current user with modes 0700 and 0600')
+
+
+def origin_host(directory):
+    """Keep one opaque origin for local Board state across repositories and providers."""
+    path = directory / 'origin-host'
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        temp, name = tempfile.mkstemp(prefix='.origin-host-', dir=directory)
+        try:
+            with os.fdopen(temp, 'w', encoding='ascii') as stream:
+                stream.write(str(uuid4()) + '\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            with suppress(FileExistsError):
+                os.link(name, path)
+        finally:
+            os.unlink(name)
+        fd = os.open(path, flags)
+    with os.fdopen(fd, 'r', encoding='ascii') as stream:
+        ensure_private(os.fstat(stream.fileno()), 0o600, stat.S_ISREG)
+        try:
+            return str(UUID(stream.read(38).strip()))
+        except ValueError as exc:
+            raise ValueError('invalid Board origin host identity') from exc
+
+
+def question_identity(question, owner, global_id, host):
+    if not question.get('global_id'):
+        question['global_id'] = global_id
+    question.setdefault('asker_identity', {'kind': 'agent', 'id': question.get('asked_by')})
+    question.setdefault('recipient_identity', {'kind': 'owner', 'name': owner})
+    question.setdefault('origin_host', host)
 
 
 def read_board(directory, key):
@@ -431,12 +467,16 @@ def checkpoint_projection(item, saved, repository, repository_matches=same_repos
             next_actions.append(description)
     if next_actions and stamp >= (saved.get('_next_at') or ''):
         item['next'] = next_actions[0]
-    questions = [entry_text(entry) for entry in entries(data.get('questions'))]
-    if not item['owner_wait'] and stamp >= (saved.get('_status_at') or '') and any(questions):
+    outside = board_outside.pending(item)
+    outside_questions = {question['text'] for question in item['questions'] if board_outside.active(question)}
+    questions = [question for entry in entries(data.get('questions'))
+                 if (question := entry_text(entry)) and question not in outside_questions]
+    standalone = next((wait for identifier, wait in outside if identifier is None), None)
+    if (not item['owner_wait'] and (not standalone or stamp > standalone['since'])
+            and stamp >= (saved.get('_status_at') or '') and questions):
         item['status'] = 'waiting_on_owner'
         item['owner_wait'] = {'for': repository['project_owner'],
-                              'reason': next(question for question in questions if question),
-                              'since': stamp}
+                              'reason': questions[0], 'since': stamp}
 
 
 def question_state(question):
@@ -444,7 +484,7 @@ def question_state(question):
         return 'resolved'
     if question['answer'] is not None:
         return 'answered'
-    if question.get('with_owner_at'):
+    if question.get('with_owner_at') and not board_outside.active(question):
         return 'with_owner'
     return 'seen' if question.get('seen_at') else 'open'
 
@@ -539,7 +579,14 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
     item.setdefault('delivery_receipts', [])
     for question in item['questions']:
+        global_id = question.get('global_id')
+        if global_id is None:
+            key = [repository['repository_key'], item['deliverable'], question['id'],
+                   question.get('asked_by'), question.get('asked_at')]
+            global_id = str(uuid5(NAMESPACE_URL, 'agent-kit:work-board:' + json.dumps(key)))
+        question_identity(question, repository['project_owner'], global_id, None)
         migrate_question_preview(question)
+        question.pop('_digest_for', None)
         question['state'] = question_state(question)
         check = project_question_check(item, question, timestamp)
         question.pop('agent_check', None)
@@ -574,20 +621,22 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     open_count = sum(question['state'] in OPEN_QUESTIONS and not is_scheduled(question)
                      for question in item['questions'])
     explicit_next = item['next'] and (saved.get('_next_at') or item['next'] != DEFAULT_NEXT)
+    outside_only = not (wait or item['blockers']) and board_outside.only_waiting(saved, board_outside.pending(saved))
     scheduled_only = bool(scheduled_count) and not (
         wait or explicit_next or item['blockers'] or status in (*RUNNING, 'blocked', 'done')
         or open_count or any(question['state'] == 'answered' for question in item['questions']))
     done_at = item.get('done_at')
     done_age = timestamp - datetime.fromisoformat(done_at) if done_at else None
     item['derived'] = {
-        'stale': (status == 'planned' and age >= 7*DAY)
-                 or (status in ('in_progress', 'in_review', 'blocked') and age >= DAY),
+        'stale': not outside_only and ((status == 'planned' and age >= 7*DAY)
+                 or (status in ('in_progress', 'in_review', 'blocked') and age >= DAY)),
         'overdue': bool(wait and timestamp - datetime.fromisoformat(active_since(wait, 'since')) >= DAY),
         'waiting_on_you': bool(wait and wait['for'].casefold() == viewer.casefold()),
         'owner_wait_suppressed': item['owner_wait'] is not None and wait is None,
         'scheduled': bool(scheduled_count),
         'scheduled_count': scheduled_count,
         'scheduled_only': scheduled_only,
+        'outside_only': outside_only,
         'open_question_count': open_count,
         'attention_suppressed': item['claim'] is not None,
         'active': done_age is None or done_age < DAY,
@@ -600,6 +649,13 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
             display = project_question_preview(reference, scope, timestamp, item['owner_wait'])
             question['text'] += '\n\n' + '\n'.join(link_lines(display))
             question['preview'] = display
+    item['owner_waits'] = goal_waits(item, repository['project_owner'])
+    item['waiting_on_others'] = board_outside.projection(item)
+    for row in [item, *item['questions']]:
+        if item['status'] != 'done' and (outside := board_outside.active(row)):
+            outside.pop('_attempt', None)
+        else:
+            row.pop('outside_wait', None)
     return item
 
 
@@ -689,7 +745,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     repository_matches = repository_matches or cache(same_repository)
     deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches)
                     for item in items]
-    waits = [wait for item in deliverables for wait in goal_waits(item, repository['project_owner'])]
+    waits = [wait for item in deliverables for wait in item['owner_waits']]
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
     open_items = [item for item in deliverables if item['status'] != 'done']
     steps = project_steps(goal['steps'], deliverables)
@@ -708,6 +764,9 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     scheduled_slugs = {item['deliverable'] for item in open_items if item['derived']['scheduled_only']}
     scheduled = (bool(open_items) and len(scheduled_slugs) == len(open_items)
                  and all(step.get('deliverable') in scheduled_slugs for step in remaining))
+    outside_slugs = {item['deliverable'] for item in open_items if item['derived']['outside_only']}
+    outside_only = (bool(open_items) and len(outside_slugs) == len(open_items)
+                    and all(step.get('deliverable') in outside_slugs for step in remaining))
     blocked = any(item['status'] == 'blocked' or item['blockers'] for item in open_items)
     status = ('done' if done_at else 'active' if live else 'waiting_on_owner' if owner_waiting
               else 'scheduled' if scheduled else 'blocked' if blocked else 'idle')
@@ -727,12 +786,13 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
             'remaining_steps': remaining, 'scheduled_only': status == 'scheduled',
             'activation_at': activation, 'idle_hours': idle_hours,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
+            'outside_only': outside_only,
             'live_running_status': live_running,
             'wait_since': waits[0]['since'] if waits else None}
 
 
 def stale_goal(goal, timestamp, threshold):
-    if (goal['status'] == 'done' or goal['scheduled_only']
+    if (goal['status'] == 'done' or goal['scheduled_only'] or goal.get('outside_only')
             or (goal['implicit'] and goal['parked'] and not goal['deliverables'])):
         return None
     days = (timestamp - datetime.fromisoformat(goal['updated_at'])).days

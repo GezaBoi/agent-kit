@@ -539,6 +539,7 @@ def proposal_next(root, *, by=None):
     root, common, repo = store.context(Path(root))
     result = None
     pending_checks = False
+    pending_reminders = False
     with store.transaction(store.board_directory(), repo, root, common, preserve_repository=True) as data:
         queue = data.get(QUEUE, {})
         scope = scope_for(root, repo)
@@ -568,17 +569,20 @@ def proposal_next(root, *, by=None):
             checked['issued_owner'] = configured_owner(root, common)
             args = argparse.Namespace(verb='ask', deliverable=payload['deliverable'], by=by, id=identifier,
                                       text=review(checked, edits), choice=['Yes', 'No'], free_text=False,
-                                      schedule={}, follow_up=None)
+                                      schedule={}, follow_up=None, project_owner=checked['issued_owner'])
             actor, *_ = board.actor_context(args)
             _, asked = board.ask(item, args, stamp, actor)
             board.triage_question(item, argparse.Namespace(verb='with-owner', question_id=identifier), stamp, actor)
             checked.update(status='asked', asked_by=asked['question']['asked_by'], asked_at=stamp)
             _, pending_checks = board_question_check.reconcile(item, timestamp, board_question_check.timeout())
+            pending_reminders = board.reminders_pending({'items': {item['deliverable']: item}}, timestamp)
             activity(data, item, stamp, actor, f'Asked about instruction proposal {identifier}')
             result = summary(checked)
             break
     if pending_checks:
         board.launch_question_checks(root, repo['repository_key'])
+    if pending_reminders:
+        board.wake_reminders()
     return result
 
 

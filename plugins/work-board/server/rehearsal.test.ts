@@ -407,6 +407,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     PASEO_HOME: join(base, "paseo"),
     PASEO_AGENT_ID: "",
     AGENT_KIT_WORK_BOARD_SEND: legacySend,
+    AGENT_KIT_BOARD_REMINDER_AUTOSTART: "0",
     PYTHONDONTWRITEBYTECODE: "1",
     WORK_BOARD_TEST_ARGV: argvLog,
     WORK_BOARD_TEST_CLI: join(kit, "agent-kit"),
@@ -1009,7 +1010,7 @@ test("Queue puts linked owner decisions first and separates questions being chec
   const attention = queueAttention(repositories, workspaces ?? [], mergeQueue(updated.cards, live), updated.later);
   assert.equal(attention.waiting, 2);
   assert.equal(attention.later, 0);
-  assert.deepEqual(attention.projects, [{ key: repo.repository_key, label: repo.project, waiting: 2, later: 0 }]);
+  assert.deepEqual(attention.projects, [{ key: repo.repository_key, label: repo.project, waiting: 2, later: 0, outside: 0 }]);
   assert.equal(attention.byWorkspace.get("main"), 1);
   assert.equal(attention.byWorkspace.get("linked"), 1);
   const board = { repositories, workspaces };
@@ -1114,6 +1115,50 @@ test("Queue headings keep legacy text and render sequential lettered parts", () 
     parts: ["Check [part (b) evidence](evidence.md)", "Confirm [the logs](logs.md)"] });
   assert.deepEqual(questionCopy({ text: "Preserve item (a) for later." }),
     { headline: "Preserve item (a) for later.", details: "", parts: [] });
+});
+
+test("outside waits stay visible in compact Queue data and reject owner actions", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the sign layout");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  const answer = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(answer);
+  f.cli(f.repo, "waiting", "work", "--question", "q-rate", "--waiting-on", "Print shop", "--check-in", "3d");
+  f.cli(f.repo, "question-note", "work", "q-rate", "--note", "Check the latest proof");
+  f.cli(f.foreign, "waiting", "work", "--reason", "Confirm room access", "--waiting-on", "Venue desk", "--check-in", "1d");
+  const current = await f.actionTarget();
+  const data = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const { projection, attention } = queueSourceModel(data, { cards: [], complete: true });
+  assert.deepEqual(projection.outside.map((row) => [row.wait.person, row.question?.id]), [
+    ["Venue desk", undefined], ["Print shop", "q-rate"],
+  ]);
+  assert.equal(attention.waiting, 1);
+  assert.equal(attention.projects.filter(({ waiting, outside }) => waiting === 0 && outside === 1).length, 1);
+  const question = projection.outside[1].question!;
+  assert.ok(question.global_id);
+  assert.ok(question.origin_host);
+  assert.deepEqual(question.recipient_identity, { kind: "outside", name: "Print shop" });
+  assert.equal(question.notes?.[0].text, "Check the latest proof");
+
+  f.hooks.onRefresh = () => assert.fail("Outside wait resolved an answer recipient");
+  const outside = /waiting on someone else/;
+  await assert.rejects(f.rpc(boardPreviewRpc, { ...answer, ...current }), outside);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, ...current, text: "Per-IP", confirmedRecipients }), outside);
+  await assert.rejects(f.rpc(boardQueueActionRpc, {
+    ...current, kind: "defer-question", questionId: "q-rate", notBefore: "2099-01-02",
+  }), outside);
+  const wait = projection.cards.find(({ kind }) => kind === "wait");
+  assert.ok(wait?.kind === "wait");
+  await assert.rejects(f.rpc(boardQueueActionRpc, { ...current, kind: "done", waitSince: wait.wait.since }),
+    /active outside waits/);
+  assert.deepEqual(f.messages, []);
+
+  f.cli(f.repo, "outside-answer", "work", "q-rate", "--text", "Either layout is printable", "--handoff");
+  const after = projectQueue((await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true })).repositories);
+  assert.equal(after.outside.length, 1);
+  const returned = after.cards.find(({ kind }) => kind === "question");
+  assert.ok(returned?.kind === "question");
+  assert.equal(returned.question.outside_answers?.[0].text, "Either layout is printable");
 });
 
 test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {

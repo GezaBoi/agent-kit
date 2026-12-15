@@ -112,18 +112,19 @@ function Count({ label, count }: CountProps) {
     fontWeight: "700", fontSize: 12, fontVariant: ["tabular-nums"] }}>{count}</Text>;
 }
 
-export function QueueCountControl({ label, count, selected, press, projectKey, disabled }: CountProps & {
+export function QueueCountControl({ label, count, selected, press, projectKey, disabled }: {
+  label: string; count?: number;
   selected: boolean; press: () => void; projectKey?: string; disabled?: boolean;
 }) {
   const colors = useColors();
   return <Pressable onPress={press} disabled={disabled} accessibilityRole="button"
-    accessibilityState={{ selected, disabled }} accessibilityLabel={`${label}, ${count}`}
+    accessibilityState={{ selected, disabled }} accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
     style={({ pressed }) => ({ flexDirection: "row", flexShrink: 0, alignItems: "center", gap: 6,
       minHeight: 44, paddingHorizontal: 10, borderWidth: 1, borderRadius: 8,
       borderColor: selected ? colors.accent : colors.border, backgroundColor: selected || pressed ? colors.surface2 : colors.surface0 })}>
     {projectKey && <ProjectDot projectKey={projectKey} />}
     <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: selected ? "700" : "500" }}>{label}</Text>
-    <Count label="requests" count={count} />
+    {count !== undefined && <Count label="requests" count={count} />}
   </Pressable>;
 }
 

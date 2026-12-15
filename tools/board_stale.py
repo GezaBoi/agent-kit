@@ -9,7 +9,7 @@ import subprocess
 import sys
 from time import monotonic
 
-from . import board_store as store
+from . import board_outside, board_store as store
 
 OWNER_CHECK_STATUSES = ('planned', 'in_progress')
 OPEN_STATUSES = (*OWNER_CHECK_STATUSES, 'in_review', 'blocked', 'waiting_on_owner')
@@ -39,6 +39,8 @@ def owner_activity(boards):
 def owner_finding(item, activity, timestamp, idle_hours):
     owner = item.get('owner')
     if item['status'] not in OWNER_CHECK_STATUSES or not isinstance(owner, str) or owner not in activity:
+        return None
+    if board_outside.only_waiting(item, board_outside.pending(item)):
         return None
     evidence = activity[owner]
     status = evidence['status']

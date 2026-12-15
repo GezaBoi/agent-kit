@@ -14,10 +14,11 @@ import { LaterRow } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
+import { OutsideAnswers, QuestionBlocks, QuestionDetails } from "./question-details";
 import {
   checkOutcome, choiceActions, mergeQueue, projectQueue, questionCopy, queueActionScope, queueConnectionState,
   queueItemSummary, queueProjectFor, queueToday,
-  type MergeApprovalCard, type QueueAnswer, type QueueCard, type QueueProject,
+  type MergeApprovalCard, type QueueAnswer, type QueueCard, type QueueOutside, type QueueProject,
 } from "./queue-data";
 import {
   ProjectLabel, QueueBody, QueueCardHeader, QueueChoices, QueueCountControl, QueueDisclosure, QueueIndex, QueueLayout,
@@ -49,6 +50,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const [project, setProject] = useState<QueueProject | null>(null);
   const [selected, setSelected] = useState<string>();
   const [showChecking, setShowChecking] = useState(false);
+  const [showOutside, setShowOutside] = useState(false);
   const [skipped, setSkipped] = useState<ReadonlySet<string>>(() => new Set());
   const [lastAnswerKey, setLastAnswerKey] = useState<string>();
   const [showHistory, setShowHistory] = useState(false);
@@ -95,15 +97,16 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const skippedCount = filtered.length - available.length;
   const index = card ? available.indexOf(card) : 0;
   const laterRows = projection.later.filter(({ project: rowProject }) => projectMatches(rowProject.key));
+  const outsideRows = projection.outside.filter(({ project: rowProject }) => projectMatches(rowProject.key));
   const connection = queueConnectionState(online, board, live);
   const pager: QueuePager = {
     index, size: available.length, disabled: pending,
     previous: index > 0 ? () => select(available[index - 1].key) : undefined,
     next: index + 1 < available.length ? () => select(available[index + 1].key) : undefined,
   };
-  const displayedProjects = attention.projects.filter((row) => row[tab] || row.key === project?.key);
+  const displayedProjects = attention.projects.filter((row) => row[tab] || row.outside || row.key === project?.key);
   if (project && !displayedProjects.some((row) => row.key === project.key)) {
-    displayedProjects.push({ ...project, waiting: 0, later: 0 });
+    displayedProjects.push({ ...project, waiting: 0, later: 0, outside: 0 });
   }
   displayedProjects.sort((a, b) => b[tab] - a[tab] || a.label.localeCompare(b.label));
   const currentGoal = card?.kind === "question" || card?.kind === "wait"
@@ -204,7 +207,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const chips = <>
     <QueueCountControl label="All projects" count={attention[tab]} selected={!project}
       disabled={pending} press={() => filter(null)} />
-    {displayedProjects.map((row) => <QueueCountControl key={row.key} label={row.label} count={row[tab]}
+    {displayedProjects.map((row) => <QueueCountControl key={row.key} label={row.label} count={row[tab] || undefined}
       projectKey={row.key} selected={project?.key === row.key} disabled={pending} press={() => filter(row)} />)}
   </>;
   return <View style={{ width: "100%" }} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
@@ -237,6 +240,11 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       {displayedProjects.length > 0 && (compact
         ? <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6, paddingVertical: 2 }}>{chips}</ScrollView>
         : <View style={styles.row}>{chips}</View>)}
+      {projection.outside.length > 0 && <QueueDisclosure label={`Waiting on others (${outsideRows.length})`}
+        expanded={showOutside} press={() => setShowOutside(!showOutside)}>
+        {outsideRows.map((row) => <OutsideRow key={row.key} row={row} compact={compact} />)}
+        {!outsideRows.length && <Copy tone="muted">No outside waits in this project</Copy>}
+      </QueueDisclosure>}
       {projection.checking.length > 0 && <QueueDisclosure
         label={`Being checked (${projection.checking.length})${project ? " · All projects" : ""}`}
         expanded={showChecking} press={() => setShowChecking(!showChecking)}>
@@ -291,6 +299,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
           </Copy>}
           {row.question.resolution && <Copy tone="muted"><BoardLinks text={row.question.resolution.note}
             target={itemFileTarget(row.item)} /></Copy>}
+          <QuestionBlocks text={row.question.blocks} target={itemFileTarget(row.item)} />
+          <QuestionDetails question={row.question} target={itemFileTarget(row.item)} />
           {"delivery" in row && <AnswerStatus row={row} />}
         </Card>)}
         {history.length > historyLimit && <Button label="Show more" quiet press={() => setHistoryLimit(historyLimit + 10)} />}
@@ -308,6 +318,38 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
 function QueueEmpty({ connection, label }: { connection: ReturnType<typeof queueConnectionState>; label: string }) {
   if (connection === "ready") return <Card><Copy heading="section">{label}</Copy></Card>;
   return connection === "loading" ? <Copy tone="muted">Loading Queue…</Copy> : null;
+}
+
+function OutsideRow({ row, compact }: { row: QueueOutside; compact: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const { item, question, project, wait } = row;
+  const target = itemFileTarget(item);
+  const title = question ? questionCopy(question).headline : wait.reason;
+  const due = Date.parse(wait.next_check_in_at) <= Date.now();
+  const next = new Date(wait.next_check_in_at).toLocaleString(undefined, {
+    weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+  });
+  return <Card muted>
+    <View style={compact ? styles.stack : { flexDirection: "row", alignItems: "center", gap: 16 }}>
+      <View style={compact ? styles.stack : { flex: 2, minWidth: 0, gap: 4 }}>
+        <ProjectLabel project={project} />
+        <Copy heading="item"><BoardLinks text={title} target={target} /></Copy>
+      </View>
+      <View style={compact ? styles.stack : { flex: 1, minWidth: 0, gap: 4 }}>
+        <Copy>{wait.person}</Copy>
+        <Copy tone={due ? "warning" : "muted"}>{due ? "Check-in due" : `Check-in ${next}`}</Copy>
+        {wait.last_check_in?.status === "no_agent" && <Copy tone="warning">No agent for the last check-in</Copy>}
+        {wait.last_check_in?.status === "unconfirmed" && <Copy tone="warning">Last check-in delivery unconfirmed</Copy>}
+      </View>
+    </View>
+    {question ? <>
+      <QuestionBlocks text={question.blocks} target={target} />
+      <QuestionDetails question={question} target={target} />
+    </> : <QueueDisclosure label="Wait details" expanded={expanded} press={() => setExpanded(!expanded)}>
+      <Copy tone="muted"><BoardLinks text={item.title} target={target} /></Copy>
+      <OutsideAnswers answers={item.outside_answers} target={target} />
+    </QueueDisclosure>}
+  </Card>;
 }
 
 function AnswerStatus({ row }: { row: QueueAnswer }) {
@@ -374,6 +416,7 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
   const agentId = question?.asked_by ?? item.owner;
   const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
     !answer && (state === "with_owner" || derived?.scheduled));
+  const waitingOutside = Boolean(item.waiting_on_others?.length);
   const since = card.kind === "question" ? ownerQuestionSince(card.question) : card.wait.since;
   const linked = question?.id === item.owner_wait?.question_id ? item.owner_wait : null;
   const otherWait = Boolean(question && item.owner_wait?.question_id && !linked);
@@ -423,6 +466,7 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
       <BoardLinks text={item.title} target={files} />
     </Copy>
     <Copy heading="section"><BoardLinks text={content.headline} target={files} /></Copy>
+    {question && <QuestionBlocks text={question.blocks} target={files} />}
     {content.details && <Copy><BoardLinks text={content.details} target={files} /></Copy>}
     {content.parts.length > 0 && <View role="list" style={styles.stack}>
       {content.parts.map((part, partIndex) => <View role="listitem" key={partIndex} style={{ flexDirection: "row", gap: 6 }}>
@@ -442,7 +486,8 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
     {designReview && !navigation?.openBrowser &&
       <Copy tone="warning">Workspace browser is unavailable on this platform.</Copy>}
     {!target && <Copy tone="warning">Open this project in its Paseo workspace to act on this card.</Copy>}
-    {doneBlocked && <Copy tone="muted">This deliverable has unanswered owner or scheduled questions. Skip this wait to keep working through Queue.</Copy>}
+    {(doneBlocked || waitingOutside) && card.kind === "wait" &&
+      <Copy tone="muted">This deliverable still has open waits. Skip this wait to keep working through Queue.</Copy>}
     {question && !scheduling && <>
       {question.choices.slice(0, choiceActions.length).map((choice, index) => <ChoiceBinding key={index}
         id={choiceActions[index]} scope={scope} enabled={desktop && accept && !inputFocused} answer={() => answer(choice)} />)}
@@ -469,13 +514,15 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
         <Button label="Cancel" disabled={busy} press={() => { setScheduling(false); setInputFocused(false); }} />
       </View>
     </View> : <View style={styles.row}>
-      {card.kind === "wait" && <Button label="Done" primary disabled={locked || !target || doneBlocked} press={markDone} />}
+      {card.kind === "wait" && <Button label="Done" primary disabled={locked || !target || doneBlocked || waitingOutside} press={markDone} />}
       <Button label="Later" quiet disabled={locked || !target} press={() => setScheduling(true)} />
       {designReview && <Button label="Review design" disabled={locked || !navigation?.openBrowser} press={reviewDesign} />}
       <ChatButton target={agentId ? target : null} quiet disabled={locked}
         destination={question ? { kind: "asker", questionId: question.id } : { kind: "owner" }} />
       <Button label="Skip" quiet disabled={busy} press={skip} />
     </View>}
+    {question ? <QuestionDetails question={question} target={files} />
+      : <OutsideAnswers answers={item.outside_answers} target={files} />}
   </Card>;
 }
 

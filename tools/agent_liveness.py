@@ -46,12 +46,12 @@ def agent_directory():
     return Path(os.environ.get('PASEO_HOME') or Path.home()/'.paseo').expanduser()/'agents'
 
 
-def paseo_json(args, *, seconds=1.5, limit=64 * 1024):
+def paseo_json(args, *, seconds=1.5, limit=64 * 1024, env=None):
     """Read one bounded Paseo JSON response, abstaining on errors or truncation."""
     output = bytearray()
     deadline = monotonic() + seconds
     try:
-        with subprocess.Popen(['paseo', *args], stdin=subprocess.DEVNULL,
+        with subprocess.Popen(['paseo', *args], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 with selectors.DefaultSelector() as selector:

@@ -8,6 +8,7 @@ import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
 import { boardKey, errorText, goalKey, recipientName, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
+import { QuestionBlocks, QuestionDetails } from "./question-details";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
@@ -127,8 +128,9 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const [draft, setDraft] = useState("");
   const [responding, setResponding] = useState(false);
   const checking = question.agent_check?.state === "checking";
+  const outside = question.outside_wait;
   const closed = Boolean(question.answer || question.resolution);
-  const input = responding && target && !closed && !checking
+  const input = responding && target && !closed && !checking && !outside
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
   const preview = usePreview(input);
@@ -144,20 +146,23 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   return <Card muted={Boolean(question.answer)}>
     <View style={styles.row}>
       <Copy tone="muted">{askMeta}{question.id} · Asked {age(question.asked_at, now)}</Copy>
-      {state === "open" && <Chip>Open</Chip>}
-      {state === "seen" && <Chip>Seen</Chip>}
-      {state === "with_owner" && <Chip tone="warning">{checking ? "Being checked" : "With owner"}</Chip>}
+      {outside && <Chip>Waiting on others</Chip>}
+      {!outside && state === "open" && <Chip>Open</Chip>}
+      {!outside && state === "seen" && <Chip>Seen</Chip>}
+      {!outside && state === "with_owner" && <Chip tone="warning">{checking ? "Being checked" : "With owner"}</Chip>}
       {state === "waiting" && <Chip>Answered · Waiting for agent</Chip>}
       {state === "overdue" && <Chip tone="warning">Answered · Waiting for agent</Chip>}
-      {state === "resolved" && <Chip tone="success">{question.resolution?.superseded_by ? "Superseded" : "Resolved"}</Chip>}
+      {state === "resolved" && <Chip tone="success">{question.withdrawal ? "Withdrawn" : question.resolution?.superseded_by ? "Superseded" : "Resolved"}</Chip>}
       {state === "followed-up" && <Chip>Resolved · Followed up</Chip>}
     </View>
     <Copy heading="item"><BoardLinks text={question.text} target={files} /></Copy>
+    <QuestionBlocks text={question.blocks} target={files} />
+    {outside && <Copy tone="muted">{outside.person} · Check-in {new Date(outside.next_check_in_at).toLocaleString()}</Copy>}
     {question.answer && <>
       <Copy tone="muted">{question.answer.by} · {question.answer.other && "Other: "}
         <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
     </>}
-    {!closed && !checking && <>
+    {!closed && !checking && !outside && <>
         {target && !responding ? <Button label="Answer…" press={() => setResponding(true)} /> : target ? <>
           {question.choices.length > 0 && <View accessibilityRole="radiogroup" style={styles.row}>
             {question.choices.map((label, index) => <Choice key={index} text={label} target={files} radio
@@ -181,6 +186,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
         </> : <Copy tone="muted">Open the work board from the intended workspace’s Command Center to answer.</Copy>}
       </>}
     {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
+    <QuestionDetails question={question} target={files} />
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
     <DeliveryStatus item={item} questionId={question.id} />
   </Card>;

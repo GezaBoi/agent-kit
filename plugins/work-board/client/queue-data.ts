@@ -15,6 +15,11 @@ export type QueueCard = ItemRow & (
   { kind: "question"; question: Question } | { kind: "wait"; wait: OwnerWait }
 );
 type QueueQuestion = Extract<QueueCard, { kind: "question" }>;
+export type QueueOutside = ItemRow & {
+  project: QueueProject;
+  wait: NonNullable<BoardItem["waiting_on_others"]>[number];
+  question?: Question;
+};
 type Approval = RpcOutput<typeof boardMergeApprovalsRpc>["approvals"][number];
 export type MergeApprovalCard = ItemRow & { kind: "merge-approval"; approval: Approval; wait: OwnerWait };
 type AnswerRow = ItemRow & { question: Question & { answer: NonNullable<Question["answer"]> } };
@@ -51,6 +56,7 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
   const later: (ReturnType<typeof laterRows>[number] & { title: string; target: FileTarget; project: QueueProject })[] = [];
   const answers: QueueAnswer[] = [];
   const resolved: QueueResolution[] = [];
+  const outside: QueueOutside[] = [];
   for (const repo of repositories) {
     for (const item of repo.items) {
       for (const question of item.questions) {
@@ -60,11 +66,16 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         } else if (question.resolution) {
           resolved.push({ repo, item, question: { ...question, resolution: question.resolution },
             key: questionKey(item, question.id) });
-        } else if (question.agent_check?.state === "checking" && item.status !== "done") {
+        } else if (!question.outside_wait && question.agent_check?.state === "checking" && item.status !== "done") {
           checking.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
         }
       }
       if (item.status === "done") continue;
+      for (const wait of item.waiting_on_others ?? []) {
+        const question = item.questions.find(({ id }) => id === wait.question_id);
+        outside.push({ repo, item, project: boardProject(repo), wait, question,
+          key: questionKey(item, wait.question_id ?? "outside/standalone") });
+      }
       for (const question of ownerQuestions(item)) {
         questions.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
       }
@@ -86,7 +97,9 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
   const stamp = ({ question }: QueueHistory) => Date.parse(question.answer?.at ?? question.resolution?.at ?? "");
   history.sort((a, b) => stamp(b) - stamp(a));
   checking.sort((a, b) => ownerQuestionOrder(a.question, b.question));
-  return { cards: [...prioritizeOwnerWait(questions), ...waits], later, checking, answers, history };
+  outside.sort((a, b) => Date.parse(a.wait.next_check_in_at) - Date.parse(b.wait.next_check_in_at)
+    || a.key.localeCompare(b.key));
+  return { cards: [...prioritizeOwnerWait(questions), ...waits], later, checking, answers, history, outside };
 }
 
 // Keep each deliverable's chronological slots, with its linked request first.
@@ -123,6 +136,7 @@ export function queueAttention(
   workspaces: readonly QueueWorkspace[],
   cards: readonly ActiveQueueCard[],
   later: ReturnType<typeof projectQueue>["later"],
+  outside: readonly QueueOutside[] = [],
 ) {
   const byWorkspace = new Map<string, number>();
   const byKey = new Map(repositories.map((repo) => [repo.repository_key, repo]));
@@ -141,10 +155,10 @@ export function queueAttention(
     return card.kind === "live" ? card.workspaceId
       : byCheckout.get(checkoutKey(card.repo.repository_key, card.item.worktree));
   }
-  const projects = new Map<string, QueueProject & { waiting: number; later: number }>();
+  const projects = new Map<string, QueueProject & { waiting: number; later: number; outside: number }>();
   const projectForCard = new Map<string, QueueProject>();
-  function count(project: QueueProject, tab: "waiting" | "later") {
-    const row = projects.get(project.key) ?? { ...project, waiting: 0, later: 0 };
+  function count(project: QueueProject, tab: "waiting" | "later" | "outside") {
+    const row = projects.get(project.key) ?? { ...project, waiting: 0, later: 0, outside: 0 };
     row[tab]++;
     projects.set(project.key, row);
   }
@@ -164,6 +178,7 @@ export function queueAttention(
     if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
   }
   for (const { project } of later) count(project, "later");
+  for (const { project } of outside) count(project, "outside");
   return { waiting: cards.length, later: later.length, projects: [...projects.values()],
     projectForCard, byWorkspace };
 }
@@ -205,7 +220,8 @@ export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirect
     boardProjections.set(board, projection);
   }
   const boardCards = projection.cards;
-  const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards), projection.later);
+  const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards),
+    projection.later, projection.outside);
   const model = { projection, boardCards, attention };
   byLive.set(live, model);
   return model;
