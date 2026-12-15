@@ -1,29 +1,39 @@
 #!/usr/bin/env python3
 """Privacy-preserving context cost audit for Codex and Claude Code transcripts."""
+from bisect import bisect_right
 import collections
 import datetime as dt
-import glob
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import shlex
 import statistics
 import time
+from itertools import chain
 from pathlib import Path
 
-from tools import claude_usage
-from tools.codex_usage import as_object, session_uuid, token_counts
+from tools import claude_usage, codex_usage, usage_report
 from tools.machine_setup import Snapshot, atomic_write
 from tools.orchestrator import local_paseo_home
 from tools.quota_log import state_directory
 from tools.usage_paths import provider_directories
+from tools.usage_pricing import (ReportCostBudget, coverage_status, covered_dollars,
+                                 price_call, rate_table, reviewer_options, token_cost)
+from tools.usage_records import ReadDiagnostics, as_object, display_id, text, transcript_streams
 
 START = END = dt.date.today()
 
 
 TEST_WORDS = ("test", "qa", "check", "lint", "e2e", "spec", "verify")
+
+NAMED_TOOLS = {"askuserquestion":"user:ask","websearch":"web:search","webfetch":"web:fetch","toolsearch":"agent:meta","skill":"agent:meta","agent":"agent:delegate","sendmessage":"agent:message","taskstop":"agent:control","schedulewakeup":"agent:control","monitor":"agent:control","listagents":"paseo:agent","wait":"agent:wait","sleep":"agent:wait","spawn_agent":"agent:delegate","followup_task":"agent:delegate","send_message":"agent:message"}
+READ_TOOLS = ("read", "readfile", "cat", "sed", "head", "tail")
+WRITE_TOOLS = ("edit", "write", "apply_patch", "patch")
+SEARCH_TOOLS = ("grep", "rg", "glob", "find")
+SHELL_TOOLS = ("bash", "shell", "exec")
 
 
 def command_parts(command):
@@ -62,15 +72,14 @@ def classify(name, command=""):
         if "workspace" in method or "terminal" in method: return "paseo:workspace"
         if "schedule" in method: return "paseo:schedule"
         return "paseo:other"
-    named={"askuserquestion":"user:ask","websearch":"web:search","webfetch":"web:fetch","toolsearch":"agent:meta","skill":"agent:meta","agent":"agent:delegate","sendmessage":"agent:message","taskstop":"agent:control","schedulewakeup":"agent:control","monitor":"agent:control","listagents":"paseo:agent","wait":"agent:wait","sleep":"agent:wait","spawn_agent":"agent:delegate","followup_task":"agent:delegate","send_message":"agent:message"}
-    if n in named:return named[n]
-    if n in ("read", "readfile", "cat", "sed", "head", "tail"):
+    if n in NAMED_TOOLS: return NAMED_TOOLS[n]
+    if n in READ_TOOLS:
         return "read:cat/sed"
-    if n in ("edit", "write", "apply_patch", "patch"):
+    if n in WRITE_TOOLS:
         return "patch"
-    if n in ("grep", "rg", "glob", "find"):
+    if n in SEARCH_TOOLS:
         return "search:rg"
-    if n in ("bash", "shell", "exec"):
+    if n in SHELL_TOOLS or n == "exec_command":
         fallback=None
         for a in command_parts(command):
             while a and Path(a[0]).name in ("env", "command", "sudo"):
@@ -112,10 +121,6 @@ def classify(name, command=""):
     return "other"
 
 
-def carry_cost(size, later_calls, cached_rate):
-    return max(0, int(size)) * max(0, int(later_calls)) * float(cached_rate or 0)
-
-
 def context_size(call):
     return int(call.get("input", 0)) + int(call.get("cached", 0)) + int(call.get("cacheCreate", 0))
 
@@ -124,50 +129,69 @@ def sharp_context_drop(previous, current):
     return previous >= 4096 and current < previous * 0.7 and previous-current >= 2048
 
 
-def attribute_carry(calls, tools):
+def attribute_carry(calls, tools, cost_budget=None):
     """Use measured context growth and cached-token budgets to bound carried output."""
-    contexts=[context_size(c) for c in calls]
-    by_call=collections.defaultdict(list)
+    cost_budget = cost_budget if cost_budget is not None else ReportCostBudget()
+    contexts = [context_size(c) for c in calls]
+    by_call = collections.defaultdict(list)
+    call_orders = [call.get("order") for call in calls]
     for t in tools:
-        t["carryCost"]=0.
-        source=t.get("callIndex", -1); receipt=source+1
-        if source < 0 or receipt >= len(calls):
-            t["attributedSize"]=0; t["carryCost"]=0.; continue
-        by_call[receipt].append(t)
-    active=[]; total=0.; cached_total=0.
-    for i,call in enumerate(calls):
-        if i and (call.get("epoch") != calls[i-1].get("epoch") or sharp_context_drop(contexts[i-1],contexts[i])):
-            active=[]
+        t.update(carryCost=0.0, attributedSize=0, pricedCarry=False, unpricedCarry=False)
+        source = t.get("callIndex", -1)
+        if not 0 <= source < len(calls) - 1:
+            continue
+        receipt = source + 1
+        output_order = t.get("outputOrder")
+        if output_order is not None and call_orders[source] is not None:
+            receipt = bisect_right(call_orders, output_order, lo=receipt)
+        origin = calls[source].get("epoch")
+        if (receipt < len(calls) and calls[receipt].get("epoch") == origin
+                and t.get("epoch", origin) == origin and t.get("outputEpoch", origin) == origin):
+            by_call[receipt].append(t)
+    active = []
+    total = cached_total = 0.0
+    for i, call in enumerate(calls):
+        if i and (call.get("epoch") != calls[i-1].get("epoch") or sharp_context_drop(contexts[i-1], contexts[i])):
+            active = []
         if i in by_call:
-            growth=max(0,contexts[i]-contexts[i-1]) if i else 0
+            growth = max(0, contexts[i]-contexts[i-1]) if i else 0
             for t in by_call[i]:
-                size=min(max(0,int(t.get("size",0))),growth)
-                t["attributedSize"]=size
-                growth-=size
-                if size: active.append(t)
-        budget=max(0,int(call.get("cached",0)))
-        cached_rate=call["cacheReadRate"]
-        cached_total+=budget*cached_rate
+                size = min(max(0, int(t.get("size", 0))), growth)
+                t["attributedSize"] = size
+                growth -= size
+                if size:
+                    active.append(t)
+        budget = call["cached"]
+        cached_rate = call["cacheReadRate"]
+        cached_cost = token_cost(budget, cached_rate)
+        if cached_cost is not None and not cost_budget.include(cached_cost):
+            cached_cost = None
+        call["cachedInputCost"] = cached_cost
+        call["carriedTokens"] = 0
+        remaining_cost = cached_cost
+        cached_total += cached_cost or 0
         for t in active:
-            amount=min(int(t.get("attributedSize",0)),budget)
-            cost=amount*cached_rate
-            t["carryCost"] = t.get("carryCost",0.) + cost
-            total+=cost; budget-=amount
-            if not budget: break
-    return total, cached_total
-
-
-def load_json(path, default=None):
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
+            if not budget:
+                break
+            amount = min(t["attributedSize"], budget)
+            budget -= amount
+            call["carriedTokens"] += amount
+            if remaining_cost is None:
+                t["unpricedCarry"] = True
+                continue
+            t["pricedCarry"] = True
+            cost = min(token_cost(amount, cached_rate), remaining_cost)
+            remaining_cost -= cost
+            t["carryCost"] += cost
+            total += cost
+    # The per-call cap bounds dollars. Clamp accumulated floating-point drift.
+    return min(total, cached_total), cached_total
 
 
 def day(value):
     try:
         return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone().date()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OSError, OverflowError):
         return None
 
 
@@ -179,18 +203,66 @@ def approx_size(value):
     return max(1, len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) // 4)
 
 
-def safe_tool(name, command, output, path_hint=None):
-    if str(name).casefold() == "bash": name = "shell"
-    if not path_hint and command:
-        try:
-            argv=shlex.split(command, posix=True)
-            exe=Path(argv[0]).name if argv else ""
-            if exe in ("cat","sed","head","tail") and len(argv)>1: path_hint=argv[-1]
-        except ValueError: pass
-    return {"name": str(name or "unknown")[:60], "category": classify(name, command),
+def shell_read_paths(command):
+    """Recognize simple literal reads with an unambiguous file operand."""
+    command = text(command, "")
+    if re.search(r"[\n\r;&|<>$`*?\[\]{}~\\#]", command):
+        return ()
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return ()
+    if len(args) < 2:
+        return ()
+    exe, *operands = args
+    exe = Path(exe).name
+    if exe == "sed":
+        if operands and operands[0] == "-n":
+            operands.pop(0)
+        if not operands or not re.fullmatch(r"(?:[0-9]+(?:,[0-9]+)?)?p", operands.pop(0)):
+            return ()
+    elif exe in ("head", "tail"):
+        if len(operands) >= 2 and operands[0] in ("-n", "-c") and operands[1].isdigit():
+            del operands[:2]
+    elif exe != "cat":
+        return ()
+    if operands and operands[0] == "--":
+        operands.pop(0)
+    elif any(path.startswith("-") for path in operands):
+        return ()
+    return tuple(operands) if "-" not in operands else ()
+
+
+def read_hashes(paths, cwd, workdir):
+    cwd = text(cwd, "")
+    if workdir := text(workdir):
+        cwd = os.path.join(cwd, workdir)
+    hashes = set()
+    for path in paths:
+        path = text(path)
+        if not path or (not os.path.isabs(path) and not os.path.isabs(cwd)):
+            return set()
+        resolved = os.path.normpath(os.path.join(cwd, path))
+        hashes.add(hashlib.sha256(resolved.encode("utf-8")).hexdigest())
+    return hashes
+
+
+def safe_tool(name, command, output, path_hint=None, *, cwd=None, workdir=None):
+    tool = text(name, "").casefold()
+    category = classify(tool, command)
+    if tool in SHELL_TOOLS:
+        tool = "shell"
+    elif tool.startswith("mcp__paseo__"):
+        tool = "paseo"
+    elif (tool not in NAMED_TOOLS and tool not in READ_TOOLS and tool not in WRITE_TOOLS
+          and tool not in SEARCH_TOOLS and tool != "exec_command"):
+        tool = "other"
+    paths = ()
+    if category == "read:cat/sed":
+        paths = (path_hint,) if tool in READ_TOOLS else shell_read_paths(command)
+    return {"name": tool, "category": category,
             "size": approx_size(output), "sizeBasis": "chars/4",
-            "fileHash": hashlib.sha256(str(path_hint).encode()).hexdigest() if path_hint else None,
-            "extension": Path(str(path_hint)).suffix.lower() if path_hint else None,
+            "fileHashes": read_hashes(paths, cwd, workdir),
             "explicitTruncationMarker": output_has_truncation_marker(output)}
 
 
@@ -200,156 +272,252 @@ def output_has_truncation_marker(value):
     return bool(re.search(r"(?:\[.{0,30}(?:truncated|output omitted|content omitted).{0,30}\]|(?:output|content) (?:was )?truncated|\.\.\.\s*\(truncated\))",value,re.I))
 
 
-def parse_claude(files, metadata):
-    sessions = {}
-    for fn in files:
-        try:
-            if dt.datetime.fromtimestamp(os.stat(fn).st_mtime).date() < START: continue
-        except OSError: continue
-        # Subagent transcripts have their own stem and must remain separate cost units.
-        sid = Path(fn).stem
-        rec = sessions.setdefault(sid, {"provider":"claude-code", "calls":[], "tools":[], "compactions":0,
-                                        "title":metadata.get(sid,{}).get("title", "Claude Code session"),
-                                        "project":metadata.get(sid,{}).get("project", "unknown"),
-                                        "role":metadata.get(sid,{}).get("role", "Claude Code User"), "model":"unknown"})
-        tool_lookup={}; epoch=0
-        message_calls = {}
-        try:
-            for line in open(fn, encoding="utf-8"):
-                try: x=json.loads(line)
-                except ValueError: continue
-                d=day(x.get("timestamp"))
-                if not d: continue
-                in_window = START <= d <= END
-                if in_window and x.get("type") == "system" and x.get("subtype") == "compact_boundary": rec["compactions"] += 1; epoch+=1
-                if in_window and x.get("type") == "user":
-                    for b in (x.get("message") or {}).get("content",[]) if isinstance((x.get("message") or {}).get("content"),list) else []:
-                        if isinstance(b,dict) and b.get("type")=="tool_result":
-                            t=tool_lookup.get(b.get("tool_use_id"))
-                            if t:
-                                t["size"]=approx_size(b.get("content")); t["sizeBasis"]="chars/4"
-                                t["explicitTruncationMarker"]=output_has_truncation_marker(b.get("content"))
-                    continue
-                if x.get("type") != "assistant": continue
-                m=x.get("message") or {}; u=m.get("usage") or {}; model=m.get("model") or "unknown"
-                if not u: continue
-                identity = claude_usage.message_identity(m, x)
-                calls = rec["calls"]
-                call_index = len(calls) if in_window else None
-                if identity is not None:
-                    call_index = message_calls.setdefault(identity, call_index)
-                if call_index is None:
-                    continue
-                counts = claude_usage.token_counts(u)
-                keys = ("input", "cached", "cacheCreate", "output")
-                call = dict(zip(keys, counts), model=model)
-                if call_index == len(calls):
-                    calls.append(dict(call, epoch=epoch))
-                else:
-                    original = calls[call_index]
-                    if claude_usage.snapshot_rank(counts) >= claude_usage.snapshot_rank(tuple(original[k] for k in keys)):
-                        original.update(call)
-                if not in_window:
-                    continue
-                for b in m.get("content",[]) if isinstance(m.get("content"),list) else []:
-                    if not isinstance(b,dict) or b.get("type")!="tool_use": continue
-                    name=b.get("name", "unknown"); inp=b.get("input",{})
-                    command=inp.get("command","") if isinstance(inp,dict) else ""
-                    path_hint=inp.get("file_path") or inp.get("path") if isinstance(inp,dict) else None
-                    # Tool-result blocks are correlated by tool_use_id in the next user record.
-                    t=safe_tool(name, command, "", path_hint); t["callIndex"]=call_index; t["epoch"]=calls[call_index]["epoch"]
-                    rec["tools"].append(t); tool_lookup[b.get("id")]=t
-        except OSError: pass
-        if rec["calls"]:
-            rec["model"] = rec["calls"][-1]["model"]
-    return sessions
+def session_attribution(attribute, row):
+    if attribute:
+        return attribute(row)
+    return None, usage_report.role_for_usage(None, row, usage_report.profile_maps({})), "unknown"
 
 
-def parse_codex(files, metadata):
-    sessions={}
-    for fn in files:
-        try:
-            if dt.datetime.fromtimestamp(os.stat(fn).st_mtime).date() < START: continue
-        except OSError: continue
-        stem = Path(fn).stem
-        sid = session_uuid(stem) or stem
-        rec = {"provider": "codex", "calls": [], "tools": [], "compactions": 0, "model": "unknown"}
-        project = "unknown"
-        tool_calls={}
-        seen_responses = set()
-        previous_usage = None
-        previous_total = None
-        try:
-            for line in open(fn, encoding="utf-8"):
-                try:x=json.loads(line)
-                except ValueError:continue
-                typ=x.get("type"); p=x.get("payload") or {}
-                d=day(x.get("timestamp"))
-                if typ=="session_meta":
-                    sid = str(p.get("id") or sid)
-                    if project == "unknown":
-                        project = Path(p.get("cwd") or "unknown").name or "unknown"
-                if typ=="turn_context" and p.get("model"): rec["model"]=p["model"]
-                if not d or not START <= d <= END: continue
-                if typ=="compacted" or (typ=="response_item" and p.get("type")=="compaction"):
-                    rec["compactions"]+=1; tool_calls.clear()
-                elif typ == 'token_usage_record' or (typ == 'event_msg' and p.get('type') == 'token_count'):
-                    info = as_object(p.get('info'))
-                    usage = as_object(p.get('usage') or p.get('turn_token_usage') or info.get('last_token_usage'))
-                    counts = token_counts(usage)
-                    if not counts or not any(counts):
+def _claude_tool_key(sid, tool_id):
+    return "tool_result", json.dumps((sid, tool_id))
+
+
+def _read_claude_audit_events(streams, diagnostics):
+    bounds, digests = [], {}
+    position = 0
+    outside_diagnostics = ReadDiagnostics()
+    with claude_usage.window_snapshots() as history:
+        for path, stream in streams:
+            source = str(path)
+            stem, parent = claude_usage.transcript_location(path)
+            digest = hashlib.sha256()
+            history.begin_transcript()
+            current_session = parent or stem
+            needs_digest = False
+            try:
+                for ordinal, record in enumerate(claude_usage.transcript_rows(stream, diagnostics, digest)):
+                    timestamp = record.get("timestamp")
+                    record_day = day(timestamp)
+                    when = usage_report.epoch(timestamp)
+                    if record_day is None or when is None:
                         continue
-                    total = info.get('total_token_usage')
-                    if typ == 'event_msg':
-                        if (total and total == previous_total) or counts == previous_usage:
-                            previous_usage = None
-                            continue
-                        previous_total = total
-                    previous_usage = counts if typ == 'token_usage_record' else None
-                    if typ == 'token_usage_record' and p.get('response_id'):
-                        identity = (p.get('thread_id') or sid, p['response_id'])
-                        if identity in seen_responses:
-                            continue
-                        seen_responses.add(identity)
-                    uncached, cached, writes, output = counts
-                    rec['calls'].append(dict(input=uncached, cached=cached, cacheCreate=writes,
-                                             output=output, model=rec['model'], epoch=rec['compactions']))
-                elif typ=="response_item" and p.get("type") in ("custom_tool_call","function_call"):
-                    kind=p.get("type"); name=p.get("name", "unknown")
-                    raw=p.get("input",p.get("arguments",""))
-                    command=""
-                    if kind=="custom_tool_call" and name in ("exec", "shell", "Bash"): command=raw
-                    elif kind=="function_call" and isinstance(raw,str):
-                        try:
-                            args=json.loads(raw)
-                            command=args.get("command","") if isinstance(args,dict) else ""
-                        except ValueError: pass
-                    tool_calls[p.get("call_id")]=safe_tool(name,command,"")
-                elif typ=="response_item" and p.get("type") in ("custom_tool_call_output","function_call_output"):
-                    t=tool_calls.pop(p.get("call_id"),None)
-                    if t:
-                        output=p.get("output",p.get("content","")); t["size"]=approx_size(output); t["explicitTruncationMarker"]=output_has_truncation_marker(output); t["callIndex"]=len(rec["calls"])-1; t["epoch"]=rec["compactions"]; rec["tools"].append(t)
-        except OSError: pass
-        if rec["calls"]:
-            meta = metadata.get(sid, {})
-            rec.update(title=meta.get("title", "Codex session"), project=meta.get("project", "unknown"),
-                       role=meta.get("role", "unknown"))
-            if rec["project"] == "unknown":
-                rec["project"] = project
-            sessions[sid] = rec
+                    kind = record.get("type")
+                    sid, attribution_sid, subagent, origin = claude_usage.record_owner(
+                        record, stem, parent, current_session)
+                    if not subagent:
+                        current_session = attribution_sid
+                    cwd = history.cwd(sid, text(record.get("cwd")))
+                    in_window = START <= record_day <= END
+                    order = (when, source, ordinal)
+                    uuid = text(record.get("uuid"))
+                    if kind == "system" and record.get("subtype") == "compact_boundary" and in_window:
+                        bounds.append((sid, uuid, order))
+                        needs_digest |= uuid is None
+
+                    message = as_object(record.get("message"))
+                    blocks = message.get("content")
+                    blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
+                    if kind == "user":
+                        for block in blocks:
+                            tool_id = text(block.get("tool_use_id"))
+                            if block.get("type") == "tool_result" and tool_id:
+                                content = block.get("content")
+                                history.add(dict(
+                                    result=True, position=position, in_window=in_window, sid=sid, order=order,
+                                    tool_id=tool_id, source_uuid=text(record.get("sourceToolAssistantUUID")),
+                                    size=approx_size(content), explicitTruncationMarker=output_has_truncation_marker(content),
+                                ), (_claude_tool_key(sid, tool_id),))
+                                position += 1
+                        continue
+
+                    message = claude_usage.assistant_message(record)
+                    if not message:
+                        continue
+                    identity = claude_usage.message_identity(message, record)
+                    components = claude_usage.assistant_usage(
+                        message, diagnostics if in_window else outside_diagnostics)
+                    if components is None and (not (identity and in_window and blocks)
+                                               or message.get("model") == "<synthetic>"):
+                        continue
+                    counts, long_ttl, present = components or (None, None, ())
+                    tools = []
+                    if in_window:
+                        for block in blocks:
+                            if block.get("type") == "tool_use":
+                                inp = as_object(block.get("input"))
+                                tools.append((text(block.get("id")), safe_tool(
+                                    block.get("name", "unknown"), inp.get("command", ""), "",
+                                    inp.get("file_path") or inp.get("path"), cwd=cwd,
+                                    workdir=text(inp.get("workdir")) or text(inp.get("cwd")),
+                                )))
+                    history.add(dict(
+                        identity=identity, uuid=uuid, tok=counts, cache_create_long=long_ttl, present=present,
+                        model=text(message.get("model"), "unknown"), when=when, order=order, ordinal=ordinal,
+                        sid=sid, session_key=sid, attribution_sid=attribution_sid, cwd=cwd,
+                        subagent=subagent, child_path=bool(parent), replay=bool(parent and not subagent),
+                        origin=origin, source=source,
+                        tools=tools, position=position, in_window=in_window, native=True,
+                    ), tuple(_claude_tool_key(sid, tool_id) for tool_id, _ in tools if tool_id))
+                    position += 1
+                    needs_digest |= in_window and not (identity or uuid)
+            except OSError:
+                pass
+            else:
+                if needs_digest:
+                    digests[source] = digest.digest()
+
+        events = history.matching()
+
+    boundaries = collections.defaultdict(list)
+    seen_boundaries = set()
+    for sid, uuid, order in sorted(bounds, key=lambda event: event[2]):
+        _, source, ordinal = order
+        key = sid, uuid or (digests.get(source, source), ordinal)
+        if key not in seen_boundaries:
+            seen_boundaries.add(key)
+            boundaries[sid].append(order)
+    snapshots = [event for event in events if not event.get("result")]
+    results = [event for event in events if event.get("result")]
+    return claude_usage.snapshot_groups(snapshots, digests, diagnostics), results, boundaries
+
+
+def _match_claude_tool_results(invocations, results, boundaries):
+    pending, by_record = {}, {}
+    timeline = [(order, (sid, tool_id, uuid, tool), None) for order, sid, tool_id, uuid, tool in invocations]
+    timeline.extend((result["order"], None, result) for result in results)
+    for order, invocation, result in sorted(timeline, key=lambda event: event[0]):
+        if invocation:
+            sid, tool_id, uuid, tool = invocation
+            if tool["invocationOrder"] == order:
+                pending[sid, tool_id] = tool
+            if uuid:
+                by_record[sid, tool_id, uuid] = tool
+            continue
+        sid, tool_id, uuid = result["sid"], result["tool_id"], result["source_uuid"]
+        tool = by_record.get((sid, tool_id, uuid)) if uuid else pending.get((sid, tool_id))
+        if tool is not None and "outputOrder" not in tool:
+            tool.update(size=result["size"], explicitTruncationMarker=result["explicitTruncationMarker"],
+                        outputOrder=order, outputEpoch=bisect_right(boundaries[sid], order))
+
+
+def parse_claude(streams, attribute, diagnostics):
+    groups, results, boundaries = _read_claude_audit_events(streams, diagnostics)
+    owned = []
+    for group in groups:
+        usage = [snapshot for snapshot in group if snapshot["tok"] is not None]
+        first = min(usage, key=lambda row: row["order"], default=None)
+        if first and first["in_window"]:
+            owner = claude_usage.snapshot_owner(usage)
+            # A replay can provide a final counter or content block. Place
+            # the call on its owner's timeline using that session's first observation.
+            first = min((row for row in usage if row["sid"] == owner["sid"]), key=lambda row: row["order"])
+            owned.append((first["order"], owner, group, usage))
+
+    sessions, invocations = {}, []
+    for order, owner, group, usage in sorted(owned, key=lambda item: item[0]):
+        sid = owner["sid"]
+        selected, long_ttl = claude_usage.selected_usage(usage)
+        if sid not in sessions:
+            agent, role, project = session_attribution(attribute, dict(
+                provider="claude-code", sid=owner["attribution_sid"], subagent=owner["subagent"],
+                cwd=owner["cwd"], model=selected["model"],
+            ))
+            sessions[sid] = dict(
+                provider="claude-code", calls=[], tools=[], compactions=len(boundaries[sid]), project=project,
+                role=role, metadataTitle=text((agent or {}).get("title")),
+            )
+        rec = sessions[sid]
+        call = dict(zip(("input", "cached", "cacheCreate", "output"), selected["tok"]),
+                    model=selected["model"], epoch=bisect_right(boundaries[sid], order),
+                    cacheCreateLong=long_ttl, order=order)
+        call_index = len(rec["calls"])
+        rec["calls"].append(call)
+        rec["model"] = call["model"]
+        seen_tools = {}
+        for snapshot in sorted(group, key=lambda row: row["order"]):
+            if snapshot["sid"] != sid:
+                continue
+            for tool_id, tool in snapshot["tools"]:
+                if tool_id in seen_tools:
+                    tool = seen_tools[tool_id]
+                else:
+                    tool.update(callIndex=call_index, invocationOrder=snapshot["order"],
+                                epoch=bisect_right(boundaries[sid], snapshot["order"]))
+                    rec["tools"].append(tool)
+                if tool_id:
+                    seen_tools[tool_id] = tool
+                    invocations.append((snapshot["order"], sid, tool_id, snapshot["uuid"], tool))
+    _match_claude_tool_results(invocations, results, boundaries)
     return sessions
 
 
-def price_calls(calls, rates):
+def parse_codex(streams, attribute, diagnostics):
+    decoded = codex_usage.decode(streams, START, END, day, diagnostics, safe_tool=safe_tool)
+    sessions, indices = {}, {}
+    for call in decoded.calls:
+        event = call.event
+        if event.sid not in sessions:
+            agent, role, project = session_attribution(attribute, dict(
+                provider="codex", sid=event.sid, cwd=event.cwd, model=call.model,
+            ))
+            sessions[event.sid] = {
+                "provider": "codex", "calls": [], "tools": [], "project": project,
+                "role": role, "compactions": decoded.compactions[event.sid],
+                "metadataTitle": text((agent or {}).get("title")),
+            }
+        session = sessions[event.sid]
+        indices[call] = len(session["calls"])
+        session["model"] = call.model
+        keys = ("input", "cached", "cacheCreate", "output")
+        session["calls"].append(dict(zip(keys, call.tokens), model=call.model, epoch=event.epoch,
+                                     order=getattr(event, "sequence", None)))
+    for call, sid, tool in decoded.tools:
+        if call is not None:
+            sid = call.event.sid
+        index = indices.get(call, -1)
+        if sid in sessions:
+            tool["callIndex"] = index
+            sessions[sid]["tools"].append(tool)
+    return sessions
+
+
+def price_calls(calls, provider, rates, cost_budget, reviewer):
     for call in calls:
-        rate = rates.get(call["model"]) or {}
-        call["cacheReadRate"] = float(rate.get("cacheReadPerToken") or 0)
-        call["ownCost"] = (
-            call["input"] * (rate.get("inputPerToken") or 0)
-            + call["cached"] * call["cacheReadRate"]
-            + call["cacheCreate"] * (rate.get("cacheWritePerToken") or 0)
-            + call["output"] * (rate.get("outputPerToken") or 0)
-        ) if rate else None
+        counts = tuple(call[key] for key in ("input", "cached", "cacheCreate", "output"))
+        price = price_call(provider, call["model"], counts, rates,
+                           long_write=call.get("cacheCreateLong"), **reviewer)
+        included = cost_budget.include(price.known_subtotal)
+        call["cacheReadRate"] = price.cache_read_rate
+        call["ownCost"] = price.total if included else None
+        call["knownOwnCost"] = price.known_subtotal if included else 0.0
+        call["pricedUsage"] = included and bool(price.priced_components)
+        call["estimated"] = included and price.estimated
+        call["missingComponents"] = price.missing_components
+        call["subtotalOverflow"] = not included
+
+
+def pricing_counts(calls):
+    return collections.Counter(
+        pricedUsage=sum(c["pricedUsage"] for c in calls),
+        unpricedCalls=sum(c["ownCost"] is None for c in calls),
+        estimatedCalls=sum(c["estimated"] for c in calls),
+        pricedCachedCalls=sum(c["cached"] > 0 and c["cachedInputCost"] is not None for c in calls),
+        unpricedCachedCalls=sum(c["cachedInputCost"] is None for c in calls),
+        pricedCarryCalls=sum(c["carriedTokens"] > 0 and c["cachedInputCost"] is not None for c in calls),
+        unpricedCarryCalls=sum(c["carriedTokens"] > 0 and c["cachedInputCost"] is None for c in calls),
+    )
+
+
+def coverage_fields(pricing):
+    return {
+        "ownPricingCoverage": coverage_status(pricing["pricedUsage"], pricing["unpricedCalls"]),
+        "cachedInputPricingCoverage": coverage_status(pricing["pricedCachedCalls"], pricing["unpricedCachedCalls"]),
+        "carryPricingCoverage": coverage_status(pricing["pricedCarryCalls"], pricing["unpricedCarryCalls"]),
+    }
+
+
+def reported_cost(amount, status):
+    return round(amount, 6) if status != "unavailable" else None
 
 
 def main(argv=None):
@@ -364,6 +532,7 @@ def main(argv=None):
     ap.add_argument('--out-json', type=Path, help='write detailed JSON to this file (default: local state)')
     ap.add_argument('--home', type=Path, help='user data directory (default: current home)')
     ap.add_argument('--paseo-home', type=Path, help='local Paseo data directory')
+    ap.add_argument("--private-metadata", action="store_true", help="include original agent titles")
     args = ap.parse_args(argv)
     START = args.since or args.until - dt.timedelta(days=6)
     END = args.until
@@ -377,119 +546,206 @@ def main(argv=None):
     out_md = args.out_md
     out_json = args.out_json or state / f'usage/context-audit-{END}.json'
     started = time.monotonic()
-    rates_doc = load_json(paseo / 'usage-limits/model-rates.json', {}) or {}
-    rates = dict(rates_doc.get('rates', {}))
-    profiles=((load_json(paseo/"config.json",{}) or {}).get("daemon",{}).get("agentProfiles",[]))
-    reviewer=next((p.get("model") for p in profiles if str(p.get("name","")).casefold()=="code reviewer" and p.get("model")),None)
-    rates["codex-auto-review"]=rates.get(reviewer) or rates.get("gpt-6.1-sol") or rates.get("azure_ai/gpt-6.1-sol") or {}
-    metadata={}
-    for ap in glob.glob(str(paseo/"agents/**/*.json"),recursive=True):
-        a=load_json(ap,{}) or {}
-        if not isinstance(a,dict): continue
-        sid=a.get("sessionId") or a.get("session_id")
-        sid=sid or (a.get("runtimeInfo") or {}).get("sessionId")
-        if sid:metadata[str(sid)]={"title":a.get("title","unknown"),"project":a.get("projectName",a.get("project","unknown")),"role":(a.get("labels") or {}).get("role","unknown")}
-    claude = parse_claude((claude_root / 'projects').rglob('*.jsonl'), metadata)
-    codex_files = sorted((codex_root / 'archived_sessions').glob('*.jsonl')) + sorted((codex_root / 'sessions').rglob('*.jsonl'))
-    codex = parse_codex(codex_files, metadata)
+    rates = rate_table(usage_report.load(paseo / 'usage-limits/model-rates.json'))
+    reviewer = reviewer_options(usage_report.load(paseo / "config.json", {}))
+    profiles, roots, agents, agent_ids, _, git_projects, benchmarks = usage_report.profile_project_maps(home, paseo)
+    attribute = usage_report.usage_attribution(
+        profiles, roots, agents, agent_ids, git_projects, benchmarks, private_metadata=args.private_metadata,
+    )
+    diagnostics = ReadDiagnostics()
+    claude = parse_claude(transcript_streams(claude_root, 'projects'), attribute, diagnostics)
+    codex_streams = chain(transcript_streams(codex_root, 'archived_sessions', recursive=False),
+                          transcript_streams(codex_root, 'sessions'))
+    codex = parse_codex(codex_streams, attribute, diagnostics)
     all_s = {(s['provider'], sid): s for sessions in (claude, codex) for sid, s in sessions.items()}
     # Distinct tool outputs are carried through calls until the next compaction. Transcript formats
     # do not expose per-item inclusion, so this is an upper-bound persistence estimate.
-    for s in all_s.values():
+    eligible = [(identity, s) for identity, s in all_s.items() if len(s["calls"]) >= 30]
+    own_budget, cached_budget = ReportCostBudget(), ReportCostBudget()
+    for identity, s in eligible:
+        s["title"] = (s["metadataTitle"] if args.private_metadata else None) or display_id("session", identity)
         calls = s["calls"]
-        price_calls(calls, rates)
-        s["ownCost"] = sum(c["ownCost"] for c in calls if c["ownCost"] is not None)
-        s["unpricedCalls"] = sum(c["ownCost"] is None for c in calls)
-        s["peakContext"] = max((context_size(c) for c in calls), default=0)
-        s["carryCost"], s["cachedInputCost"] = attribute_carry(calls, s["tools"])
-        s["baseContextCost"]=max(0.,s["cachedInputCost"]-s["carryCost"])
-        assert s["carryCost"] <= s["cachedInputCost"] + 1e-9
-        n=len(s["calls"]); carry=s["tools"]
-        s["callsCount"]=n; s["carry"]=carry
-    eligible=[(sid,s) for sid,s in all_s.items() if s["callsCount"]>=30]
-    ranked=sorted(eligible,key=lambda x:-x[1]["ownCost"])
+        price_calls(calls, s["provider"], rates, own_budget, reviewer)
+        s["ownCost"] = sum(c["knownOwnCost"] for c in calls)
+        s["peakContext"] = max(context_size(c) for c in calls)
+        s["carryCost"], s["cachedInputCost"] = attribute_carry(calls, s["tools"], cached_budget)
+        s["pricing"] = pricing_counts(calls)
+        s["baseContextCost"] = max(0., s["cachedInputCost"] - s["carryCost"])
+        s["callsCount"] = len(calls)
+        s["carry"] = s["tools"]
+
+    def rank_key(entry):
+        session = entry[1]
+        status = coverage_fields(session["pricing"])["ownPricingCoverage"]
+        return status == "unavailable", -session["ownCost"]
+
+    ranked = sorted(eligible, key=rank_key)
     top=ranked[:10]; rest=ranked[10:]; rng=random.Random(seed); chosen=rng.sample(rest,min(20,len(rest)))
     selected=top+chosen
-    out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth between a tool call and the next model call, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project/role/title as unknown."]}
-    unpriced = sum(s["unpricedCalls"] for _, s in selected)
+    out={"window":{"start":START.isoformat(),"end":END.isoformat()},"seed":seed,"selection":{"top10":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in top],"random20":[{k:s[k] for k in ("title","project","role","model","callsCount")} for _,s in chosen]},"sessions":[],"groups":{},"runtimeSeconds":0,"limitations":["Carry is estimated from observed context growth at the first model call after a tool result, then persists until a sharp context drop or compaction; exact item inclusion is not exposed.","Tool output sizes use chars/4 where transcript records have no token count; Codex output records do not expose a reliable completeness flag.","Session metadata and incomplete cached attribution can leave project or role unknown."]}
+    read_notes = diagnostics.summary()
+    out["limitations"].extend(read_notes)
+    eligible_pricing = sum((s["pricing"] for _, s in eligible), collections.Counter())
+    eligible_calls = sum(s["callsCount"] for _, s in eligible)
+    unpriced = eligible_pricing["unpricedCalls"]
+    estimates = eligible_pricing["estimatedCalls"]
+    out["pricingCoverage"] = {
+        "eligibleSessions": len(eligible), "eligibleCalls": eligible_calls,
+        "unpricedCalls": unpriced, "estimatedCalls": estimates,
+        "unpricedCachedCalls": eligible_pricing["unpricedCachedCalls"],
+        "unpricedCarryCalls": eligible_pricing["unpricedCarryCalls"],
+        **coverage_fields(eligible_pricing),
+    }
+    pricing_notes = []
     if unpriced:
-        pricing_note = f"Cost figures and cost rankings exclude {unpriced} sampled calls with missing model rates."
-        out["limitations"].append(pricing_note)
+        pricing_notes.append(f"Own cost is incomplete for {unpriced} of {eligible_calls} eligible calls. "
+                             "Ranking uses available own-cost subtotals.")
+    if estimates:
+        pricing_notes.append(f"{estimates} of {eligible_calls} eligible calls use estimated rates.")
+    if eligible_pricing["unpricedCarryCalls"]:
+        pricing_notes.append(f"Carry pricing is incomplete for {eligible_pricing['unpricedCarryCalls']} "
+                             f"of {eligible_calls} eligible calls.")
+    out["limitations"].extend(pricing_notes)
     for _, s in selected:
+        coverage = coverage_fields(s["pricing"])
         out["sessions"].append({
             "title": s["title"], "project": s["project"], "role": s["role"], "model": s["model"],
-            "calls": s["callsCount"], "unpricedCalls": s["unpricedCalls"], "peakContext": s["peakContext"],
-            "ownCost": round(s["ownCost"], 6) if s["unpricedCalls"] < s["callsCount"] else None,
-            "cachedInputCost": round(s["cachedInputCost"], 6), "carryCost": round(s["carryCost"], 6),
-            "baseContextCost": round(s["baseContextCost"], 6), "compactions": s["compactions"],
+            "calls": s["callsCount"], "unpricedCalls": s["pricing"]["unpricedCalls"],
+            "estimatedCalls": s["pricing"]["estimatedCalls"], "peakContext": s["peakContext"],
+            "ownCost": reported_cost(s["ownCost"], coverage["ownPricingCoverage"]),
+            "cachedInputCost": reported_cost(s["cachedInputCost"], coverage["cachedInputPricingCoverage"]),
+            "carryCost": reported_cost(s["carryCost"], coverage["carryPricingCoverage"]),
+            "baseContextCost": reported_cost(s["baseContextCost"], coverage["cachedInputPricingCoverage"]),
+            "compactions": s["compactions"], **coverage,
             "modelCalls": [
                 {"model": c["model"], "input": c["input"], "cachedInput": c["cached"],
+                 "cacheCreate": c["cacheCreate"], "cacheCreateLong": c.get("cacheCreateLong"),
                  "output": c["output"], "context": context_size(c),
-                 "ownCost": round(c["ownCost"], 6) if c["ownCost"] is not None else None}
+                 "ownCost": round(c["ownCost"], 6) if c["ownCost"] is not None else None,
+                 "knownOwnCost": round(c["knownOwnCost"], 6), "estimated": c["estimated"],
+                 "missingComponents": c["missingComponents"], "subtotalOverflow": c["subtotalOverflow"]}
                 for c in s["calls"]
             ],
-            "tools": [{k: v for k, v in t.items() if k not in ("fileHash", "callIndex", "epoch")}
-                      for t in s["carry"]],
+            "tools": [
+                {**{k: v for k, v in t.items()
+                    if k not in ("fileHashes", "callIndex", "epoch", "outputEpoch", "pricedCarry", "unpricedCarry",
+                                 "invocationOrder", "outputOrder", "invocationTs", "outputTs")},
+                 "carryPricingCoverage": coverage_status(t["pricedCarry"], t["unpricedCarry"])}
+                for t in s["carry"]
+            ],
         })
     for name,group in (("top10",top),("random20",chosen)):
-        cats=collections.Counter(); totals=0; outputs=collections.Counter(); reread=collections.defaultdict(list); cached_total=0
-        for _,s in group:
-            cached_total+=s["cachedInputCost"]
-            for t in s["carry"]:
-                cats[t["category"]]+=t["carryCost"]; totals+=t["carryCost"]; outputs[(t["name"],t["category"])]+=t["carryCost"]
-                if t.get("fileHash"): reread[(t["fileHash"],t.get("extension"))].append(t["carryCost"])
-        reread_cost=sum(sum(vals) for vals in reread.values() if len(vals)>1)
+        cats = collections.Counter()
+        outputs = collections.Counter()
+        reread_cost = 0.0
+        reread_files = 0
+        for _, s in group:
+            seen, repeated = set(), set()
+            for t in sorted(s["carry"], key=lambda tool: (tool.get("invocationOrder") is None,
+                                                          tool.get("invocationOrder"))):
+                cats[t["category"]] += t["carryCost"]
+                outputs[(t["name"],t["category"])] += t["carryCost"]
+                hashes = t["fileHashes"]
+                overlap = seen & hashes
+                repeated.update(overlap)
+                if hashes and hashes <= seen:
+                    reread_cost += t["carryCost"]
+                seen.update(hashes)
+            reread_files += len(repeated)
         session_cost = sum(s["ownCost"] for _, s in group)
+        cached_total = sum(s["cachedInputCost"] for _, s in group)
+        totals = sum(s["carryCost"] for _, s in group)
+        pricing = sum((s["pricing"] for _, s in group), collections.Counter())
+        coverage = coverage_fields(pricing)
         out["groups"][name] = {
-            "sessionCost": round(session_cost, 6), "cachedInputCost": round(cached_total, 6),
-            "unpricedCalls": sum(s["unpricedCalls"] for _, s in group),
-            "carryCost": round(totals, 6), "baseContextCost": round(max(0, cached_total - totals), 6),
-            "carryInvariantPass": totals <= cached_total + 1e-9,
+            "sessionCost": reported_cost(session_cost, coverage["ownPricingCoverage"]),
+            "cachedInputCost": reported_cost(cached_total, coverage["cachedInputPricingCoverage"]),
+            "unpricedCalls": pricing["unpricedCalls"], "estimatedCalls": pricing["estimatedCalls"],
+            "unpricedCarryCalls": pricing["unpricedCarryCalls"], **coverage,
+            "carryCost": reported_cost(totals, coverage["carryPricingCoverage"]),
+            "baseContextCost": reported_cost(max(0, cached_total - totals), coverage["cachedInputPricingCoverage"]),
+            "carryInvariantPass": totals <= cached_total,
             "carryByCategory": {k: round(v, 6) for k, v in cats.items()},
-            "carryShareOfCachedInputCostPercent": round(100 * totals / cached_total, 2) if cached_total else 0,
-            "carryShareOfSessionCostPercent": round(100 * totals / session_cost, 2) if session_cost else 0,
+            "carryShareOfCachedInputCostPercent": round(100 * (totals / cached_total), 2) if cached_total else 0,
+            "carryShareOfSessionCostPercent": (
+                round(100 * (totals / session_cost), 2)
+                if session_cost and all(status == "complete" for status in coverage.values()) else 0
+            ),
             "topOutputTypes": [{"tool": k[0], "category": k[1], "carryCost": round(v, 6)}
                                for k, v in outputs.most_common(10)],
-            "rereadCarryCost": round(reread_cost, 6), "rereadFiles": sum(len(v) > 1 for v in reread.values()),
+            "rereadCarryCost": round(reread_cost, 6), "rereadFiles": reread_files,
         }
     selected_tools=[t for _,s in selected for t in s["tools"]]
     distribution=collections.Counter(t["category"] for t in selected_tools)
     size_stats={}
     for category in sorted(distribution):
         vals=sorted(t["size"] for t in selected_tools if t["category"]==category)
-        size_stats[category]={"count":len(vals),"medianSize":statistics.median(vals),"p90Size":vals[max(0,__import__("math").ceil(.9*len(vals))-1)]}
+        size_stats[category]={"count":len(vals),"medianSize":statistics.median(vals),"p90Size":vals[max(0,math.ceil(.9*len(vals))-1)]}
     codex_tools=[t for _,s in selected if s["provider"]=="codex" for t in s["tools"]]
     codex_truncated=sum(bool(t.get("explicitTruncationMarker")) for t in codex_tools)
     out["sampleToolCalls"]={"total":len(selected_tools),"categoryCounts":dict(distribution),"categorySharesPercent":{k:round(100*v/len(selected_tools),2) for k,v in distribution.items()} if selected_tools else {},"outputSizeByCategory":size_stats}
     out["codexOutputStorage"]={"toolOutputs":len(codex_tools),"explicitTruncationMarkers":codex_truncated,"assessment":"Transcript records store tool output as output strings; no reliable full-versus-truncated flag is present. Explicit truncation markers were counted where detectable; absence does not prove the source command output was complete."}
-    out["invariant"]={"sessionsChecked":len(selected),"allSessionsPass":all(s["carryCost"]<=s["cachedInputCost"]+1e-9 for _,s in selected),"definition":"Each call's carried tool-output tokens are budgeted against that call's cached input tokens."}
+    out["invariant"]={"sessionsChecked":len(selected),"allSessionsPass":all(s["carryCost"] <= s["cachedInputCost"] for _, s in selected),"definition":"Each call's carried tool-output tokens are budgeted against that call's cached input tokens."}
     out["runtimeSeconds"]=round(time.monotonic()-started,3)
-    atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2) + '\n').encode(), 0o600))
-    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: 10 highest own-cost sessions plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth between its call and the next model call. It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
-    if unpriced:
-        md += [pricing_note, ""]
-    md += ["| Title | Project | Role | Model | Calls | Peak context | Own cost |",
+    atomic_write(out_json.expanduser().absolute(), Snapshot((json.dumps(out, indent=2, allow_nan=False) + '\n').encode(), 0o600))
+    md=[f"# Context audit — {END}","",f"Window: {START} through {END}. Sample: up to 10 sessions ranked by available own cost plus 20 random eligible sessions (seed {seed}); eligible means at least 30 model calls. OpenCode excluded.","","Method: A tool output is eligible only up to the observed positive context growth on the first model call after the result (or the next call after invocation when receipt order is unavailable). It carries until a sharp context drop (at least 30% and 2,048 tokens) or compaction. On each call, attribution is capped at observed cached-input tokens; unassigned cached cost is base context. Output sizes are chars/4 estimates. The JSON companion (outside the repository by default) includes each model call and tool output. The per-call cap guarantees carry cannot exceed cached-input cost.",""]
+    if read_notes:
+        md += read_notes + [""]
+    if pricing_notes:
+        md += pricing_notes + [""]
+    md += ["| Session | Project | Role | Model | Calls | Peak context | Own cost |",
            "|---|---|---|---|---:|---:|---:|"]
     for x in out["sessions"]:
-        cost = "Unknown"
-        if x["ownCost"] is not None:
-            cost = f"${x['ownCost']:.4f}"
-            if x["unpricedCalls"]:
-                cost += " (priced subtotal)"
+        cost = covered_dollars(x["ownCost"], x["ownPricingCoverage"], 4)
         md.append(f"| {x['title']} | {x['project']} | {x['role']} | {x['model']} | {x['calls']} | {x['peakContext']:,} | {cost} |")
     md += ["","## Carry cost and re-reads",""]
     for g in ("top10","random20"):
         x=out["groups"][g]
-        carry_line=f"Carry: ${x['carryCost']:.4f} ({x['carryShareOfCachedInputCostPercent']:.1f}% cached-input cost; {x['carryShareOfSessionCostPercent']:.1f}% own cost); base context: ${x['baseContextCost']:.4f}. Re-read files: {x['rereadFiles']}, carrying ${x['rereadCarryCost']:.4f} ({100*x['rereadCarryCost']/x['carryCost'] if x['carryCost'] else 0:.1f}% of carry). Invariant: {'PASS' if x['carryInvariantPass'] else 'FAIL' }."
-        category_rows=sorted(x["carryByCategory"].items(),key=lambda kv:-kv[1]); shown=category_rows[:6]; remaining=sum(v for _,v in category_rows[6:])
-        category_text="; ".join(f"{cat} ${val:.2f} ({100*val/x['carryCost'] if x['carryCost'] else 0:.1f}%; {100*val/x['sessionCost'] if x['sessionCost'] else 0:.2f}%)" for cat,val in shown)
-        if remaining: category_text += f"; remaining categories ${remaining:.2f} ({100*remaining/x['carryCost'] if x['carryCost'] else 0:.1f}% carry)"
-        md += [f"### {g}","",carry_line,"Carry by category (top six; amount, % carry, % own cost): " + category_text + ". Full category breakdown is in the JSON companion."]
-        md.append("Top outputs: " + "; ".join(f"{t['tool']}/{t['category']} ${t['carryCost']:.3f}" for t in x["topOutputTypes"]) + ".")
-        md.append("")
+        status = x["carryPricingCoverage"]
+        carry = covered_dollars(x["carryCost"], status, 4)
+        base = covered_dollars(x["baseContextCost"], x["cachedInputPricingCoverage"], 4)
+        carry_line = f"Carry: {carry}. Base context: {base}. Known-dollar invariant: {'PASS' if x['carryInvariantPass'] else 'FAIL'}."
+        if status == "complete" and x["cachedInputPricingCoverage"] == "complete":
+            carry_line += f" Carry accounts for {x['carryShareOfCachedInputCostPercent']:.1f}% of cached-input cost."
+        if status == "complete" and x["ownPricingCoverage"] == "complete":
+            carry_line += f" Carry accounts for {x['carryShareOfSessionCostPercent']:.1f}% of own cost."
+        if status != "unavailable":
+            reread_amount = covered_dollars(x["rereadCarryCost"], status, 4)
+            carry_line += f" Re-read files: {x['rereadFiles']}, carrying {reread_amount}."
+        category_rows = sorted(x["carryByCategory"].items(), key=lambda kv: -kv[1])
+        md += [f"### {g}", "", carry_line]
+        if status != "unavailable":
+            label = "Carry by category" if status == "complete" else "Known carry subtotals by category"
+            category_text = ", ".join(f"{cat} ${val:.2f}" for cat, val in category_rows[:6])
+            md += [f"{label} (top six): {category_text}. Full category breakdown is in the JSON companion."]
+            md.append("Top outputs: " + ", ".join(f"{t['tool']}/{t['category']} ${t['carryCost']:.3f}" for t in x["topOutputTypes"]) + ".")
     md += ["## Tool-call distribution and output sizes","","| Category | Calls | Share | Median size (tokens est.) | P90 size (tokens est.) |","|---|---:|---:|---:|---:|"]
     for cat,v in sorted(size_stats.items(),key=lambda kv:-distribution[kv[0]]):md.append(f"| {cat} | {v['count']} | {out['sampleToolCalls']['categorySharesPercent'][cat]:.1f}% | {v['medianSize']:.0f} | {v['p90Size']:.0f} |")
-    md += ["","Codex output storage: transcript records hold tool output in output strings; no reliable full/truncated flag is available. Explicit truncation markers were found in " + str(codex_truncated) + f"/{len(codex_tools)} sampled Codex outputs. Marker absence does not establish completeness; observed context deltas cap carry attribution.","","## Composition and rule candidates","","System/instruction vs user/agent vs tool-output shares at median and peak calls are not consistently attributable in both transcript schemas; this split is unavailable. JSON has each call's input, cached-input, output and context sizes.","","Rule candidates (observed carry, not causal savings):",f"- Suppress test output: test categories account for ${sum(v for k,v in out['groups']['top10']['carryByCategory'].items() if k.startswith('test:'))+sum(v for k,v in out['groups']['random20']['carryByCategory'].items() if k.startswith('test:')):.2f} measured carry; evidence: category tables.",f"- Avoid unchanged file re-reads: repeated-read carry is ${sum(x['rereadCarryCost'] for x in out['groups'].values()):.2f}; evidence: group rows.",f"- Cap large reads: read categories account for ${sum(v for x in out['groups'].values() for k,v in x['carryByCategory'].items() if k.startswith('read:')):.2f} measured carry; evidence: category tables.","- Bound unrelated tool output: 'other' calls are " + f"{out['sampleToolCalls']['categorySharesPercent'].get('other',0):.1f}% of sampled calls; classify the largest remaining tools before adopting a global quiet-output rule.","","",f"Runtime: {out['runtimeSeconds']:.3f}s."]
+    md += [
+        "", "Codex output storage: transcript records hold tool output in output strings; no reliable "
+        "full/truncated flag is available. Explicit truncation markers were found in "
+        f"{codex_truncated}/{len(codex_tools)} sampled Codex outputs. Marker absence does not establish "
+        "completeness; observed context deltas cap carry attribution.",
+        "", "## Composition and rule candidates", "",
+        "System/instruction vs user/agent vs tool-output shares at median and peak calls are not consistently "
+        "attributable in both transcript schemas; this split is unavailable. JSON has each call's input, "
+        "cached-input, output and context sizes.",
+        "", "Rule candidates (observed carry, not causal savings):",
+    ]
+    sampled_pricing = sum((s["pricing"] for _, s in selected), collections.Counter())
+    carry_status = coverage_fields(sampled_pricing)["carryPricingCoverage"]
+    groups = out["groups"].values()
+    test_carry = sum(v for x in groups for k, v in x["carryByCategory"].items() if k.startswith("test:"))
+    read_carry = sum(v for x in groups for k, v in x["carryByCategory"].items() if k.startswith("read:"))
+    reread_carry = sum(x["rereadCarryCost"] for x in groups)
+    md += [
+        f"- Suppress test output. Test category carry: {covered_dollars(test_carry, carry_status)}.",
+        f"- Avoid unchanged file re-reads. Re-read carry: {covered_dollars(reread_carry, carry_status)}.",
+        f"- Cap large reads. Read category carry: {covered_dollars(read_carry, carry_status)}.",
+        f"- Bound unrelated tool output. The other category represents "
+        f"{out['sampleToolCalls']['categorySharesPercent'].get('other', 0):.1f}% of sampled calls.",
+        "", f"Runtime: {out['runtimeSeconds']:.3f}s.",
+    ]
     markdown = "\n".join(md) + "\n"
     if out_md:
         atomic_write(out_md.expanduser().absolute(), Snapshot(markdown.encode(), 0o600))

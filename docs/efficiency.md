@@ -6,8 +6,11 @@ for aggregates, or `--save-snapshot DIR` and `--compare FILE` for comparison.
 `--github` opts into reading merged pull request counts through the authenticated
 GitHub CLI. `agent-kit usage context-audit` estimates tool-output carry from
 local Claude Code and Codex transcripts. The detailed audit is written to
-private local state by default. Local reports can contain project or agent
-metadata, so keep report files and snapshots out of source control.
+private local state by default. Reports use stable opaque IDs for session or
+agent titles and deliverables. To include original agent titles, identifiers
+and deliverable labels in a private usage report and its snapshots, pass
+`--private-metadata` to `agent-kit usage report`. Project, role and model names
+remain visible. Keep local reports and snapshots out of source control.
 
 Claude Code and Codex can be used individually or together. Usage coverage
 depends on available session logs, the Paseo usage cache and model rates.
@@ -18,8 +21,19 @@ database when available. The report and audit honor `CLAUDE_CONFIG_DIR`,
 `CODEX_HOME` and `PASEO_HOME` in the executing process. The usage report also
 honors `XDG_DATA_HOME` for OpenCode. With an explicit `--home`, sources default
 to directories under that home. The context audit covers Claude Code and Codex
-and uses a bounded sample. A source with no rows or known prices can have empty
-coverage or zero estimated cost.
+and uses a bounded sample. Transcript windows use record timestamps regardless
+of file modification times. Malformed rows and token counters are reported as
+counts.
+
+Pricing uses configured rates where available and marks comparison estimates.
+Missing prices for positive token counts and ambiguous OpenCode reasoning
+counters can make a cost partial or unavailable. Reports and weekly summaries
+label partial costs as known subtotals. The usage snapshot keeps a numeric
+`totalCost` for existing readers. Read `pricingCoverage.status` alongside it
+to tell whether it is complete, partial, or unavailable. The context audit
+ranks sessions using available own-cost subtotals and reports coverage across
+all eligible sessions. In session and group results, unknown carry is
+`null`, partial carry is a known subtotal, and complete carry can be zero.
 
 In the guided setup interview, `inputs.extensions.efficiency` accepts three
 independent opt-in booleans. Each selected operation has its own approval.

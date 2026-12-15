@@ -13,6 +13,11 @@ import re
 import subprocess
 import uuid
 
+if __package__:
+    from .usage_records import open_regular_fd
+else:
+    from usage_records import open_regular_fd
+
 STATES = ('open', 'fix-agreed', 'solved', 'archived')
 ESTIMATE_FIELDS = ('lost_minutes', 'estimated_tokens', 'estimated_usd')
 DEFAULTS = {'proposal_occurrences': 3, 'proposal_lost_minutes': 120,
@@ -89,6 +94,13 @@ def project_file(directory, project):
     if slug != project: slug += '-'+hashlib.sha256(project.encode()).hexdigest()[:12]
     return Path(directory)/(slug+'.jsonl')
 
+
+def first_event_line(path):
+    with os.fdopen(open_regular_fd(path), encoding='utf-8') as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH)
+        return stream.readline()
+
+
 class Store:
     def __init__(self, path, project, config=None, clock=None):
         self.path = Path(path)
@@ -100,8 +112,7 @@ class Store:
     def transaction(self):
         safe_directory(self.path.parent)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.path.is_symlink(): raise ValueError('refusing symlink friction store')
-        fd = os.open(self.path, os.O_RDWR|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW, 0o600)
+        fd = open_regular_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
         with os.fdopen(fd,'a+',encoding='utf-8') as stream:
             os.fchmod(stream.fileno(),0o600)
             fcntl.flock(stream, fcntl.LOCK_EX)
@@ -266,7 +277,7 @@ class Store:
             return copy.deepcopy(item)
 
 
-def digest(items, week=None, limit=3):
+def digest(items, week=None, limit=3, *, tz=timezone.utc):
     if type(limit) is not int or limit < 1: raise ValueError("digest limit must be a positive integer")
     selected=[]
     for original in items:
@@ -274,14 +285,19 @@ def digest(items, week=None, limit=3):
         item=copy.deepcopy(original)
         episodes=item['occurrences']
         if week:
-            episodes=[x for x in episodes if timestamp(x['at']).strftime('%G-W%V')==week]
+            episodes=[x for x in episodes if timestamp(x['at']).astimezone(tz).strftime('%G-W%V')==week]
             if not episodes: continue
             item['lifetime_count']=item['count']
             item['occurrences']=episodes
             item['agent_ids']=list(dict.fromkeys(agent for episode in episodes for agent in episode['agent_ids']))
+            item['links'] = {key: list(dict.fromkeys(
+                link for episode in episodes for link in episode.get('links', {}).get(key, [])
+            )) for key in item['links']}
+            item['links']['agent_ids'] = item['agent_ids']
             for field in ('count','lost_minutes','estimated_tokens','estimated_usd','human_interruptions'):
                 known=[x[field] for x in episodes if x[field] is not None]
                 item[field]=sum(known) if known else None
+        item['unknown_lost_minutes_occurrences'] = sum(x['count'] for x in episodes if x['lost_minutes'] is None)
         selected.append(item)
     selected.sort(key=lambda x:(-x['human_interruptions'],-x['count'],-(x['lost_minutes'] or 0),
                                 -(x['estimated_usd'] or 0),-(x['estimated_tokens'] or 0),x['project'],x['id']))
@@ -454,18 +470,18 @@ def import_md(store, path):
     return rows
 
 
-def known_directories(default_root, directory):
+def known_directories(default_root, directory, *, include_new=True):
     """Local directory index lets aggregation include previously used overlay/env roots."""
     root=safe_directory(default_root)
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
     path=root/'.directories'
-    fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW,0o600)
+    fd = open_regular_fd(path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
     with os.fdopen(fd,'a+',encoding='utf-8') as stream:
         fcntl.flock(stream,fcntl.LOCK_EX)
         os.fchmod(stream.fileno(),0o600)
         stream.seek(0)
         directories=[safe_directory(json.loads(line)) for line in stream]
-        if directory not in directories:
+        if directory not in directories and (include_new or directory.is_dir()):
             stream.write(json.dumps(str(directory))+'\n'); stream.flush(); os.fsync(stream.fileno())
             directories.append(directory)
     return list(dict.fromkeys([root,*directories]))
@@ -475,16 +491,18 @@ def directory_items(directories, config):
     items=[]
     seen=set()
     for directory in directories:
-        safe_directory(directory)
-        for path in sorted(Path(directory).glob('*.jsonl')):
-            resolved=path.resolve()
-            if resolved in seen: continue
-            seen.add(resolved)
-            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
-            with os.fdopen(fd,encoding='utf-8') as stream:
-                fcntl.flock(stream,fcntl.LOCK_SH)
-                line=stream.readline()
-                if not line: continue
-                first=json.loads(line)
+        root = safe_directory(directory)
+        try:
+            paths = sorted(root.iterdir())
+        except OSError as exc:
+            raise ValueError("could not read an indexed friction storage directory") from exc
+        for path in paths:
+            if path.suffix != '.jsonl' or path in seen:
+                continue
+            seen.add(path)
+            line = first_event_line(path)
+            if not line:
+                continue
+            first = json.loads(line)
             items.extend(Store(path,first['item']['project'],config).items())
     return items

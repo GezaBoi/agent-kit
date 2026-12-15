@@ -29,17 +29,17 @@ class UsageReportTest(unittest.TestCase):
                      event('compacted', dict(replacement_history=[event('token_usage_record', dict(usage=u))])),
                      event('event_msg', dict(type='token_count', info=dict(last_token_usage=u, total_token_usage=dict(input_tokens=200))), '2026-11-06T12:01:00Z')]
             text = ''.join(json.dumps(x)+'\n' for x in items)
-            (directory / 'original.jsonl').write_text(text)
             archive = home / '.codex/archived_sessions'
             archive.mkdir(parents=True)
+            (archive / 'original.jsonl').write_text(text)
             fork_items = [dict(items[0], payload=dict(id='fork', cwd='/other-project'))] + items[1:]
-            (archive / 'fork.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in fork_items))
+            (directory / 'fork.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in fork_items))
             rows, coverage = usage_report.read_codex(home / '.codex', dt.date(2026,11,6), dt.date(2026,11,6), [])
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[0]['tok'], (40,60,0,5))
             self.assertEqual(rows[0]['model'], 'gpt-6.1-sol')
             self.assertTrue(all(row['sid'] == 'original' for row in rows))
-            self.assertNotEqual(rows[0]['cwd'], '/other-project')
+            self.assertTrue(all(row['cwd'] == '/project' for row in rows))
             self.assertEqual(coverage['filesScanned'], 2)
 
     def test_codex_weekly_quota_uses_window_duration_and_observation_time(self):
@@ -369,11 +369,15 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(usage_report.explicit_deliverable({"labels": {"deliverable": "ship-widget"}}), "ship-widget")
         old = {"id": "old", "labels": {}}
         successor = {"id": "new", "labels": {"predecessor": "old"}}
-        merged_key, _ = usage_report.deliverable_key("repo", successor, successor, {"old": old})
-        self.assertEqual(merged_key, ("repo", "root:new"))
+        agents = {"old": old, "new": successor}
+        groups = usage_report.deliverable_groups(agents, agents)
+        self.assertEqual(groups["new"][0], "root:new")
+        self.assertEqual(groups["old"], groups["new"])
         shared_a = {"id": "a", "labels": {"deliverable": "ship-widget"}}
         shared_b = {"id": "b", "labels": {"deliverable": "ship-widget"}}
-        self.assertEqual(usage_report.deliverable_key("repo", shared_a, shared_a, {})[0], usage_report.deliverable_key("repo", shared_b, shared_b, {})[0])
+        agents = {"a": shared_a, "b": shared_b}
+        groups = usage_report.deliverable_groups(agents, agents)
+        self.assertEqual(groups["a"][0], groups["b"][0])
 
     def test_deliverable_coverage_splits_single_and_multi_agent(self):
         stats = [
@@ -408,13 +412,7 @@ class UsageReportTest(unittest.TestCase):
             self.assertEqual(rows[0]["tok"], (10, 3, 1, 4))
             self.assertEqual(usage_report.project_for_cwd(rows[0]["cwd"], usage_report.profile_project_maps(home, home / ".paseo")[1]), "Fixture Project")
 
-    def test_minimax_list_rates_and_benchmark_temp_mapping(self):
-        rates = {
-            "MiniMax-M3.1-Flash": {"inputPerToken": .15e-6, "cacheReadPerToken": .015e-6, "cacheWritePerToken": .15e-6, "outputPerToken": .60e-6},
-            "MiniMax-M3": {"inputPerToken": .30e-6, "cacheReadPerToken": .06e-6, "cacheWritePerToken": .30e-6, "outputPerToken": 1.20e-6},
-        }
-        self.assertAlmostEqual(usage_report.minimax_cost("MiniMax-M3.1-Flash", (1_000_000, 1_000_000, 0, 1_000_000), rates), .765)
-        self.assertAlmostEqual(usage_report.minimax_cost("MiniMax-M3", (200_001, 0, 0, 0), rates), .1200006)
+    def test_benchmark_temp_mapping(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); benchmarks = root / "benchmarks"; temp = root / "tmp"
             (benchmarks / "minimax-pilot").mkdir(parents=True); (temp / "minimax-pilot-run42" / "flash").mkdir(parents=True)
@@ -447,7 +445,7 @@ class UsageReportTest(unittest.TestCase):
             _, data = usage_report.build(self.args(home))
             snapshot = data["snapshot"]; facts = snapshot["facts"]
             self.assertEqual(len(facts), 1)
-            self.assertEqual(facts[0]["deliverableName"], "fixture-work")
+            self.assertRegex(facts[0]["deliverableName"], r"^deliverable-[0-9a-f]+$")
             self.assertEqual(facts[0]["day"], "2026-11-06")
             self.assertAlmostEqual(sum(f["cost"] for f in facts), snapshot["totalCost"], places=6)
             for dimension in ("roles", "projects"):
@@ -485,7 +483,7 @@ class UsageReportTest(unittest.TestCase):
                           for i in range(301)]
             cache = {f"{parent_sid}.json": {"rows": [parent_row]}, f"{child_sid}.json": {"rows": child_rows}}
             (home / ".paseo/usage-limits/scan-cache.json").write_text(json.dumps({"files": cache}))
-            report, _ = usage_report.build(self.args(home))
+            report, _ = usage_report.build(self.args(home, private_metadata=True))
             parent_line = next(line for line in report.splitlines() if "| Parent |" in line)
             self.assertIn("| Parent |", parent_line)
             self.assertIn("| 1 |", parent_line)
@@ -511,8 +509,8 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(quota_log.changed_rows(rows, {"codex": "2026-11-06T09:55:00Z"}), [])
         self.assertEqual(quota_log.changed_rows(rows, {}), rows)
         self.assertTrue(usage_report.is_subscription("opencode_go", "example-model"))
-        self.assertTrue(usage_report.is_subscription("opencode", "token-plan-model"))
-        self.assertTrue(usage_report.is_subscription("opencode/minimax", "MiniMax-M3.1-Flash"))
+        self.assertTrue(usage_report.is_subscription("opencode", "minimax-token-plan/example-model"))
+        self.assertFalse(usage_report.is_subscription("opencode/minimax", "MiniMax-M3.1-Flash"))
 
     def test_tokens(self):
         row = {"breakdown": {"uncachedInputTokens": 100, "cachedInputTokens": 200, "cacheCreationTokens": 50, "outputTokens": 10}}

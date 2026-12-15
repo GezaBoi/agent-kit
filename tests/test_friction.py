@@ -1,5 +1,6 @@
 """Real CLI/store tests: local state, provenance, lifecycle and concurrent writers."""
 import concurrent.futures
+from contextlib import chdir
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -9,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from tools import weekly_usage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -230,6 +234,73 @@ class FrictionTests(unittest.TestCase):
         self.assertEqual(current['top'][0]['lost_minutes'],25)
         self.assertEqual(current['top'][0]['lifetime_count'],2)
         self.assertEqual(digest(store.items(),'2026-W48')['top'],[])
+
+    def weekly_friction_fixture(self):
+        source = self.base / 'episodes.json'
+        episodes = {
+            'before': '2026-10-18T21:59:59Z',
+            'start': '2026-10-18T22:00:00Z',
+            'local-monday': '2026-10-18T22:30:00Z',
+            'late-sunday': '2026-10-25T22:59:59Z',
+            'end': '2026-10-25T23:00:00Z',
+        }
+        source.write_text(json.dumps([
+            {'id': 'fixture', 'what': 'Fixture delay', 'kind': 'systemic',
+             'at': at, 'occurrence_id': key}
+            for key, at in episodes.items()
+        ]))
+        imported = self.cli('--project', 'alpha', 'import-json', str(source))
+        self.assertEqual(json.loads(imported.stdout)['imported'], len(episodes))
+        return episodes
+
+    def test_weekly_friction_uses_local_half_open_week_across_dst(self):
+        episodes = self.weekly_friction_fixture()
+        now = datetime(2026, 10, 26, 12, tzinfo=timezone.utc)
+        zone = 'Europe/Paris'
+        real_data_command = weekly_usage.data_command
+        real_bounded_paseo = weekly_usage.bounded_paseo
+
+        def verify_window(argv, env):
+            self.assertEqual(env['TZ'], zone)
+            self.assertEqual(argv[argv.index('--since') + 1], '2026-10-19')
+            self.assertEqual(argv[argv.index('--until') + 1], '2026-10-25')
+
+        def data(argv, label, env, timeout=120):
+            if label == 'friction digest':
+                return real_data_command(argv, label, env, timeout=timeout)
+            if label == 'usage report':
+                verify_window(argv, env)
+            return {}
+
+        def bounded(argv, label, *, env, **kwargs):
+            if label == 'friction digest':
+                return real_bounded_paseo(argv, label, env=env, **kwargs)
+            verify_window(argv, env)
+            Path(argv[argv.index('--out-json') + 1]).write_text('{}')
+
+        with chdir(self.base), patch.object(weekly_usage, 'local_env', return_value=self.env.copy()), \
+                patch.object(weekly_usage, 'verified_recipient', return_value='fixture-recipient'), \
+                patch.object(weekly_usage, 'data_command', side_effect=data), \
+                patch.object(weekly_usage, 'bounded_paseo', side_effect=bounded), \
+                patch.object(weekly_usage, 'summary', return_value='summary') as summary:
+            weekly_usage.run(self.base, 'fixture-recipient', zone, Path('fixture-cli'),
+                             clock=now.astimezone)
+        friction = summary.call_args.args[3]
+        self.assertEqual(friction['top'][0]['count'], 3)
+        self.assertEqual(
+            {episode['at'] for episode in friction['top'][0]['occurrences']},
+            {episodes[key] for key in ('start', 'local-monday', 'late-sunday')},
+        )
+
+    def test_standalone_friction_week_defaults_to_utc_with_local_tz(self):
+        episodes = self.weekly_friction_fixture()
+        self.env['TZ'] = 'Europe/Paris'
+        report = json.loads(self.cli('digest', '--all-projects', '--week', '2026-W43',
+                                     '--format', 'json').stdout)
+        self.assertEqual(
+            {episode['at'] for episode in report['top'][0]['occurrences']},
+            {episodes[key] for key in ('late-sunday', 'end')},
+        )
     def test_unterminated_valid_event_is_refused_without_corrupting_history(self):
         self.add('--id','valid')
         path=next((self.base/'state/agent-kit/friction').glob('*.jsonl'))

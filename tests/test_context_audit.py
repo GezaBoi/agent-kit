@@ -60,7 +60,7 @@ def write_transcript(home, provider, models, *, claude_blocks=False, codex_dupli
             records.extend([
                 {"type": "turn_context", "payload": {"model": model}},
                 {"type": "token_usage_record", "payload": {"usage": {
-                    "input_tokens": uncached + 40, "cached_input_tokens": 40,
+                    "input_tokens": uncached + 80, "cached_input_tokens": 40,
                     "cache_write_input_tokens": 40, "output_tokens": generated,
                 }}},
             ])
@@ -161,8 +161,8 @@ class ContextAuditTests(unittest.TestCase):
                 )
                 session, = report["sessions"]
                 self.assertEqual(session["calls"], 30)
-                self.assertEqual((session["title"], session["project"], session["role"]),
-                                 ("Session title", "Fixture project", "Implementer"))
+                self.assertRegex(session["title"], r"^session-[0-9a-f]+$")
+                self.assertEqual((session["project"], session["role"]), ("Fixture project", "Implementer"))
 
     def test_unpriced_claude_session_without_message_ids_writes_both_reports(self):
         report, markdown = self.run_audit({}, claude=["unpriced"] * 30)
@@ -174,8 +174,8 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(report["groups"]["top10"]["carryShareOfSessionCostPercent"], 0)
         self.assertEqual(report["sampleToolCalls"]["total"], 1)
         self.assertTrue(report["invariant"]["allSessionsPass"])
-        self.assertIn("Unknown", markdown)
-        self.assertIn("30 sampled calls with missing model rates", markdown)
+        self.assertIn("unavailable", markdown)
+        self.assertIn("30 of 30 eligible calls", markdown)
 
     def test_codex_prices_each_models_calls_and_tool_carry(self):
         report, markdown = self.run_audit(RATES, codex=["cheap"] * 15 + ["expensive"] * 15)
@@ -192,7 +192,7 @@ class ContextAuditTests(unittest.TestCase):
     def test_mixed_inventory_keeps_priced_calls_when_a_model_is_unpriced(self):
         report, markdown = self.run_audit(RATES, claude=["cheap"] * 15 + ["unpriced"] * 15,
                                           codex=["expensive"] * 30)
-        claude = next(session for session in report["sessions"] if session["title"] == "Claude Code session")
+        claude = next(session for session in report["sessions"] if session["role"] == "Claude Code User")
         self.assertEqual(len(report["sessions"]), 2)
         self.assertEqual(claude["unpricedCalls"], 15)
         self.assertEqual(claude["ownCost"], 1.65)
@@ -201,9 +201,9 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual([call["ownCost"] for call in claude["modelCalls"]], [0.11] * 15 + [None] * 15)
         self.assertEqual(report["groups"]["top10"]["sessionCost"], 34.65)
         self.assertEqual(report["groups"]["top10"]["unpricedCalls"], 15)
-        self.assertTrue(any("missing model rates" in note for note in report["limitations"]))
-        self.assertIn("$1.6500 (priced subtotal)", markdown)
-        self.assertIn("15 sampled calls with missing model rates", markdown)
+        self.assertTrue(any("Ranking uses available own-cost subtotals" in note for note in report["limitations"]))
+        self.assertIn("$1.6500 known subtotal (partial coverage)", markdown)
+        self.assertIn("15 of 60 eligible calls", markdown)
 
     def test_category_classifier(self):
         self.assertEqual(audit.classify("shell","pytest -q"),"test:pytest")
@@ -215,11 +215,6 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(audit.classify("Bash","zsh -lc 'cd repo && pnpm exec vitest run'"),"test:vitest")
         self.assertEqual(audit.classify("Bash","swift test"),"test:swift")
         self.assertEqual(audit.classify("Bash","unrecognized-tool --flag"),"shell:command")
-
-    def test_carry_cost_arithmetic(self):
-        self.assertAlmostEqual(audit.carry_cost(120,3,0.000001),0.00036)
-        self.assertEqual(audit.carry_cost(-3,10,1),0)
-        self.assertEqual(audit.carry_cost(10,-2,1),0)
 
     def test_observed_carry_respects_cached_input_invariant(self):
         calls=[
