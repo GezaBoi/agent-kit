@@ -1,7 +1,7 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { BoardGoal, BoardItem, boardChatRpc, boardPreviewRpc } from "../shared/board";
 import type { BoardCli } from "./cli";
-import { workspace, type Daemon, type Location } from "./scope";
+import { verifiedWorkspaceCheckout, workspace, type Daemon, type Location } from "./scope";
 import { isOrchestratorRole, orchestratorRoleLabels } from "../shared/roles";
 
 type Preview = RpcInput<typeof boardPreviewRpc>;
@@ -23,18 +23,22 @@ export function openQuestion(item: BoardItem, questionId: string) {
   return question;
 }
 
-function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, repositoryKey: string) {
-  const repositoryChecks = new Map<string, Promise<string | null>>();
-  async function checkRepository(cwd: string) {
-    let check = repositoryChecks.get(cwd);
-    if (!check) {
-      check = cli.identity(cwd);
-      repositoryChecks.set(cwd, check);
-    }
-    if (await check !== repositoryKey) throw new Error("The recipient is outside this board repository.");
+export async function verifyRecipientCheckout(
+  paseo: Daemon, cli: BoardCli, repositoryKey: string, workspaceId: string, agentCwd: string,
+) {
+  const row = await workspace(paseo, workspaceId);
+  if (!row?.workspaceDirectory) throw new Error("The recipient has no verified Git workspace.");
+  const cwd = row.workspaceDirectory;
+  const checked = await cli.checkoutIdentities([...new Set([cwd, agentCwd])]);
+  if (verifiedWorkspaceCheckout(checked, cwd)?.repositoryKey !== repositoryKey
+    || checked.get(agentCwd)?.repositoryKey !== repositoryKey) {
+    throw new Error("The recipient is outside this board repository.");
   }
+  return row;
+}
 
-  return async function resolveAgent(id: string | null) {
+function agentResolver(paseo: Daemon, cli: BoardCli, repositoryKey: string) {
+  return async function resolveAgent(id: string | null, requiredProjectId?: string) {
     if (!id || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) {
       throw new Error("The board does not identify a valid Paseo recipient.");
     }
@@ -52,20 +56,21 @@ function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, reposit
     const workspaceId = agent.workspaceId;
     if (!workspaceId) throw new Error("The recipient has no Paseo workspace.");
     if (agent.archivedAt) {
-      // The active workspace directory can disappear on archive. Check the persisted
-      // placement returned by this exact-ID SDK lookup against the same project and Git key.
+      // Archived workspaces can disappear. Verify the persisted checkout from the exact agent lookup.
       const checkout = project?.checkout;
-      if (project?.projectKey !== location.projectId || !checkout?.isGit) {
+      if (!checkout?.isGit) throw new Error("The archived recipient has no verified Git checkout.");
+      if (requiredProjectId && project?.projectKey !== requiredProjectId) {
         throw new Error("The archived recipient is outside this Paseo project.");
       }
-      await checkRepository(checkout.mainRepoRoot ?? checkout.worktreeRoot);
+      const cwd = checkout.mainRepoRoot ?? checkout.worktreeRoot;
+      if ((await cli.identities([cwd], { requireCheckoutRoot: true })).get(cwd) !== repositoryKey) {
+        throw new Error("The recipient is outside this board repository.");
+      }
     } else {
-      const row = await workspace(paseo, workspaceId);
-      if (row?.projectId !== location.projectId || !row.workspaceDirectory) {
+      const row = await verifyRecipientCheckout(paseo, cli, repositoryKey, workspaceId, agent.cwd);
+      if (requiredProjectId && row.projectId !== requiredProjectId) {
         throw new Error("The recipient is outside this Paseo project.");
       }
-      await checkRepository(row.workspaceDirectory);
-      await checkRepository(agent.cwd);
     }
     return {
       agent,
@@ -76,7 +81,7 @@ function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, reposit
 
 type ResolveAgent = ReturnType<typeof agentResolver>;
 
-export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, location: Location, repositoryKey: string, goal: BoardGoal) {
+export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, repositoryKey: string, goal: BoardGoal) {
   const owners = new Map<string, Set<string>>();
   for (const item of goal.deliverables) {
     if (!item.owner) continue;
@@ -84,7 +89,7 @@ export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, location: Lo
     attached.add(item.deliverable);
     owners.set(item.owner, attached);
   }
-  const resolveAgent = agentResolver(paseo, cli, location, repositoryKey);
+  const resolveAgent = agentResolver(paseo, cli, repositoryKey);
   let lead: { agentId: string; title: string } | null = null;
   for (const [owner, attached] of owners) {
     try {
@@ -102,9 +107,9 @@ export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, location: Lo
 }
 
 export async function resolveRecipients(
-  paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem, action: Preview,
+  paseo: Daemon, cli: BoardCli, item: BoardItem, action: Preview,
 ) {
-  const resolveAgent = agentResolver(paseo, cli, location, item.repository_key);
+  const resolveAgent = agentResolver(paseo, cli, item.repository_key);
   if (action.kind === "answer") {
     const asker = await resolveAgent(openQuestion(item, action.questionId).asked_by);
     if (asker.agent.archivedAt) throw new Error("The asking agent is archived.");
@@ -157,7 +162,7 @@ export async function resolveBoardChat(
   paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem,
   destination: RpcInput<typeof boardChatRpc>["destination"],
 ) {
-  const resolveAgent = agentResolver(paseo, cli, location, item.repository_key);
+  const resolveAgent = agentResolver(paseo, cli, item.repository_key);
   if (destination.kind === "asker") {
     const question = item.questions.find(({ id }) => id === destination.questionId);
     return (await resolveAgent(question?.asked_by ?? null)).route;
@@ -175,6 +180,11 @@ export async function resolveBoardChat(
   const designer = destination.kind === "designer";
   if (designer && !item.design) throw new Error("This deliverable has no linked mockups.");
   const roles: readonly string[] = designer ? ["Designer", "designer"] : orchestratorRoleLabels;
+  const matchesRole = (labels: Record<string, string>) => designer
+    ? roles.includes(labels.role) && labels.deliverable === item.deliverable
+    : isOrchestratorRole(labels.role);
+  const unavailable = designer ? "No unique Designer is available for this deliverable."
+    : "No unique Orchestrator is available for this project.";
   const matches = new Set<string>();
   for (const role of roles) {
     const labels: Record<string, string> = designer ? { role, deliverable: item.deliverable } : { role };
@@ -184,17 +194,13 @@ export async function resolveBoardChat(
     });
     if (pageInfo.hasMore) throw new Error("More than one matching agent was found in this project.");
     for (const { agent } of entries) {
-      if (!agent.archivedAt && (designer ? agent.labels.role === role : isOrchestratorRole(agent.labels.role))
-        && (!designer || agent.labels.deliverable === item.deliverable)) matches.add(agent.id);
+      if (!agent.archivedAt && matchesRole(agent.labels)) matches.add(agent.id);
     }
   }
   const [id] = matches;
-  if (matches.size !== 1) {
-    throw new Error(designer
-      ? "No unique Designer is available for this deliverable."
-      : "No unique Orchestrator is available for this project.");
-  }
-  const target = await resolveAgent(id);
+  if (matches.size !== 1) throw new Error(unavailable);
+  const target = await resolveAgent(id, location.projectId);
   if (target.agent.archivedAt) throw new Error("The selected agent is archived.");
+  if (!matchesRole(target.agent.labels)) throw new Error(unavailable);
   return target.route;
 }

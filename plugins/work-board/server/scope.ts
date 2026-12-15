@@ -38,13 +38,17 @@ export async function verifiedWorkspaceRepositories(paseo: Daemon, cli: BoardCli
   return workspaceRepositories(workspaces, await cli.checkoutIdentities(paths));
 }
 
-function workspaceRepositories(
-  workspaces: Awaited<ReturnType<typeof gitWorkspaceCheckouts>>,
-  checked: Awaited<ReturnType<BoardCli["checkoutIdentities"]>>,
-) {
+type CheckoutIdentities = Awaited<ReturnType<BoardCli["checkoutIdentities"]>>;
+
+export function verifiedWorkspaceCheckout(checked: CheckoutIdentities, cwd: string) {
+  const identity = checked.get(cwd);
+  return identity?.checkoutRoot ? { repositoryKey: identity.repositoryKey, cwd: identity.checkoutRoot } : null;
+}
+
+function workspaceRepositories(workspaces: Awaited<ReturnType<typeof gitWorkspaceCheckouts>>, checked: CheckoutIdentities) {
   return workspaces.flatMap(({ workspaceId, cwd }) => {
-    const identity = checked.get(cwd);
-    return identity?.checkoutRoot ? [{ workspaceId, repositoryKey: identity.repositoryKey, cwd: identity.checkoutRoot }] : [];
+    const checkout = verifiedWorkspaceCheckout(checked, cwd);
+    return checkout ? [{ workspaceId, ...checkout }] : [];
   });
 }
 

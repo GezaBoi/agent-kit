@@ -1,6 +1,6 @@
 # Unreleased
 
-- Keep global Work Board Queue cards actionable when linked worktrees are registered as separate Paseo projects by routing through the unique project rooted at the main Git checkout.
+- Keep global Work Board Queue cards actionable when linked worktrees are registered as separate Paseo projects. Route through the unique project rooted at the main Git checkout and verify recipients against that repository across its worktrees.
 
 # 0.9.13
 

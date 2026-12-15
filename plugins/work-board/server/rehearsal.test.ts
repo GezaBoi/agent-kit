@@ -520,7 +520,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
           return {
             agent,
             project: {
-              projectKey: id === "foreign" ? "foreign" : "project",
+              projectKey: workspaces.get(agent.workspaceId)?.projectId ?? (id === "foreign" ? "foreign" : "project"),
               checkout: { isGit: true, worktreeRoot: agent.cwd, mainRepoRoot: id === "foreign" ? foreign : repo },
             },
           };
@@ -1192,12 +1192,13 @@ test("design review waits stay attached to their exact owner question and open o
   }
 });
 
-test("Queue answers through the main project when linked worktrees are registered separately", async (t) => {
+test("Queue routes through the main project and answers an asker in a separate linked worktree project", async (t) => {
   const f = await fixture(t);
   for (const [index, path] of [f.linked, join(f.base, "second linked tree")].entries()) {
     if (index > 0) f.execute("git", f.repo, "worktree", "add", "--detach", path);
     f.directory.unshift({ projectId: `linked-${index}`, projectRootPath: path, projectKind: "git" });
   }
+  f.workspaces.get("linked")!.projectId = "linked-0";
   f.cli(f.linked, "with-owner", "work", "q-rate");
   const scope = { kind: "global" } as const;
   const list = () => f.rpc(boardListRpc, { scope, queue: true });
@@ -1208,6 +1209,8 @@ test("Queue answers through the main project when linked worktrees are registere
   const { attention } = queueSourceModel(board, { cards: [], complete: true });
   assert.equal(attention.projectForCard.get(card.key)?.key, f.target.repositoryKey);
   assert.equal(attention.byWorkspace.get("linked"), 1);
+  assert.deepEqual(board.workspaces?.find(({ workspaceId }) => workspaceId === "linked"),
+    { workspaceId: "linked", repositoryKey: f.target.repositoryKey, cwd: f.linked });
 
   const request = { ...f.target, scope, revision: card.item.updated_at, kind: "answer", questionId: card.question.id } as const;
   const confirmedRecipients = await f.confirmation(request);
@@ -1217,6 +1220,30 @@ test("Queue answers through the main project when linked worktrees are registere
   assert.equal(result.deliveries[0].status, "accepted");
   assert.deepEqual(f.messages.map(([agentId]) => agentId), ["reviewer"]);
   assert.deepEqual(projectQueue((await list()).repositories).cards, []);
+});
+
+test("global Queue rejects an asker whose workspace checkout cannot be verified for the repository", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.linked, "with-owner", "work", "q-rate");
+  f.directory.push({ projectId: "linked-project", projectRootPath: f.linked, projectKind: "git" });
+  const scope = { kind: "global" } as const;
+  const { cards: [card] } = projectQueue((await f.rpc(boardListRpc, { scope, queue: true })).repositories);
+  assert.equal(card.kind, "question");
+  const request = { ...f.target, scope, revision: card.item.updated_at, kind: "answer", questionId: card.question.id } as const;
+  const confirmedRecipients = await f.confirmation(request);
+  const askerWorkspace = f.workspaces.get("linked")!;
+  askerWorkspace.projectId = "linked-project";
+
+  for (const workspaceDirectory of [f.foreign, join(f.base, "missing")]) {
+    askerWorkspace.workspaceDirectory = workspaceDirectory;
+    await assert.rejects(f.rpc(boardPreviewRpc, request), /outside this board repository/);
+    await assert.rejects(f.rpc(boardActionRpc, { ...request, confirmedRecipients, text: "Per-IP" }), /outside this board repository/);
+  }
+  askerWorkspace.workspaceDirectory = f.linked;
+  f.agents.get("reviewer")!.cwd = f.foreign;
+  await assert.rejects(f.rpc(boardPreviewRpc, request), /outside this board repository/);
+  assert.equal((await f.rpc(boardShowRpc, { ...f.target, scope })).item.updated_at, request.revision);
+  assert.deepEqual(f.messages, []);
 });
 
 test("global routing keeps two projects rooted at the main checkout ambiguous", async (t) => {
@@ -1475,13 +1502,26 @@ test("configured owner precedence drives messages and saved action attribution",
   }
 });
 
-test("archived owner follows persisted project placement and sends one message to the live orchestrator", async (t) => {
+test("archived owner in a separate linked worktree project routes to the live orchestrator", async (t) => {
   const f = await fixture(t);
   f.agents.get("lead")!.archivedAt = "2026-01-01T00:00:00Z";
   f.workspaces.delete("linked");
   execFileSync("git", ["worktree", "remove", f.linked], { cwd: f.repo, stdio: "pipe" });
-  const scope = { kind: "project", projectId: "project" } as const;
-  assert.equal((await f.rpc(boardChatRpc, { ...f.target, scope, destination: { kind: "owner" } })).agentId, "parent");
+  const ref = f.paseo.agents.ref;
+  let archivedRoot = f.foreign;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    return id !== "lead" ? handle : { ...handle, refresh: async () => {
+      const row = await handle.refresh();
+      return row && { ...row, project: { projectKey: "linked-project",
+        checkout: { ...row.project.checkout, mainRepoRoot: archivedRoot } } };
+    } };
+  });
+  const scope = { kind: "global" } as const;
+  const chat = { ...f.target, scope, destination: { kind: "owner" } } as const;
+  await assert.rejects(f.rpc(boardChatRpc, chat), /outside this board repository/);
+  archivedRoot = f.repo;
+  assert.equal((await f.rpc(boardChatRpc, chat)).agentId, "parent");
   const { item } = await f.rpc(boardShowRpc, { ...f.target, scope });
   const claim = { ...f.target, scope, revision: item.updated_at, kind: "claim" } as const;
   const preview = await f.rpc(boardPreviewRpc, claim);
@@ -1511,6 +1551,29 @@ test("board chat resolves the owner, unassigned fallback and same-deliverable de
   f.agents.get("reviewer")!.labels = { role: "Designer", deliverable: "work" };
   assert.equal((await f.rpc(boardChatRpc, { ...f.target, destination: designer })).agentId, "reviewer");
   assert.equal(f.messages.length, 0);
+});
+
+test("board chat rejects an Orchestrator whose role changes before the exact agent refresh", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "add", "Unassigned", "--deliverable", "unassigned");
+  f.hooks.onRefresh = (id) => {
+    if (id === "parent") f.agents.get(id)!.labels.role = "Worker";
+  };
+  await assert.rejects(f.rpc(boardChatRpc, {
+    ...f.target, deliverable: "unassigned", destination: { kind: "owner" },
+  }), /No unique Orchestrator/);
+});
+
+test("board chat rejects a Designer reassigned before the exact agent refresh", async (t) => {
+  const f = await fixture(t);
+  const design = join(f.linked, "design");
+  await mkdir(design);
+  await writeFile(join(design, "canvas.json"), JSON.stringify({ slug: "work", artboards: ["Queue list"] }));
+  f.agents.get("reviewer")!.labels = { role: "Designer", deliverable: "work" };
+  f.hooks.onRefresh = (id) => {
+    if (id === "reviewer") f.agents.get(id)!.labels.deliverable = "other";
+  };
+  await assert.rejects(f.rpc(boardChatRpc, { ...f.target, destination: { kind: "designer" } }), /No unique Designer/);
 });
 
 test("Main Orchestrator is recognized for archived-owner notice routing", async (t) => {
@@ -1548,7 +1611,7 @@ test("guards scope, exact agent identity, action fields and recipients before mu
   f.agents.set("reviewer", { ...reviewer, id: "reviewer-longer-id" });
   await assert.rejects(f.rpc(boardActionRpc, answer), /unavailable/);
   f.agents.set("reviewer", { ...reviewer, workspaceId: "foreign", cwd: f.foreign });
-  await assert.rejects(f.rpc(boardActionRpc, answer), /outside this Paseo project/);
+  await assert.rejects(f.rpc(boardActionRpc, answer), /outside this board repository/);
   f.workspaces.get("foreign")!.projectId = "project";
   await assert.rejects(f.rpc(boardActionRpc, answer), /outside this board repository/);
   f.agents.get("lead")!.labels["paseo.parent-server-id"] = "remote";
@@ -1893,6 +1956,23 @@ test("an asker archived after the answer is saved receives no message", async (t
   const { item } = await f.rpc(boardShowRpc, f.target);
   assert.equal(item.questions[0].answer?.text, "Per-IP");
   assert.deepEqual(item.delivery_receipts[0].recipients, answered.deliveries);
+});
+
+test("an asker whose workspace changes repository after the answer is saved receives no message", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  const mutate = BoardCli.prototype.mutate;
+  t.mock.method(BoardCli.prototype, "mutate", async function (this: BoardCli, ...args: Parameters<typeof mutate>) {
+    const saved = await mutate.apply(this, args);
+    f.workspaces.get("linked")!.workspaceDirectory = f.foreign;
+    return saved;
+  });
+
+  const answered = await f.rpc(boardActionRpc, { ...preview, text: "Per-IP", confirmedRecipients });
+  assert.equal(answered.item.questions[0].answer?.text, "Per-IP");
+  assert.deepEqual(answered.deliveries.map(({ agentId, status }) => [agentId, status]), [["reviewer", "unconfirmed"]]);
+  assert.deepEqual(f.messages, []);
 });
 
 test("a notice recipient archived during primary delivery receives no message", async (t) => {

@@ -20,7 +20,7 @@ import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
-import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
 import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
@@ -81,7 +81,7 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
       if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
     }
   }
-  const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, location, item, input);
+  const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, item, input);
   const routes = [{ kind: "primary" as const, ...primary }];
   return {
     location,
@@ -279,7 +279,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     if (!goal || goal.deliverables.some((item) => item.repository_key !== repositoryKey)) {
       throw new Error("The selected goal does not belong to this board repository.");
     }
-    return { lead: await resolveGoalLead(paseo, cli, location, repositoryKey, goal) };
+    return { lead: await resolveGoalLead(paseo, cli, repositoryKey, goal) };
   });
 
   server.handle(boardShowRpc, async (input, { paseo }) => {
@@ -411,6 +411,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
         const agent = (await handle.refresh())?.agent;
         if (agent?.id === recipient.agentId && agent.workspaceId === recipient.workspaceId
           && !agent.internal && !agent.archivedAt) {
+          await verifyRecipientCheckout(paseo, cli, item.repository_key, recipient.workspaceId, agent.cwd);
           await handle.send(plan[index].message, { activeTurnBehavior: "queue" });
           status = "accepted";
         }
