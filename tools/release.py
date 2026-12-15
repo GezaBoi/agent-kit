@@ -12,12 +12,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 from sync import ROOT, atomic, digest, existing_worktrees, identity, load_registry, locations
 from tools.evidence import private_dirs
-from tools.machine import evidence_directory, project_context
+from tools.machine import evidence_directory, heavy_mode, private_overlay_path, project_context
 from tools.registry_paths import checkout_identity, registered_root
-from tools.release_gate import CANCELLATION_SIGNALS, GATE, GATE_TIMEOUT_MINUTES, close_admission, gate_state_path
+from tools.release_gate import (CANCELLATION_SIGNALS, CANDIDATE_CHECKS, GATE, GATE_TIMEOUT_MINUTES,
+                                close_admission, gate_state_path)
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
 SMOKE_PATHS = {
@@ -35,6 +37,7 @@ MAIN = 'refs/heads/main'
 FILES = ('VERSION', 'CHANGELOG.md')
 GATE_COMMAND = 'agent-kit heavy unit-test -- python3 ' + ' '.join(GATE)
 GATE_CANCELLED = 'full unittest gate cancelled; no test result'
+UNRELEASED = re.compile(rb'\A(?:\xef\xbb\xbf)?(?:[ \t]*\r?\n)*(# Unreleased)(?=\r?\n|\Z)')
 SMOKE = (
     'Sidebar Work board → global goals, including the Waiting on you queue.',
     'Project Command Center → goals for the selected project workspace.',
@@ -51,11 +54,11 @@ class ReleaseError(ValueError):
     pass
 
 
-def capture(repo, args, label, allowed=(0,), timeout=90, *, output=True):
+def capture(repo, args, label, allowed=(0,), timeout=90, *, output=True, env=None, pass_fds=()):
     try:
         result = subprocess.run(args, cwd=repo, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE if output else subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=timeout)
+                                stderr=subprocess.DEVNULL, timeout=timeout, env=env, pass_fds=pass_fds)
     except (OSError, subprocess.TimeoutExpired):
         raise ReleaseError(f'{label} could not complete') from None
     if result.returncode not in allowed:
@@ -63,9 +66,9 @@ def capture(repo, args, label, allowed=(0,), timeout=90, *, output=True):
     return result
 
 
-def git(repo, *args, allowed=(0,)):
+def git(repo, *args, allowed=(0,), env=None, pass_fds=()):
     return capture(repo, ('git', '--no-optional-locks', '-c', 'core.fsmonitor=false',
-                          '--no-replace-objects', *args), f'git {args[0]}', allowed)
+                          '--no-replace-objects', *args), f'git {args[0]}', allowed, env=env, pass_fds=pass_fds)
 
 
 def ref(repo, name):
@@ -90,6 +93,13 @@ def live_origin(repo):
     return digest(fetch[0]), refs
 
 
+def acquire_live_main(repo, commit):
+    if not ref(repo, commit + '^{commit}'):
+        git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', MAIN)
+    if ref(repo, commit + '^{commit}') != commit:
+        raise ReleaseError('live origin/main changed during fetch; try again')
+
+
 def prior_tag(repo, tag, candidate, refs):
     versions = sorted((name[10:] for name in refs if name.startswith('refs/tags/')
                        and TAG.fullmatch(name[10:]) and name[10:] != tag),
@@ -106,6 +116,13 @@ def prior_tag(repo, tag, candidate, refs):
 
 def version_tuple(tag):
     return tuple(map(int, tag[1:].split('.')))
+
+
+def release_prior(repo, tag, candidate, refs):
+    prior = list(prior_tag(repo, tag, candidate, refs))
+    if prior[0] and version_tuple(tag) <= version_tuple(prior[0]):
+        raise ReleaseError('release version must be greater than the prior published tag')
+    return prior
 
 
 def tested_commit(repo, plan, commit):
@@ -137,7 +154,7 @@ def release_files(repo, tag, candidate):
         raise ReleaseError('release version must be greater than candidate VERSION')
     changelog = regular_blob(repo, candidate, 'CHANGELOG.md')
     # The first heading must be the release entry. Keep every other byte as-is.
-    first = re.match(rb'\A(?:\xef\xbb\xbf)?(?:[ \t]*\r?\n)*(# Unreleased)(?=\r?\n|\Z)', changelog)
+    first = UNRELEASED.match(changelog)
     if not first:
         raise ReleaseError('CHANGELOG.md must start with # Unreleased')
     start, end = first.span(1)
@@ -145,13 +162,18 @@ def release_files(repo, tag, candidate):
             'CHANGELOG.md': changelog[:start] + b'# ' + tag[1:].encode() + changelog[end:]}
 
 
+def local_branch_tip(repo, name):
+    if (name == 'main' or name.startswith('-') or name.startswith('refs/')
+            or git(repo, 'check-ref-format', f'refs/heads/{name}', allowed=(0, 1)).returncode):
+        raise ReleaseError('each --branch must name a local branch other than main')
+    return git(repo, 'show-ref', '--hash', '--verify', f'refs/heads/{name}',
+               allowed=(0, 1, 128)).stdout.decode().strip()
+
+
 def branch_tips(repo, names, base):
     steps = []
     for name in names:
-        if (name == 'main' or name.startswith('-') or name.startswith('refs/')
-                or git(repo, 'check-ref-format', f'refs/heads/{name}', allowed=(0, 1)).returncode):
-            raise ReleaseError('each --branch must name a local branch other than main')
-        tip = ref(repo, f'refs/heads/{name}^{{commit}}')
+        tip = local_branch_tip(repo, name)
         if not tip or not ancestor(repo, base, tip):
             raise ReleaseError(f'branch {name!r} is missing or cannot fast-forward in the given order')
         steps.append([name, tip])
@@ -244,9 +266,7 @@ def build_plan(repo, tag, names, resume=None, evidence=False):
         raise ReleaseError('release checkout is registered in shared mode; publish from a separate repository')
     if resume and remote_tag:
         return plan, True
-    prior = list(prior_tag(repo, tag, plan['candidate'], refs))
-    if prior[0] and version_tuple(tag) <= version_tuple(prior[0]):
-        raise ReleaseError('release version must be greater than the prior published tag')
+    prior = release_prior(repo, tag, plan['candidate'], refs)
     if prior[1]:
         changed = git(repo, 'diff', '--name-only', '--no-renames', '-z', prior[1],
                       plan['candidate'], '--', 'plugins/').stdout
@@ -329,8 +349,9 @@ def record_smoke(repo, plan, args):
     print(f'Smoke evidence saved for {plan["candidate"]} at {path}')
 
 
-def git_context(repo):
-    if git(repo, 'symbolic-ref', '-q', 'HEAD', allowed=(0, 1)).stdout.strip() != MAIN.encode():
+def git_context(repo, *, index_locked=False):
+    branch = git(repo, 'symbolic-ref', '-q', 'HEAD', allowed=(0, 1)).stdout.strip()
+    if branch != MAIN.encode():
         raise ReleaseError('release requires a checkout of local main')
     shallow, git_dir = git(repo, 'rev-parse', '--is-shallow-repository',
                            '--absolute-git-dir').stdout.split(b'\n', 1)
@@ -339,36 +360,70 @@ def git_context(repo):
     directory = Path(os.fsdecode(git_dir.rstrip(b'\n')))
     for operation in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge',
                       'rebase-apply', 'sequencer', 'BISECT_START', 'index.lock'):
+        if operation == 'index.lock' and index_locked:
+            continue
         if (directory/operation).exists():
             raise ReleaseError('finish the in-progress Git operation before releasing')
 
 
-def check_checkout(repo, plan, state):
-    git_context(repo)
+def check_pinned_checkout(repo, expected_head):
+    index = Path(os.fsdecode(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'index').stdout.rstrip(b'\n')))
+    original = index.read_bytes()
+    # Git's worktree diff can rewrite the index while refreshing stat data.
+    # Run both pinned comparisons on one private copy to preserve the live index.
+    with tempfile.TemporaryDirectory(prefix='agent-kit-abort-index-') as directory:
+        snapshot = Path(directory)/'index'
+        write_bytes(snapshot, original)
+        env = {**os.environ, 'GIT_INDEX_FILE': str(snapshot)}
+        for args in (('--cached',), ()):
+            if git(repo, '-c', 'core.splitIndex=false', '-c', 'diff.autoRefreshIndex=true', 'diff', '--quiet',
+                   '--ignore-submodules=none', *args, expected_head, '--', allowed=(0, 1), env=env).returncode:
+                raise ReleaseError(f'the checkout and index must match the abort target {expected_head}')
+    if index.read_bytes() != original:
+        raise ReleaseError(f'the index changed while checking the abort target {expected_head}')
+    if ref(repo, 'HEAD') != expected_head:
+        raise ReleaseError(f'local main moved away from the abort target {expected_head}')
+
+
+def check_checkout(repo, plan, state, *, index_locked=False, expected_head=None):
+    git_context(repo, index_locked=index_locked)
     head = ref(repo, 'HEAD')
+    if expected_head is not None and head != expected_head:
+        raise ReleaseError(f'local main moved away from the abort target {expected_head}')
     flags = git(repo, 'ls-files', '-v', '-z').stdout.split(b'\0')
     if any(entry and entry[:1] != b'H' for entry in flags):
         raise ReleaseError('release requires a fully visible, resolved Git index')
-    status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
-                 '--ignore-submodules=none', '--no-renames').stdout
+    entries = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+                  '--ignore-submodules=none', '--no-renames').stdout.split(b'\0')
+    status = [entry for entry in entries if entry and entry != b'?? agent-kit.toml']
     candidate = plan['candidate']
     if state is None or head != candidate or not state.get('editing'):
         if status:
             raise ReleaseError('release requires a clean checkout and index')
+        if expected_head is not None:
+            check_pinned_checkout(repo, expected_head)
         return
     expected = release_files(repo, plan['tag'], candidate)
-    for entry in status.split(b'\0'):
-        if entry and (entry[3:] not in (b'VERSION', b'CHANGELOG.md')
-                      or entry[:2] not in (b' M', b'M ', b'MM')):
+    for entry in status:
+        if (entry[3:] not in (b'VERSION', b'CHANGELOG.md')
+                or entry[:2] not in (b' M', b'M ', b'MM')):
             raise ReleaseError('checkout has changes outside the authorized release edits')
     for name, new in expected.items():
         path = repo/name
         if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_mode & 0o111:
             raise ReleaseError(f'{name} has unexpected file type or mode')
+        entries = git(repo, 'ls-files', '--stage', '--', name).stdout.splitlines()
+        if len(entries) != 1 or not re.fullmatch(rb'100644 [0-9a-f]+ 0\t' + name.encode(), entries[0]):
+            raise ReleaseError(f'{name} has an unexpected staged mode')
         old = regular_blob(repo, candidate, name)
         index = git(repo, 'cat-file', 'blob', ':' + name).stdout
         if path.read_bytes() not in (old, new) or index not in (old, new):
             raise ReleaseError(f'{name} does not match the candidate or approved release bytes')
+
+
+def note_untracked_overlay(repo):
+    if os.path.lexists(repo/'agent-kit.toml') and not git(repo, 'ls-files', '--', 'agent-kit.toml').stdout:
+        print('Preflight found an untracked agent-kit.toml. The gate uses the committed candidate tree.')
 
 
 def show_smoke(plan):
@@ -422,7 +477,78 @@ def release_lock(path):
         yield
 
 
-def run_gate(repo, outcome_file, state):
+def release_context():
+    for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+                 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'):
+        if name in os.environ:
+            raise ReleaseError('unset Git repository overrides before running release')
+    repo, common = identity(Path.cwd())
+    try:
+        _, executable_common = identity(ROOT)
+    except subprocess.CalledProcessError:
+        raise ReleaseError('run release using the executable from an agent-kit Git checkout') from None
+    if common != executable_common:
+        raise ReleaseError('release requires the executable and working directory to share the agent-kit Git repository')
+    return repo, common
+
+
+def recovery_bytes(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ReleaseError('release recovery record is not a regular file')
+    return path.read_bytes() if path.exists() else None
+
+
+def prepare_receipt(common, tag):
+    return common/f'agent-kit-prepared-{tag}.json'
+
+
+def require_prepare_receipt(common, plan):
+    tag = plan['tag']
+    for name, tip in plan['branches']:
+        if not name.startswith('integrate-') or not TAG.fullmatch('v' + name.removeprefix('integrate-')):
+            continue
+        if name != f'integrate-{tag[1:]}' or tip != plan['candidate']:
+            raise ReleaseError('the prepared integration branch must match the target tag and final candidate')
+        path = prepare_receipt(common, tag)
+        raw = recovery_bytes(path)
+        try:
+            receipt = json.loads(raw) if raw is not None else {}
+        except ValueError:
+            receipt = {}
+        if (not isinstance(receipt, dict) or
+                any(receipt.get(key) != plan[key] for key in ('tag', 'base', 'candidate'))):
+            raise ReleaseError(f'{name} needs a passing prepare receipt for {tag} at {tip}; '
+                               'run agent-kit release prepare with the approved branches')
+
+
+def maintenance_main(action, argv):
+    parser = argparse.ArgumentParser(prog=f'agent-kit release {action}')
+    parser.add_argument('tag')
+    if action == 'prepare':
+        parser.add_argument('--branch', action='append', required=True, help='approved local branch to merge, in order')
+        parser.add_argument('--entry', metavar='BRANCH=TEXT', action='append', default=[],
+                            help='one-line changelog entry for an approved branch')
+    args = parser.parse_args(argv)
+    if not TAG.fullmatch(args.tag):
+        parser.error('tag must be vX.Y.Z')
+    try:
+        repo, common = release_context()
+        with release_lock(common/'agent-kit-release.lock'):
+            if action == 'prepare':
+                from tools.release_prepare import prepare_release
+                prepare_release(repo, common, args.tag, args.branch, args.entry, ref(ROOT, 'HEAD'))
+            else:
+                from tools.release_abort import abort_release
+                abort_release(repo, common, args.tag)
+    except (ReleaseError, ValueError, OSError, subprocess.CalledProcessError, KeyError, TypeError,
+            EOFError, KeyboardInterrupt) as error:
+        print(f'agent-kit release {action}: '
+              f'{error if isinstance(error, ReleaseError) else "operation could not complete"}', file=sys.stderr)
+        return 2
+    return 0
+
+
+def run_gate(repo, args, outcome_file, state):
     interrupted = None
 
     def interrupt(signum, frame):
@@ -432,8 +558,6 @@ def run_gate(repo, outcome_file, state):
 
     previous = {sig: signal.signal(sig, interrupt) for sig in CANCELLATION_SIGNALS}
     try:
-        args = (str(ROOT/'agent-kit'), 'heavy', 'unit-test', '--', sys.executable,
-                str(ROOT/'tools/release_gate.py'), str(outcome_file))
         # Own signal delivery so a foreground interrupt cannot kill a worker
         # that is still cleaning up its suite process group.
         try:
@@ -472,20 +596,25 @@ def run_gate(repo, outcome_file, state):
             signal.signal(sig, handler)
 
 
-def gate_timed_out(repo):
-    with tempfile.TemporaryDirectory(prefix='agent-kit-release-gate-') as directory:
-        outcome_file = Path(directory)/'outcome'
-        with gate_state_path(outcome_file).open('x+b') as state:
-            runner_code = run_gate(repo, outcome_file, state)
-        try:
-            outcome = outcome_file.read_bytes()
-        except FileNotFoundError:
-            raise ReleaseError('full unittest gate failed before worker startup '
-                               f'(scheduler admission or worker launch, heavy runner exit {runner_code}). '
-                               'Check agent-kit heavy status before retrying') from None
-
+def gate_result(outcome_file, runner_code, *, complete=False):
+    try:
+        outcome = outcome_file.read_bytes()
+    except FileNotFoundError:
+        raise ReleaseError('full unittest gate failed before worker startup '
+                           f'(scheduler admission or worker launch, heavy runner exit {runner_code}). '
+                           'Check agent-kit heavy status before retrying') from None
+    outcome, _, diagnostics = outcome.partition(b'\n')
+    if diagnostics:
+        print('Release gate diagnostics could not be saved in full', file=sys.stderr)
     if outcome == b'interrupted':
         raise ReleaseError(GATE_CANCELLED)
+    if b'=' in outcome:
+        label, status = outcome.split(b'=', 1)
+        check = next((name for name, _, _ in CANDIDATE_CHECKS if name.encode() == label), None)
+        if check is not None and status == b'timeout':
+            raise ReleaseError(f'{check} timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
+        if check is not None and re.fullmatch(rb'-?[0-9]{1,3}', status):
+            raise ReleaseError(f'{check} failed (exit {int(status)})')
     if outcome == b'timeout':
         return True
     try:
@@ -494,11 +623,77 @@ def gate_timed_out(repo):
         raise ReleaseError('full unittest gate worker did not report a completed result '
                            f'(heavy runner exit {runner_code})') from None
     if code:
+        if complete:
+            raise ReleaseError(f'full unittest gate failed (exit {code}) for the combined candidate; '
+                               'inspect the saved gate log and prepare again after fixing the approved branches')
         raise ReleaseError(f'full unittest gate failed (exit {code}). Run {GATE_COMMAND} in this checkout '
                            'to inspect the failure before retrying')
     if runner_code:
         raise ReleaseError(f'heavy runner failed (exit {runner_code}) after the full unittest gate passed')
     return False
+
+
+def gate_invocation(repo, checkout, args):
+    scheduler = heavy_mode()['path']
+    if not scheduler:
+        return args
+    common = identity(repo)[1]
+    entry = load_registry().get(str(common), {})
+    overlay = tomllib.loads(private_overlay_path(common).read_text()) if entry.get('mode') == 'private' else None
+    context = project_context(checkout, overlay=overlay)
+    name = context['overlay'].get('project') or (common.parent.name if common.name == '.git' else common.name)
+    return (scheduler, '--project', str(common), '--project-name', name,
+            '--project-max', str(context['max']), 'unit-test', '--', *args)
+
+
+def gate_timed_out(repo, plan, *, complete=False, controller=None):
+    root = (locations()[1]/'release-gates').absolute()
+    private_dirs(root, root)
+    with tempfile.NamedTemporaryFile(prefix=f'{plan["tag"]}-', suffix='.log', dir=root,
+                                     delete=False) as file:
+        log = Path(file.name)
+    with tempfile.TemporaryDirectory(prefix='agent-kit-release-gate-') as directory:
+        outcome = Path(directory)/'outcome'
+        checkout = Path(directory)/'candidate'
+        try:
+            controller = controller or ref(ROOT, 'HEAD')
+            worker = Path(directory)/'release_gate.py'
+            write_bytes(worker, regular_blob(ROOT, controller, 'tools/release_gate.py'))
+            print(f'Release gate controller {controller}', flush=True)
+            git(repo, 'clone', '--shared', '--no-checkout', '--', str(repo), str(checkout))
+            git(checkout, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', plan['candidate'])
+            git(checkout, 'remote', 'remove', 'origin')
+            for name, value in release_files(repo, plan['tag'], plan['candidate']).items():
+                write_bytes(checkout/name, value, mode=0o644)
+            args = (sys.executable, '-I', str(worker), str(outcome),
+                    '--checkout', str(checkout), '--log', str(log))
+            if complete:
+                args += ('--complete',)
+            args = gate_invocation(repo, checkout, args)
+            with gate_state_path(outcome).open('x+b') as state:
+                runner_code = run_gate(repo, args, outcome, state)
+            timed_out = gate_result(outcome, runner_code, complete=complete)
+            if not timed_out:
+                try:
+                    log.unlink(missing_ok=True)
+                except OSError:
+                    print('Could not remove the completed release gate log', file=sys.stderr)
+                return False
+        except ReleaseError as error:
+            with contextlib.suppress(OSError):
+                if not log.stat().st_size:
+                    log.write_text(f'{error}\n', encoding='utf-8')
+            raise
+        finally:
+            if log.exists():
+                print(f'Release gate log {log}', file=sys.stderr)
+                summary = outcome.with_suffix('.failures')
+                with contextlib.suppress(OSError):
+                    if summary.exists() and (failed := summary.read_text().splitlines()):
+                        print('Failing tests', file=sys.stderr)
+                        for test in failed:
+                            print(f'  {test}', file=sys.stderr)
+    return True
 
 
 def publish(repo, plan, state, save, rows):
@@ -527,7 +722,7 @@ def publish(repo, plan, state, save, rows):
         expected = release_files(repo, tag, candidate)
         for name, value in expected.items():
             write_bytes(repo/name, value, mode=0o644)
-        if not commit and gate_timed_out(repo):
+        if not commit and gate_timed_out(repo, plan, controller=state['gate_controller']):
             rows[-1] = (rows[-1][0], 'timed out')
             raise ReleaseError(f'full unittest gate timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
         check_checkout(repo, plan, state)
@@ -573,11 +768,12 @@ def publish(repo, plan, state, save, rows):
     return commit
 
 
-def execute(repo, plan, published, state, state_file, skip, rows):
+def execute(repo, plan, published, state, state_file, skip, rows, controller):
     def save():
         atomic(state_file, json.dumps(state, indent=2) + '\n')
 
     state['skip_smoke'] = skip
+    state.setdefault('gate_controller', controller)
     save()
     tag = plan['tag']
     if published:
@@ -627,7 +823,12 @@ def execute(repo, plan, published, state, state_file, skip, rows):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='agent-kit release', description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ('prepare', 'abort'):
+        return maintenance_main(argv[0], argv[1:])
+    parser = argparse.ArgumentParser(prog='agent-kit release', description=__doc__,
+                                     epilog='Use release prepare TAG --branch A to build a candidate, '
+                                            'or release abort TAG to abandon an unpublished attempt.')
     parser.add_argument('tag')
     parser.add_argument('--branch', action='append', default=[], help='local branch to fast-forward, in order')
     execution = parser.add_mutually_exclusive_group()
@@ -653,25 +854,17 @@ def main(argv=None):
         ['agent-kit', 'release', args.tag, *branch_args, '--apply'])
     rows = []
     try:
-        for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
-                     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'):
-            if name in os.environ:
-                raise ReleaseError('unset Git repository overrides before running release')
-        repo, common = identity(Path.cwd())
-        try:
-            _, executable_common = identity(ROOT)
-        except subprocess.CalledProcessError:
-            raise ReleaseError('run release using the executable from an agent-kit Git checkout') from None
-        if common != executable_common:
-            raise ReleaseError('release requires the executable and working directory to share the agent-kit Git repository')
+        repo, common = release_context()
+        controller = ref(ROOT, 'HEAD')
         pending = common/f'agent-kit-release-{args.tag}.json'
 
         def load():
-            if pending.is_symlink() or (pending.exists() and not pending.is_file()):
-                raise ReleaseError('release recovery record is not a regular file')
-            return json.loads(pending.read_text()) if pending.exists() else None
+            data = recovery_bytes(pending)
+            return json.loads(data) if data is not None else None
 
         state = load()
+        if state and state.get('abort'):
+            raise ReleaseError(f'abort is in progress; run agent-kit release abort {args.tag}')
         skip = skip or (state or {}).get('skip_smoke')
         if not args.record_smoke:
             git_context(repo)
@@ -683,7 +876,11 @@ def main(argv=None):
         if args.apply and not (state or {}).get('commit') and 'HEAVY_JOB_CLASS' in os.environ:
             raise ReleaseError(f'release needs its own scheduler admission. Run {resume} directly '
                                'from the main checkout outside the heavy job')
+        require_receipt = not published and (state is None or state.get('prepare_receipt_version') == 1)
+        if args.apply and require_receipt:
+            require_prepare_receipt(common, plan)
         check_checkout(repo, plan, state)
+        note_untracked_overlay(repo)
         evidence_ok = plan['plugin'] and not skip and read_evidence(repo, plan)
         show_plan(plan, published, skip, evidence_ok)
         if not args.apply:
@@ -701,9 +898,12 @@ def main(argv=None):
             if load() != state or build_plan(repo, args.tag, args.branch, state) != (plan, published):
                 raise ReleaseError('release plan changed while awaiting approval; review a fresh plan')
             check_checkout(repo, plan, state)
+            if require_receipt:
+                require_prepare_receipt(common, plan)
             if evidence_ok and not read_evidence(repo, plan):
                 raise ReleaseError('smoke evidence changed while awaiting approval')
-            if not execute(repo, plan, published, state or {'plan': plan}, pending, skip, rows):
+            initial = {'plan': plan, 'prepare_receipt_version': 1}
+            if not execute(repo, plan, published, state or initial, pending, skip, rows, controller):
                 summarize(rows, resume)
                 return 2
         summarize(rows)

@@ -1,3 +1,8 @@
+# Unreleased
+
+- Add `agent-kit release prepare TAG --branch BRANCH` to merge approved branches into a local candidate and run the complete combined gate. Keep a bounded private log and report failing unittest names. Run the gate on committed inputs so local overlays stay out of the test tree.
+- Add `agent-kit release abort TAG` to back up an unpublished recovery record, restore the authorized release edits, and return local main to live origin/main before a release commit exists.
+
 # 0.9.13
 
 - Release runs its full unittest gate through the configured heavy scheduler. The 30-minute timeout now starts when the suite starts, not while it waits in the queue. A timed-out suite's process group is terminated. Cancelling a release, whether queued or running, either withdraws its scheduler request or waits until the admitted gate worker has finished cleanup before the release journal is released.

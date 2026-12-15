@@ -65,6 +65,36 @@ The repository opt-in merge train tests ordered PR batches against pinned heads 
 
 ## Releasing agent-kit
 
+Use `release prepare` to assemble and verify approved local branches together.
+It fetches live `origin/main` as needed, merges the named tips in order in a
+separate temporary worktree, and creates `integrate-<version>` after the gate passes.
+Each branch needs its own new bullet under `# Unreleased`. On a terminal, prepare
+prompts for a missing entry. Supply `--entry 'BRANCH=CHANGELOG TEXT'` when
+running non-interactively. If an entry is missing, prepare prints the retry
+command. On a conflict, it prints the branch, paths and worktree so you can
+inspect the merge. Fix the source branch before trying again.
+
+```sh
+agent-kit release prepare v0.9.15 --branch feat/first --branch feat/second
+agent-kit release v0.9.15 --branch integrate-0.9.15
+```
+
+Applying a generated integration branch requires its passing prepare receipt
+for the exact release tag and commit. If the branch changes, run prepare again
+after retiring the stale integration ref. Direct releases from other branches
+still use the apply workflow below.
+
+Prepare runs the Python suite, pr-watch tests, Work Board rehearsal and
+typecheck, and dev-insights tests and typecheck. The plugin checks require
+Node.js and npm and install from the committed lockfiles. The gate uses a
+fresh copy of the committed candidate with the proposed release file edits.
+Release reports the launcher commit that supplies the gate controller.
+To select a newer controller, check out its trusted commit in a linked worktree
+of the same repository and invoke that worktree's `agent-kit` by absolute path.
+Keep your working directory in the checkout where you intended to run release.
+Preflight reports a local untracked `agent-kit.toml`, which stays in the source
+checkout. Keep the prepared worktree for candidate-bound smoke evidence.
+
 Run the executable from your agent-kit Git checkout or one of its linked
 worktrees. From a clean checkout of local `main` matching live `origin/main`,
 preview the release. Dry run is the default and also accepts `--dry-run`. Name local
@@ -138,10 +168,25 @@ are retained. Release verifies the saved progress and re-runs doctor even
 for private repositories already pinned to the target. Shared entries remain
 adoption-only during resume. If main advanced after
 publication, release can resume reload and rollout once it verifies the tag
-and main history. Fetch origin/main if prompted. For a test failure, run the
-gate directly in the release checkout to inspect diagnostics. Release hides
-subprocess output, including Git, test, sync and Paseo diagnostics, because
-it can contain credentials. After a conflict or interruption during a
+and main history. Fetch origin/main if prompted. If the gate fails, release
+prints the failing unittest names it captured and the path to a private log
+under the agent-kit data directory. The log retains up to 256 KiB of output
+and can contain credentials. Other subprocess diagnostics stay hidden.
+
+To abandon an attempt before a release commit or tag exists, run
+`agent-kit release abort v0.9.15` from local main. Abort checks the recovery
+record and live origin, backs up the record, restores the release edits, and
+resets local main to live `origin/main`. Approved feature branches remain
+available, and a recovery ref protects a previous main tip that would otherwise
+lose reachability. Abort refuses unexpected checkout changes and preserves
+untracked files. Retry an interrupted abort from the same worktree. Abort reports
+the private directory containing displaced originals and a path manifest. Keep
+that directory until you have verified the originals and the restored checkout,
+then remove it explicitly. If a competing change stops abort, reconcile local
+main and its index with the recorded target before rerunning abort to finish the
+journal. Once a release commit exists, use the existing resume flow.
+
+After a conflict or interruption during a
 regular file install, look for the displaced file
 in a private `.agent-kit-displaced-*/` directory beside its original path.
 Compare the displaced file with the current path, preserve both versions
