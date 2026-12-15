@@ -486,7 +486,7 @@ def question_answer(item, question, args, stamp, by):
     requires_note = chosen and (
         (index < len(details) and details[index].get('requires_note'))
         or (args.text.casefold() == 'revise' and question.get('preview')))
-    note = getattr(args, 'note', None)
+    note = re.sub(r'^[\s\ufeff]+|[\s\ufeff]+$', '', getattr(args, 'note', None) or '')
     if requires_note and not note:
         raise ValueError('this choice requires an explanation; provide --note')
     if note and not chosen:

@@ -125,6 +125,8 @@ esac
         self.assertEqual(self.board('discuss', 'work', identifier)['item']['updated_at'],
                          discussing['item']['updated_at'])
         self.assertIn('requires an explanation', self.rejected('answer', 'work', identifier, '--text', 'Revise'))
+        self.assertIn('requires an explanation',
+                      self.rejected('answer', 'work', identifier, '--text', 'Revise', '--note', '\uFEFF'))
         answered = self.board('answer', 'work', identifier, '--text', 'Revise', '--note', 'Show one example.')
         self.assertEqual(answered['question']['answer']['text'], 'Revise')
         self.assertEqual(answered['question']['answer']['note'], 'Show one example.')
