@@ -165,7 +165,7 @@ export const boardItem = z.object({
   claim: boardClaim.nullable(),
   delivery_receipts: z.array(z.object({
     id: slug,
-    kind: z.enum(["answer", "claim", "resume"]),
+    kind: z.enum(["answer", "claim", "resume", "discuss"]),
     question_id: slug.nullable(),
     recipients: z.array(delivery),
   })),
@@ -370,8 +370,8 @@ export const boardActionRpc = defineRpc({
 
 export const boardDiscussionRpc = defineRpc({
   name: "board.discuss",
-  input: z.strictObject({ ...actionTarget, questionId: slug, agentId: id, sendContext: z.literal(true).optional() }),
-  output: z.object({ item: boardItem, contextUnconfirmed: z.literal(true).optional() }),
+  input: z.strictObject({ ...actionTarget, questionId: slug, agentId: id }),
+  output: z.object({ item: boardItem }),
 });
 
 export const boardNotBefore = z.string().regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/);

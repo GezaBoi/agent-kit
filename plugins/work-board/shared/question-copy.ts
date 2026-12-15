@@ -71,18 +71,21 @@ export function choiceNeedsNote(question: Question, index: number) {
 }
 
 export function discussionContext(item: BoardItem, question: Question) {
-  const { headline, parts } = questionCopy(question);
+  const { headline, parts, details } = questionCopy(question);
   const linked = item.owner_wait?.question_id === question.id ? item.owner_wait.design_url : undefined;
   const preview = linked ?? question.preview?.tailnet_url ?? question.preview?.local_url;
   const choices = question.choices.map((label, index) =>
     `${label}${choiceNeedsNote(question, index) ? " (note required)" : ""}`);
+  if (question.free_text_allowed) choices.push("a custom answer");
+  const background = [...details].slice(0, 1600).join("");
   return [
     `I'd like to discuss this Work Board question before deciding. Keep it open until I give an explicit answer.`,
     `Deliverable: ${boardLinkLabels(item.title)}`,
     `Question: ${boardLinkLabels(headline)}`,
     ...parts.map((part) => `- ${boardLinkLabels(part)}`),
     preview && `Preview: ${preview}`,
-    choices.length && `Choices: ${choices.join(", ")}${question.free_text_allowed ? ", or a custom answer" : ""}`,
+    choices.length && `Choices: ${choices.join(", ")}`,
+    !parts.length && background && `Background: ${background}${background.length < details.length ? "…" : ""}`,
     `Board reference: ${item.deliverable} / ${question.id}`,
   ].filter(Boolean).join("\n");
 }

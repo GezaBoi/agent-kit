@@ -536,10 +536,12 @@ def discuss_question(item, args, stamp, by):
     linked = wait if wait and wait.get('question_id') == question['id'] else None
     if store.scheduled_projection(datetime.fromisoformat(stamp), question, linked)['scheduled']:
         raise ValueError('this question is scheduled for later')
-    if question.get('discussion_started_at'):
-        return None, {'question': question}
-    question['discussion_started_at'] = stamp
-    return 'Started discussion on '+question['id'], {'question': question}
+    if len(getattr(args, 'delivery_plan', ())) != 1:
+        raise ValueError('discussion requires one verified delivery recipient')
+    if any(receipt['kind'] == 'discuss' and receipt['question_id'] == question['id']
+           for receipt in item.get('delivery_receipts', ())):
+        raise ValueError('discussion context has already been submitted for this question')
+    return 'Requested discussion on '+question['id'], {'question': question}
 
 
 def require_owner_question(question):
@@ -718,7 +720,9 @@ def load_plugin_payload(args):
             args.agent_id, args.outcome = payload['agent_id'], payload['outcome']
             return
         field = 'text' if args.verb == 'answer' else 'note'
-        fields = {'delivery_plan', field, 'by'}
+        fields = {'delivery_plan', 'by'}
+        if args.verb != 'discuss':
+            fields.add(field)
         if args.verb == 'answer':
             fields.update(('other', 'note'))
             if (args.other_text is not None or args.note is not None
@@ -727,7 +731,7 @@ def load_plugin_payload(args):
             args.other = payload.get('other', False)
             if 'note' in payload:
                 args.note = payload_text(payload['note']).strip()
-        if (getattr(args, field) is not None or not payload.keys() <= fields or 'by' not in payload
+        if (getattr(args, field, None) is not None or not payload.keys() <= fields or 'by' not in payload
                 or 'delivery_plan' not in payload or (field == 'text' and field not in payload)):
             raise ValueError
         actor = payload_text(payload['by'])
@@ -752,6 +756,9 @@ def record_delivery(item, args):
     if recipient['status'] not in ('pending', args.outcome):
         raise ValueError('delivery already has a different outcome')
     recipient['status'] = args.outcome
+    if receipt['kind'] == 'discuss' and args.outcome == 'accepted':
+        question = find(item['questions'], receipt['question_id'], 'question')
+        question.setdefault('discussion_started_at', store.iso(store.now()))
 
 
 def snapshot(value, keys, label):
@@ -986,7 +993,7 @@ def parser():
     release.add_argument('--note', type=nonempty)
     for action in (reply, take, release, finish, later, discuss):
         action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
-    for action in (reply, take, release):
+    for action in (reply, take, release, discuss):
         action.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     delivery = command('delivery')
     delivery.add_argument('deliverable', type=slug)
@@ -1029,17 +1036,20 @@ def queue_items(items, timestamp):
         active = item['status'] != 'done'
         questions = item['questions']
         answers = {row['id'] for row in questions if recent((row['answer'] or {}).get('at'))}
+        wait = item['owner_wait'] or {}
+        linked = wait.get('question_id') if item['derived']['waiting_on_you'] else None
         item['questions'] = [row for row in questions if row['id'] in answers
                              or (active and (row['state'] == 'with_owner' or store.is_scheduled(row)
-                                             or board_outside.active(row)))]
-        wait = item['owner_wait'] or {}
+                                             or row['id'] == linked or board_outside.active(row)))]
         standalone = (item['derived']['waiting_on_you'] and not wait.get('question_id')) or store.is_scheduled(wait)
         if not (item['questions'] or (active and (standalone or item['waiting_on_others']))
                 or recent(item.get('done_at'))):
             continue
+        visible = {question['id'] for question in item['questions']}
         item.update(activity=[], checklist=[], jobs=[], delivery_receipts=[
             receipt for receipt in item['delivery_receipts']
-            if receipt['kind'] == 'answer' and receipt.get('question_id') in answers
+            if (receipt['kind'] == 'answer' and receipt.get('question_id') in answers)
+            or (receipt['kind'] == 'discuss' and receipt['question_id'] in visible)
         ])
         yield item
 

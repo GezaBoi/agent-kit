@@ -118,12 +118,22 @@ esac
                               '--choice-requires-note', '2')['question']
         identifier = question['id']
         self.assertIn('not waiting for the owner', self.rejected('discuss', 'work', identifier))
-        self.board('with-owner', 'work', identifier)
-        discussing = self.board('discuss', 'work', identifier)
+        item = self.board('with-owner', 'work', identifier)['item']
+        repository = ('--repository-key', item['repository_key'])
+        payload = json.dumps({'by': 'Alex', 'delivery_plan': [
+            {'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+             'title': 'Orchestrator', 'message': 'Discuss the approach.'},
+        ]})
+        command = ('discuss', 'work', identifier, '--payload-stdin', *repository, '--if-updated-at')
+        discussing = self.board(*command, item['updated_at'], input=payload)
         self.assertIsNone(discussing['question']['answer'])
         self.assertEqual(discussing['question']['state'], 'with_owner')
-        self.assertEqual(self.board('discuss', 'work', identifier)['item']['updated_at'],
-                         discussing['item']['updated_at'])
+        self.assertNotIn('discussion_started_at', discussing['question'])
+        self.assertIn('has already been submitted',
+                      self.rejected(*command, discussing['item']['updated_at'], input=payload))
+        accepted = self.board('delivery', 'work', discussing['receipt_id'], 'project-orchestrator', 'accepted',
+                              *repository)
+        self.assertTrue(accepted['item']['questions'][0]['discussion_started_at'])
         self.assertIn('requires an explanation', self.rejected('answer', 'work', identifier, '--text', 'Revise'))
         self.assertIn('requires an explanation',
                       self.rejected('answer', 'work', identifier, '--text', 'Revise', '--note', '\uFEFF'))

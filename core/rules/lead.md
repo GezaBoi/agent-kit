@@ -11,7 +11,7 @@ Keep the deliverable, acceptance, slice and finding checklist, next action, bloc
 
 Send the CLI answer and ID once to the asker or their Lead. Record unanswered owner decisions with `board answer --by "PROJECT OWNER"`. Ask again with `board ask --follow-up q-N` or close the answered question with `board resolve --note`. Update changed next actions with `board next --next`.
 
-In `board ask`, use `--headline` for long questions, `--recommend-choice N` and `--choice-consequence N=TEXT` for choices, and `--supersedes q-N` for replacements. Use `board answer --other TEXT` for off-list decisions. Resolve questions answered in chat. For an agent check, run `board confirm` if still needed or `board resolve --note`.
+In `board ask`, give every owner decision a short `--headline` and put two or three lettered points in the body when the decision needs context. Keep technical references in the background. Use `--recommend-choice N` and `--choice-consequence N=TEXT` for choices, and `--supersedes q-N` for replacements. Use `board answer --other TEXT` for off-list decisions. Resolve questions answered in chat. For an agent check, run `board confirm` if still needed or `board resolve --note`.
 
 Run `agent-kit board check --stale` at turn start after time away and before routing a question to the owner. Verify and reconcile findings on the deliverable. Read workers’ routine status in the deliverable’s next action and activity at decision points. Route new blockers, questions and completed gates once to your supervisor when they need action.
 

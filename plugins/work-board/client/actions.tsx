@@ -80,7 +80,7 @@ export function DeliveryStatus({ item, questionId, showAccepted = true }: {
   item: BoardItem; questionId?: string; showAccepted?: boolean;
 }) {
   const relevant = item.delivery_receipts.filter((receipt) =>
-    questionId ? receipt.question_id === questionId : receipt.kind !== "answer");
+    receipt.kind !== "discuss" && (questionId ? receipt.question_id === questionId : receipt.kind !== "answer"));
   const visible = relevant.flatMap((receipt, index) => receipt.recipients
     .filter(({ status }) => status !== "accepted" || (showAccepted && index === relevant.length - 1))
     .map((recipient) => ({ key: receipt.id + "/" + recipient.agentId, recipient, kind: receipt.kind })));

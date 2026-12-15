@@ -436,10 +436,11 @@ export class BoardCli {
     return this.run(cwd, args, plannedResult, failure, { note: action.note, by: ownerName, delivery_plan: plan });
   }
 
-  discuss(cwd: string, action: RpcInput<typeof boardDiscussionRpc>) {
+  discuss(cwd: string, action: RpcInput<typeof boardDiscussionRpc>, plan: Plan, ownerName: string) {
     return this.run(cwd, ["discuss", action.deliverable, action.questionId,
-      "--repository-key", action.repositoryKey, "--if-updated-at", action.revision],
-    itemResult, "Could not record the discussion. Refresh the board and check the question.");
+      "--repository-key", action.repositoryKey, "--if-updated-at", action.revision, "--payload-stdin"],
+    plannedResult, "Could not record the discussion. Refresh the board and check the question.",
+    { by: ownerName, delivery_plan: plan });
   }
 
   queueAction(cwd: string, action: RpcInput<typeof boardQueueActionRpc>) {
@@ -452,7 +453,7 @@ export class BoardCli {
       : "Could not schedule this card. Check that the time is valid and in the future in the project’s owner time zone, then refresh Queue.");
   }
 
-  recordDelivery(cwd: string, action: RpcInput<typeof boardActionRpc>, receipt: string, agentId: string,
+  recordDelivery(cwd: string, action: Pick<RpcInput<typeof boardActionRpc>, "deliverable" | "repositoryKey">, receipt: string, agentId: string,
     status: "accepted" | "unconfirmed") {
     return this.run(cwd, ["delivery", action.deliverable, receipt, "--payload-stdin",
       "--repository-key", action.repositoryKey], itemResult,

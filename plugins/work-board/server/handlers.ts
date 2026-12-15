@@ -309,30 +309,39 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   });
 
   server.handle(boardChatRpc, async (input, { paseo }) => {
-    const cli = await BoardCli.forRequest();
+    const cli = await BoardCli.forRequest(input.destination.kind === "orchestrator" ? legacySend : undefined);
     const { item, location } = await readTarget(paseo, cli, input);
     const { agentId, title } = await resolveBoardChat(paseo, cli, location, item, input.destination);
     return { agentId, title };
   });
 
   server.handle(boardDiscussionRpc, (input, { paseo }) => mutate(input, async () => {
-    const cli = await BoardCli.forRequest(input.sendContext ? legacySend : undefined);
+    const cli = await BoardCli.forRequest(legacySend);
     const { item, location } = await readTarget(paseo, cli, input);
+    const question = actionableQuestion(item, input.questionId);
+    if (item.delivery_receipts.some(({ kind, question_id }) => kind === "discuss" && question_id === question.id)) {
+      return { item };
+    }
     if (item.updated_at !== input.revision) {
       throw new Error("The deliverable changed. Refresh the board before discussing.");
     }
-    const question = actionableQuestion(item, input.questionId);
     const route = await resolveBoardChat(paseo, cli, location, item, { kind: "orchestrator" });
     if (route.agentId !== input.agentId) throw new Error("The project orchestrator changed. Try again.");
-    const result = await cli.discuss(location.cwd, input);
-    if (input.sendContext && !question.discussion_started_at) {
-      try {
-        await route.handle.send(discussionContext(item, question), { activeTurnBehavior: "queue" });
-      } catch {
-        return { ...result, contextUnconfirmed: true as const };
+    const { handle, ...recipient } = route;
+    const message = discussionContext(item, question);
+    const ownerName = (await cli.list(location.cwd, item.deliverable)).project_owner;
+    const { receipt_id } = await cli.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
+    let status: "accepted" | "unconfirmed" = "unconfirmed";
+    try {
+      const agent = (await handle.refresh())?.agent;
+      if (agent?.id === route.agentId && agent.workspaceId === route.workspaceId && !agent.internal && !agent.archivedAt) {
+        await handle.send(message, { activeTurnBehavior: "queue" });
+        status = "accepted";
       }
+    } catch {
+      // The daemon may already have queued the message. Keep the receipt and never resend it automatically.
     }
-    return result;
+    return cli.recordDelivery(location.cwd, input, receipt_id, route.agentId, status);
   }));
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {

@@ -625,9 +625,10 @@ Use `--choice-requires-note N` to ask for a reason with the Nth choice. A
 design preview's **Revise** choice requires a note by default. Answer it with
 `board answer DELIVERABLE QUESTION_ID --text Revise --note "What should change"`
 or use the inline field on the card. **Accept** submits immediately when the
-recipients are ready. **Iterate with orchestrator** puts the decision and its
-context in the project orchestrator's chat. The question stays open until the
-owner answers or a new question supersedes it.
+recipients are ready. **Iterate with orchestrator** queues the decision and its
+context behind the orchestrator's current turn and opens that chat. Clicking
+again opens the same chat. The question stays open until the owner answers or
+a new question supersedes it.
 
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board
@@ -694,7 +695,7 @@ assigned checklist items, record questions on the source deliverable with
 to the Orchestrator, leaving the questions open. The Orchestrator uses
 `board seen DELIVERABLE QUESTION_ID` to acknowledge receipt and
 `board with-owner DELIVERABLE QUESTION_ID` when the decision requires the owner.
-For long questions, add `--headline "Short decision"` and keep the full context in
+For owner questions, add `--headline "Short decision"` and keep the full context in
 the question text. Add `--recommend-choice N` and repeat `--choice-consequence 'N=TEXT'`
 to annotate the corresponding 1-based `--choice` entries. Existing choice strings
 remain the submitted answer values.

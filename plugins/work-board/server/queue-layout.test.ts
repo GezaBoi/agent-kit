@@ -27,7 +27,7 @@ const loader = `
     }
     if (specifier === "@getpaseo/plugin/client/ui") {
       return {
-        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent('export const Icon = "Icon";'))},
+        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent('export const Icon = "Icon"; export function useToast() {}'))},
         shortCircuit: true,
       };
     }
@@ -44,10 +44,10 @@ const loader = `
 register("data:text/javascript," + encodeURIComponent(loader));
 
 test("compact Queue renders one column with numbered choices and disables unavailable options", async () => {
-  const { QueueChoices, QueueLayout } = await import("../client/queue-layout");
+  const { QueueBody, QueueChoices, QueueLayout } = await import("../client/queue-layout");
   const { Button } = await import("../client/ui");
   const { Choice } = await import("../client/board-links");
-  const selected: string[] = [];
+  const selected: number[] = [];
   const renderChoices = (disabled: boolean) => QueueChoices({
     choices: ["Approve", "Request changes"],
     details: [{ recommended: true, consequence: "Start the rollout" }, {}],
@@ -60,6 +60,8 @@ test("compact Queue renders one column with numbered choices and disables unavai
   assert.equal(compact.type, "View");
   assert.deepEqual(compact.props.style, { width: "100%", maxWidth: 620, alignSelf: "center", gap: 12 });
   assert.equal(compact.props.children, choices);
+  assert.equal(QueueBody({ compact: true, index: "Requests", children: choices }).props.style.flexDirection, "column");
+  assert.equal(QueueBody({ compact: false, index: "Requests", children: choices }).props.style.flexDirection, "row");
   type ChoiceProps = Parameters<typeof Choice>[0];
   const options = choices.props.children as ReactElement<ChoiceProps>[];
   assert.deepEqual(options.map((option) => option.type), [Choice, Choice]);
@@ -70,7 +72,7 @@ test("compact Queue renders one column with numbered choices and disables unavai
     ["Recommended", "Start the rollout"], [undefined, undefined],
   ]);
   buttons[1].props.press();
-  assert.deepEqual(selected, ["Request changes"]);
+  assert.deepEqual(selected, [1]);
   assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
     .every(({ props }) => Choice(props).props.disabled));
 });
@@ -79,7 +81,7 @@ test("Later navigation has a plain title while non-navigable titles keep their f
   const { LaterRow } = await import("../client/later");
   const { BoardLinks } = await import("../client/board-links");
   const theme = { colors: { foreground: "#fff", foregroundMuted: "#ddd", surface1: "#111" } } as PluginScreenProps["theme"];
-  const row = { key: "work", title: "Review [Draft](draft.md)", text: "Question", label: "Later", at: "" };
+  const row = { key: "work", title: "Review [Draft](draft.md)", headline: "Question", details: "", parts: [], label: "Later", at: "" };
   let opens = 0;
   const navigable = LaterRow({ row: { ...row, open: () => { opens++; } }, theme });
   const button = navigable.props.children[0];

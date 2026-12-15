@@ -1,13 +1,15 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import { boardLinkLabels } from "../shared/board-links";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
-export { questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
 import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveDirectory } from "./live-question-directory";
 import type { LiveCard } from "./live-questions";
-import { laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder, visibleOwnerWait } from "./view-data";
+import { activeDeliverableWait, laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder } from "./view-data";
+
+export { questionCopy } from "../shared/question-copy";
 
 type Question = BoardItem["questions"][number];
 type OwnerWait = NonNullable<BoardItem["owner_wait"]>;
@@ -37,7 +39,7 @@ function recordedAnswer(row: AnswerRow): QueueAnswer {
   const primary = receipt?.recipients.find(({ kind }) => kind === "primary");
   return {
     ...row,
-    delivery: primary?.status === "accepted" ? `Answered, sent to ${primary.title || primary.agentId}`
+    delivery: primary?.status === "accepted" ? "Answer sent"
       : primary ? "Answered · Delivery unconfirmed"
       : "Answered · No delivery receipt",
     tone: primary?.status === "accepted" ? "success" : "warning",
@@ -77,12 +79,20 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         outside.push({ repo, item, project: boardProject(repo), wait, question,
           key: questionKey(item, wait.question_id ?? "outside/standalone") });
       }
-      for (const question of ownerQuestions(item)) {
+      const owner = ownerQuestions(item);
+      for (const question of owner) {
         questions.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
       }
-      const wait = visibleOwnerWait(item);
-      if (item.derived.waiting_on_you && wait && !wait.question_id) {
-        waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
+      const wait = activeDeliverableWait(item);
+      if (item.derived.waiting_on_you && wait) {
+        const linked = wait.question_id ?? wait.derived?.linked_question_id;
+        if (!linked) waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
+        else {
+          const question = item.questions.find(({ id }) => id === linked);
+          if (question && !owner.includes(question)) {
+            questions.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
+          }
+        }
       }
       for (const row of laterRows(item)) {
         later.push({ ...row, title: queueItemSummary(repo, item, goalLabels), project: boardProject(repo),
@@ -236,10 +246,17 @@ export const checkOutcome: Record<NonNullable<Question["agent_check"]>["state"],
 };
 
 export function queueCardTitle(card: ActiveQueueCard) {
-  if (card.kind === "live") return card.form?.fields[0]?.question ?? card.title;
-  if (card.kind === "merge-approval") return "Approve merge";
-  if (card.kind === "wait") return ownerRequestCopy(card.wait.reason).headline;
-  return questionCopy(card.question).headline;
+  if (card.kind === "live") return card.form
+    ? ownerRequestCopy(card.form.fields[0]?.question ?? card.title, "Review the live question").headline
+    : ownerRequestCopy(card.title, "Review the live request").headline;
+  if (card.kind === "merge-approval") return ownerRequestCopy(card.wait.reason, "Approve merge").headline;
+  return queueRequestCopy(card).headline;
+}
+
+export function queueRequestCopy(card: QueueCard) {
+  const fallback = `Review the request for ${boardLinkLabels(card.item.title)}`;
+  return card.kind === "question" ? questionCopy(card.question, fallback)
+    : { ...ownerRequestCopy(card.wait.reason, fallback), parts: [] };
 }
 
 export function mergeQueue(cards: readonly QueueCard[], live: readonly LiveCard[], approvals: readonly Approval[] = []) {

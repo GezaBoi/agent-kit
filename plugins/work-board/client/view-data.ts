@@ -1,4 +1,5 @@
 import type { BoardItem } from "../shared/board";
+import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 
 type Question = BoardItem["questions"][number];
 const waitingWarningMs = 2 * 60 * 60_000;
@@ -103,14 +104,15 @@ export function laterRows(item: BoardItem) {
   for (const question of item.questions) {
     const schedule = question.derived;
     if (!question.outside_wait && question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
-      rows.push({ key: questionKey(item, question.id), text: question.text,
+      rows.push({ key: questionKey(item, question.id), ...questionCopy(question, "Review the scheduled question"),
         at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
     }
   }
   const wait = item.owner_wait;
   const schedule = wait?.derived;
   if (wait && schedule?.scheduled && schedule.activation_at && schedule.activation_input && !schedule.linked_question_id) {
-    rows.push({ key: questionKey(item, "wait/standalone"), text: wait.reason,
+    rows.push({ key: questionKey(item, "wait/standalone"), ...ownerRequestCopy(wait.reason, "Review the scheduled request"),
+      parts: [],
       at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
   }
   return rows;

@@ -22,8 +22,8 @@ export function QueueLayout({ compact, children }: { compact: boolean; children:
   </View>;
 }
 
-export function QueueBody({ index, children }: { index?: ReactNode; children: ReactNode }) {
-  return <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 16, minWidth: 0 }}>
+export function QueueBody({ index, compact, children }: { index?: ReactNode; compact: boolean; children: ReactNode }) {
+  return <View style={{ flexDirection: compact ? "column" : "row", alignItems: "stretch", gap: 12, minWidth: 0 }}>
     {index}
     <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
   </View>;
@@ -75,15 +75,17 @@ export function QueueCardHeader({ project, pager, children }: { project: QueuePr
   </View>;
 }
 
-export function QueueIndex({ cards, projectForCard, selected, disabled, select }: {
+export function QueueIndex({ cards, projectForCard, selected, disabled, select, compact }: {
   cards: ActiveQueueCard[]; projectForCard: ReadonlyMap<string, QueueProject>;
-  selected: string; disabled: boolean; select: (key: string) => void;
+  selected: string; disabled: boolean; select: (key: string) => void; compact: boolean;
 }) {
   const colors = useColors();
-  return <View style={{ width: "27%", minWidth: 180, maxWidth: 270, minHeight: 0, borderWidth: 1,
+  return <View style={{ width: compact ? "100%" : "27%", minWidth: compact ? 0 : 180, maxWidth: compact ? undefined : 270,
+    alignSelf: "flex-start", minHeight: 0, borderWidth: 1,
     borderColor: colors.border, borderRadius: 10, padding: 8, gap: 6 }}>
-    <Copy heading="item">Waiting on you</Copy>
-    <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: 540 }}>
+    <Copy heading="item">Requests</Copy>
+    <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: compact ? 168 : 540 }}
+      contentContainerStyle={compact ? { flexDirection: "row", flexWrap: "wrap" } : undefined}>
       {cards.map((card) => {
         const project = queueProjectFor(card, projectForCard);
         const active = selected === card.key;
@@ -92,11 +94,12 @@ export function QueueIndex({ cards, projectForCard, selected, disabled, select }
           accessibilityRole="button" accessibilityState={{ selected: active, disabled }}
           accessibilityLabel={`${project.label}, ${title}`}
           style={({ pressed }) => ({ flexDirection: "row", alignItems: "flex-start", gap: 7, minHeight: 44,
-            padding: 8, borderRadius: 7, backgroundColor: active || pressed ? colors.surface2 : "transparent" })}>
+            width: compact ? "50%" : undefined, padding: 8, borderRadius: 7,
+            backgroundColor: active || pressed ? colors.surface2 : "transparent" })}>
           <View style={{ paddingTop: 4 }}><ProjectDot projectKey={project.key} /></View>
           <View style={{ flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={3} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{title}</Text>
             <Copy tone="muted" lines={1}>{project.label}</Copy>
-            <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{title}</Text>
           </View>
         </Pressable>;
       })}
@@ -141,17 +144,19 @@ export function QueueDisclosure({ label, expanded, press, children }: { label: s
   </View>;
 }
 
-export function QueueChoices({ choices, details, target, disabled, answer }: {
+export function QueueChoices({ choices, details, target, disabled, answer, selected }: {
   target?: FileTarget;
   choices: readonly string[];
   details?: BoardItem["questions"][number]["choice_details"];
   disabled: boolean;
-  answer: (choice: string) => void;
+  selected?: string;
+  answer: (index: number) => void;
 }) {
   if (!choices.length) return null;
   return <View style={styles.stack}>
     {choices.map((choice, index) => <Choice key={index} text={choice} index={index} target={target}
       recommended={details?.[index]?.recommended} consequence={details?.[index]?.consequence}
-      disabled={disabled} press={() => answer(choice)} />)}
+      selected={selected === undefined ? undefined : selected === choice}
+      disabled={disabled} press={() => answer(index)} />)}
   </View>;
 }

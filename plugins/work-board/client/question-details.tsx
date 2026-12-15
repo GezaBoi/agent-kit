@@ -18,14 +18,19 @@ export function QuestionSummary({ question, target, heading = "item", itemTitle,
   const { headline, parts, details } = questionCopy(question, itemTitle ? `Review the request for ${boardLinkLabels(itemTitle)}` : undefined);
   return <>
     {!hideSummary && <Copy heading={heading}><BoardLinks text={headline} target={target} /></Copy>}
-    {!hideSummary && parts.length > 0 && <View role="list" style={styles.stack}>
-      {parts.map((part, index) => <View key={index} role="listitem" style={{ flexDirection: "row", gap: 6 }}>
-        <Copy>{String.fromCharCode(97 + index)}.</Copy>
-        <View style={{ flex: 1, minWidth: 0 }}><Copy><BoardLinks text={part} target={target} /></Copy></View>
-      </View>)}
-    </View>}
+    {!hideSummary && <RequestPoints parts={parts} target={target} />}
     {details && <Disclosure label="Question background"><Copy><BoardLinks text={details} target={target} /></Copy></Disclosure>}
   </>;
+}
+
+export function RequestPoints({ parts, target }: { parts: string[]; target: FileTarget }) {
+  if (!parts.length) return null;
+  return <View role="list" style={styles.stack}>
+    {parts.map((part, index) => <View key={index} role="listitem" style={{ flexDirection: "row", gap: 6 }}>
+      <Copy>{String.fromCharCode(97 + index)}.</Copy>
+      <View style={{ flex: 1, minWidth: 0 }}><Copy><BoardLinks text={part} target={target} /></Copy></View>
+    </View>)}
+  </View>;
 }
 
 export function QuestionBlocks({ text, target }: { text?: string; target: FileTarget }) {
