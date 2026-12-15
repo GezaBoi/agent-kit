@@ -114,10 +114,11 @@ function Checklist({ item, target, highlight }: { item: BoardItem; target: Targe
   </View>;
 }
 
-function ActivityRow({ event, item, scope, now, heading }: {
-  event: BoardItem["activity"][number]; item: BoardItem; scope?: BoardScope; now: number; heading?: string;
+function ActivityRow({ event, item, scope, now, heading, projectOwner }: {
+  event: BoardItem["activity"][number]; item: BoardItem; scope?: BoardScope; now: number;
+  heading?: string; projectOwner?: string;
 }) {
-  const author = useAgentName(event.agent, event.agent === item.owner ? item.role : null, "Board agent");
+  const author = useAgentName(event.agent, event.agent === item.owner ? item.role : null, "Board agent", projectOwner);
   const files = itemFileTarget(item, scope);
   return <View style={styles.stack}>
     {heading ? <Copy heading="item">{heading}</Copy> : <Copy><BoardLinks text={event.text} target={files} /></Copy>}
@@ -126,11 +127,9 @@ function ActivityRow({ event, item, scope, now, heading }: {
   </View>;
 }
 
-function Activity({ item, scope, now }: { item: BoardItem; scope?: BoardScope; now: number }) {
-  const { featured, entries } = deliverableHistory(deliverableProgress(item).events);
+function Activity({ item, scope, now, projectOwner }: { item: BoardItem; scope?: BoardScope; now: number; projectOwner?: string }) {
+  const { featured, heading, entries } = deliverableHistory(deliverableProgress(item));
   if (!featured) return null;
-  const heading = /^Approved\b/i.test(featured.text) ? "Review approved"
-    : /^Release integration started\b/i.test(featured.text) ? "Release integration started" : undefined;
   const days = new Map<string, typeof entries>();
   for (const event of entries) {
     const day = new Date(event.at).toLocaleDateString();
@@ -138,12 +137,12 @@ function Activity({ item, scope, now }: { item: BoardItem; scope?: BoardScope; n
   }
   return <View style={styles.section}>
     <Copy heading="section">Activity</Copy>
-    <ActivityRow event={featured} item={item} scope={scope} now={now} heading={heading} />
+    <ActivityRow event={featured} item={item} scope={scope} now={now} heading={heading} projectOwner={projectOwner} />
     {entries.length > 0 && <Disclosure label={`Earlier activity · ${entries.length}`}>
       {[...days].map(([day, events]) => <View key={day} style={styles.section}>
         <Copy heading="item">{day}</Copy>
         {events.map((event) => <ActivityRow key={JSON.stringify([event.at, event.agent, event.text])}
-          event={event} item={item} scope={scope} now={now} />)}
+          event={event} item={item} scope={scope} now={now} projectOwner={projectOwner} />)}
       </View>)}
     </Disclosure>}
   </View>;
@@ -186,7 +185,7 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted }: {
 }
 
 export function DeliverableView({ repo, item, scope, now, highlight, goal, openGoal }: {
-  repo: Pick<Repository, "projectId" | "repository_key" | "project">; item: BoardItem; scope?: BoardScope; now: number;
+  repo: Pick<Repository, "projectId" | "repository_key" | "project" | "project_owner">; item: BoardItem; scope?: BoardScope; now: number;
   highlight?: string; goal?: BoardGoal; openGoal?: (stepId?: string) => void;
 }) {
   const target = scopedTarget(repo, item, scope);
@@ -195,7 +194,7 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
   const colors = theme.colors;
   const [width, setWidth] = useState(0);
   const progress = deliverableProgress(item);
-  const owner = useAgentName(item.owner, item.role, item.owner ? "Deliverable owner" : "Unassigned");
+  const owner = useAgentName(item.owner, item.role, item.owner ? "Deliverable owner" : "Unassigned", repo.project_owner);
   const about = deliverableAbout(item);
   const next = deliverableNext(item);
   const compact = layout.compact || width < 500;
@@ -265,7 +264,7 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
           <BoardLinks text={block.text} target={files} /> · {block.severity} · {age(block.since, now)}
         </Copy>)}
       </Disclosure>}
-    <Activity item={item} scope={scope} now={now} />
+    <Activity item={item} scope={scope} now={now} projectOwner={repo.project_owner} />
   </>;
 }
 

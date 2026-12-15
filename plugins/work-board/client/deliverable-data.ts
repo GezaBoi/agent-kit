@@ -1,45 +1,47 @@
 import type { BoardItem } from "../shared/board";
 import { boardLinkLabels } from "../shared/board-links";
-import { activeSince, ownerQuestions, visibleOwnerWait } from "./view-data";
+import { activeDeliverableWait, activeSince, ownerRequests } from "./view-data";
 
 export const lifecycle = ["Building", "In review", "Approved", "In release", "Done"] as const;
+const stages = { building: "Building", in_review: "In review", approved: "Approved", in_release: "In release" } as const;
 type Stage = typeof lifecycle[number];
 type Event = BoardItem["activity"][number];
+type Milestone = NonNullable<BoardItem["derived"]["lifecycle"]>;
 
-function milestone(text: string): Stage | undefined {
-  if (/^(?:Started work|Changes requested\b)/i.test(text)) return "Building";
-  if (/^Release integration started\b/i.test(text)) return "In release";
-  if (/^Approved(?: after review\b| by\b|[.!]?$)/i.test(text)) return "Approved";
+function legacyMilestone(event: Event): Milestone | undefined {
+  const { text } = event;
+  if (/^(?:Started work$|Changes requested\b)/i.test(text)) return { ...event, stage: "building" };
+  if (/^Release integration started\b/i.test(text)) return { ...event, stage: "in_release" };
+  if (/^Approved(?: after review\b| by\b|[.!]?$)/i.test(text)) return { ...event, stage: "approved" };
 }
 
 export function deliverableProgress(item: BoardItem) {
   const events = [...item.activity].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const evidence = events.map(({ text }) => milestone(text)).find(Boolean);
+  const evidence = item.derived.lifecycle ?? events.map(legacyMilestone).find(Boolean);
   const review = item.pr?.review?.trim().toLowerCase();
-  const wait = visibleOwnerWait(item);
-  const question = ownerQuestions(item)[0];
+  const wait = activeDeliverableWait(item);
+  const requests = ownerRequests(item);
   const outside = item.waiting_on_others?.[0] ?? item.outside_wait;
   const blocked = item.status === "blocked" || item.blockers.length > 0;
   let stage: Stage | undefined;
   if (item.status === "done") stage = "Done";
+  else if (evidence) stage = stages[evidence.stage];
   else if (review === "changes_requested") stage = "Building";
-  else if (evidence === "In release") stage = evidence;
-  else if (review === "approved" || evidence === "Approved") stage = "Approved";
+  else if (review === "approved") stage = "Approved";
   else if (item.status === "in_review" || item.pr) stage = "In review";
-  else if (evidence === "Building" || blocked || item.status === "in_progress") stage = "Building";
+  else if (blocked || item.status === "in_progress") stage = "Building";
   const attention = stage === "Done" ? undefined
-    : question || (!item.claim && wait && item.derived.waiting_on_you) ? "Needs you"
-    : blocked ? "Blocked" : outside ? "Waiting on others" : wait ? "Waiting on owner"
+    : requests.length ? "Needs you"
+    : blocked ? "Blocked" : outside ? "Waiting on others" : wait ? "Waiting"
     : item.derived.scheduled_only ? "Scheduled" : undefined;
   const label = attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
-  const block = item.blockers.find(({ text }) => text.trim()) ?? item.blockers[0];
-  const reason = attention === "Blocked" ? outside
-    ? { text: outside.reason, since: outside.since, person: outside.person } : block
-    : attention === "Waiting on others" && outside
-      ? { text: outside.reason, since: outside.since, person: outside.person }
-      : (attention === "Needs you" || attention === "Waiting on owner") && wait && !question
+  const block = [...item.blockers].sort((a, b) => Date.parse(b.since) - Date.parse(a.since))[0];
+  const outsideReason = outside && { text: outside.reason, since: outside.since, person: outside.person };
+  const reason = attention === "Blocked" ? block ?? outsideReason
+    : attention === "Waiting on others" ? outsideReason
+      : wait && (attention === "Waiting" || requests.some(({ question }) => !question))
         ? { text: wait.reason, since: activeSince(wait.since, wait.derived?.activation_at), person: wait.for } : undefined;
-  return { stage, label, attention, reason, latest: events[0]?.at, events };
+  return { stage, label, attention, reason, latest: events[0]?.at, events, evidence };
 }
 
 function contentKey(text: string) {
@@ -59,7 +61,7 @@ export function deliverableNext(item: BoardItem) {
     && !deliverableAbout(item).some((point) => contentKey(point) === key) ? next : undefined;
 }
 
-export function deliverableHistory(events: Event[]) {
+export function deliverableHistory({ events, evidence }: ReturnType<typeof deliverableProgress>) {
   const seen = new Set<string>();
   const entries = events.filter(({ text, agent }) => {
     if (/^(?:Updated next action$|(?:Asked|Answered|Resolved|Routed to owner|Acknowledged|Added note to) [\w-]+(?:$|:|,))/i.test(text)) return false;
@@ -68,7 +70,10 @@ export function deliverableHistory(events: Event[]) {
     seen.add(key);
     return true;
   });
-  const featured = entries.find(({ text }) => milestone(text) === "Approved" || milestone(text) === "In release")
-    ?? entries[0];
-  return { featured, entries: entries.filter((entry) => entry !== featured) };
+  const heading = evidence?.stage === "approved" ? "Review approved"
+    : evidence?.stage === "in_release" ? "Release integration started"
+    : evidence?.stage === "building" && /changes[ _]requested/i.test(evidence.text) ? "Changes requested" : undefined;
+  const featured = heading ? evidence : entries[0];
+  return { featured, heading, entries: entries.filter((entry) => !featured
+    || entry.at !== featured.at || entry.text !== featured.text || entry.agent !== featured.agent) };
 }

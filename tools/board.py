@@ -41,7 +41,7 @@ def one_line(value):
 
 
 def about_point(value):
-    point = one_line(value)
+    point = one_line(re.sub(r'^[\s\ufeff]+|[\s\ufeff]+$', '', value))
     if len(point) > 240:
         raise argparse.ArgumentTypeError('About points must be at most 240 characters')
     return point
@@ -1388,7 +1388,7 @@ def mutate(args, directory, root, common, repo):
         if note is not None:
             store.refresh_design(item, repo)
             item['updated_at'] = stamp
-            item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
+            store.record_activity(item, note, stamp, by, pr_updated=args.verb == 'link' and args.pr is not None)
     if pending_checks:
         launch_question_checks(root, repo['repository_key'])
     if (args.verb in ('start', 'ask', 'waiting', 'with-owner', 'outside-answer')

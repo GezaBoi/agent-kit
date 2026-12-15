@@ -156,10 +156,21 @@ test("global goals batch checkout validation and use no per-goal Paseo reads", a
 
 test("goal progress uses linked deliverables and routes each design wait once", async (t) => {
   const { goalAsks, goalProgress, goalStatusLabel, readyToClose } = await import("../client/goal-data");
+  const { deliverableProgress } = await import("../client/deliverable-data");
   const f = await fixture(t);
-  f.cli(f.repo, "goal", "create", "Release", "--id", "release", "--about", "One supported setup path");
+  const load = async () => {
+    const { repositories: [repo] } = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
+    const goal = repo.goals.find(({ id }) => id === "release")!;
+    return { goal, asks: goalAsks(repo, goal, Date.now()) };
+  };
+  assert.throws(() => f.cli(f.repo, "goal", "create", "Blank", "--about", "\uFEFF"), /expected nonempty text/);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release", "--about", "\uFEFF One supported setup path");
   f.cli(f.repo, "goal", "attach", "release", "work");
   f.cli(f.repo, "goal", "step", "add", "release", "Review the design", "--deliverable", "work");
+  f.cli(f.repo, "waiting", "work", "--reason", "Choose the rate limit", "--question", "q-rate");
+  const ordinary = await load();
+  assert.deepEqual(ordinary.asks.map(({ question }) => question?.id), ["q-rate"]);
+  assert.equal(goalProgress(ordinary.goal, ordinary.asks).groups[0].state, "Needs you");
   f.cli(f.repo, "with-owner", "work", "q-rate");
   f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
     "--design-url", "http://127.0.0.1:8401/preview", "--design-workspace", "main");
@@ -167,12 +178,6 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   f.cli(f.repo, "goal", "step", "add", "release", "Write the guide", "--deliverable", "guide");
   f.cli(f.repo, "start", "guide", "--next", "Draft the first example");
   f.cli(f.repo, "goal", "step", "add", "release", "Announce the change");
-  const load = async () => {
-    const { repositories: [repo] } = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
-    const goal = repo.goals.find(({ id }) => id === "release")!;
-    return { goal, asks: goalAsks(repo, goal, Date.now()) };
-  };
-
   const { goal, asks } = await load();
   assert.deepEqual(goal.about, ["One supported setup path"]);
   assert.deepEqual(asks.map(({ question }) => question?.id), ["q-rate"]);
@@ -184,8 +189,13 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   ]);
   assert.equal(readyToClose(goal), false);
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  const answered = await load();
+  assert.equal(answered.asks.length, 0);
+  assert.notEqual(deliverableProgress(answered.goal.deliverables.find(({ deliverable }) => deliverable === "work")!).label, "Needs you");
+  assert.ok(goalProgress(answered.goal, answered.asks).groups.every(({ state }) => state !== "Needs you"));
   f.cli(f.repo, "done", "work");
   f.cli(f.repo, "done", "guide");
+  f.cli(f.repo, "goal", "park", "release", "--reason", "After the next release");
   f.cli(f.repo, "goal", "step", "complete", "release", goal.steps[2].id);
   const completed = await load();
   assert.equal(completed.asks.length, 0);
@@ -212,14 +222,29 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   const approved = await read();
   assert.equal(deliverableProgress(approved).label, "Approved");
   assert.equal(deliverableNext(approved), "Include the guide in the next release.");
-  assert.equal(deliverableHistory(deliverableProgress(approved).events).featured?.text,
+  assert.equal(deliverableHistory(deliverableProgress(approved)).featured?.text,
     "Approved after review. Examples checked.");
   f.cli(f.repo, "log", "work", "Release integration started");
-  assert.equal(deliverableProgress(await read()).label, "In release");
+  for (let index = 0; index < 10; index++) f.cli(f.repo, "log", "work", `Verified example ${index + 1}`);
+  const integrating = await read();
+  assert.ok(!integrating.activity.some(({ text }) => text === "Release integration started"));
+  assert.equal(deliverableProgress(integrating).label, "In release");
+  assert.equal(deliverableHistory(deliverableProgress(integrating)).heading, "Release integration started");
+  f.cli(f.repo, "link", "work", "--pr", '{"number":17,"url":"https://example.test/pull/17","review":"approved","ci":null}');
+  assert.equal(deliverableProgress(await read()).label, "Approved");
+  f.cli(f.repo, "log", "work", "Changes requested: revise the examples");
+  f.cli(f.repo, "log", "work", "Approved budget only");
+  const requested = deliverableProgress(await read());
+  assert.equal(requested.label, "In progress");
+  assert.equal(deliverableHistory(requested).heading, "Changes requested");
   f.cli(f.repo, "waiting", "work", "--waiting-on", "Release lead", "--check-in", "1d", "--reason", "Confirm the guide can ship");
   const waiting = deliverableProgress(await read());
   assert.equal(waiting.reason?.text, "Confirm the guide can ship");
   assert.equal(waiting.label, "Waiting on others");
+  f.cli(f.repo, "block", "work", "--text", "The sample fails to install");
+  const blocked = deliverableProgress(await read());
+  assert.equal(blocked.label, "Blocked");
+  assert.equal(blocked.reason?.text, "The sample fails to install");
 });
 
 test("goal sidebar keeps one row per goal and one oldest-first row per actionable ask", async (t) => {
@@ -343,6 +368,11 @@ test("goal sidebar hides empty implicit goals and preserves deliberately parked 
   const parkedOnly = goalOverview([{ ...local.repo, goals: local.parked.map(({ goal }) => goal) }], Date.now());
   assert.equal(parkedOnly.groups[0].rows.length, 0);
   assert.equal(parkedOnly.groups[0].parked.length, 2);
+
+  f.cli(f.repo, "goal", "about", leftover.id, "--about", "Retain the migration decision");
+  const withContext = goalOverview(await list(true), Date.now());
+  const localWithContext = withContext.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
+  assert.ok(localWithContext.parked.some(({ goal }) => goal.id === leftover.id));
 });
 
 test("goal RPC verifies scopes and opens only a unique attached Lead", async (t) => {
@@ -359,6 +389,9 @@ test("goal RPC verifies scopes and opens only a unique attached Lead", async (t)
   assert.equal(local.goals.find(({ id }) => id === "release")!.steps[0].phase, "Review");
   const projectOverview = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
   assert.deepEqual(projectOverview.repositories.map(({ repository_key }) => repository_key), [repositoryKey]);
+  f.workspaces.set("other-repo", { id: "other-repo", projectId: "project", projectKind: "git", workspaceDirectory: f.foreign });
+  const roster = await f.rpc(boardGoalListRpc, { scope, repositoryKey, roster: true });
+  assert.deepEqual(roster.repositories[0].workspaceIds?.sort(), ["linked", "main"]);
   const target = { scope, repositoryKey, goalId: "release" };
   const global = { ...target, scope: { kind: "global" } as const };
   assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead?.agentId, "lead");

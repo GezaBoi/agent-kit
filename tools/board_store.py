@@ -40,6 +40,40 @@ def text(value):
     return value.strip() if isinstance(value, str) else ''
 
 
+def lifecycle_stage(note):
+    if note == 'Started work' or re.match(r'^Changes requested\b', note, re.I):
+        return 'building'
+    if re.match(r'^Release integration started\b', note, re.I):
+        return 'in_release'
+    if re.match(r'^Approved(?: after review\b| by\b|[.!]?$)', note, re.I):
+        return 'approved'
+    return None
+
+
+def lifecycle_evidence(item):
+    if milestone := item.get('_lifecycle'):
+        return milestone
+    for event in item['activity']:
+        if stage := lifecycle_stage(event['text']):
+            return {**event, 'stage': stage}
+    return None
+
+
+def record_activity(item, note, stamp, by, *, pr_updated=False):
+    event = {'at': stamp, 'agent': by, 'text': note}
+    if pr_updated:
+        pr = item['pr']
+        review = text(pr['review']).casefold()
+        stage = {'approved': 'approved', 'changes_requested': 'building'}.get(review, 'in_review')
+        summary = f"PR #{pr['number']} · Review {pr['review']}" if pr['review'] else f"PR #{pr['number']} linked"
+        item['_lifecycle'] = {**event, 'stage': stage, 'text': summary}
+    elif stage := lifecycle_stage(note):
+        item['_lifecycle'] = {**event, 'stage': stage}
+    elif milestone := lifecycle_evidence(item):
+        item['_lifecycle'] = milestone
+    item['activity'] = [event, *item['activity'][:9]]
+
+
 def now():
     return datetime.now(timezone.utc)
 
@@ -642,6 +676,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         'active': done_age is None or done_age < DAY,
         'recently_done': done_age is not None and done_age < 7*DAY,
     }
+    if milestone := lifecycle_evidence(saved):
+        item['derived']['lifecycle'] = milestone
     for question in item['questions']:
         if reference := question.get('preview'):
             scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],

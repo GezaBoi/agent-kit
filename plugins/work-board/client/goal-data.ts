@@ -1,6 +1,7 @@
 import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/board";
+import { emptyImplicitGoal } from "../shared/board";
 import { deliverableProgress } from "./deliverable-data";
-import { activeSince, laterRows, ownerQuestions, ownerQuestionSince, visibleOwnerWait } from "./view-data";
+import { laterRows, ownerRequests } from "./view-data";
 
 const dayMs = 86_400_000;
 
@@ -14,7 +15,7 @@ export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, as
   for (const step of goal.steps) {
     const item = step.deliverable ? items.get(step.deliverable) : undefined;
     const progress = item && deliverableProgress(item);
-    const state = step.completed_at ? "Done" : (item && attention.has(item.deliverable)) || progress?.attention === "Needs you" ? "Needs you"
+    const state = step.completed_at ? "Done" : item && attention.has(item.deliverable) ? "Needs you"
       : progress?.attention === "Blocked" ? "Blocked" : progress?.attention === "Scheduled" ? "Scheduled"
       : progress?.attention ? "Waiting" : progress?.stage && progress.stage !== "Done" ? "Underway" : "Not started";
     groups.get(state)!.push({ step, item });
@@ -28,14 +29,9 @@ export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, as
 }
 
 export function readyToClose(goal: BoardGoal) {
-  return !goal.implicit && !goal.closure && !goal.parked && goal.steps.length > 0
+  return !goal.implicit && !goal.closure && goal.steps.length > 0
     && goal.steps.every(({ completed_at }) => completed_at !== null)
     && goal.deliverables.every(({ status }) => status === "done");
-}
-
-function emptyImplicitGoal(goal: BoardGoal) {
-  return goal.implicit && !goal.deliverables.length && !goal.steps.length
-    && !goal.about?.length && !goal.closure && !goal.prior_closures.length;
 }
 
 export type GoalAsk = {
@@ -52,25 +48,11 @@ export type GoalAsk = {
 export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): GoalAsk[] {
   if (goal.status === "done") return [];
   const asks: GoalAsk[] = [];
-  const waits = new Map(goal.owner_waits.filter((wait) => !wait.question_id).map((wait) => [wait.deliverable, wait]));
   for (const item of goal.deliverables) {
     if (item.status === "done" || item.repository_key !== repo.repository_key) continue;
-    function add(question: GoalAsk["question"], text: string, since: string) {
+    for (const { question, text, since } of ownerRequests(item)) {
       asks.push({ repo, goal, item, question, text, since, aged: now - Date.parse(since) >= 2 * dayMs,
         key: `${repo.repository_key}/${goal.id}/${item.deliverable}/${question ? `question/${question.id}` : "wait"}` });
-    }
-
-    for (const question of ownerQuestions(item)) {
-      add(question, question.text, ownerQuestionSince(question));
-    }
-    if (item.claim) continue;
-    const currentWait = visibleOwnerWait(item);
-    const wait = currentWait ?? waits.get(item.deliverable);
-    if (wait && item.derived.waiting_on_you) {
-      // Linked reviews have the same owner decision as their question. A closed,
-      // outside or scheduled question must not turn into a standalone ask.
-      if (item.owner_wait?.question_id || item.owner_wait?.derived?.linked_question_id) continue;
-      add(null, wait.reason, activeSince(wait.since, currentWait?.derived?.activation_at));
     }
   }
   return asks.sort(oldestFirst);
@@ -142,14 +124,14 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
       }
       const asks = goalAsks(repo, goal, now);
       waiting.push(...asks);
-      if (goal.parked) {
+      if (goal.parked && !readyToClose(goal)) {
         parked.push({ goal, asks });
         return [];
       }
       return [{ goal, asks }];
     });
     if (!rows.length && !parked.length) return [];
-    const updated = repo.goals.reduce((latest, goal) => Math.max(latest, Date.parse(goal.updated_at)), -Infinity);
+    const updated = [...rows, ...parked].reduce((latest, { goal }) => Math.max(latest, Date.parse(goal.updated_at)), -Infinity);
     const rank = (goal: BoardGoal) => readyToClose(goal) ? 1 : stages.indexOf(goal.status);
     rows.sort((a, b) => rank(a.goal) - rank(b.goal) || newestGoalFirst(a, b));
     parked.sort(newestGoalFirst);

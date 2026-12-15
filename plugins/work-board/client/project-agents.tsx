@@ -37,14 +37,16 @@ export function ProjectAgents({ repo, host, navigation, theme, now }: Pick<Plugi
     .filter(({ repository_key }) => repository_key === repo.repository_key);
   const asks = repo.goals.flatMap((goal) => goalAsks(repo, goal, now));
   const ownerWaiting = new Set(asks.map(({ item, question }) => question?.asked_by ?? item.owner).filter(Boolean));
-  const workWaiting = new Set(asks.map(({ item }) => item.deliverable));
+  const workWaiting = new Set(asks.filter(({ item, question }) => !question?.asked_by && !item.owner)
+    .map(({ item }) => item.deliverable));
+  const verified = new Set(repo.workspaceIds);
   const workspaces = useWorkspaces({ hosts: [host.id], where: (ws) => Boolean(repo.projectId)
-    && ws.projectId === repo.projectId && ws.projectKind === "git" && !ws.archivingAt });
+    && ws.projectId === repo.projectId && verified.has(ws.id) && ws.projectKind === "git" && !ws.archivingAt });
   const workspaceKeys = new Set(workspaces.map((ws) => ws.id));
   const rank = (agent: PluginAgentSnapshot) => {
     if (agent.attentionReason === "permission") return 0;
     const work = currentAgentWork(agent, items);
-    if ((work && workWaiting.has(work.deliverable)) || (!work && ownerWaiting.has(agent.id))) return 1;
+    if (ownerWaiting.has(agent.id) || (work && workWaiting.has(work.deliverable))) return 1;
     return agent.status === "running" || agent.status === "initializing" || agent.backgroundWork.count > 0 ? 2 : 3;
   };
   const agents = useAgents({

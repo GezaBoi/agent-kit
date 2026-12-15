@@ -141,12 +141,12 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
   openDeliverables?: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
   walkthrough?: Pick<PluginScreenProps, "host" | "navigation">;
 }) {
-  const list = useGoalList({ scope, repositoryKey }, walkthrough?.host.id);
+  const projectScoped = scope.kind !== "global" || Boolean(repositoryKey);
+  const list = useGoalList({ scope, repositoryKey, ...(projectScoped && walkthrough ? { roster: true } : {}) }, walkthrough?.host.id);
   const now = list.dataUpdatedAt;
   const model = goalOverview(list.data?.repositories ?? [], now);
   const [showDone, setShowDone] = useState(false);
   const workspaceId = scope.kind === "workspace" ? scope.workspaceId : undefined;
-  const projectScoped = Boolean(workspaceId || repositoryKey);
   const project = projectScoped ? list.data?.repositories[0] : undefined;
   const openGoal: OpenGoal = (params) => open(workspaceId ? { ...params, workspaceId } : params);
   return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}

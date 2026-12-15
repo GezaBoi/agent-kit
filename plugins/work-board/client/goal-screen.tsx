@@ -109,12 +109,14 @@ function LeadChat({ repo, goal, scope, host, navigation }: Pick<PluginScreenProp
   </>;
 }
 
-function GoalDeliverableRow({ item, now, press }: { item: BoardGoal["deliverables"][number]; now: number; press: () => void }) {
+function GoalDeliverableRow({ item, now, press, projectOwner }: {
+  item: BoardGoal["deliverables"][number]; now: number; press: () => void; projectOwner: string;
+}) {
   const colors = useColors();
   const { label, latest } = deliverableProgress(item);
   const title = boardLinkLabels(item.title);
   const next = deliverableNext(item);
-  return <Pressable accessibilityRole="button" accessibilityLabel={`${title}, ${label}`} onPress={press}
+  return <Pressable accessibilityRole="button" accessibilityLabel={[title, label, next && boardLinkLabels(next)].filter(Boolean).join(", ")} onPress={press}
     style={({ pressed }) => ({ minHeight: 44, padding: 10, gap: 3, borderBottomWidth: 1,
       borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>
     <View style={styles.split}>
@@ -123,7 +125,7 @@ function GoalDeliverableRow({ item, now, press }: { item: BoardGoal["deliverable
     </View>
     {next && <Copy>{boardLinkLabels(next)}</Copy>}
     <View style={styles.row}>
-      <AgentName id={item.claim?.by ?? item.owner} role={item.claim ? null : item.role}
+      <AgentName id={item.claim?.by ?? item.owner} role={item.claim ? null : item.role} projectOwner={projectOwner}
         fallback={item.claim ? "Claimed by an agent" : item.owner ? "Deliverable owner" : "Unassigned"} />
       {latest && <Copy tone="muted">Activity {age(latest, now)}</Copy>}
     </View>
@@ -225,7 +227,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
                 </Copy>
               </View>
               <View style={{ ...styles.stack, flex: 1 }}>
-                <Copy><BoardLinks text={step.text} target={item ? itemFileTarget(item, scope) : goalFiles} /></Copy>
+                <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>
                 {step.phase && <Copy tone="muted">{step.phase}</Copy>}
                 {item && <View style={styles.row}><Button quiet label={boardLinkLabels(item.title)}
                   accessibilityLabel={`Open deliverable ${boardLinkLabels(item.title)}`} press={() => openItem(item.deliverable)} /></View>}
@@ -246,7 +248,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         {items.length > 0 && <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: "hidden" }}>
           {[...items].sort((a, b) => Number(asks.some(({ item }) => item === b)) - Number(asks.some(({ item }) => item === a))
             || Number(a.status === "done") - Number(b.status === "done"))
-            .map((item) => <GoalDeliverableRow key={item.deliverable} item={item} now={now} press={() => openItem(item.deliverable)} />)}
+            .map((item) => <GoalDeliverableRow key={item.deliverable} item={item} now={now} projectOwner={repo.project_owner}
+              press={() => openItem(item.deliverable)} />)}
         </View>}
       </View>
     </View>

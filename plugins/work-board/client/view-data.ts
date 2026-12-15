@@ -30,6 +30,32 @@ export function visibleOwnerWait(item: BoardItem) {
   return item.derived.owner_wait_suppressed || item.owner_wait?.derived?.scheduled ? null : item.owner_wait;
 }
 
+function decisionOpen(question: Question) {
+  return !question.answer && !question.resolution && !question.derived?.scheduled
+    && !question.outside_wait && question.agent_check?.state !== "checking";
+}
+
+export function activeDeliverableWait(item: BoardItem) {
+  const wait = visibleOwnerWait(item);
+  const linked = wait?.question_id ?? wait?.derived?.linked_question_id;
+  return linked && !item.questions.some((question) => question.id === linked && decisionOpen(question)) ? null : wait;
+}
+
+export function ownerRequests(item: BoardItem) {
+  const requests: { question: Question | null; text: string; since: string }[] = [];
+  if (item.status === "done") return requests;
+  for (const question of ownerQuestions(item)) {
+    requests.push({ question, text: question.text, since: ownerQuestionSince(question) });
+  }
+  const wait = activeDeliverableWait(item);
+  if (!wait || item.claim || !item.derived.waiting_on_you) return requests;
+  const linked = wait.question_id ?? wait.derived?.linked_question_id;
+  if (linked && requests.some(({ question }) => question?.id === linked)) return requests;
+  const question = linked ? item.questions.find(({ id }) => id === linked) ?? null : null;
+  requests.push({ question, text: question?.text ?? wait.reason, since: activeSince(wait.since, wait.derived?.activation_at) });
+  return requests;
+}
+
 export function hasCurrentWork(item: BoardItem) {
   return !item.derived.scheduled_only;
 }

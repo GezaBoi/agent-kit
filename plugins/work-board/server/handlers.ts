@@ -12,6 +12,7 @@ import {
   boardPreviewRpc,
   boardQueueActionRpc,
   boardShowRpc,
+  emptyImplicitGoal,
   type BoardGoal,
   type BoardItem,
 } from "../shared/board";
@@ -246,17 +247,21 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     return { workspaces, ...(nextActivation ? { next_activation: nextActivation } : {}) };
   });
 
-  server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar }, { paseo }) => {
+  server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar, roster }, { paseo }) => {
     const cli = await BoardCli.forRequest();
     const visible = (goals: BoardGoal[]) => sidebar
-      ? goals.filter((goal) => !(goal.implicit && goal.parked && !goal.deliverables.length))
+      ? goals.filter((goal) => !emptyImplicitGoal(goal))
       : goals;
+    const workspaceIds = (workspaces: Awaited<ReturnType<typeof verifiedWorkspaceRepositories>>, key: string) =>
+      workspaces.filter(({ repositoryKey }) => repositoryKey === key).map(({ workspaceId }) => workspaceId);
     if (scope.kind === "global") {
       const { repositories } = await cli.goalsAll();
       const matching = repositories.filter((row) => !repositoryKey || row.repository_key === repositoryKey);
-      return { repositories: await routedRepositories(paseo, cli, matching.map((repo) => ({
+      const verified = await verifiedBoardDirectory(paseo, cli, new Set(matching.map((row) => row.repository_key)), Boolean(roster));
+      return { repositories: routeRepositories(matching.map((repo) => ({
         ...repo, goals: visible(repo.goals),
-      }))) };
+        ...(roster ? { workspaceIds: workspaceIds(verified.workspaces, repo.repository_key) } : {}),
+      })), verified.locations) };
     }
     const { projectId, cwd } = await resolveScope(paseo, scope);
     if (repositoryKey && await cli.identity(cwd) !== repositoryKey) {
@@ -266,7 +271,9 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     if (repositoryKey && repo.repository_key !== repositoryKey) {
       throw new Error("The selected workspace or project belongs to a different board repository.");
     }
-    return { repositories: [{ ...repo, goals: visible(repo.goals), projectId }] };
+    const workspaces = roster ? await verifiedWorkspaceRepositories(paseo, cli) : null;
+    return { repositories: [{ ...repo, goals: visible(repo.goals), projectId,
+      ...(workspaces ? { workspaceIds: workspaceIds(workspaces, repo.repository_key) } : {}) }] };
   });
 
   server.handle(boardGoalLeadRpc, async ({ scope, repositoryKey, goalId }, { paseo }) => {

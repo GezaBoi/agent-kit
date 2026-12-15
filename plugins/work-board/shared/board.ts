@@ -174,6 +174,10 @@ export const boardItem = z.object({
   updated_at: timestamp,
   activity: z.array(z.object({ at: timestamp, agent: z.string().nullable(), text: z.string() })),
   derived: z.object({
+    lifecycle: z.object({
+      stage: z.enum(["building", "in_review", "approved", "in_release"]),
+      at: timestamp, agent: z.string().nullable(), text: z.string(),
+    }).optional(),
     stale: z.boolean(),
     overdue: z.boolean(),
     waiting_on_you: z.boolean(),
@@ -260,8 +264,12 @@ export const goalRepository = boardRepository.omit({ items: true }).extend({ goa
 
 export const boardGoalListRpc = defineRpc({
   name: "board.goals",
-  input: z.strictObject({ scope: boardScope, repositoryKey: repositoryKey.optional(), sidebar: z.boolean().optional() }),
-  output: z.object({ repositories: z.array(goalRepository.extend({ projectId: id.nullable() })) }),
+  input: z.strictObject({
+    scope: boardScope, repositoryKey: repositoryKey.optional(), sidebar: z.boolean().optional(), roster: z.boolean().optional(),
+  }),
+  output: z.object({ repositories: z.array(goalRepository.extend({
+    projectId: id.nullable(), workspaceIds: z.array(id).optional(),
+  })) }),
 });
 
 export const boardGoalLeadRpc = defineRpc({
@@ -403,3 +411,8 @@ export type BoardItem = z.infer<typeof boardItem>;
 export type BoardGoal = z.infer<typeof boardGoal>;
 export type GoalStep = z.infer<typeof goalStep>;
 export type GoalRepository = z.output<typeof boardGoalListRpc.output>["repositories"][number];
+
+export function emptyImplicitGoal(goal: BoardGoal) {
+  return goal.implicit && !goal.deliverables.length && !goal.steps.length
+    && !goal.about?.length && !goal.closure && !goal.prior_closures.length;
+}

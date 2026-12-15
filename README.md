@@ -499,6 +499,8 @@ earlier closure records.
   before the points and use descriptive link labels for evidence.
 - Record milestones as they happen. Start a log entry with “Approved after
   review” or “Release integration started” when that step actually happened.
+  Use “Changes requested” when a review sends work back to the author. Work Board
+  keeps the latest milestone available after older activity drops out of the log.
   Mark the deliverable done once its promised outcome is complete.
 
 Open goals show **Active** when an open deliverable's owner was last known to be

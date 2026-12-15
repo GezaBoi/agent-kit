@@ -8,11 +8,15 @@ export function readableAgentName(title: string | null | undefined, id: string |
   return [...new Set(parts)].join(" · ") || fallback;
 }
 
-export function useAgentName(id: string | null, role: string | null, fallback: string) {
+export function useAgentName(id: string | null, role: string | null, fallback: string, projectOwner?: string) {
   const defaultName = role || fallback;
-  return useAgent(id ?? "", (agent) => readableAgentName(agent.title, id, agent.labels.role || defaultName)) ?? defaultName;
+  const person = id && projectOwner && id.toLowerCase() === projectOwner.toLowerCase() ? projectOwner : undefined;
+  const name = useAgent(person ? "" : id ?? "", (agent) => readableAgentName(agent.title, id, agent.labels.role || defaultName));
+  return person ?? name ?? defaultName;
 }
 
-export function AgentName({ id, role, fallback }: { id: string | null; role: string | null; fallback: string }) {
-  return <Copy tone="muted">{useAgentName(id, role, fallback)}</Copy>;
+export function AgentName({ id, role, fallback, projectOwner }: {
+  id: string | null; role: string | null; fallback: string; projectOwner?: string;
+}) {
+  return <Copy tone="muted">{useAgentName(id, role, fallback, projectOwner)}</Copy>;
 }
