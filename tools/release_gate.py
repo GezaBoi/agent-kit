@@ -57,18 +57,16 @@ def run_suite():
     try:
         process = subprocess.Popen((sys.executable, *GATE), start_new_session=True)
         deadline = time.monotonic() + GATE_TIMEOUT_MINUTES * 60
-        wait_options = os.WEXITED | os.WNOHANG | os.WNOWAIT
         while interrupted is None:
-            # Keep the leader unreaped until we know whether the group needs
-            # cleanup, so signals cannot hit a recycled process group ID.
-            completed = os.waitid(os.P_PID, process.pid, wait_options)
+            code = process.poll()
+            if code is not None:
+                return str(code), code if code >= 0 else 128 - code
             if interrupted is not None:
                 break
-            if completed is not None:
-                code = process.wait()
-                return str(code), code if code >= 0 else 128 - code
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # The last poll left the leader unreaped. Its PID protects the
+                # group identity until cleanup finishes, even if it exits now.
                 terminate_suite(process)
                 return 'timeout', GATE_TIMED_OUT
             time.sleep(min(remaining, 0.05))

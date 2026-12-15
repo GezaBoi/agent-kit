@@ -785,6 +785,17 @@ exec {real_git} "$@"
 
 
 class ReleaseGateTests(unittest.TestCase):
+    def test_worker_reports_suite_status_without_waitid(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            result = Path(temp)/'outcome'
+            with (patch.dict(vars(release_gate.os)),
+                  patch.object(release_gate, 'GATE', ('-c', 'raise SystemExit(7)'))):
+                vars(release_gate.os).pop('waitid', None)
+                self.assertEqual(release_gate.main([str(result)]), 7)
+            self.assertEqual(result.read_text(), '7')
+
     def test_timeout_kills_descendant_that_ignores_term_before_returning(self):
         from tools import release_gate
 
