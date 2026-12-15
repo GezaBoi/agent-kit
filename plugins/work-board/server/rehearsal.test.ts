@@ -29,6 +29,7 @@ import {
   boardActionRpc,
   boardAttentionRpc,
   boardChatRpc,
+  boardDiscussionRpc,
   boardGoalListRpc,
   boardItem,
   boardListRpc,
@@ -1216,6 +1217,39 @@ test("Queue headings keep legacy text and render sequential lettered parts", () 
     parts: ["Start here", "Check this", "Confirm timing"] });
   assert.deepEqual(questionCopy({ text: "Approve the layout. Evidence is at file:///tmp/example." }),
     { headline: "Approve the layout.", details: "Evidence is at file:///tmp/example.", parts: [] });
+});
+
+test("owner discussion verifies the orchestrator and a choice explanation is saved and delivered", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "ask", "work", "(a) Read the example (b) Check the result",
+    "--headline", "Is the new setup clear?", "--by", "reviewer", "--id", "q-design",
+    "--choice", "Accept", "--choice", "Revise", "--choice-requires-note", "2");
+  f.cli(f.repo, "with-owner", "work", "q-design");
+  const initial = { ...await f.actionTarget(), questionId: "q-design" };
+  await assert.rejects(f.rpc(boardDiscussionRpc, { ...initial, agentId: "reviewer" }), /orchestrator changed/);
+  assert.equal(f.messages.length, 0);
+  const { agentId } = await f.rpc(boardChatRpc, { ...f.target, destination: { kind: "orchestrator" } });
+  assert.equal(agentId, "parent");
+  const discussed = await f.rpc(boardDiscussionRpc, { ...initial, agentId, sendContext: true });
+  const current = discussed.item.questions.find(({ id }) => id === initial.questionId)!;
+  assert.equal(current.state, "with_owner");
+  assert.ok(current.discussion_started_at);
+  assert.equal(current.answer, null);
+  assert.deepEqual(f.messages.map(([to]) => to), ["parent"]);
+  assert.match(f.messages[0][1], /Is the new setup clear\?\n- Read the example\n- Check the result/);
+  assert.match(f.messages[0][1], /Accept, Revise \(note required\)/);
+  const active = { ...initial, revision: discussed.item.updated_at, agentId, sendContext: true as const };
+  await f.rpc(boardDiscussionRpc, active);
+  assert.equal(f.messages.length, 1);
+  const answer = { ...f.target, revision: active.revision, questionId: initial.questionId, kind: "answer" as const };
+  const confirmedRecipients = await f.confirmation(answer);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise" }), /requires an explanation/);
+  assert.equal(f.messages.length, 1);
+  const { item } = await f.rpc(boardActionRpc, {
+    ...answer, confirmedRecipients, text: "Revise", note: "Show one example.",
+  });
+  assert.equal(item.questions.find(({ id }) => id === initial.questionId)?.answer?.note, "Show one example.");
+  assert.match(f.messages[1][1], /"Revise"\. Explanation: "Show one example\."\./);
 });
 
 test("outside waits stay visible in compact Queue data and reject owner actions", async (t) => {

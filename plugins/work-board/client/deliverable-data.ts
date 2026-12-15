@@ -10,11 +10,6 @@ type Milestone = NonNullable<BoardItem["derived"]["lifecycle"]>;
 
 function legacyMilestone(event: Event, pr: BoardItem["pr"]): Milestone | undefined {
   const { text } = event;
-  if (pr && text === "Updated links") {
-    const review = pr.review?.trim().toLowerCase();
-    const stage = review === "approved" ? "approved" : review === "changes_requested" ? "building" : "in_review";
-    return { ...event, stage, text: review ? `PR #${pr.number} · Review ${pr.review}` : `PR #${pr.number} linked` };
-  }
   if (pr && text === "Started work") return;
   if (/^(?:Started work$|Changes requested\b)/i.test(text)) return { ...event, stage: "building" };
   if (/^Release integration started\b/i.test(text)) return { ...event, stage: "in_release" };

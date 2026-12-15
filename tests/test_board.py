@@ -104,11 +104,31 @@ esac
         data = json.loads(path.read_text())
         del data['items']['work']['_lifecycle']
         path.write_text(json.dumps(data))
-        self.assertEqual(self.board('show', 'work')['item']['derived']['lifecycle']['stage'], 'approved')
+        saved = self.board('show', 'work')['item']
+        self.assertEqual(saved['pr']['review'], 'approved')
+        self.assertNotIn('lifecycle', saved['derived'])
         self.board('log', 'work', 'Changes requested: revise the examples')
         pr['ci'] = 'passed'
         self.assertEqual(self.board('link', 'work', '--pr', json.dumps(pr))['item']
                          ['derived']['lifecycle']['stage'], 'building')
+
+    def test_owner_discussion_and_choice_explanation_preserve_the_decision(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Which approach works?', '--choice', 'Accept', '--choice', 'Revise',
+                              '--choice-requires-note', '2')['question']
+        identifier = question['id']
+        self.assertIn('not waiting for the owner', self.rejected('discuss', 'work', identifier))
+        self.board('with-owner', 'work', identifier)
+        discussing = self.board('discuss', 'work', identifier)
+        self.assertIsNone(discussing['question']['answer'])
+        self.assertEqual(discussing['question']['state'], 'with_owner')
+        self.assertEqual(self.board('discuss', 'work', identifier)['item']['updated_at'],
+                         discussing['item']['updated_at'])
+        self.assertIn('requires an explanation', self.rejected('answer', 'work', identifier, '--text', 'Revise'))
+        answered = self.board('answer', 'work', identifier, '--text', 'Revise', '--note', 'Show one example.')
+        self.assertEqual(answered['question']['answer']['text'], 'Revise')
+        self.assertEqual(answered['question']['answer']['note'], 'Show one example.')
+        self.assertIn('already answered', self.rejected('discuss', 'work', identifier))
 
     def test_lint_is_read_only_for_empty_and_legacy_boards(self):
         self.assertEqual(self.board('lint')['findings'], [])
@@ -1916,11 +1936,13 @@ elif verb == 'logs':
         ]}
         valid = json.dumps(payload)
         for invalid in ('', valid[:-1], valid+' {}', 'x'*65537,
-                        valid.replace('"text":', '"text": "duplicate", "text":'), json.dumps({**payload, 'note': 'extra'}),
+                        valid.replace('"text":', '"text": "duplicate", "text":'), json.dumps({**payload, 'extra': 'field'}),
                         json.dumps({**payload, 'text': 42}), json.dumps({**payload, 'delivery_plan': [{}]}),
                         json.dumps({**payload, 'text': '\ud800'}), json.dumps({**payload, 'other': 'true'}),
-                        json.dumps({**payload, 'other': False})):
+                        json.dumps({**payload, 'other': False}), json.dumps({**payload, 'note': 42})):
             self.assertIn('stdin payload', self.rejected(*command, input=invalid))
+        self.assertIn('note requires a recorded choice',
+                      self.rejected(*command, input=json.dumps({**payload, 'note': 'Unexpected explanation'})))
         invalid_bytes = subprocess.run([CLI, 'board', *command], cwd=self.repo, env=self.env,
                                        input=b'\xff', capture_output=True, timeout=8)
         self.assertEqual(invalid_bytes.returncode, 2)

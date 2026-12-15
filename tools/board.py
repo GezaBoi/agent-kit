@@ -396,6 +396,8 @@ def ask(item, args, stamp, by):
         if 'consequence' in entry:
             raise ValueError(f'choice {number} already has a consequence')
         entry['consequence'] = consequence
+    for number in getattr(args, 'choice_requires_note', ()):
+        details.setdefault(number, {})['requires_note'] = True
     if details:
         if len(question['choices']) != len(args.choice):
             raise ValueError('choice labels must be unique when adding choice details')
@@ -478,9 +480,24 @@ def question_answer(item, question, args, stamp, by):
             raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if not other and (choices or not question['free_text_allowed']) and args.text not in choices:
         raise ValueError('answer must be one of the recorded choices')
+    chosen = not other and args.text in choices
+    index = choices.index(args.text) if chosen else -1
+    details = question.get('choice_details') or []
+    requires_note = chosen and (
+        (index < len(details) and details[index].get('requires_note'))
+        or (args.text.casefold() == 'revise' and question.get('preview')))
+    note = getattr(args, 'note', None)
+    if requires_note and not note:
+        raise ValueError('this choice requires an explanation; provide --note')
+    if note and not chosen:
+        raise ValueError('an answer note requires a recorded choice')
+    if note and (len(note) > 4000 or '\0' in note):
+        raise ValueError('answer note must contain at most 4000 characters')
     recorded = {'text': args.text, 'by': by, 'at': stamp}
     if other:
         recorded['other'] = True
+    if note:
+        recorded['note'] = note
     return recorded
 
 
@@ -504,6 +521,25 @@ def unanswered_question(item, identifier):
     if state not in store.OPEN_QUESTIONS:
         raise ValueError('question is already '+('closed' if state == 'resolved' else 'answered'))
     return question
+
+
+def discuss_question(item, args, stamp, by):
+    require_active(item)
+    question = unanswered_question(item, args.question_id)
+    require_owner_question(question)
+    require_question_available(item, question, stamp)
+    wait = item['owner_wait']
+    if (store.question_state(question) != 'with_owner'
+            and (not wait or wait.get('question_id') != question['id']
+                 or wait['for'].casefold() not in (args.project_owner.casefold(), args.viewer.casefold()))):
+        raise ValueError('this question is not waiting for the owner')
+    linked = wait if wait and wait.get('question_id') == question['id'] else None
+    if store.scheduled_projection(datetime.fromisoformat(stamp), question, linked)['scheduled']:
+        raise ValueError('this question is scheduled for later')
+    if question.get('discussion_started_at'):
+        return None, {'question': question}
+    question['discussion_started_at'] = stamp
+    return 'Started discussion on '+question['id'], {'question': question}
 
 
 def require_owner_question(question):
@@ -684,10 +720,13 @@ def load_plugin_payload(args):
         field = 'text' if args.verb == 'answer' else 'note'
         fields = {'delivery_plan', field, 'by'}
         if args.verb == 'answer':
-            fields.add('other')
-            if args.other_text is not None or ('other' in payload and payload['other'] is not True):
+            fields.update(('other', 'note'))
+            if (args.other_text is not None or args.note is not None
+                    or ('other' in payload and payload['other'] is not True)):
                 raise ValueError
             args.other = payload.get('other', False)
+            if 'note' in payload:
+                args.note = payload_text(payload['note']).strip()
         if (getattr(args, field) is not None or not payload.keys() <= fields or 'by' not in payload
                 or 'delivery_plan' not in payload or (field == 'text' and field not in payload)):
             raise ValueError
@@ -898,6 +937,8 @@ def parser():
                           help='mark the Nth --choice as recommended (1-based)')
     question.add_argument('--choice-consequence', type=choice_consequence, action='append', default=[],
                           metavar='N=TEXT', help='one-line consequence for the Nth --choice (repeatable)')
+    question.add_argument('--choice-requires-note', type=positive_int, action='append', default=[],
+                          metavar='N', help='require an explanation for the Nth --choice (repeatable)')
     question.add_argument('--free-text', action='store_true')
     replacement = question.add_mutually_exclusive_group()
     replacement.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
@@ -906,6 +947,8 @@ def parser():
                              help='replace this question and keep it in history')
     for verb in ('seen', 'with-owner'):
         mutation(verb, triage_question).add_argument('question_id', type=slug, metavar='QUESTION_ID')
+    discuss = mutation('discuss', discuss_question)
+    discuss.add_argument('question_id', type=slug, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
     reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
     reply.set_defaults(_answer_parser=reply)
@@ -913,6 +956,7 @@ def parser():
     reply.add_argument('--also', type=slug, action='append', default=[], metavar='QUESTION_ID',
                        help='record the same answer on another question in this deliverable (repeatable)')
     reply.add_argument('--by', type=nonempty)
+    reply.add_argument('--note', type=nonempty, help='explanation for the chosen answer')
     answer_text = reply.add_mutually_exclusive_group()
     answer_text.add_argument('--text', type=nonempty, help='record an exact choice or answer a question without choices')
     answer_text.add_argument('--other', dest='other_text', type=nonempty, metavar='TEXT',
@@ -940,7 +984,7 @@ def parser():
     release = mutation('resume', resume)
     release.add_argument('--by', type=nonempty)
     release.add_argument('--note', type=nonempty)
-    for action in (reply, take, release, finish, later):
+    for action in (reply, take, release, finish, later, discuss):
         action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
     for action in (reply, take, release):
         action.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
@@ -1431,6 +1475,8 @@ def display_state(row, state):
                 'unconfirmed': state+' · Agent did not confirm', 'no_agent': state+' · No agent'}[check['state']]
     if row and store.is_scheduled(row):
         return 'later (from '+row['derived']['activation_input']+')'
+    if row and state in store.OPEN_QUESTIONS and row.get('discussion_started_at'):
+        return 'discussing with orchestrator'
     return state
 
 
@@ -1444,7 +1490,7 @@ def emit_questions(questions, *, details=False):
         print(f"  {question['id']} · {display_state(question, question['state'])} · {question['text']}")
         if details:
             emit_question_details(question)
-        emit_other_answer(question)
+        emit_answer(question)
         if (resolution := question.get('resolution')) and (resolution.get('superseded_by') or question.get('withdrawal')):
             print('    '+resolution['note'])
 
@@ -1474,10 +1520,13 @@ def emit_outside_waits(item):
         print(f"    {target} · {wait['person']} · Check-in: {wait['next_check_in_at']} · {wait['reason']}")
 
 
-def emit_other_answer(question):
+def emit_answer(question):
     answer = question.get('answer') or {}
     if answer.get('other') is True:
         print('    Other: '+answer['text'])
+    if note := answer.get('note'):
+        print('    Answer: '+answer['text'])
+        print('    Explanation: '+note)
 
 
 def emit(result, as_json, *, show_history=False):
@@ -1519,7 +1568,7 @@ def emit(result, as_json, *, show_history=False):
         elif 'question' in result:
             question = result['question']
             print(f"Question: {question['id']} · {display_state(question, question['state'])}")
-            emit_other_answer(question)
+            emit_answer(question)
             if 'preview' in question:
                 print('\n'.join(preview.link_lines(question['preview'])))
             if question.get('resolution') is not None:

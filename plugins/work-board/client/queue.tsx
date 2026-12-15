@@ -15,7 +15,7 @@ import { LaterRow } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
-import { ownerRequestCopy } from "./question-copy";
+import { ownerRequestCopy } from "../shared/question-copy";
 import { OutsideAnswers, QuestionBlocks, QuestionSummary, QuestionDetails } from "./question-details";
 import {
   checkOutcome, choiceActions, mergeQueue, projectQueue, questionCopy, queueActionScope, queueConnectionState,

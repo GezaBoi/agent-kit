@@ -11,9 +11,9 @@ import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNext, deliverableProgress } from "./deliverable-data";
 import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose } from "./goal-data";
-import { GoalsOverview, sinceLabel } from "./goals-sidebar";
+import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
-import { ownerRequestCopy } from "./question-copy";
+import { StandaloneWait } from "./owner-wait-action";
 import { boardRefreshMs } from "./scope";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useAppearance, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
@@ -34,11 +34,12 @@ function goalScope(params: PluginScreenParams) {
 
 export function GoalScreen(props: Props) {
   return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen: props.openScreen }}>
-    {props.params.goalId ? <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
-      <Page><GoalContent key={props.host.id} {...props} /></Page>
-    </BoardActions.Provider> : <GoalsOverview {...props} scope={goalScope(props.params)}
-      repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
-      walkthrough={{ host: props.host, navigation: props.navigation }} />}
+    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
+      {props.params.goalId ? <Page><GoalContent key={props.host.id} {...props} /></Page>
+        : <GoalsOverview {...props} scope={goalScope(props.params)}
+          repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
+          walkthrough={{ host: props.host, navigation: props.navigation }} />}
+    </BoardActions.Provider>
   </BoardAppearance.Provider>;
 }
 
@@ -132,16 +133,6 @@ function GoalDeliverableRow({ item, now, press, projectOwner }: {
   </Pressable>;
 }
 
-function StandaloneWait({ ask, scope, now }: { ask: ReturnType<typeof goalAsks>[number]; scope: BoardScope; now: number }) {
-  const { headline, details } = ownerRequestCopy(ask.text);
-  const target = itemFileTarget(ask.item, scope);
-  return <>
-    <Copy heading="item"><BoardLinks text={headline} target={target} /></Copy>
-    <Copy tone={ask.aged ? "warning" : "muted"}>{sinceLabel(ask.since, now)}</Copy>
-    {details && <Disclosure label="Request background"><Copy><BoardLinks text={details} target={target} /></Copy></Disclosure>}
-  </>;
-}
-
 function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
   repo: GoalRepository; goal: BoardGoal; scope: BoardScope; now: number; hostId: string;
   params: PluginScreenParams; openItem: (slug: string) => void;
@@ -205,7 +196,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
     {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>
       {ask.question ? <QuestionCard item={ask.item} question={ask.question}
         target={scopedTarget(repo, ask.item, actionScope)} now={now} overview />
-        : <StandaloneWait ask={ask} scope={scope} now={now} />}
+        : <StandaloneWait ask={ask} scope={scope} now={now} target={scopedTarget(repo, ask.item, actionScope)} />}
       <Button label={`Open ${boardLinkLabels(ask.item.title)} ›`} press={() => openItem(ask.item.deliverable)} />
     </Card>)}
     {resolved.map(({ item, question }) => <QuestionCard key={questionKey(item, question.id)}

@@ -67,11 +67,6 @@ export function updateBoardItem(cache: QueryClient, hostId: string, item: BoardI
   ));
 }
 
-export function recipientName(recipient: { agentId: string; title: string }) {
-  return recipient.title === recipient.agentId ? recipient.agentId
-    : `${recipient.title} · ${recipient.agentId.slice(0, 8)}`;
-}
-
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : "The board request failed.";
 }

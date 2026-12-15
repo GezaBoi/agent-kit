@@ -5,6 +5,13 @@ import { laterRows, ownerRequests } from "./view-data";
 
 const dayMs = 86_400_000;
 
+export function sinceLabel(since: string, now: number) {
+  const date = new Date(since);
+  const label = date.toDateString() === new Date(now).toDateString() ? "today"
+    : date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return `since ${label}`;
+}
+
 const stepStates = ["Needs you", "Underway", "Blocked", "Waiting", "Scheduled", "Not started", "Done"] as const;
 type StepState = typeof stepStates[number];
 

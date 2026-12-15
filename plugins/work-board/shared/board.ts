@@ -66,6 +66,7 @@ export const boardQuestion = z.object({
   choice_details: z.array(z.object({
     recommended: z.boolean().optional(),
     consequence: z.string().optional(),
+    requires_note: z.boolean().optional(),
   })).optional(),
   free_text_allowed: z.boolean(),
   asked_by: z.string(),
@@ -82,7 +83,10 @@ export const boardQuestion = z.object({
   state: z.enum(["open", "seen", "with_owner", "answered", "resolved"]).optional(),
   seen_at: timestamp.optional(),
   with_owner_at: timestamp.optional(),
-  answer: z.object({ text: z.string(), by: z.string(), at: timestamp, other: z.literal(true).optional() }).nullable(),
+  discussion_started_at: timestamp.optional(),
+  preview: z.object({ local_url: designReviewUrl, tailnet_url: designReviewUrl.nullable() }).optional(),
+  answer: z.object({ text: z.string(), by: z.string(), at: timestamp, other: z.literal(true).optional(),
+    note: z.string().optional() }).nullable(),
   follow_up_to: slug.optional(),
   supersedes: slug.optional(),
   resolution: z.object({ note: z.string(), at: timestamp, superseded_by: slug.optional() }).optional(),
@@ -297,6 +301,7 @@ export const boardChatRpc = defineRpc({
     destination: z.discriminatedUnion("kind", [
       z.strictObject({ kind: z.literal("owner") }),
       z.strictObject({ kind: z.literal("designer") }),
+      z.strictObject({ kind: z.literal("orchestrator") }),
       z.strictObject({ kind: z.literal("checklist"), checkId: slug }),
       z.strictObject({ kind: z.literal("asker"), questionId: slug }),
     ]),
@@ -352,7 +357,8 @@ export const boardPreviewRpc = defineRpc({
 export const boardActionRpc = defineRpc({
   name: "board.action",
   input: z.discriminatedUnion("kind", [
-    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText, other: z.literal(true).optional() }),
+    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText, other: z.literal(true).optional(),
+      note: actionText.optional() }),
     z.strictObject({ ...actionTarget, ...claim, ...confirmation, note: actionText.optional() }),
     z.strictObject({ ...actionTarget, ...resume, ...confirmation, note: actionText.optional() }),
   ]),
@@ -360,6 +366,12 @@ export const boardActionRpc = defineRpc({
     item: boardItem,
     deliveries: z.array(delivery),
   }),
+});
+
+export const boardDiscussionRpc = defineRpc({
+  name: "board.discuss",
+  input: z.strictObject({ ...actionTarget, questionId: slug, agentId: id, sendContext: z.literal(true).optional() }),
+  output: z.object({ item: boardItem, contextUnconfirmed: z.literal(true).optional() }),
 });
 
 export const boardNotBefore = z.string().regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/);

@@ -4,6 +4,7 @@ import {
   boardActionRpc,
   boardAttentionRpc,
   boardChatRpc,
+  boardDiscussionRpc,
   boardGoalLeadRpc,
   boardGoalListRpc,
   boardListRpc,
@@ -16,6 +17,7 @@ import {
   type BoardGoal,
   type BoardItem,
 } from "../shared/board";
+import { choiceNeedsNote, discussionContext } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
 import { BoardCli } from "./cli";
 import {
@@ -74,7 +76,8 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
   if (input.kind === "answer") {
     const question = actionableQuestion(item, input.questionId);
     if ("text" in input) {
-      const offeredChoice = question.choices.includes(input.text);
+      const choiceIndex = question.choices.indexOf(input.text);
+      const offeredChoice = choiceIndex >= 0;
       if (input.other && (!question.free_text_allowed || !question.choices.length)) {
         throw new Error("This question does not offer an Other answer.");
       }
@@ -83,6 +86,10 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
       }
       // Older Board clients sent custom answers without an explicit marker.
       if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
+      if (input.note && (answerOther || !offeredChoice)) throw new Error("An explanation must accompany a recorded choice.");
+      if (!answerOther && offeredChoice && choiceNeedsNote(question, choiceIndex) && !input.note) {
+        throw new Error("This choice requires an explanation.");
+      }
     }
   }
   const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, location, item, input);
@@ -128,7 +135,8 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
     const { id, text } = openQuestion(item, action.questionId);
     const board = "agent-kit board";
     return {
-      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}. Resume from here.\n`
+      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}.`
+        + (action.note ? ` Explanation: ${quote(action.note)}.` : "") + " Resume from here.\n"
         + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back. `
         + "Pass the new question ID up for triage if it needs the owner. "
         + `Use ${board} resolve ${item.deliverable} ${id} --note "..." when it’s handled. Chat replies are optional.`,
@@ -306,6 +314,26 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { agentId, title } = await resolveBoardChat(paseo, cli, location, item, input.destination);
     return { agentId, title };
   });
+
+  server.handle(boardDiscussionRpc, (input, { paseo }) => mutate(input, async () => {
+    const cli = await BoardCli.forRequest(input.sendContext ? legacySend : undefined);
+    const { item, location } = await readTarget(paseo, cli, input);
+    if (item.updated_at !== input.revision) {
+      throw new Error("The deliverable changed. Refresh the board before discussing.");
+    }
+    const question = actionableQuestion(item, input.questionId);
+    const route = await resolveBoardChat(paseo, cli, location, item, { kind: "orchestrator" });
+    if (route.agentId !== input.agentId) throw new Error("The project orchestrator changed. Try again.");
+    const result = await cli.discuss(location.cwd, input);
+    if (input.sendContext && !question.discussion_started_at) {
+      try {
+        await route.handle.send(discussionContext(item, question), { activeTurnBehavior: "queue" });
+      } catch {
+        return { ...result, contextUnconfirmed: true as const };
+      }
+    }
+    return result;
+  }));
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {
     const { routes } = await prepare(paseo, await BoardCli.forRequest(legacySend), input);

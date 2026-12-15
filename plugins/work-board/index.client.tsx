@@ -1,5 +1,6 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+import type { ComponentType } from "react";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardCommands } from "./client/commands";
 import { FileViewer } from "./client/file-viewer";
@@ -7,6 +8,7 @@ import { GoalScreen } from "./client/goal-screen";
 import { GoalsOverview } from "./client/goals-sidebar";
 import { OwnerWaitBadge, ownerWaitIcon } from "./client/owner-wait-badge";
 import { BoardPill } from "./client/pills";
+import { BoardComposerLookup } from "./client/question-discussion";
 import { QueueScreen } from "./client/queue";
 import { choiceActions, queueActionScope } from "./client/queue-data";
 import { useQueueSource } from "./client/queue-source";
@@ -23,6 +25,9 @@ function QueueSidebar({ host, currentScreen, openScreen }: PluginSidebarItemProp
 }
 
 export default function contribute(client: PluginClientContext) {
+  const composers = client.composers?.bind(client);
+  const withComposers = <Props extends object>(Component: ComponentType<Props>) =>
+    (props: Props) => <BoardComposerLookup.Provider value={composers}><Component {...props} /></BoardComposerLookup.Provider>;
   const removers = [
     client.addComposerPillItem({ id: "board", title: "Work board", Component: BoardPill }),
     client.addScreen({ id: fileScreenId, title: "File preview", Component: FileViewer }),
@@ -33,17 +38,17 @@ export default function contribute(client: PluginClientContext) {
     ]),
     client.addScreen({
       id: screenId, title: "All deliverables",
-      Component: (props) => <BoardScreen {...props}
+      Component: withComposers((props: PluginScreenProps) => <BoardScreen {...props}
         selectProject={(repositoryKey) => client.openScreen({ screenId, params: repositoryKey ? { repositoryKey } : {} })}
         openGoals={(repositoryKey, workspaceId) => client.openScreen({
           screenId: goalScreenId, params: workspaceId ? { repositoryKey, workspaceId } : { repositoryKey },
-        })} />,
+        })} />),
     }),
     client.addScreen({
       id: goalScreenId, title: "Work board",
-      Component: (props) => <GoalScreen {...props}
+      Component: withComposers((props: PluginScreenProps) => <GoalScreen {...props}
         open={(params) => client.openScreen({ screenId: goalScreenId, params })}
-        openDeliverables={(params) => client.openScreen({ screenId, params })} />,
+        openDeliverables={(params) => client.openScreen({ screenId, params })} />),
     }),
     client.addSidebarView({
       id: "work-board-goals", title: "Work board goals",
@@ -63,7 +68,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addAgentPanel({
       id: agentPanelId, title: "Work board", icon: "LayoutGrid",
-      Component: AgentBoardPanel,
+      Component: withComposers(AgentBoardPanel),
     }),
     ...registerBoardCommands(client),
   ];

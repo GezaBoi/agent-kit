@@ -1,7 +1,7 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
-import { ownerRequestCopy, questionCopy } from "./question-copy";
-export { questionCopy } from "./question-copy";
+import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
+export { questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
 import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";

@@ -3,7 +3,8 @@ import { View } from "react-native";
 import type { BoardItem } from "../shared/board";
 import type { FileTarget } from "../shared/file-preview";
 import { Disclosure } from "./board-summary";
-import { questionCopy } from "./question-copy";
+import { questionCopy } from "../shared/question-copy";
+import { boardLinkLabels } from "../shared/board-links";
 import { BoardLinks } from "./board-links";
 import { QueueDisclosure } from "./queue-layout";
 import { Copy, styles } from "./ui";
@@ -11,13 +12,13 @@ import { Copy, styles } from "./ui";
 type Question = BoardItem["questions"][number];
 type OutsideAnswer = NonNullable<BoardItem["outside_answers"]>[number];
 
-export function QuestionSummary({ question, target, heading = "item" }: {
-  question: Question; target: FileTarget; heading?: "item" | "section";
+export function QuestionSummary({ question, target, heading = "item", itemTitle, hideSummary }: {
+  question: Question; target: FileTarget; heading?: "item" | "section"; itemTitle?: string; hideSummary?: boolean;
 }) {
-  const { headline, parts, details } = questionCopy(question);
+  const { headline, parts, details } = questionCopy(question, itemTitle ? `Review the request for ${boardLinkLabels(itemTitle)}` : undefined);
   return <>
-    <Copy heading={heading}><BoardLinks text={headline} target={target} /></Copy>
-    {parts.length > 0 && <View role="list" style={styles.stack}>
+    {!hideSummary && <Copy heading={heading}><BoardLinks text={headline} target={target} /></Copy>}
+    {!hideSummary && parts.length > 0 && <View role="list" style={styles.stack}>
       {parts.map((part, index) => <View key={index} role="listitem" style={{ flexDirection: "row", gap: 6 }}>
         <Copy>{String.fromCharCode(97 + index)}.</Copy>
         <View style={{ flex: 1, minWidth: 0 }}><Copy><BoardLinks text={part} target={target} /></Copy></View>

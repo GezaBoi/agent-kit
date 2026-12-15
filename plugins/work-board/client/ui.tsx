@@ -2,6 +2,8 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { createContext, useContext, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
+import { submitOnModifiedEnter, submitShortcutLabel } from "./web-keyboard";
+
 type Appearance = Pick<PluginScreenProps, "layout"> & {
   openScreen?: PluginScreenProps["openScreen"];
   theme: PluginScreenProps["theme"] & { fontSize?: { sm?: number; base?: number; lg?: number; xl?: number } };
@@ -93,17 +95,26 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
   </Pressable>;
 }
 
-export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine }: {
+export function SubmitHint({ compact, action = "send" }: { compact?: boolean; action?: "send" | "confirm" }) {
+  const { layout } = useAppearance();
+  if (layout.platform !== "web" || layout.compact || compact) return null;
+  const shortcut = submitShortcutLabel();
+  return shortcut && <Copy tone="muted">{shortcut} to {action}</Copy>;
+}
+
+export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine, submit }: {
   label: string; value: string; change: (value: string) => void; disabled?: boolean;
-  placeholder?: string; focus?: (focused: boolean) => void; singleLine?: boolean;
+  placeholder?: string; focus?: (focused: boolean) => void; singleLine?: boolean; submit?: () => void;
 }) {
-  const { colors, fontSize } = useAppearance().theme;
+  const { layout, theme: { colors, fontSize } } = useAppearance();
   return <TextInput
     accessibilityLabel={label}
     placeholder={placeholder}
     placeholderTextColor={colors.foregroundMuted}
     value={value}
     onChangeText={change}
+    onKeyPress={layout.platform === "web" && !singleLine && !disabled && submit
+      ? (event) => submitOnModifiedEnter(event, submit) : undefined}
     editable={!disabled}
     onFocus={focus ? () => focus(true) : undefined}
     onBlur={focus ? () => focus(false) : undefined}

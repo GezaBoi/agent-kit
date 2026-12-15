@@ -6,12 +6,16 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
-import { boardKey, errorText, goalKey, recipientName, refreshBoardLists, updateBoardItem, type Target } from "./data";
+import { choiceNeedsNote, questionCopy } from "../shared/question-copy";
+import { boardKey, errorText, goalKey, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
 import { linkedDesignReview, openDesignReview } from "./design-review";
 import { QuestionBlocks, QuestionDetails, QuestionSummary } from "./question-details";
+import { QuestionDiscussion } from "./question-discussion";
+import { ChoiceNote } from "./choice-note";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
-import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
+import { ownerRequests, overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
+import { readableAgentName, useAgentName } from "./agent-name";
 
 export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> | null>(null);
 
@@ -86,7 +90,7 @@ export function DeliveryStatus({ item, questionId, showAccepted = true }: {
     {visible.map(({ key, recipient, kind }) => <Copy key={key}
       tone={recipient.status === "accepted" ? "success" : "warning"}>
       {kind === "claim" ? "Claim · " : kind === "resume" ? "Resume · " : ""}
-      {recipientName(recipient)} · {recipient.status === "accepted" ? "Accepted by Paseo" : "Delivery unconfirmed"}
+      {readableAgentName(recipient.title, recipient.agentId, "Project agent")} · {recipient.status === "accepted" ? "Accepted by Paseo" : "Delivery unconfirmed"}
     </Copy>)}
   </View>;
 }
@@ -114,47 +118,54 @@ function Recipients({ preview }: { preview: ReturnType<typeof usePreview> }) {
   if (preview.isFetching || preview.isPending) return <Copy tone="muted">Checking recipients…</Copy>;
   return <View style={styles.stack}>
     {preview.data?.recipients.map((recipient) => <Copy key={recipient.agentId} tone="muted">
-      {recipient.kind === "primary" ? "To" : "Also notifies"} · {recipient.title === recipient.agentId
-        ? recipient.agentId : `${recipient.title} · ${recipient.agentId}`}
+      {recipient.kind === "primary" ? "To" : "Also notifies"} · {readableAgentName(recipient.title, recipient.agentId, "Project agent")}
     </Copy>)}
   </View>;
 }
 
-export function QuestionCard({ item, question, target, now, overview, followedUp }: {
+export function QuestionCard({ item, question, target, now, overview, followedUp, hideSummary }: {
   item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; overview?: boolean;
-  now: number; followedUp?: boolean;
+  now: number; followedUp?: boolean; hideSummary?: boolean;
 }) {
   const { host, navigation } = useBoardActions();
   const [reviewError, setReviewError] = useState<string>();
   const [choice, setChoice] = useState<number | null>(null);
   const [custom, setCustom] = useState(false);
   const [draft, setDraft] = useState("");
-  const [responding, setResponding] = useState(false);
   const checking = question.agent_check?.state === "checking";
   const outside = question.outside_wait;
   const closed = Boolean(question.answer || question.resolution);
   const review = !closed && linkedDesignReview(question.id, item.owner_wait);
-  const input = responding && target && !closed && !checking && !outside
+  const input = target && !closed && !checking && !outside && !question.derived?.scheduled
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
   const preview = usePreview(input);
   const mutation = useDelivery(preview, overview ? questionKey(item, question.id) : undefined);
-  const answer = custom || !question.choices.length ? draft.trim()
-    : choice === null ? "" : question.choices[choice] ?? "";
+  const editingNote = choice !== null && !custom;
+  const answeredBy = useAgentName(question.answer?.by ?? null, null, "Board participant",
+    question.recipient_identity?.kind === "owner" ? question.recipient_identity.name : undefined);
   const confirmedRecipients = confirmation(preview);
   const disabled = mutation.isPending || !confirmedRecipients;
-  const askMeta = overview ? `${item.project} · ${item.title} · ` : "";
+  const discussing = !closed && Boolean(question.discussion_started_at);
+  const canDiscuss = Boolean(target && ownerRequests(item).some(({ question: asked }) => asked?.id === question.id));
   const state = questionState(question, now, followedUp);
   const files = itemFileTarget(item, target?.scope);
+  function submit(text: string, other?: true, explanation?: string) {
+    if (!input || !confirmedRecipients || disabled || !text || text.length > 4000 || text.includes("\0")) return;
+    mutation.mutate({ ...input, text, note: explanation, other, confirmedRecipients });
+  }
 
   return <Card muted={Boolean(question.answer)}>
-    <QuestionSummary question={question} target={files} />
+    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} />
     <View style={styles.row}>
-      <Copy tone="muted">{askMeta}Asked {age(question.asked_at, now)}</Copy>
+      {overview && !hideSummary && <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
+      {!hideSummary && <Copy tone="muted">Asked {age(question.asked_at, now)}</Copy>}
       {outside && <Chip>Waiting on others</Chip>}
-      {!outside && state === "open" && <Chip>Open</Chip>}
-      {!outside && state === "seen" && <Chip>Seen</Chip>}
-      {!outside && state === "with_owner" && <Chip tone="warning">{checking ? "Being checked" : "With owner"}</Chip>}
+      {discussing && <Chip tone="warning">Discussing with orchestrator</Chip>}
+      {!outside && !overview && !discussing && state === "open" && <Chip>Open</Chip>}
+      {!outside && !overview && !discussing && state === "seen" && <Chip>Seen</Chip>}
+      {!outside && !discussing && state === "with_owner" && (checking || !overview) &&
+        <Chip tone="warning">{checking ? "Being checked" : "With owner"}</Chip>}
       {state === "waiting" && <Chip>Answered · Waiting for agent</Chip>}
       {state === "overdue" && <Chip tone="warning">Answered · Waiting for agent</Chip>}
       {state === "resolved" && <Chip tone="success">{question.withdrawal ? "Withdrawn" : question.resolution?.superseded_by ? "Superseded" : "Resolved"}</Chip>}
@@ -174,32 +185,35 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     <QuestionBlocks text={question.blocks} target={files} />
     {outside && <Copy tone="muted">{outside.person} · Check-in {new Date(outside.next_check_in_at).toLocaleString()}</Copy>}
     {question.answer && <>
-      <Copy tone="muted">{question.answer.by} · {question.answer.other && "Other: "}
+      <Copy tone="muted">{answeredBy} · {question.answer.other && "Other: "}
         <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
+      {question.answer.note && <Copy><BoardLinks text={question.answer.note} target={files} /></Copy>}
     </>}
-    {!closed && !checking && !outside && <>
-        {target && !responding ? <Button label="Answer…" press={() => setResponding(true)} /> : target ? <>
-          {question.choices.length > 0 && <View accessibilityRole="radiogroup" style={styles.row}>
-            {question.choices.map((label, index) => <Choice key={index} text={label} target={files} radio
-              selected={!custom && choice === index} disabled={mutation.isPending}
-              press={() => { setChoice(index); setCustom(false); }} />)}
-            {question.free_text_allowed && <Button label="Other…" radio selected={custom}
-              press={() => setCustom(true)} disabled={mutation.isPending} />}
-          </View>}
-          {question.free_text_allowed && (custom || !question.choices.length) &&
-            <Input label="Your answer" value={draft} change={setDraft} disabled={mutation.isPending} />}
-          <Recipients preview={preview} />
-          <View style={styles.row}>
-            <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary
-              disabled={disabled || !answer || answer.length > 4000 || answer.includes("\0")}
-              press={() => {
-                if (input && confirmedRecipients) mutation.mutate({
-                  ...input, text: answer, other: custom && question.choices.length ? true : undefined, confirmedRecipients,
-                });
-              }} />
-          </View>
-        </> : <Copy tone="muted">Open the work board from the intended workspace’s Command Center to answer.</Copy>}
+    {input && <>
+      <Recipients preview={preview} />
+      {question.choices.length > 0 && <View style={styles.row}>
+        {question.choices.map((label, index) => <Choice key={index} text={label} target={files}
+          selected={editingNote && choice === index} disabled={disabled}
+          press={() => {
+            if (!choiceNeedsNote(question, index)) return submit(label);
+            setChoice(index);
+            setCustom(false);
+          }} />)}
+        {question.free_text_allowed && <Button label="Other…" selected={custom}
+          press={() => setCustom(true)} disabled={disabled} />}
+      </View>}
+      {editingNote && <ChoiceNote key={choice} choice={question.choices[choice]} disabled={disabled}
+        submit={(note) => submit(question.choices[choice], undefined, note)} cancel={() => setChoice(null)} />}
+      {(custom || !question.choices.length) && <>
+        <Input label="Your answer" value={draft} change={setDraft} disabled={mutation.isPending}
+          submit={() => submit(draft.trim(), custom ? true : undefined)} />
+        <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary
+          disabled={disabled || !draft.trim() || draft.includes("\0")} press={() => submit(draft.trim(), custom ? true : undefined)} />
       </>}
+      {canDiscuss && target && <QuestionDiscussion target={target} item={item} question={question} disabled={mutation.isPending}
+        host={host} navigation={navigation} />}
+    </>}
+    {!target && !closed && !checking && !outside && <Copy tone="muted">Open the work board from the intended workspace to answer.</Copy>}
     {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
     <QuestionDetails question={question} target={files} />
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
@@ -212,7 +226,7 @@ function FollowedUpQuestion({ item, question, target, now }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   return <View style={styles.stack}>
-    <Button label={`${question.id} · Resolved · Followed up`} selected={expanded}
+    <Button label={`${questionCopy(question).headline} · Followed up`} selected={expanded}
       press={() => setExpanded(!expanded)} />
     {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
       : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}

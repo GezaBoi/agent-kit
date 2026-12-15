@@ -1,12 +1,12 @@
-import type { BoardItem } from "../shared/board";
-import { boardCodeAndLinkSpans, boardLinkLabels } from "../shared/board-links";
+import type { BoardItem } from "./board";
+import { boardCodeAndLinkSpans, boardLinkLabels } from "./board-links";
 
 type Question = BoardItem["questions"][number];
 
 function readableLead(text: string) {
   const label = boardLinkLabels(text);
   return label.length > 0 && label.length <= 160
-    && !/(?:file:\/\/|(?:^|\s)\/(?:Users|home|tmp)\/|\bq-[\w-]+\b|\b[0-9a-f]{7,40}\b|#\d+)/i.test(label);
+    && !/(?:file:\/\/|(?:^|\s)(?:\/[\w.-]+\/|[a-z]:\\)|\bq-[\w-]+\b|\b[0-9a-f]{7,40}\b|\b(?:exact head|PR \d+)\b|#\d+)/i.test(label);
 }
 
 export function ownerRequestCopy(text: string, fallback = "Review the owner request") {
@@ -21,14 +21,14 @@ export function ownerRequestCopy(text: string, fallback = "Review the owner requ
   return { headline: fallback, details: text.trim() };
 }
 
-export function questionCopy({ headline, text: original }: Pick<Question, "headline" | "text">) {
+export function questionCopy({ headline, text: original }: Pick<Question, "headline" | "text">, fallback = "Review the owner question") {
   const appendixStart = original.search(/\n\n(?:Tailnet preview(?: \(view only\))?: https:\/\/|Local preview: http:\/\/127\.0\.0\.1:)/);
   const text = appendixStart < 0 ? original : original.slice(0, appendixStart);
   const appendix = appendixStart < 0 ? "" : original.slice(appendixStart).trim();
   const background = (...parts: string[]) => [...parts, appendix].filter(Boolean).join("\n\n");
   headline = headline?.trim();
   const lead = headline && readableLead(headline) ? { headline, details: text.trim() === headline ? "" : text }
-    : ownerRequestCopy(text, "Review the owner question");
+    : ownerRequestCopy(text, fallback);
   const plain = {
     headline: lead.headline,
     details: background(headline && headline !== lead.headline ? headline : "", lead.details),
@@ -42,18 +42,47 @@ export function questionCopy({ headline, text: original }: Pick<Question, "headl
   const sequential = marks.length >= 2 && marks.every((mark, index) =>
     mark[1].toLowerCase().charCodeAt(0) === 97 + index);
   if (!sequential) return plain;
+  let finalContext = "";
   const parts = marks.map((mark, index) => {
     const next = marks[index + 1]?.index;
     const part = text.slice(mark.index + mark[0].length, next).trim();
-    return next === undefined ? part : part.replace(/\s+and$/i, "").replace(/;$/, "");
+    if (next !== undefined) return part.replace(/\s+and$/i, "").replace(/;$/, "");
+    const paragraph = part.search(/\r?\n\s*\r?\n/);
+    if (paragraph < 0) return part;
+    finalContext = part.slice(paragraph).trim();
+    return part.slice(0, paragraph).trim();
   });
   if (parts.some((part) => !part)) return plain;
   const intro = text.slice(0, marks[0].index).trim();
-  const title = [headline, intro].find((text): text is string => Boolean(text && readableLead(text))) || "Review this request";
+  const title = [headline, intro].find((text): text is string => Boolean(text && readableLead(text))) || fallback;
+  const keyPoints = parts.slice(0, 3).filter(readableLead);
   return {
     headline: title,
     details: background(...[...new Set([headline, intro])].filter((text): text is string => Boolean(text && text !== title)),
-      ...parts.slice(3).map((part, i) => `(${String.fromCharCode(100 + i)}) ${part}`)),
-    parts: parts.slice(0, 3),
+      ...parts.flatMap((part, i) => i >= 3 || !readableLead(part) ? [`(${String.fromCharCode(97 + i)}) ${part}`] : []),
+      finalContext),
+    parts: keyPoints,
   };
+}
+
+export function choiceNeedsNote(question: Question, index: number) {
+  return Boolean(question.choice_details?.[index]?.requires_note
+    || (question.preview && question.choices[index]?.toLowerCase() === "revise"));
+}
+
+export function discussionContext(item: BoardItem, question: Question) {
+  const { headline, parts } = questionCopy(question);
+  const linked = item.owner_wait?.question_id === question.id ? item.owner_wait.design_url : undefined;
+  const preview = linked ?? question.preview?.tailnet_url ?? question.preview?.local_url;
+  const choices = question.choices.map((label, index) =>
+    `${label}${choiceNeedsNote(question, index) ? " (note required)" : ""}`);
+  return [
+    `I'd like to discuss this Work Board question before deciding. Keep it open until I give an explicit answer.`,
+    `Deliverable: ${boardLinkLabels(item.title)}`,
+    `Question: ${boardLinkLabels(headline)}`,
+    ...parts.map((part) => `- ${boardLinkLabels(part)}`),
+    preview && `Preview: ${preview}`,
+    choices.length && `Choices: ${choices.join(", ")}${question.free_text_allowed ? ", or a custom answer" : ""}`,
+    `Board reference: ${item.deliverable} / ${question.id}`,
+  ].filter(Boolean).join("\n");
 }

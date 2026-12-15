@@ -53,11 +53,9 @@ def lifecycle_stage(note):
 def lifecycle_evidence(item):
     if milestone := item.get('_lifecycle'):
         return milestone
-    pr = item['pr']
     for event in item['activity']:
-        if pr and event['text'] == 'Updated links':
-            return pr_milestone(pr, event)
-        if pr and event['text'] == 'Started work':
+        # A legacy start predates the saved PR snapshot without dating its review.
+        if item['pr'] and event['text'] == 'Started work':
             continue
         if stage := lifecycle_stage(event['text']):
             return {**event, 'stage': stage}
@@ -786,7 +784,9 @@ def goal_waits(item, owner):
               'reason': question['text'], 'since': active_since(question, 'with_owner_at')}
              for question in active_owner_questions(item)]
     wait = item['owner_wait']
-    if item['status'] == 'waiting_on_owner' and wait and not item['claim'] and not item['derived']['owner_wait_suppressed']:
+    if (item['status'] == 'waiting_on_owner' and wait and not item['claim']
+            and not item['derived']['owner_wait_suppressed']
+            and not any(entry['question_id'] == wait.get('question_id') for entry in waits)):
         waits.append({'deliverable': deliverable, **{key: value for key, value in wait.items()
                                                      if key not in ('question_id', 'derived')},
                       'since': active_since(wait, 'since')})

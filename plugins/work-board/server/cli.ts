@@ -11,7 +11,7 @@ import { readFilePreview } from "./file-preview";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardAttentionCount, boardItem, boardRepository, goalRepository, repositoryKey, slug,
-  type boardActionRpc, type boardPreviewRpc, type boardQueueActionRpc,
+  type boardActionRpc, type boardDiscussionRpc, type boardPreviewRpc, type boardQueueActionRpc,
 } from "../shared/board";
 
 const exec = promisify(execFile);
@@ -429,11 +429,17 @@ export class BoardCli {
     if (kind === "answer") {
       return this.run(
         cwd, [kind, action.deliverable, action.questionId, ...guard],
-        plannedResult, failure, { text: action.text, by: ownerName, other: action.other, delivery_plan: plan },
+        plannedResult, failure, { text: action.text, note: action.note, by: ownerName, other: action.other, delivery_plan: plan },
       );
     }
     const args = [kind, action.deliverable, ...guard];
     return this.run(cwd, args, plannedResult, failure, { note: action.note, by: ownerName, delivery_plan: plan });
+  }
+
+  discuss(cwd: string, action: RpcInput<typeof boardDiscussionRpc>) {
+    return this.run(cwd, ["discuss", action.deliverable, action.questionId,
+      "--repository-key", action.repositoryKey, "--if-updated-at", action.revision],
+    itemResult, "Could not record the discussion. Refresh the board and check the question.");
   }
 
   queueAction(cwd: string, action: RpcInput<typeof boardQueueActionRpc>) {

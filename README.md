@@ -618,6 +618,17 @@ deliverables skips stale escalation until activation. Remaining goal steps and
 independent deliverable work, including explicit next actions, retain normal
 stale checks.
 
+Older questions can use a short line from the saved text, with the original
+wording available under the question's background.
+
+Use `--choice-requires-note N` to ask for a reason with the Nth choice. A
+design preview's **Revise** choice requires a note by default. Answer it with
+`board answer DELIVERABLE QUESTION_ID --text Revise --note "What should change"`
+or use the inline field on the card. **Accept** submits immediately when the
+recipients are ready. **Iterate with orchestrator** puts the decision and its
+context in the project orchestrator's chat. The question stays open until the
+owner answers or a new question supersedes it.
+
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board
 opens the scoped goal list. The first open step supplies the phase chip. The

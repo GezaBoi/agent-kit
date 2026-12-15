@@ -106,7 +106,7 @@ test("Goal overview title links are siblings of the goal navigation control", as
   const scope = { kind: "global" } as const;
   const repositoryKey = "a".repeat(64);
   const opened: PluginScreenParams[] = [];
-  const props = { theme, scope, repo: { repository_key: repositoryKey }, asks: [], now: Date.parse(stamp),
+  const props = { theme, scope, repo: { repository_key: repositoryKey }, asks: [],
     open: (params: PluginScreenParams) => opened.push(params) };
   const [title, button] = GoalRow({ ...props, goal }).props.children;
   const rowText = title.props.children;
@@ -115,7 +115,7 @@ test("Goal overview title links are siblings of the goal navigation control", as
   assert.equal(titleLink.props.text, goal.title);
   assert.deepEqual(titleLink.props.target, { scope, repositoryKey, goalId: goal.id });
   assert.equal(button.type, "Pressable");
-  assert.equal(button.props.accessibilityLabel, "Review Draft, Active");
+  assert.equal(button.props.accessibilityLabel, "Review Draft, Active, 0 needs you");
   assert.equal(button.props.children[0].props.children[0], false);
   button.props.onPress();
   assert.deepEqual(opened, [{ repositoryKey, goalId: goal.id }]);
