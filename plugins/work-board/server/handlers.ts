@@ -88,8 +88,9 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
       }
       // Older Board clients sent custom answers without an explicit marker.
       if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
-      if (answerOther && question.choices.some((label) => label.toLowerCase() === input.text.toLowerCase())) {
-        throw new Error("Use the recorded choice when the answer matches an offered option.");
+      if (answerOther && question.choices.some((label, index) =>
+        label.toLowerCase() === input.text.toLowerCase() && choiceNeedsNote(question, index, item.owner_wait))) {
+        throw new Error("Use the recorded choice when the answer matches an offered option that requires an explanation.");
       }
       if (input.note && (answerOther || !offeredChoice)) throw new Error("An explanation must accompany a recorded choice.");
       if (!answerOther && offeredChoice && choiceNeedsNote(question, choiceIndex, item.owner_wait) && !input.note) {

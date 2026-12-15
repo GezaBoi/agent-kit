@@ -460,6 +460,15 @@ def triage_question(item, args, stamp, by):
     return note+question['id'], {'question': question}
 
 
+def choice_requires_note(item, question, index):
+    details = question.get('choice_details') or []
+    wait = item['owner_wait'] or {}
+    design_review = question.get('preview') or (
+        wait.get('question_id') == question['id'] and wait.get('design_url') and wait.get('design_workspace'))
+    return ((index < len(details) and details[index].get('requires_note'))
+            or (question['choices'][index].casefold() == 'revise' and design_review))
+
+
 def question_answer(item, question, args, stamp, by):
     if question['answer'] is not None:
         raise ValueError('question is already answered')
@@ -471,8 +480,6 @@ def question_answer(item, question, args, stamp, by):
     # Older plugin clients omitted the Other marker for a permitted custom answer.
     other = args.other or (getattr(args, 'payload_stdin', False) and question['free_text_allowed']
                            and bool(choices) and args.text not in choices)
-    if other and any(args.text.casefold() == label.casefold() for label in choices):
-        raise ValueError('use the recorded choice when the answer matches an offered option')
     if item['deliverable'] == design_enrollment.ITEM_ID and question['id'] == design_enrollment.QUESTION_ID:
         if other:
             raise ValueError('design enrollment requires an exact Yes or No choice')
@@ -482,15 +489,11 @@ def question_answer(item, question, args, stamp, by):
             raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if not other and (choices or not question['free_text_allowed']) and args.text not in choices:
         raise ValueError('answer must be one of the recorded choices')
+    if other and any(args.text.casefold() == label.casefold() and choice_requires_note(item, question, index)
+                     for index, label in enumerate(choices)):
+        raise ValueError('use the recorded choice when the answer matches an offered option that requires an explanation')
     chosen = not other and args.text in choices
-    index = choices.index(args.text) if chosen else -1
-    details = question.get('choice_details') or []
-    wait = item['owner_wait'] or {}
-    design_review = question.get('preview') or (
-        wait.get('question_id') == question['id'] and wait.get('design_url') and wait.get('design_workspace'))
-    requires_note = chosen and (
-        (index < len(details) and details[index].get('requires_note'))
-        or (args.text.casefold() == 'revise' and design_review))
+    requires_note = chosen and choice_requires_note(item, question, choices.index(args.text))
     note = re.sub(r'^[\s\ufeff]+|[\s\ufeff]+$', '', getattr(args, 'note', None) or '')
     if requires_note and not note:
         raise ValueError('this choice requires an explanation; provide --note')
