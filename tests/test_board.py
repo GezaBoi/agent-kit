@@ -144,6 +144,10 @@ esac
         self.assertIn('agent-kit board with-owner work QUESTION_ID', findings['parked_for_owner']['fixes'])
         self.assertEqual(findings['old_unanswered_question']['question_id'], 'q-1')
         self.assertEqual(findings['old_unanswered_question']['fixes'][0], 'agent-kit board show work --json')
+        matching = self.board('ask', 'work', 'Could you approve the plan?')['question']
+        self.board('with-owner', 'work', matching['id'])
+        self.assertNotIn('owner_todo_without_wait', {row['code'] for row in self.board('lint')['findings']})
+        self.board('withdraw', 'work', matching['id'], '--reason', 'Covered by the explicit wait')
         self.board('waiting', 'work', '--reason', 'Approve the plan', '--question', 'q-1')
         self.assertNotIn('owner_todo_without_wait', {row['code'] for row in self.board('lint')['findings']})
 
