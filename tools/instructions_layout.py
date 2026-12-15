@@ -97,7 +97,10 @@ def load_settings(root, required=True):
     if not path.is_file():
         raise ValueError(f'expected a regular file: {CONFIG_NAME}')
     with path.open('rb') as stream:
-        values = tomllib.load(stream)
+        return parse_settings(root, tomllib.load(stream))
+
+
+def parse_settings(root, values):
     unknown = values.keys() - Settings.__dataclass_fields__.keys()
     if unknown:
         raise ValueError(f'{CONFIG_NAME} has unknown settings: {", ".join(sorted(unknown))}')

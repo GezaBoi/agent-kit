@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import tomllib
@@ -34,6 +35,11 @@ class MigrationTest(unittest.TestCase):
 
     def edits(self, plan):
         return {edit.path: (edit.before, edit.after) for edit in plan.edits}
+
+    def apply_preview(self, plan):
+        for edit in plan.edits:
+            self.write(edit.path, edit.after)
+        return instructions_check.check(self.root)
 
     def parse(self, *args):
         parser = argparse.ArgumentParser()
@@ -175,8 +181,9 @@ class MigrationTest(unittest.TestCase):
             self.plan()
 
     def test_already_routed_repository_is_unchanged(self):
-        self.write('AGENTS.md', '# Project\n\n## Instruction Routing\n\n## Lead\n\nKeep this.\n')
+        self.write('AGENTS.md', '# Project\n\n## Instruction routing\n\n## Lead\n\nKeep this.\n')
         self.write('CLAUDE.md', '@AGENTS.md\n')
+        self.write(migration.layout.CONFIG_NAME, 'rules_path = "docs/rules"\n')
         plan = self.plan()
         self.assertEqual(plan.edits, [])
         self.assertRegex('\n'.join(plan.notes), 'already.*routing')
@@ -270,6 +277,147 @@ class MigrationTest(unittest.TestCase):
             self.assertIn(row, notes)
         self.assertNotIn(rows.splitlines()[0], notes)
 
+    def test_routing_adoption_preserves_policy_headings_and_referenced_routing_labels(self):
+        self.write('docs/topics/build.md', '# Build\n')
+        table = '| Task | Guide |\n| --- | --- |\n| Build | [Build](docs/topics/build.md) |\n'
+        for heading, intro in (
+            ('Obtain owner approval before any production change', ''),
+            ('Task guides', '[Go to guides](#task-guides).\n\n'),
+        ):
+            with self.subTest(heading=heading):
+                self.write('AGENTS.md', f'{intro}## {heading}\n\n{table}')
+                revised = self.edits(self.plan())['AGENTS.md'][1]
+                self.assertIn(f'## {heading}\n', revised)
+                self.assertIn(intro, revised)
+                self.assertIn('## Instruction routing\n\n' + table, revised)
+
+    def test_existing_routing_still_allows_config_and_claude_migration(self):
+        source = ('## Instruction routing\n\n| When | Read |\n| --- | --- |\n'
+                  '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('AGENTS.md', source)
+        self.write('CLAUDE.md', '@AGENTS.md\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        edits = self.edits(self.plan())
+        self.assertEqual(set(edits), {migration.layout.CONFIG_NAME})
+        self.assertEqual(tomllib.loads(edits[migration.layout.CONFIG_NAME][1])['rules_path'], 'docs/topics')
+        self.write(migration.layout.CONFIG_NAME, edits[migration.layout.CONFIG_NAME][1])
+        self.write('CLAUDE.md', '@AGENTS.md\n\nReview the local hook settings.\n')
+        plan = self.plan(migrate_claude=True)
+        revised = self.edits(plan)['AGENTS.md'][1]
+        self.assertTrue(revised.startswith(source))
+        self.assertIn('Review the local hook settings.', revised)
+        self.assertTrue(self.apply_preview(plan)['ok'])
+        self.assertEqual(self.plan().edits, [])
+
+    def test_task_guide_table_takes_precedence_over_release_history(self):
+        history = ('## Release history\n\n| Version | Notes |\n| --- | --- |\n'
+                   '| 1 | [Notes](docs/releases/one.md) |\n| 2 | [Notes](docs/releases/two.md) |\n')
+        guide = ('| Task | Guide |\n| --- | --- |\n| Build | [Build](docs/topics/build.md) |\n')
+        self.write('AGENTS.md', history + '\n## Task guides\n\n' + guide)
+        for path in ('releases/one.md', 'releases/two.md', 'topics/build.md'):
+            self.write(f'docs/{path}', '# Document\n')
+        plan = self.plan()
+        revised = self.edits(plan)['AGENTS.md'][1]
+        self.assertIn(history, revised)
+        self.assertIn('## Instruction routing\n\n' + guide, revised)
+        report = self.apply_preview(plan)
+        self.assertTrue(report['ok'], report)
+        self.assertEqual(report['reachable_rules'], ['docs/topics/build.md'])
+
+    def test_equally_plausible_routing_tables_are_surfaced_without_guessing(self):
+        source = ''
+        for name, folder in (('Task guides', 'topics'), ('Topic sheets', 'manual')):
+            source += (f'## {name}\n\n| Task | Guide |\n| --- | --- |\n'
+                       f'| Build | [Build](docs/{folder}/build.md) |\n\n')
+            self.write(f'docs/{folder}/build.md', '# Build\n')
+        self.write('AGENTS.md', source)
+        plan = self.plan()
+        self.assertFalse(plan.edits)
+        for candidate in ('Task guides', 'Topic sheets', 'docs/topics', 'docs/manual'):
+            self.assertIn(candidate, '\n'.join(plan.notes))
+        self.assertEqual((self.root / 'AGENTS.md').read_text(), source)
+        self.assertIn('## Instruction routing', self.edits(self.plan(rules_path='docs/topics'))['AGENTS.md'][1])
+
+    def test_mixed_guides_merge_compatible_tables_and_preserve_unmapped_rows(self):
+        agents = '| When | Read |\n| --- | --- |\n| Build | [Build](docs/topics/build.md) |\n'
+        claude = '| Task | Guide |\n| --- | --- |\n| Test | [Test](docs/topics/test.md) |\n'
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('docs/topics/test.md', '# Test\n')
+        for heading, extras in (
+            ('Task guides', ('', '')),
+            ('Instruction routing', ('| Build notes | [Site](https://example.org/build) |\n',
+                                     '| Test notes | [Site](https://example.org/test) |\n')),
+        ):
+            with self.subTest(heading=heading):
+                self.write('AGENTS.md', f'## {heading}\n\n' + agents + extras[0])
+                self.write('CLAUDE.md', '@AGENTS.md\n\n## Task guides\n\n' + claude + extras[1])
+                plan = self.plan(migrate_claude=True)
+                revised = self.edits(plan)['AGENTS.md'][1]
+                self.assertIn('## Instruction routing\n\n' + agents + extras[0] + claude.splitlines(True)[2], revised)
+                self.assertNotIn('| Task | Guide |', revised)
+                for extra in filter(None, extras):
+                    self.assertIn(extra, revised)
+                    self.assertIn(extra.strip(), '\n'.join(plan.notes))
+                report = self.apply_preview(plan)
+                self.assertEqual(report['ok'], not any(extras), report)
+                self.assertEqual(report['reachable_rules'], ['docs/topics/build.md', 'docs/topics/test.md'])
+
+    def test_reference_labels_resolve_in_their_original_guide(self):
+        self.write('docs/releases/latest.md', '# Release notes\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('docs/topics/setup.md', '# Setup\n')
+        self.write('AGENTS.md', 'Read [release notes][guide].\n\n[guide]: docs/releases/latest.md\n\n'
+                   '## Task guides\n\n| Task | Guide |\n| --- | --- |\n| Setup | [Setup](docs/topics/setup.md) |\n')
+        self.write('CLAUDE.md', '@AGENTS.md\n\nSee [guide][] and [guide].\n\n## Task guides\n\n'
+                   '| Task | Guide |\n| --- | --- |\n| Build | [Build][guide] |\n\n[guide]: docs/topics/build.md\n')
+        plan = self.plan(migrate_claude=True)
+        revised = self.edits(plan)['AGENTS.md'][1]
+        self.assertIn('Read [release notes][guide].\n\n[guide]: docs/releases/latest.md\n', revised)
+        match = re.search(r'(?m)^\| Build \| \[Build\]\[([^\]]+)\] \|$', revised)
+        self.assertIsNotNone(match, revised)
+        label = match[1]
+        self.assertNotEqual(label, 'guide')
+        self.assertIn(f'[{label}]: docs/topics/build.md', revised)
+        self.assertIn(f'See [guide][{label}] and [guide][{label}].', revised)
+        report = self.apply_preview(plan)
+        self.assertTrue(report['ok'], report)
+        self.assertEqual(report['reachable_rules'], ['docs/topics/build.md', 'docs/topics/setup.md'])
+
+    def test_conflicting_definitions_in_one_guide_are_reported_for_review(self):
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('docs/topics/test.md', '# Test\n')
+        self.write('CLAUDE.md', '@AGENTS.md\n\n## Task guides\n\n'
+                   '| Task | Guide |\n| --- | --- |\n| Work | [Work][guide] |\n\n'
+                   '[guide]: docs/topics/build.md\n[guide]: docs/topics/test.md\n')
+        plan = self.plan(migrate_claude=True)
+        self.assertFalse(plan.edits)
+        for candidate in ('CLAUDE.md', '[guide]', 'docs/topics/build.md', 'docs/topics/test.md'):
+            self.assertIn(candidate, '\n'.join(plan.notes))
+
+    def test_implicit_rules_path_uses_adopted_directory_and_keeps_other_settings(self):
+        original_config = '# The root guide includes operational policy.\nroot_budget_bytes = 9000\n'
+        self.write(migration.layout.CONFIG_NAME, original_config)
+        self.write('docs/topics/build.md', '# Build\n')
+        table = '| Task | Guide |\n| --- | --- |\n| Build | [Build](docs/topics/build.md) |\n'
+        self.write('AGENTS.md', table)
+        plan = self.plan()
+        edits = self.edits(plan)
+        config = tomllib.loads(edits[migration.layout.CONFIG_NAME][1])
+        self.assertEqual(config['rules_path'], 'docs/topics')
+        self.assertEqual(config['root_budget_bytes'], 9000)
+        self.assertIn(original_config, edits[migration.layout.CONFIG_NAME][1])
+
+    def test_code_formatted_path_cell_is_adopted_and_checked_as_a_route(self):
+        self.write('docs/topics/build.md', '# Build\n')
+        table = '| File | Contents |\n| --- | --- |\n| `docs/topics/build.md` | Build guidance |\n'
+        self.write('AGENTS.md', table)
+        plan = self.plan()
+        edits = self.edits(plan)
+        self.assertIn('## Instruction routing\n\n' + table, edits['AGENTS.md'][1])
+        report = self.apply_preview(plan)
+        self.assertTrue(report['ok'], report)
+        self.assertEqual(report['reachable_rules'], ['docs/topics/build.md'])
+
     def test_rules_path_flag_overrides_detection_without_discarding_the_table(self):
         self.write('AGENTS.md', '## Task guides\n\n| Guide |\n| --- |\n| [Build](docs/topics/build.md) |\n')
         self.write('docs/topics/build.md', '# Build\n')
@@ -343,6 +491,8 @@ class MigrationTest(unittest.TestCase):
 
     def test_setext_routing_is_recognized(self):
         self.write('AGENTS.md', 'Instruction routing\n-------------------\n\n## UI\n\nUI rules.\n')
+        self.write('CLAUDE.md', '@AGENTS.md\n')
+        self.write(migration.layout.CONFIG_NAME, 'rules_path = "docs/rules"\n')
         self.assertEqual(self.plan().edits, [])
 
     def test_mapped_section_does_not_take_the_following_setext_section(self):

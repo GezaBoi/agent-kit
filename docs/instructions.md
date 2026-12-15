@@ -67,8 +67,11 @@ leave the exit status successful.
 
 The check measures project text in root and nested `AGENTS.md` files, any
 project-owned `AGENTS.override.md` alongside them, and live rule sheets. It
-excludes kit-managed blocks in shared guides and the generated private root
-override from project byte budgets and routing. Rule files named `index.md` or `README.md`, ignoring case,
+excludes kit-managed blocks in shared guides from project byte budgets and
+routing. A private root override is excluded when its content matches the
+worktree's private sync receipt and Git lists it as untracked and ignored.
+Other overrides are checked as project instructions. Rule files named
+`index.md` or `README.md`, ignoring case,
 use the smaller index budget. At or above the warning percentage, a file warns.
 A file fails only when it exceeds its byte limit.
 
@@ -92,7 +95,7 @@ and can also load the separate, locally generated `CLAUDE.local.md`.
 
 ### Routing and references
 
-- Put each routing key and its rule link in a Markdown table under
+- Put each routing key and its rule link or standalone path in a Markdown table under
   `## Instruction routing`. Keys must be unique. Several keys can point to
   the same rule sheet.
 - Use paths relative to the file containing the link. Routing targets are

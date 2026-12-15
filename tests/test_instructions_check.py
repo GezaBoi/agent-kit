@@ -1,7 +1,9 @@
 import json
+import shutil
+import subprocess
 import unittest
 
-from test_instructions import CONFIG, InstructionsFixture
+from test_instructions import CONFIG, KIT, InstructionsFixture
 
 
 class InstructionCheckTests(InstructionsFixture, unittest.TestCase):
@@ -109,13 +111,52 @@ class InstructionCheckTests(InstructionsFixture, unittest.TestCase):
     def test_generated_private_override_is_excluded_from_project_checks(self):
         self.init_layout()
         baseline = self.check_layout()
-        self.put('.git/info/exclude', 'AGENTS.override.md\nCLAUDE.local.md\n')
-        block = '<!-- agent-kit:begin -->\n' + 'K' * 49000 + '\n<!-- agent-kit:end -->\n'
-        override = self.put('AGENTS.override.md', '# Stale copy from before migration\n\n' + block)
-        self.put('CLAUDE.local.md', block)
+        self.git('add', '.')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Project')
+        release = self.base / 'release'
+        shutil.copytree(KIT / 'core', release / 'core')
+        for args in (('init', '-q'), ('add', '.'),
+                     ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Release'),
+                     ('tag', 'v0.0.1')):
+            subprocess.run(['git', *args], cwd=release, env=self.env, check=True, capture_output=True)
+        overlay = self.base / 'overlay.toml'
+        overlay.write_text((release / 'core/templates/agent-kit.toml').read_text() + '\n[agents_md]\nmode = "inline"\n')
+        synced = subprocess.run([KIT / 'agent-kit', 'sync', self.repo, '--mode', 'private',
+                                 '--source', release, '--version', 'v0.0.1', '--overlay', overlay],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.git('check-ignore', 'AGENTS.override.md')
+        override = self.repo / 'AGENTS.override.md'
+        self.assertGreater(len(override.read_bytes()), 8192)
         self.assertEqual(self.check_layout(), baseline)
-        override.write_text('Override replaces root and has no routes.\n')
-        self.assertIn('unreachable_rule', self.codes(self.check_layout(ok=False)))
+        self.write_root(suffix='New project constraints while the private copy is unchanged.\n')
+        self.check_layout()
+        self.git('add', '-f', 'AGENTS.override.md')
+        self.assertIn('root_budget_exceeded', self.codes(self.check_layout(ok=False)))
+        self.git('rm', '--cached', '-f', 'AGENTS.override.md')
+        exclude = self.repo / '.git/info/exclude'
+        original_excludes = exclude.read_text()
+        exclude.write_text('')
+        self.assertIn('root_budget_exceeded', self.codes(self.check_layout(ok=False)))
+        exclude.write_text(original_excludes)
+        with override.open('a') as stream:
+            stream.write('\nProject-owned addition.\n')
+        report = self.check_layout(ok=False)
+        self.assertEqual(report['root_instruction'], 'AGENTS.override.md')
+        self.assertIn('root_budget_exceeded', self.codes(report))
+
+    def test_project_override_with_kit_markers_requires_provenance(self):
+        self.init_layout()
+        self.put('.git/info/exclude', 'AGENTS.override.md\nCLAUDE.local.md\n')
+        block = '<!-- agent-kit:begin -->\n' + 'K' * 10000 + '\n[Broken](missing.md)\n<!-- agent-kit:end -->\n'
+        override = self.put('AGENTS.override.md', '# Project-owned override\n\n' + block)
+        for tracked in (False, True):
+            with self.subTest(tracked=tracked):
+                if tracked:
+                    self.git('add', '-f', 'AGENTS.override.md')
+                report = self.check_layout(ok=False)
+                self.assertEqual(report['root_sizes']['AGENTS.override.md'], len(override.read_bytes()))
+                self.assertTrue({'invalid_reference', 'root_budget_exceeded', 'unreachable_rule'} <= self.codes(report))
 
     def test_shared_managed_block_is_excluded_from_project_budget_and_routing(self):
         self.init_layout()

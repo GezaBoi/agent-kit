@@ -1,7 +1,7 @@
 # Unreleased
 
-- Adopt existing instruction routing tables and topic-sheet directories in migration plans, preserve and flag unmapped rows, and preview moving standalone Claude prose alongside an existing root import.
-- Exclude sync-generated private overrides and shared instruction blocks from project instruction budgets and routing checks.
+- Adopt existing topic-sheet directories and routing tables, merge compatible Claude and Codex routes while keeping reference links and unmapped rows, and surface ambiguous layouts in migration previews. Existing routing sections can receive missing configuration and Claude adapter updates.
+- Exclude shared managed blocks and private root overrides verified against their local sync receipts from project instruction checks. Check tracked, unverified, and modified overrides as project text.
 
 # 0.9.12
 
