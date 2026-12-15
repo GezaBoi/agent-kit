@@ -342,7 +342,7 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
             # Shared overlays belong to the checkout where the manual sync ran.
             registered_repo = str(repo)
         write_sync(repo, common, mode, kit, manifest, registry, prepared,
-                   register=not materialize, keep_overlay=keep_overlay or materialize,
+                   register=not materialize, keep_overlay=keep_overlay or (materialize and overlay_path.exists()),
                    registered_repo=registered_repo)
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
     if mode == 'private' and not materialize:
