@@ -619,6 +619,13 @@ else:
         node.unlink()
         node.symlink_to(approved_node.name)
 
+        # Existing definitions keep working when the approved link is repaired
+        # after a checkout move, including a provider with a minimal PATH.
+        command_link = self.home / '.local/bin/agent-kit'
+        command_link.unlink()
+        command_link.symlink_to(self.source / 'agent-kit')
+        provider_env = {**self.env, 'PATH': os.defpath, 'AGENT_KIT_PYTHON': '/missing/python3'}
+
         common = self.git(self.project, 'rev-parse', '--absolute-git-dir')
         private_overlay = self.config / 'overlays' / (hashlib.sha256(common.encode()).hexdigest()[:24] + '.toml')
         private_overlay.parent.mkdir()
@@ -633,7 +640,7 @@ else:
             self.assertTrue(definitions['custom'])
             self.assertEqual(definitions['hooks']['Stop'][0], json.loads(original)['hooks']['Stop'][0])
             launcher = skill_dirs[provider] / 'scripts/impeccable'
-            skill_run = subprocess.run([launcher, 'context'], env=self.env, cwd=self.project,
+            skill_run = subprocess.run([launcher, 'context'], env=provider_env, cwd=self.project,
                                        text=True, capture_output=True, check=True, timeout=10)
             self.assertEqual(json.loads(skill_run.stdout)['skill'], str(skill_dirs[provider]))
             self.assertEqual(json.loads(skill_run.stdout)['provider'], 'claude-code' if provider == 'claude' else 'codex')
@@ -657,7 +664,7 @@ else:
                         '*** Begin Patch\n*** Update File: fixture.css\n@@\n+body{}\n*** End Patch\n'})
 
                 def invoke(data, **overrides):
-                    return subprocess.run(['/bin/sh', '-c', command], input=data, env={**self.env, **overrides},
+                    return subprocess.run(['/bin/sh', '-c', command], input=data, env={**provider_env, **overrides},
                                           cwd=self.project, text=True, capture_output=True,
                                           check=True, timeout=10)
 
@@ -720,6 +727,8 @@ else:
                 self.assertEqual(reply, {'payload': raw, 'harness': provider, 'home': str(root / 'home'),
                                          'opt_outs': ['1'] * 3, 'unrelated': 'keep'})
 
+        command_link.unlink()
+        command_link.symlink_to(ROOT / 'agent-kit')
         (self.config / 'repos.toml').unlink()
         rollback_input = {**interview, **applied['rollback']['input']}
         changed_content = changed.read_bytes()

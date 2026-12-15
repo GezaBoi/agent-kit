@@ -19,6 +19,8 @@ provider prerequisites.
 The optional quota LaunchAgent requires a macOS login session. To record quota
 on Linux, run `agent-kit usage quota record` explicitly. The managed Impeccable
 install supports macOS and Linux on arm64 and x64 and requires Node.js 18.19+.
+The optional worktree archive checks need `mount`, `lsof`, and `du`.
+Preview sharing needs Tailscale, and the Live client also needs SSH.
 Windows is outside the tested scope.
 
 ## Use
@@ -212,7 +214,10 @@ to bypass that classifier. Sync materializes **all existing worktrees** of the
 repository and prints a summary of successes and conflicts. A conflict is preserved
 and reported with nonzero exit status; other eligible worktrees are still set up.
 **New worktrees need no follow-up action**: the installed hook materializes them
-when Git creates them. Ordinary agents use the already-installed files and tools.
+when Git creates them. Use a stable `python3` on PATH (or set `AGENT_KIT_PYTHON`
+to a stable absolute entry point) when syncing. Existing private installations
+must upgrade to a release with the portable hook to retain that interpreter
+entry point across worktree creation. Ordinary agents use the already-installed files and tools.
 
 The overlay and release remain outside the repository. Local instructions and
 role adapters are materialized in each checkout and excluded by **exact paths**
