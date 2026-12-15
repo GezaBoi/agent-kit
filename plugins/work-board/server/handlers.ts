@@ -428,9 +428,16 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     }
     if (input.kind === "done") {
       if (item.waiting_on_others?.length) throw new Error("This deliverable has active outside waits.");
-      const approver = approvalNumber(item) && configuredApprover(cli);
-      if (approver && await mergeApprovalCheckout(cli, location.cwd, item.repository_key, approver)) {
-        throw new Error("Use the verified approval in Queue for this pull request.");
+      const number = approvalNumber(item);
+      const approver = number && configuredApprover(cli);
+      const checkout = approver && await mergeApprovalCheckout(cli, location.cwd, item.repository_key, approver);
+      if (number && approver && checkout) {
+        const { repository, policy } = checkout;
+        const github = await MergeApprovalGitHub.connect(cli, approver, reviewAttempts);
+        const base = await github.defaultBranch(repository);
+        if (await github.approvalPending({ repository, number }, policy, base)) {
+          throw new Error("Use the verified approval in Queue for this pull request.");
+        }
       }
     }
     return cli.queueAction(location.cwd, input);

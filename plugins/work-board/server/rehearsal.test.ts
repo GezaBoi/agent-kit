@@ -909,10 +909,12 @@ test("Queue approval requires a current linked owner wait and the canonical chec
   assert.equal((await f.listApprovals()).approvals.length, 1);
   await writeFile(f.machine, `[work_board]\nsend = true\nmerge_train_approver = "${approver}"\n`);
   const guarded = await f.rpc(boardShowRpc, f.target);
-  await assert.rejects(f.rpc(boardQueueActionRpc, {
-    ...f.target, revision: guarded.item.updated_at, kind: "done", waitSince: guarded.item.owner_wait!.since,
-  }), /Use the verified approval in Queue/);
+  const finish = { ...f.target, revision: guarded.item.updated_at, kind: "done", waitSince: guarded.item.owner_wait!.since } as const;
+  await assert.rejects(f.rpc(boardQueueActionRpc, finish), /Use the verified approval in Queue/);
   assert.equal((await f.listApprovals()).approvals.length, 1);
+  await f.setGitHub({ reviews: [[f.review]] });
+  assert.equal((await f.rpc(boardQueueActionRpc, finish)).item.status, "done");
+  f.cli(f.repo, "start", "work", "--next", "Wait for a deployment");
   f.cli(f.repo, "waiting", "work", "--reason", "Wait for a deployment");
   assert.equal((await f.queue())[0].kind, "wait");
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);

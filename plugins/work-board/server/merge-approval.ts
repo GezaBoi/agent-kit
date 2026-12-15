@@ -164,13 +164,25 @@ export class MergeApprovalGitHub {
     return { approved, reserved: !!attempt && !reconciled };
   }
 
+  private async inspectCandidate(pr: Pull, policy: Policy, base: string) {
+    const head = await this.candidate(pr, policy, base);
+    if (!head) return null;
+    const target = { ...pr, head, approver: this.approver };
+    return { target, ...await this.observedApproval(target) };
+  }
+
   offer(pr: Pull, policy: Policy, base: string) {
     return runBoardProcess(async () => {
-      const head = await this.candidate(pr, policy, base);
-      if (!head) return null;
-      const target = { ...pr, head, approver: this.approver };
-      const { approved, reserved } = await this.observedApproval(target);
-      return !approved && !reserved && !this.attempts.has(mergeApprovalKey(target)) ? target : null;
+      const current = await this.inspectCandidate(pr, policy, base);
+      return current && !current.approved && !current.reserved
+        && !this.attempts.has(mergeApprovalKey(current.target)) ? current.target : null;
+    });
+  }
+
+  approvalPending(pr: Pull, policy: Policy, base: string) {
+    return runBoardProcess(async () => {
+      const current = await this.inspectCandidate(pr, policy, base);
+      return current !== null && !current.approved;
     });
   }
 
