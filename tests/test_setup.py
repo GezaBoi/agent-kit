@@ -261,8 +261,9 @@ class SetupTests(unittest.TestCase):
                 for file in step['review'].get('files', []):
                     self.assertTrue(Path(file.pop('destination')).is_relative_to(self.home))
             if step['id'] == 'impeccable-install':
-                step['review'].pop('node', None)
-                for key in ('private_install', 'private_home'):
+                for key in ('node', 'git', 'python'):
+                    step['review'].pop(key, None)
+                for key in ('private_install', 'private_home', 'command_link'):
                     if key in step['review']:
                         self.assertTrue(Path(step['review'].pop(key)).is_relative_to(self.home))
                 for row in step['review'].get('providers', {}).values():
@@ -727,8 +728,6 @@ else:
                 self.assertEqual(reply, {'payload': raw, 'harness': provider, 'home': str(root / 'home'),
                                          'opt_outs': ['1'] * 3, 'unrelated': 'keep'})
 
-        command_link.unlink()
-        command_link.symlink_to(ROOT / 'agent-kit')
         (self.config / 'repos.toml').unlink()
         rollback_input = {**interview, **applied['rollback']['input']}
         changed_content = changed.read_bytes()

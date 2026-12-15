@@ -136,11 +136,11 @@ def verified_runtime(downloads, target):
     return {**cli, impeccable.ENGINE: engine}
 
 
-def runner(root, launcher):
+def runner(root, launcher, background):
     # Use the approved Python entry point independently of the hook's project and shell.
     environment = {
         'AGENT_KIT_CONFIG_HOME': str(root.parent),
-        **command_link.background_environment(),
+        **background,
     }
     assignments = ' '.join(f'{name}={shlex.quote(value)}' for name, value in environment.items())
     return f'{assignments} exec {shlex.quote(str(launcher))}'
@@ -247,14 +247,15 @@ def plan(session):
     git = git_path
     try:
         launcher = command_link.installed_launcher(Path(__file__).resolve().parents[1] / 'agent-kit')
-        command = runner(root, launcher)
+        background = command_link.background_environment()
+        command = runner(root, launcher, background)
     except ValueError as error:
         raise SetupStop(str(error)) from None
     downloads = sources(target)
     review = {
         'skill_release': VERSION, 'engine_version': ENGINE_VERSION, 'sources': downloads,
         'private_install': str(root), 'private_home': str(root / 'home'), 'node': node, 'git': git,
-        'command_link': str(launcher), 'runner': command,
+        'command_link': str(launcher), 'python': background['AGENT_KIT_PYTHON'],
         'providers': {provider: {'skill': str(directory), 'hooks': str(targets[f'impeccable-{provider}-hooks']),
                                  'events': list(hooks_for(provider, command, git))}
                       for provider, directory in directories.items()},

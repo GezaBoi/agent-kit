@@ -68,7 +68,10 @@ def check_link(plan):
 
 
 def installed_launcher(source):
-    plan = plan_link(source)
+    try:
+        plan = plan_link(source)
+    except ValueError:
+        raise ValueError('Verify the default agent-kit link points to this checkout before installing this integration.') from None
     if not plan.installed:
         raise ValueError('Apply the command-link setup step before installing this integration.')
     return plan.destination
