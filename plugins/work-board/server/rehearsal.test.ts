@@ -2117,6 +2117,7 @@ test("answer shortcuts submit once and preserve plain Enter", () => {
     { name: "disabled", key: { metaKey: true }, disabled: true, sends: 0, prevents: 0 },
     { name: "key repeat", key: { metaKey: true, repeat: true }, sends: 0, prevents: 1 },
     { name: "composition", key: { ctrlKey: true, isComposing: true }, sends: 0, prevents: 0 },
+    { name: "IME key code", key: { ctrlKey: true, isComposing: false, keyCode: 229 }, sends: 0, prevents: 0 },
   ];
 
   for (const { name, key, disabled, sends, prevents } of cases) {
