@@ -277,6 +277,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `disposable` | string array, optional | Ignored paths/globs safe to regenerate during workspace cleanup; project opt-in |
 | `preserve` | string array, optional | Ignored paths/globs treated as data even when a disposal rule matches |
 | `disposable_if_identical` | string array, optional | Exact ignored file paths disposable only when their contents match the main checkout |
+| `gate.steps` | array of tables, optional | Ordered scheduler submissions for `agent-kit gate run` |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -888,7 +889,14 @@ project-orchestrator confirmation.
   directly. An explicitly empty `HEAVY_SCHEDULER` forces direct execution even
   when machine configuration exists. Paths are executable names/paths, not shell
   text. Config values must be strings; malformed configuration fails visibly.
-  `heavy status` delegates or reports direct mode. `agent-kit doctor REPO` includes
+  Submit jobs directly to the chosen class. The scheduler's class slots are
+  authoritative. Use `unit-test` for tests, typechecks and lint, `next-build`
+  for builds, `install` for dependency installs and `batch` for multi-hour sweeps.
+  `heavy status --json` emits JSON on stdout and sends warnings to stderr.
+  `heavy status --ticket ID` explains a scheduler wait or running job. Add
+  `--json` to parse the ticket report. With a scheduler that supports disk floors,
+  pass `--min-free-disk-mib N` to delay an individual job when its working volume is low.
+  `agent-kit doctor REPO` includes
   `heavy.mode`, `heavy.source` and `heavy.path`, and rejects an unusable configured
   scheduler. A machine file can contain:
   `heavy_scheduler = "/absolute/path/to/heavy-scheduler"`. Background
@@ -913,12 +921,74 @@ project-orchestrator confirmation.
 The machine scheduler is deliberately outside this repository. No scheduler or
 Paseo installation is needed for foreground portable tools.
 
+## Declared project gates
+
+Define the ordered commands in the shared or private project overlay. Keep the
+existing `gates` prose for instructions. The runner reads `[[gate.steps]]` tables
+and passes each `argv` array directly to its scheduler class.
+
+```toml
+[[gate.steps]]
+name = "Install dependencies"
+class = "install"
+argv = ["npm", "ci"]
+
+[[gate.steps]]
+name = "Test"
+class = "unit-test"
+argv = ["npm", "test"]
+
+[[gate.steps]]
+name = "Typecheck"
+class = "unit-test"
+argv = ["npm", "run", "typecheck"]
+
+[[gate.steps]]
+name = "Build"
+class = "next-build"
+argv = ["npm", "run", "build"]
+
+[[gate.steps]]
+name = "Browser smoke"
+class = "browser-e2e"
+argv = ["npm", "run", "smoke"]
+```
+
+Run `agent-kit gate run` in the worktree to verify. `--project NAME` keeps the
+current worktree when it matches the name. Otherwise it selects the unique
+registered checkout for that name. Check the target before submitting a gate
+that modifies the checkout. The command requires a configured scheduler and
+uses `PASEO_AGENT_ID` for the completion callback. Pass `--notify AGENT_ID`
+when invoking it from an ordinary shell and `--notify-fallback AGENT_ID` to
+choose an alternate recipient.
+
+The submission prints a receipt and returns while the detached worker runs.
+Use `agent-kit gate status ID` to inspect the result. Private state under
+`$XDG_STATE_HOME/agent-kit/gates` (default `~/.local/state/agent-kit/gates`)
+holds an atomic status file, a worker log and one log per started step.
+A failing step stops the gate and records the remaining steps as skipped.
+The checkout can run one gate at a time. Leave its worktree available until
+the callback. A host shutdown or forced worker death may interrupt the gate.
+Use the notification receipt for recovery through `heavy status` and
+`heavy notify-redeliver` when a completion report is orphaned.
+
 ## Verification
 
+Run the fast default from the kit source checkout. Use the full Python suite
+for changes to shared infrastructure or before release. The release gate
+continues to discover every Python test module.
+
 ```sh
-python3 -m unittest discover -s tests -v
-sh tests/test-pr-watch.sh
+agent-kit heavy unit-test -- python3 tests/run.py
+agent-kit heavy unit-test -- python3 tests/run.py --full -v
+agent-kit heavy unit-test -- python3 tests/run.py --affected origin/main
+agent-kit heavy unit-test -- sh tests/test-pr-watch.sh
 ```
+
+`--affected BASE` checks the current tree against the Git base, including
+staged, unstaged and unignored new files. It selects directly changed tests
+and tests for explicitly mapped paths. Unmapped paths, shared changes and
+deleted tests trigger full discovery. Add `--list` to see the selected modules.
 
 Tests build tagged release fixtures and scratch clones in a private temporary
 directory outside repositories. They check shared drift/idempotence, private
