@@ -1,6 +1,6 @@
 # Unreleased
 
-- Preview moving existing topic sheets into `docs/rules`, with optional renames or an explicit option to retain their directory. Rewrite repository links, merge compatible Claude and Codex routing tables, preserve unmapped rows, and surface ambiguous layouts for owner review before applying the migration.
+- Preview moving routed topic sheets into `docs/rules`, with optional renames or an explicit option to retain their directory. Preserve byte ceilings, rebase Markdown links, images and guide anchors, and surface ambiguous or unsafe references for owner review. Approved moves leave the Git index untouched.
 - Exclude shared managed blocks and private root overrides verified against their local sync receipts from project instruction checks. Check tracked, unverified, and modified overrides as project text.
 
 # 0.9.12

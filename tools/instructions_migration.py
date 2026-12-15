@@ -63,7 +63,8 @@ class Plan:
     moved: dict[str, str] = field(default_factory=dict)
     file_moves: dict[str, str] = field(default_factory=dict)
     old_rules_path: str | None = None
-    claude_anchors: dict[str, str] = field(default_factory=dict)
+    emptied_directories: list[str] = field(default_factory=list)
+    guide_anchors: dict[str, dict[str, str]] = field(default_factory=dict)
     retained: list[str] = field(default_factory=list)
     nested: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -288,8 +289,7 @@ def sheet_target(root, value):
     if value is not None:
         try:
             target, _ = checks.target_path(root, ROOT_GUIDE, value)
-            if (target and checks.is_rule_file(target) and (root / target).is_file()
-                    and not any(part.casefold() in checks.EXCLUDED_DIRS for part in Path(target).parent.parts)):
+            if target and checks.is_rule_file(target) and (root / target).is_file():
                 return target
         except (OSError, ValueError):
             pass
@@ -371,8 +371,8 @@ def choose_routing(root, sources, settings, preferred, plan):
             describe_candidates(plan, name, options)
         return None
     selected = {name: options[0] for name, options in candidates.items() if options}
-    sheets = {target for candidate in selected.values() for target in candidate.sheets}
-    directories = ([preferred] if preferred and any(Path(target).is_relative_to(preferred) for target in sheets)
+    sheets = {target for candidate in selected.values() for target in candidate.sheets if relocation.rule_file(target)}
+    directories = ([preferred] if preferred and sheets and all(Path(target).is_relative_to(preferred) for target in sheets)
                    else detected_directories(root, settings, sheets))
     selected_path = directories[0] if len(directories) == 1 else None
     if len(directories) > 1 or (len(selected) > 1 and not all(
@@ -720,7 +720,7 @@ def integrate_tables(source, retained, legacy, selected, existing, references, p
 
 def repository_documents(root, files):
     for path in files:
-        if not proposals.kit_owned(path):
+        if relocation.is_document(path) and not proposals.kit_owned(path):
             try:
                 body = relocation.repository_text(root, path)
             except (UnicodeError, ValueError):
@@ -729,68 +729,103 @@ def repository_documents(root, files):
                 yield path, body
 
 
-def inspect_claude_references(root, files, legacy):
-    incoming = [(CLAUDE_GUIDE, number, value, fragment)
-                for number, value, fragment in relocation.claude_references(legacy, CLAUDE_GUIDE)]
-    for path, text in repository_documents(root, files):
-        if path != CLAUDE_GUIDE:
-            incoming.extend((path, number, value, fragment)
-                            for number, value, fragment in relocation.claude_references(text, path))
-    return incoming
+def relocated_sheet_inventory(root, selected, source, destination, documents, plan):
+    routed = {target for table in selected.values() for target in table.sheets}
+    sheets = relocation.linked_sheets(root, source, routed, documents) if source else set()
+    excluded = {path for path in (routed | sheets) if path not in documents or not relocation.rule_file(path)}
+    if excluded:
+        plan.notes.extend(f'Excluded routed sheet needs owner review: {path}' for path in sorted(excluded))
+        return None
+    if source and source != destination:
+        other = sorted(path for path in documents if relocation.rule_file(path) and path not in sheets
+                       and Path(path).is_relative_to(source))
+        plan.notes.extend(f'Keep {path} in place (outside the routed sheet inventory).' for path in other)
+    return sheets
 
 
 def append_legacy(text, legacy):
     return append_text(text, '<!-- Migrated from CLAUDE.md -->\n\n' + legacy) if legacy and legacy.strip() else text
 
 
-def relocate_sheets(root, plan, files, source_dir, destination, renames, migrating_claude):
-    if not source_dir and renames:
-        raise ValueError('--rename requires an identified topic-sheet directory')
-    file_moves = (relocation.sheet_moves(root, files, source_dir, destination, renames)
-                  if source_dir and (source_dir != destination or renames) else {})
-    if not file_moves and not migrating_claude:
-        return
-    destinations = [proposals.path_key(path) for path in file_moves.values()]
-    if len(set(destinations)) != len(destinations):
-        raise ValueError('multiple rule sheets map to the same destination')
-    conflicts = set(file_moves.values()) & {edit.path for edit in plan.edits}
-    if conflicts:
-        raise ValueError(f'file moves conflict with other proposed edits: {", ".join(sorted(conflicts))}')
+def plan_routing(source, retained, legacy, selected, existing, references, settings, plan):
+    if selected:
+        return integrate_tables(source or '', retained, legacy, selected, existing, references, plan)
+    if not existing:
+        return route_text(retained if source is not None else None, plan.moved, settings.rules_path), legacy
+    if plan.moved:
+        table = '| When | Read |\n| --- | --- |\n' + route_rows(plan.moved, '\n')
+        retained = insert_into_routing(retained, table)
+    return retained, legacy
+
+
+def plan_anchor_rewrites(source, revised, legacy_source, legacy, incoming, plan):
+    combined = append_legacy(revised, legacy)
+    aliases = {ROOT_GUIDE: relocation.anchor_aliases(source, combined, revised)}
+    originals = {ROOT_GUIDE: checks.anchors(source)}
+    if legacy_source is not None:
+        offset = combined[:-len(legacy)].count('\n') if legacy else 0
+        aliases[CLAUDE_GUIDE] = relocation.anchor_aliases(legacy_source, combined, legacy, offset=offset)
+        originals[CLAUDE_GUIDE] = checks.anchors(legacy_source)
+
+    final_anchors = checks.anchors(combined)
+    blocked = False
+    for path, number, value, guide, fragment in incoming:
+        new = aliases[guide].get(fragment)
+        if new is None:
+            if guide == CLAUDE_GUIDE or fragment in originals[guide] or fragment in final_anchors:
+                plan.notes.append(f'{guide} anchor needs owner review ({path}:{number}): {value}')
+                blocked = True
+        elif guide == CLAUDE_GUIDE or new != fragment:
+            plan.guide_anchors.setdefault(guide, {})[fragment] = new
+            plan.notes.append(f'Rebase {guide} anchor {value} at {path}:{number} to AGENTS.md#{new}')
+    if blocked:
+        return None
+    affected = {anchor for anchor in originals[ROOT_GUIDE] if aliases[ROOT_GUIDE].get(anchor) != anchor}
+    external = {ROOT_GUIDE: affected} if affected else {}
+    if legacy_source is not None:
+        external[CLAUDE_GUIDE] = None
+    return external
+
+
+def relocate_sheets(root, plan, documents, source_dir, destination, external_guides):
+    file_moves = plan.file_moves
+    plan.emptied_directories = relocation.emptied_directories(root, file_moves, source_dir)
+    directory_moves = relocation.directory_targets(plan.emptied_directories, file_moves, source_dir, destination)
     edits = {edit.path: edit for edit in plan.edits}
     plan.edits.clear()
-    external = set()
-    for path in sorted(set(files) | edits.keys()):
+    external, problems = set(), set()
+    for path in sorted(documents.keys() | edits.keys()):
         if path in edits:
             before, after = edits[path].before, edits[path].after
         else:
-            if proposals.kit_owned(path):
-                continue
-            try:
-                before = relocation.repository_text(root, path)
-            except (UnicodeError, ValueError):
-                if path in file_moves:
-                    raise
-                continue
-            after = before
-        if after is None or '\0' in after:
-            if path in file_moves:
-                raise ValueError(f'rule sheet must contain UTF-8 text: {path}')
+            before = after = documents[path]
+        if after is None:
             plan.edit(path, before, after)
             continue
         target = file_moves.get(path, path)
+        # Root guide links already use their source-scoped anchor aliases.
+        anchors = plan.guide_anchors if path not in (ROOT_GUIDE, CLAUDE_GUIDE) else {}
         revised = relocation.rewrite_links(after, path, target, file_moves, external,
-                                           claude_anchors=plan.claude_anchors if migrating_claude else None)
+                                           directory_moves=directory_moves, guide_anchors=anchors,
+                                           removed=plan.emptied_directories, external_guides=external_guides,
+                                           root=root, problems=problems)
         if target != path:
             plan.edit(path, before, None)
             plan.edit(target, None, revised)
         else:
             plan.edit(path, before, revised)
-    plan.file_moves = file_moves
+    if problems:
+        plan.notes.extend(sorted(problems))
+        return Plan(nested=plan.nested, notes=plan.notes)
+    if proposals.ancestor_conflict([edit.path for edit in plan.edits]):
+        raise ValueError('file edits contain duplicate or overlapping paths')
+    if plan.emptied_directories:
+        plan.notes.extend(f'Remove emptied directory {name}.' for name in plan.emptied_directories)
     if file_moves:
-        plan.old_rules_path = source_dir
-        plan.notes.append(f'Remove empty directories under {source_dir} after the reviewed moves.')
+        plan.notes.append('Review and stage the moved paths separately after application.')
         plan.notes.append('External inbound links outside this checkout may need updates using the old and new sheet paths.')
     plan.notes.extend(f'External link needs review: {entry}' for entry in sorted(external))
+    return plan
 
 
 def migration_plan(root, *, moves=(), migrate_claude=False, rules_path=None, renames=()):
@@ -801,6 +836,8 @@ def migration_plan(root, *, moves=(), migrate_claude=False, rules_path=None, ren
     values = tomllib.loads(config) if config is not None else {}
     configured = layout.parse_settings(root, values) if config is not None else None
     settings = configured or layout.Settings()
+    if settings.keep_existing_rules_path and renames:
+        raise ValueError('keep_existing_rules_path cannot be used with --rename')
     preferred = rules_path if rules_path is not None else values.get('rules_path')
     before = read_optional(root, ROOT_GUIDE)
     claude = read_optional(root, CLAUDE_GUIDE)
@@ -833,81 +870,93 @@ def migration_plan(root, *, moves=(), migrate_claude=False, rules_path=None, ren
     if choice is None:
         return plan
     selected, source_path = choice
+    routed = {target for table in selected.values() for target in table.sheets}
+    complete = ('rules_path' in values and ROOT_GUIDE in selected
+                and routing_heading(selected[ROOT_GUIDE].table.heading)
+                and source_path == settings.rules_path and all(Path(path).is_relative_to(source_path) for path in routed))
+    if settings.keep_existing_rules_path and source_path and rules_path not in (None, source_path):
+        raise ValueError('keep_existing_rules_path conflicts with the --rules-path destination')
     destination = rules_path
     if destination is None:
         destination = settings.rules_path
-        if source_path:
+        if source_path and not complete:
             destination = source_path if settings.keep_existing_rules_path else layout.Settings.rules_path
     settings = layout.validate_settings(root, replace(settings, rules_path=destination))
-    explicit = explicit_mappings(settings.rules_path, moves)
 
-    files = relocation.repository_files(root) if legacy is not None or source_path else []
-    incoming = []
+    files = set(relocation.repository_files(root))
+    documents = dict(repository_documents(root, sorted(files)))
+    sheets = relocated_sheet_inventory(root, selected, source_path, destination, documents, plan)
+    if sheets is None:
+        return plan
+    if not source_path and renames:
+        raise ValueError('--rename requires an identified topic-sheet directory')
+    if source_path and (source_path != destination or renames):
+        plan.file_moves = relocation.sheet_moves(root, files, sheets, source_path, destination, renames,
+                                                completed=complete and source_path == destination)
+    if proposals.ancestor_conflict([*plan.file_moves, *plan.file_moves.values()]):
+        raise ValueError('file edits contain duplicate or overlapping paths')
+    if plan.file_moves:
+        plan.old_rules_path = source_path
+        settings = replace(settings, legacy_ceiling_bytes=layout.relocated_ceilings(settings.legacy_ceiling_bytes,
+                                                                                    plan.file_moves))
+
     if legacy is not None:
-        incoming = inspect_claude_references(root, files, legacy)
         unsupported = IMPORT.search(COMMENT.sub('', legacy)) if adapter or CLAUDE_GUIDE in selected else link_markup(legacy)
         if unsupported:
             plan.notes.append(f'{CLAUDE_GUIDE} needs manual migration (contains a link or import outside the routing table)')
-            return plan
+            return Plan(nested=plan.nested, notes=plan.notes)
         legacy = merge_reference_labels(source, legacy, plan)
         if legacy is None:
-            return plan
+            return Plan(nested=plan.nested, notes=plan.notes)
 
-    # A nested link to AGENTS.md might point to its local guide. Treat it as
-    # a possible root reference unless it can be ruled out without rebasing.
-    references = None if None in guides else '\n'.join(
-        [text for text in [*guides, claude or ''] if 'agents.md#' in unquote(text).casefold()]
-        + [value for _, _, value, _ in incoming]
-    )
-    retained = select_moves(root, source, headings, settings, explicit, references, plan,
+    reference_sources = documents | {ROOT_GUIDE: source}
+    guide_names = {ROOT_GUIDE}
+    if legacy is not None:
+        reference_sources[CLAUDE_GUIDE] = legacy
+        guide_names.add(CLAUDE_GUIDE)
+    incoming = [(path, number, value, guide, fragment) for path, text in reference_sources.items()
+                for number, value, guide, fragment in relocation.guide_references(text, path, guide_names)]
+    references = None if None in guides else '\n'.join(f'#{fragment}' for _, _, _, _, fragment in incoming)
+    retained = select_moves(root, source, headings, settings, explicit_mappings(settings.rules_path, moves),
+                            references, plan,
                             automatic=not selected and not existing)
-    revised = retained
-    legacy_source = legacy
     if selected:
         plan.notes.append(f'Integrate existing instruction routing using {settings.rules_path}')
         for name, routing in selected.items():
             review_routing_rows(name, sources[name], routing, source_path or settings.rules_path, plan)
-        try:
-            revised, legacy = integrate_tables(source, retained, legacy, selected, existing, references, plan)
-        except ValueError as exc:
-            plan.notes.append(str(exc))
-            return Plan(nested=plan.nested, notes=plan.notes)
-    elif not existing:
-        revised = route_text(retained if before is not None else None, plan.moved, settings.rules_path)
-    elif plan.moved:
-        table = '| When | Read |\n| --- | --- |\n' + route_rows(plan.moved, '\n')
-        revised = insert_into_routing(revised, table)
 
-    if legacy_source is not None:
-        combined = append_legacy(revised, legacy)
-        plan.claude_anchors = relocation.migrated_claude_anchors(legacy_source, combined, legacy)
-        blocked = False
-        for path, number, value, fragment in incoming:
-            if fragment not in plan.claude_anchors:
-                plan.notes.append(f'Claude anchor needs owner review ({path}:{number}): {value}')
-                blocked = True
-            elif path != CLAUDE_GUIDE or fragment != plan.claude_anchors[fragment]:
-                plan.notes.append(f'Rebase Claude anchor {value} at {path}:{number} to AGENTS.md#{plan.claude_anchors[fragment]}')
-        if blocked:
+    try:
+        revised, legacy_tail = plan_routing(before, retained, legacy, selected, existing, references, settings, plan)
+        external_guides = plan_anchor_rewrites(source, revised, legacy, legacy_tail, incoming, plan)
+        if external_guides is None:
             return Plan(nested=plan.nested, notes=plan.notes)
-        linked_legacy = relocation.rewrite_links(legacy_source, CLAUDE_GUIDE, ROOT_GUIDE, {},
-                                                 claude_anchors=plan.claude_anchors)
-        if linked_legacy != legacy_source:
-            if selected:
-                revised, legacy = integrate_tables(source, retained, linked_legacy, selected, existing, references, plan)
-            else:
-                legacy = linked_legacy
-        if legacy.strip():
-            revised = append_legacy(revised, legacy)
-            plan.notes.append(f'Original {CLAUDE_GUIDE} prose becomes shared in {ROOT_GUIDE}. Review provider-specific instructions.')
+        if plan.guide_anchors:
+            rewritten_source = (relocation.rewrite_links(source, ROOT_GUIDE, ROOT_GUIDE, {}, guide_anchors=plan.guide_anchors)
+                                if before is not None else None)
+            rewritten_retained = relocation.rewrite_links(retained, ROOT_GUIDE, ROOT_GUIDE, {}, guide_anchors=plan.guide_anchors)
+            rewritten_legacy = (relocation.rewrite_links(legacy, CLAUDE_GUIDE, ROOT_GUIDE, {}, guide_anchors=plan.guide_anchors)
+                                if legacy is not None else None)
+            revised, legacy_tail = plan_routing(rewritten_source, rewritten_retained, rewritten_legacy, selected,
+                                                existing, references, settings, plan)
+    except ValueError as exc:
+        plan.notes.append(str(exc))
+        return Plan(nested=plan.nested, notes=plan.notes)
+
+    if legacy_tail and legacy_tail.strip():
+        revised = append_legacy(revised, legacy_tail)
+        plan.notes.append(f'Original {CLAUDE_GUIDE} prose becomes shared in {ROOT_GUIDE}. Review provider-specific instructions.')
     plan.edit(ROOT_GUIDE, before, revised)
     if claude is None or legacy is not None:
         plan.edit(CLAUDE_GUIDE, claude, adapter or layout.adapter_text())
     if configured != settings:
         after = (f'rules_path = {json.dumps(settings.rules_path, ensure_ascii=False)}\n' + config
-                 if config is not None and 'rules_path' not in values else layout.config_text(settings))
+                 if config is not None and 'rules_path' not in values
+                 and settings.legacy_ceiling_bytes == configured.legacy_ceiling_bytes else layout.config_text(settings))
         plan.edit(layout.CONFIG_NAME, config, after)
-    relocate_sheets(root, plan, files, source_path, settings.rules_path, renames, legacy_source is not None)
+    if proposals.ancestor_conflict([*(edit.path for edit in plan.edits), *plan.file_moves, *plan.file_moves.values()]):
+        raise ValueError('file edits contain duplicate or overlapping paths')
+    if plan.file_moves or plan.guide_anchors or external_guides:
+        return relocate_sheets(root, plan, documents, source_path, settings.rules_path, external_guides)
     return plan
 
 
@@ -933,8 +982,8 @@ def run(args):
         proposal = proposals.submit(root, deliverable=args.deliverable, source='migration',
                                     source_ref='instructions-plan', edits=plan.edits, reissue=args.reissue,
                                     file_moves=plan.file_moves, old_rules_path=plan.old_rules_path,
-                                    claude_anchors=plan.claude_anchors,
-                                    migration_notes=plan.notes if plan.file_moves or plan.claude_anchors else ())
+                                    guide_anchors=plan.guide_anchors, emptied_directories=plan.emptied_directories,
+                                    migration_notes=plan.notes if plan.file_moves or plan.guide_anchors else ())
     if args.json:
         report = {**asdict(plan), 'measurements': measurements, 'diff': diff}
         if proposal is not None:

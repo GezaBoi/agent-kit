@@ -197,6 +197,13 @@ def config_text(settings):
     return text
 
 
+def relocated_ceilings(ceilings, moves):
+    relocated = {moves.get(path, path): limit for path, limit in ceilings.items()}
+    if len(relocated) != len(ceilings):
+        raise ValueError('a moved sheet would overwrite an existing legacy byte ceiling')
+    return relocated
+
+
 def root_text(project_overview=None, rules_path=Settings.rules_path):
     overview = project_overview if project_overview is not None else 'Describe the project and its essential constraints here.'
     return (f'# Project instructions\n\n{overview.rstrip()}\n\n'

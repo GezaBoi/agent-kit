@@ -9,13 +9,19 @@ before and after UTF-8 byte totals. Use `--json` for the
 same preview with structured edits and diagnostics.
 
 The plan detects existing topic sheets and proposes moving them into
-`docs/rules`, preserving their basenames and subdirectories. It converts the
-existing table to `## Instruction routing` and previews changes to links in
-repository documents, including relative links inside the moved sheets.
-Link fragments stay intact. The planner uses headings, column labels, and
-local destinations to identify routing tables. It preserves policy headings
-and referenced anchors. Routes can use Markdown links or standalone paths
-in cells, including code-formatted paths.
+`docs/rules`, preserving their basenames and subdirectories. It follows
+the routing table and links between sheets in the detected directory.
+The preview identifies other Markdown files in that directory that stay
+in place. A routed sheet excluded from the repository inventory, such as
+an untracked Git-ignored sheet, needs review before the move.
+
+The plan converts the existing table to `## Instruction routing` and
+previews changes to links in repository Markdown files. This includes
+relative links inside moved sheets, image links to assets that stay in
+place, and links to directories emptied by the move. Code examples and
+source files stay intact. Routes can use Markdown links or standalone
+paths in cells, including code-formatted paths. Links whose original
+target cannot be preserved pause the migration for review.
 
 The table keeps its rows and points them at the moved sheets. The preview
 lists rows that need review, such as links to an external site or a non-sheet
@@ -29,15 +35,20 @@ coverage and byte budgets for the existing sheets.
 
 Use `--rules-path PATH` to override the destination. Point it at the
 detected directory or set `keep_existing_rules_path = true` in
-`.agent-kit-instructions.toml` to keep the sheets in place. Without a layout
-to migrate or a configured directory, the plan uses `docs/rules` and
-proposes a new routing table.
+`.agent-kit-instructions.toml` to keep the sheets in place. The setting
+cannot be combined with a different destination or with `--rename`.
+A completed routing layout uses its configured rules path on subsequent
+runs. Without a layout to migrate or a configured directory, the plan
+uses `docs/rules` and proposes a new routing table.
 
 Repeat `--rename OLD=NEW` to give moved sheets new names. Use a
 worktree-relative source path or a path relative to the detected topic
 directory. A basename on the right keeps the sheet's subdirectory. A path
 on the right is relative to the destination directory unless it already
-starts with that directory.
+starts with that directory. In a completed layout, a rename with a missing
+source is treated as complete if it identifies one existing destination
+in the routed inventory. Path-specific legacy byte ceilings follow their
+sheets and keep the same limits.
 
 The plan also proposes repository-local configuration when missing and a
 Claude adapter if needed, including when `AGENTS.md` already has an instruction
@@ -47,7 +58,7 @@ Orchestrator, Worker, DB, Database, Permissions, UI, Tickets, or Domain.
 Project overview and standing guidance stay in the root. Duplicate
 headings, sections containing links, and sections with detected links
 to their headings stay in place for manual review. Review references
-outside the inspected instruction guides before approving a move.
+outside the checkout before approving a move.
 
 To choose specific sections, repeat
 `--move 'Heading=docs/rules/sheet.md'`. Explicit mappings replace the
@@ -65,10 +76,11 @@ standalone text in `AGENTS.md` and the pure `@AGENTS.md` adapter in
 because the migrated prose becomes shared. Compatible routing tables in both
 guides merge under the root routing heading. A populated Claude table can
 replace an empty scaffold. Reference links and fragment links keep their
-original destinations. The preview shows rebased links to migrated Claude
-headings and renamed reference labels. Conflicting routing keys, unresolved
-inbound anchors, and conflicting definitions within one guide need owner
-review before those guides can be merged.
+original destinations. The preview shows links rebased to their original
+headings from either guide, including when a heading's generated anchor
+changes, and renamed reference labels. Conflicting routing keys,
+unresolved inbound anchors, and conflicting definitions within one guide
+need owner review before those guides can be merged.
 
 Other imports and managed content beyond the root import require manual review.
 A standalone Claude guide without a root import or an identified routing table
@@ -79,10 +91,9 @@ including files that start with a UTF-8 byte order mark.
 Run the same command with `--submit --deliverable SLUG` to queue the
 reviewed edits for the Work Board deliverable. Submission records the
 proposal for review and leaves repository files untouched.
-Approved application moves the sheets, stages the path changes for already
-tracked sheets, and removes emptied directories below the former rules
-path. Review the working-tree link edits and stage them with the migration
-when committing.
+Approved application moves the sheets in the working tree and removes
+the directories emptied by the move. The Git index stays untouched.
+Review the moved files and link edits, then stage them when committing.
 
 An identical submission reports the existing proposal's status. To request a
 new review of a discarded or invalidated batch, pass `--reissue` with

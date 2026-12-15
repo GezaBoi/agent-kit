@@ -611,6 +611,142 @@ class MigrationTest(unittest.TestCase):
         report = self.apply_preview(plan)
         self.assertTrue(report['ok'], report)
 
+    def test_move_rebases_images_and_links_to_emptied_directories(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n'
+                   '| Test | [Test](docs/topics/verification/test.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n\n![Diagram](diagram.png "Original")\n'
+                   '\n![Reference diagram][diagram]\n\n[diagram]: diagram.png#detail\n')
+        self.write('docs/topics/diagram.png', 'Image placeholder')
+        self.write('docs/topics/verification/test.md', '# Test\n')
+        self.write('README.md', '[Tests](docs/topics/verification/) and [Assets](docs/topics/).\n')
+        plan = self.plan()
+        edits = self.edits(plan)
+        self.assertIn('![Diagram](../topics/diagram.png "Original")', edits['docs/rules/build.md'][1])
+        self.assertIn('[diagram]: ../topics/diagram.png#detail', edits['docs/rules/build.md'][1])
+        self.assertEqual(edits['README.md'][1], '[Tests](docs/rules/verification/) and [Assets](docs/topics/).\n')
+        self.assertNotIn('docs/topics/diagram.png', edits)
+
+    def test_move_flags_links_escaping_the_original_checkout(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n\n[Shared](../../../shared.md).\n')
+        self.write('shared.md', '# A different target\n')
+        plan = self.plan(renames=['build.md=advanced/build.md'])
+        self.assertEqual(plan.edits, [])
+        self.assertIn('docs/topics/build.md:3', '\n'.join(plan.notes))
+        self.assertIn('../../../shared.md', '\n'.join(plan.notes))
+
+    def test_link_sweep_preserves_literal_examples_and_source_files(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        example = '[Build](docs/topics/build.md)'
+        readme = (f'{example}\n\nLiteral: `{example}`.\n\n'
+                  f'`Wrapped literal\n{example}`\n\n```markdown\n{example}\n```\n'
+                  """<span data-example='href="docs/topics/build.md"'>Example</span>\n""")
+        self.write('README.md', readme)
+        self.write('script.py', f'HELP = "{example}"\n')
+        edits = self.edits(self.plan())
+        self.assertEqual(edits['README.md'][1], readme.replace('docs/topics/', 'docs/rules/', 1))
+        self.assertNotIn('script.py', edits)
+
+    def test_inbound_agents_anchors_keep_the_original_heading_identity(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n\n'
+                   '## Reference\n\n### Instruction routing\n\nSpecific policy.\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('README.md', '[Tasks](AGENTS.md#task-guides), [Policy](AGENTS.md#instruction-routing).\n')
+        plan = self.plan()
+        edits = self.edits(plan)
+        self.assertIn('## Task guides\n\n## Instruction routing', edits['AGENTS.md'][1])
+        self.assertIn('### Instruction routing\n\nSpecific policy.', edits['AGENTS.md'][1])
+        self.assertEqual(edits['README.md'][1],
+                         '[Tasks](AGENTS.md#task-guides), [Policy](AGENTS.md#instruction-routing-1).\n')
+
+    def test_claude_only_move_rebases_links_before_replacing_the_guide(self):
+        self.write('CLAUDE.md', '# Project\n\n## Setup\n\nSetup guidance.\n\n[Setup](#setup).\n\n'
+                   '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md#build) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('README.md', '[Task guides](CLAUDE.md#task-guides).\n')
+        plan = self.plan(migrate_claude=True)
+        revised = self.edits(plan)
+        self.assertIn('[Setup](#setup)', revised['AGENTS.md'][1])
+        self.assertIn('[Build](docs/rules/build.md#build)', revised['AGENTS.md'][1])
+        self.assertIn('[Task guides](AGENTS.md#task-guides)', revised['README.md'][1])
+        self.assertTrue(self.apply_preview(plan)['ok'])
+
+    def test_common_ancestor_does_not_add_unrelated_manuals_to_sheet_inventory(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](handbook/development/build.md) |\n'
+                   '| Deploy | [Deploy](handbook/operations/deploy.md) |\n')
+        self.write('handbook/development/build.md', '# Build\n\n[Safety](safety.md).\n')
+        self.write('handbook/development/safety.md', '# Safety\n')
+        self.write('handbook/operations/deploy.md', '# Deploy\n')
+        self.write('handbook/architecture.md', '# Architecture\n')
+        plan = self.plan()
+        self.assertEqual(plan.file_moves, {
+            'handbook/development/build.md': 'docs/rules/development/build.md',
+            'handbook/development/safety.md': 'docs/rules/development/safety.md',
+            'handbook/operations/deploy.md': 'docs/rules/operations/deploy.md',
+        })
+        self.assertIn('handbook/architecture.md', '\n'.join(plan.notes))
+        self.assertTrue(self.apply_preview(plan)['ok'])
+
+    def test_ignored_routed_sheet_blocks_the_move_with_a_diagnostic(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n'
+                   '| Local | [Local](docs/topics/local.md) |\n')
+        self.write('.gitignore', '/docs/topics/local.md\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('docs/topics/local.md', '# Local\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertRegex('\n'.join(plan.notes), r'(?i)excluded.*docs/topics/local\.md')
+
+    def test_keep_existing_path_rejects_renames(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write(migration.layout.CONFIG_NAME, 'keep_existing_rules_path = true\n')
+        with self.assertRaisesRegex(ValueError, 'keep_existing_rules_path.*--rename'):
+            self.plan(renames=['build.md=compile.md'])
+        with self.assertRaisesRegex(ValueError, 'keep_existing_rules_path.*--rules-path'):
+            self.plan(rules_path='other/rules')
+
+    def test_completed_custom_layout_and_rename_are_idempotent(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/nested/build.md) |\n')
+        self.write('docs/topics/nested/build.md', '# Build\n')
+        options = {'rules_path': 'handbook/rules', 'renames': ['docs/topics/nested/build.md=compile.md']}
+        first = self.plan(**options)
+        self.assertTrue(self.apply_preview(first)['ok'])
+        self.assertEqual(self.plan().edits, [])
+        self.assertEqual(self.plan(renames=options['renames']).edits, [])
+        self.assertEqual(self.plan(**options).edits, [])
+
+    def test_legacy_ceiling_follows_renamed_sheet(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n\n' + 'x' * 14000 + '\n')
+        self.write(migration.layout.CONFIG_NAME, 'root_budget_bytes = 9000\n\n[legacy_ceiling_bytes]\n'
+                   '"docs/topics/build.md" = 15000\n"AGENTS.md" = 10000\n')
+        plan = self.plan(renames=['build.md=compile.md'])
+        config = tomllib.loads(self.edits(plan)[migration.layout.CONFIG_NAME][1])
+        self.assertEqual(config['legacy_ceiling_bytes'], {'docs/rules/compile.md': 15000, 'AGENTS.md': 10000})
+        self.assertEqual(config['root_budget_bytes'], 9000)
+        self.assertTrue(self.apply_preview(plan)['ok'])
+
+    def test_overlapping_rename_targets_fail_during_preview(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n'
+                   '| Test | [Test](docs/topics/test.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('docs/topics/test.md', '# Test\n')
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            self.plan(renames=['build.md=Parent.md', 'test.md=parent.md/test.md'])
+
     def test_rules_path_and_config_can_keep_the_existing_folder(self):
         self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
                    '| Build | [Build](docs/topics/build.md) |\n')

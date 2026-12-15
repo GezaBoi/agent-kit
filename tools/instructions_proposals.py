@@ -29,6 +29,7 @@ from .instructions_layout import (
     finite_json_number,
     git_output,
     is_adapter,
+    relocated_ceilings,
     validate_decision_records,
     validate_settings,
 )
@@ -231,7 +232,7 @@ def has_decision_link(doc, register_path, identifier):
     return False
 
 
-def validate_edits(edits, source, paths, checker, file_moves=None, claude_anchors=None):
+def validate_edits(edits, source, paths, checker, file_moves=None, guide_anchors=None, directory_moves=None):
     rules, decisions, archive = map(PurePosixPath, paths)
     file_moves = file_moves or {}
     docs = []
@@ -246,8 +247,9 @@ def validate_edits(edits, source, paths, checker, file_moves=None, claude_anchor
                 before, after = (asdict(Settings(**tomllib.loads(text))) for text in (edit.before, edit.after))
                 before.pop('rules_path')
                 after.pop('rules_path')
+                before['legacy_ceiling_bytes'] = relocated_ceilings(before['legacy_ceiling_bytes'], file_moves)
                 if before != after:
-                    raise ValueError('migration can only change rules_path in the existing instruction configuration')
+                    raise ValueError('migration can only change rules_path and move exact legacy ceiling entries')
             continue
         if edit.path in file_moves:
             continue
@@ -258,9 +260,10 @@ def validate_edits(edits, source, paths, checker, file_moves=None, claude_anchor
         elif path.name in ('AGENTS.md', 'CLAUDE.md') or (path.suffix.casefold() == '.md' and path.is_relative_to(rules)):
             docs.append(edit)
         elif edit.path != checker:
-            if not ((file_moves or claude_anchors) and edit.before is not None
+            if not ((file_moves or guide_anchors) and edit.before is not None
                     and edit.after == relocation.rewrite_links(edit.before, edit.path, edit.path,
-                                                               file_moves, claude_anchors=claude_anchors)):
+                                                               file_moves, guide_anchors=guide_anchors,
+                                                               directory_moves=directory_moves)):
                 raise ValueError(f'path is outside the instruction proposal layout: {edit.path}')
     if checker is not None:
         path = PurePosixPath(checker)
@@ -272,7 +275,7 @@ def validate_edits(edits, source, paths, checker, file_moves=None, claude_anchor
         validate_decisions(register_edit, docs)
 
 
-def validate_file_moves(file_moves, old_rules_path, source, rules_path, edits, claude_anchors):
+def validate_file_moves(file_moves, old_rules_path, source, rules_path, edits, guide_anchors, directory_moves):
     if not file_moves:
         return
     if source != 'migration' or not isinstance(file_moves, dict) or not old_rules_path:
@@ -295,20 +298,25 @@ def validate_file_moves(file_moves, old_rules_path, source, rules_path, edits, c
                 or not revised or revised.before is not None or revised.after is None):
             raise ValueError(f'expected paired source removal and destination addition for {old} → {new}')
         if revised.after != relocation.rewrite_links(original.before, old, new, file_moves,
-                                                     claude_anchors=claude_anchors):
+                                                     guide_anchors=guide_anchors, directory_moves=directory_moves):
             raise ValueError(f'only link rewrites may accompany a rule sheet move: {old}')
         used.update((old, new))
 
 
-def validate_claude_anchors(claude_anchors, source, edits):
-    if not claude_anchors:
+def validate_guide_anchors(guide_anchors, source, edits):
+    if not guide_anchors:
         return
-    before = next((edit for edit in edits if edit.path == 'CLAUDE.md'), None)
-    after = next((edit for edit in edits if edit.path == 'AGENTS.md'), None)
-    if (source != 'migration' or not before or not before.before or not is_adapter(before.after or '')
-            or not after or not after.after or not claude_anchors.keys() <= checks.anchors(before.before)
-            or not set(claude_anchors.values()) <= checks.anchors(after.after)):
-        raise ValueError('Claude anchor rewrites require a reviewed adapter migration with matching anchors')
+    guides = {edit.path: edit for edit in edits if edit.path in ('AGENTS.md', 'CLAUDE.md')}
+    after = guides.get('AGENTS.md')
+    if source != 'migration' or not after or not after.after:
+        raise ValueError('guide anchor rewrites require a migration of the shared guide')
+    after_anchors = checks.anchors(after.after)
+    for guide, aliases in guide_anchors.items():
+        before = guides.get(guide)
+        if (not before or not before.before or guide == 'CLAUDE.md' and not is_adapter(before.after or '')
+                or not aliases.keys() <= checks.anchors(before.before)
+                or not set(aliases.values()) <= after_anchors):
+            raise ValueError(f'guide anchor rewrites require matching anchors for {guide}')
 
 
 def project_text(text):
@@ -458,35 +466,6 @@ def snapshot_hash(root, path):
         raise StaleProposal(f'{path} cannot be read safely: {exc}') from exc
 
 
-def index_entries(index, paths):
-    entries = {}
-    for record in index.split(b'\0'):
-        metadata, tab, raw = record.partition(b'\t')
-        path = os.fsdecode(raw)
-        if tab and path in paths:
-            mode, object_id, stage = metadata.decode('ascii').split()
-            if stage != '0' or mode not in ('100644', '100755'):
-                raise StaleProposal(f'expected an ordinary, resolved index entry: {path}')
-            entries[path] = f'{mode} {object_id}'
-    return entries
-
-
-def pending_moves(payload, index, *, recovering):
-    moves = payload.get('file_moves', {})
-    paths = moves.keys() | set(moves.values())
-    entries = index_entries(index, paths)
-    pending = {}
-    for old, new in moves.items():
-        original = payload['move_index'].get(old)
-        current = (entries.get(old), entries.get(new))
-        if current == (original, None):
-            if original:
-                pending[old] = original
-        elif not (recovering and current == (None, original)):
-            raise StaleProposal(f'the Git index changed for {old} → {new}')
-    return pending
-
-
 def preflight(root, payload, edits, *, recovering=False):
     config_hash = snapshot_hash(root, CONFIG)
     config_edit = next((edit for edit in edits if edit.path == CONFIG), None)
@@ -500,8 +479,11 @@ def preflight(root, payload, edits, *, recovering=False):
     gitlinks = [path_key(os.fsdecode(record.partition(b'\t')[2]))
                 for record in index.split(b'\0') if record.startswith(b'160000 ')]
     moves = payload.get('file_moves', {})
-    if moves:
-        pending_moves(payload, index, recovering=recovering)
+    emptied = payload.get('emptied_directories', [])
+    if emptied and not set(emptied) <= set(relocation.emptied_directories(
+        root, moves, payload['old_rules_path'], recovering=recovering
+    )):
+        raise StaleProposal('the directories emptied by relocation changed since capture')
     originals = {edit.path: text_hash(edit.before) for edit in edits if edit.path in moves}
     intermediate = {new: originals[old] for old, new in moves.items()}
     for edit in edits:
@@ -525,7 +507,7 @@ def summary(proposal):
 
 
 def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(), checker=None, reissue=False,
-           file_moves=None, old_rules_path=None, claude_anchors=None, migration_notes=()):
+           file_moves=None, old_rules_path=None, guide_anchors=None, emptied_directories=(), migration_notes=()):
     """Store a complete, worktree-bound edit batch without asking or applying it."""
     if (source not in SOURCES or not isinstance(source_ref, str) or not source_ref.strip()
             or len(source_ref) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in source_ref)):
@@ -549,19 +531,21 @@ def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(),
         edits += archive_edits(edits, archive, paths[2], source, source_ref)
         edits = decode_edits([asdict(edit) for edit in edits])
         file_moves = file_moves or {}
-        validate_claude_anchors(claude_anchors, source, edits)
-        validate_file_moves(file_moves, old_rules_path, source, paths[0], edits, claude_anchors)
-        validate_edits(edits, source, paths, checker, file_moves, claude_anchors)
+        validate_guide_anchors(guide_anchors, source, edits)
+        directory_moves = relocation.directory_targets(emptied_directories, file_moves, old_rules_path, paths[0])
+        validate_file_moves(file_moves, old_rules_path, source, paths[0], edits, guide_anchors, directory_moves)
+        if relocation.emptied_directories(root, file_moves, old_rules_path) != list(emptied_directories):
+            raise StaleProposal('the directories emptied by relocation changed since preview')
+        validate_edits(edits, source, paths, checker, file_moves, guide_anchors, directory_moves)
         payload = {'scope': scope_for(root, repo), 'deliverable': deliverable, 'source': source,
                    'source_ref': source_ref, 'config_hash': text_hash(config), 'checker': checker,
                    'edits': [asdict(edit) | {'before_hash': text_hash(edit.before),
                                             'after_hash': text_hash(edit.after)} for edit in edits]}
         if file_moves:
-            index = git_output(root, 'ls-files', '--stage', '-z')
             payload.update(file_moves=file_moves, old_rules_path=old_rules_path,
-                           move_index=index_entries(index, file_moves))
-        if claude_anchors:
-            payload['claude_anchors'] = claude_anchors
+                           emptied_directories=list(emptied_directories))
+        if guide_anchors:
+            payload['guide_anchors'] = guide_anchors
         if migration_notes:
             payload['migration_notes'] = list(migration_notes)
         preflight(root, payload, edits)
@@ -738,21 +722,12 @@ def write_relocation(root, old, new):
 
 
 def finish_relocations(root, payload):
-    index = git_output(root, 'ls-files', '--stage', '-z')
-    pending = pending_moves(payload, index, recovering=True)
-    records = []
-    for old, entry in pending.items():
-        new = payload['file_moves'][old]
-        oid = entry.split()[1]
-        records.extend((f'0 {"0" * len(oid)}\t{old}\0', f'{entry}\t{new}\0'))
-    if records:
-        try:
-            git_output(root, 'update-index', '-z', '--index-info', data=os.fsencode(''.join(records)))
-        except subprocess.CalledProcessError as exc:
-            raise ValueError('could not stage the reviewed Git moves') from exc
-    base = PurePosixPath(payload['old_rules_path'])
-    directories = {parent for old in payload['file_moves'] for parent in PurePosixPath(old).parents
-                   if parent.is_relative_to(base)}
+    if 'emptied_directories' in payload:
+        directories = {PurePosixPath(path) for path in payload['emptied_directories']}
+    else:
+        base = PurePosixPath(payload['old_rules_path'])
+        directories = {parent for old in payload['file_moves'] for parent in PurePosixPath(old).parents
+                       if parent.is_relative_to(base)}
     for directory in sorted(directories, key=lambda path: (-len(path.parts), path.as_posix())):
         with target_parent(root, directory.as_posix()) as (parent, name):
             if parent is not None:

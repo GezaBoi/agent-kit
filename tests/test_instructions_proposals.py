@@ -414,7 +414,10 @@ class InstructionsProposalsTest(unittest.TestCase):
         sheet = self.root/'docs/topics/nested/build.md'
         sheet.parent.mkdir(parents=True)
         sheet.write_text('# Build\n')
-        (self.root/'README.md').write_text('[Build](docs/topics/nested/build.md#build) and [Setup](CLAUDE.md#setup).\n')
+        config = self.root/'.agent-kit-instructions.toml'
+        config.write_text('rules_path = "docs/rules"\n\n[legacy_ceiling_bytes]\n"docs/topics/nested/build.md" = 15000\n')
+        (self.root/'README.md').write_text('[Build](docs/topics/nested/build.md#build) and [Setup](CLAUDE.md#setup).\n'
+                                          '[Topics](docs/topics/) and [Nested](docs/topics/nested/).\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'Topic guides')
         plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
@@ -433,8 +436,9 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.assertEqual((self.root/'docs/rules/nested/compile.md').read_text(), '# Build\n')
         self.assertIn('docs/rules/nested/compile.md#build', (self.root/'README.md').read_text())
         self.assertIn('[Setup](AGENTS.md#setup)', (self.root/'README.md').read_text())
-        self.assertEqual(self.git('diff', '--cached', '--name-status', '-M').strip(),
-                         'R100\tdocs/topics/nested/build.md\tdocs/rules/nested/compile.md')
+        self.assertIn('[Topics](docs/rules/) and [Nested](docs/rules/nested/)', (self.root/'README.md').read_text())
+        self.assertIn('"docs/rules/nested/compile.md" = 15000', config.read_text())
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
         self.proposal('proposal-apply', identifier)
 
     def test_interrupted_relocation_resumes_from_the_original_destination_text(self):
@@ -459,8 +463,28 @@ class InstructionsProposalsTest(unittest.TestCase):
         self.proposal('proposal-apply', identifier)
         self.assertFalse(sheet.exists())
         self.assertEqual(target.read_text(), '# Build\n\n[Setup](../../setup.md#setup).\n')
-        self.assertIn('R100\tdocs/topics/build.md\tdocs/rules/advanced/build.md',
-                      self.git('diff', '--cached', '--name-status', '-M'))
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+
+    def test_relocation_preserves_index_changes_made_after_approval(self):
+        source = self.root/'docs/topics/build.md'
+        source.parent.mkdir(parents=True)
+        source.write_text('# Build\n')
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/build.md) |\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review'))
+        identifier = plan['proposal']['id']
+        self.next()
+        self.reply(identifier)
+        staged = self.command('git', 'hash-object', '-w', '--stdin', input='# Newer staged revision\n').strip()
+        self.git('update-index', '--add', '--cacheinfo', f'100644,{staged},docs/rules/build.md')
+        before = self.git('ls-files', '--stage')
+        self.proposal('proposal-apply', identifier)
+        self.assertEqual(self.git('ls-files', '--stage'), before)
+        self.assertEqual(self.git('show', ':docs/rules/build.md'), '# Newer staged revision\n')
+        self.assertEqual((self.root/'docs/rules/build.md').read_text(), '# Build\n')
 
 
 if __name__ == '__main__':
