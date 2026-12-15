@@ -1,6 +1,7 @@
 """Run the release tests after the heavy runner admits the job."""
 import argparse
 from contextlib import suppress
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -17,8 +18,18 @@ KILL_WAIT_SECONDS = 5
 CANCELLATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
-def cancellation_path(result):
-    return result.with_suffix('.cancel')
+def gate_state_path(result):
+    return result.with_suffix('.state')
+
+
+def close_admission(state):
+    # Keep cancellation on the open inode so a late worker that already
+    # opened the file still sees it after the parent removes the directory.
+    os.pwrite(state.fileno(), b'1', 0)
+
+
+def admission_closed(state):
+    return bool(os.pread(state.fileno(), 1, 0))
 
 
 def suite_group_running(group, timeout):
@@ -50,7 +61,7 @@ def terminate_suite(process):
         process.wait(timeout=max(0, deadline - time.monotonic()))
 
 
-def run_suite(cancel_file):
+def run_suite(state):
     interrupted = None
 
     def interrupt(signum, frame):
@@ -61,7 +72,7 @@ def run_suite(cancel_file):
     def cancellation():
         # A scheduler can receive the signal between admission and assigning
         # its worker PID. The parent records cancellation before forwarding it.
-        return interrupted or (signal.SIGTERM if cancel_file.exists() else None)
+        return interrupted or (signal.SIGTERM if admission_closed(state) else None)
 
     previous = {sig: signal.signal(sig, interrupt) for sig in CANCELLATION_SIGNALS}
     try:
@@ -96,10 +107,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('result', type=Path)
     result = parser.parse_args(argv).result
-    result.write_text('started', encoding='ascii')
-    outcome, code = run_suite(cancellation_path(result))
-    result.write_text(outcome, encoding='ascii')
-    return code
+    try:
+        state = gate_state_path(result).open('r+b')
+    except FileNotFoundError:
+        return 128 + signal.SIGTERM
+    with state:
+        # A wrapper can exit before the suite drains. Hold this lock through
+        # process-group cleanup and publication of the final result.
+        fcntl.flock(state, fcntl.LOCK_EX)
+        if admission_closed(state):
+            return 128 + signal.SIGTERM
+        result.write_text('started', encoding='ascii')
+        outcome, code = run_suite(state)
+        result.write_text(outcome, encoding='ascii')
+        return code
 
 
 if __name__ == '__main__':

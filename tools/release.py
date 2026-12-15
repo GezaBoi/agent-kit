@@ -17,7 +17,7 @@ from sync import ROOT, atomic, digest, existing_worktrees, identity, load_regist
 from tools.evidence import private_dirs
 from tools.machine import evidence_directory, project_context
 from tools.registry_paths import checkout_identity, registered_root
-from tools.release_gate import CANCELLATION_SIGNALS, GATE, GATE_TIMEOUT_MINUTES, cancellation_path
+from tools.release_gate import CANCELLATION_SIGNALS, GATE, GATE_TIMEOUT_MINUTES, close_admission, gate_state_path
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
 SMOKE_PATHS = {
@@ -422,7 +422,7 @@ def release_lock(path):
         yield
 
 
-def run_gate(repo, outcome_file):
+def run_gate(repo, outcome_file, state):
     interrupted = None
 
     def interrupt(signum, frame):
@@ -447,18 +447,24 @@ def run_gate(repo, outcome_file):
             try:
                 if interrupted is not None and not forwarded:
                     with contextlib.suppress(OSError):
-                        cancellation_path(outcome_file).touch()
+                        close_admission(state)
                     runner.send_signal(interrupted)
                     forwarded = True
-                # The scheduler withdraws a queued job or forwards to its
-                # worker and waits for cleanup. Keep the release lock until then.
                 code = runner.wait(timeout=0.1)
+                # Wrappers can leave an admitted worker behind. Close admission
+                # before waiting on its lock so a late worker cannot start.
+                try:
+                    close_admission(state)
+                finally:
+                    fcntl.flock(state, fcntl.LOCK_EX)
                 break
             except subprocess.TimeoutExpired:
                 continue
             except KeyboardInterrupt:
                 interrupt(signal.SIGINT, None)
         if interrupted is not None:
+            if outcome_file.exists() and outcome_file.read_bytes() == b'started':
+                raise ReleaseError('full unittest gate worker exited without confirming cleanup')
             raise ReleaseError(GATE_CANCELLED)
         return code
     finally:
@@ -469,7 +475,8 @@ def run_gate(repo, outcome_file):
 def gate_timed_out(repo):
     with tempfile.TemporaryDirectory(prefix='agent-kit-release-gate-') as directory:
         outcome_file = Path(directory)/'outcome'
-        runner_code = run_gate(repo, outcome_file)
+        with gate_state_path(outcome_file).open('x+b') as state:
+            runner_code = run_gate(repo, outcome_file, state)
         try:
             outcome = outcome_file.read_bytes()
         except FileNotFoundError:

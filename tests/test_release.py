@@ -321,7 +321,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn('timed out', run.stdout + run.stderr)
         self.assertEqual(self.seen(), ['scheduler'])
 
-    def assert_cancellation_cleans_up_suite(self, signum, *, scheduled=False):
+    def assert_cancellation_cleans_up_suite(self, signum, *, scheduled=False, runner_exits=False):
         lease, ready, terminating = (self.base/name for name in ('suite-lease', 'suite-ready', 'suite-term'))
         descendant = (
             'import fcntl, os, signal, time\n'
@@ -337,11 +337,15 @@ class ReleaseTests(unittest.TestCase):
             '    def test_wait(self):\n'
             f'        subprocess.run([sys.executable, "-c", {descendant!r}])\n')
         if scheduled:
+            exit_after_forwarding = '    raise SystemExit(128 + sig)\n' if runner_exits else ''
             self.python_scheduler(
                 'import os, signal, subprocess, sys\n'
                 'worker = subprocess.Popen(sys.argv[1:], start_new_session=True)\n'
+                'def cancel(sig, frame):\n'
+                '    os.killpg(worker.pid, sig)\n'
+                f'{exit_after_forwarding}'
                 'for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n'
-                '    signal.signal(sig, lambda sig, _: os.killpg(worker.pid, sig))\n'
+                '    signal.signal(sig, cancel)\n'
                 'raise SystemExit(worker.wait())\n')
         with self.start_release() as release:
             stopped = False
@@ -383,6 +387,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_cancellation_cleans_up_scheduled_suite(self):
         self.assert_cancellation_cleans_up_suite(signal.SIGHUP, scheduled=True)
+
+    def test_cancellation_cleans_up_suite_after_runner_exits(self):
+        self.assert_cancellation_cleans_up_suite(signal.SIGTERM, scheduled=True, runner_exits=True)
 
     def test_cancellation_withdraws_queued_gate(self):
         queued, admit = self.base/'queued', self.base/'admit'
@@ -938,11 +945,27 @@ class ReleaseGateTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             result = Path(temp)/'outcome'
+            release_gate.gate_state_path(result).touch()
             with (patch.dict(vars(release_gate.os)),
                   patch.object(release_gate, 'GATE', ('-c', 'raise SystemExit(7)'))):
                 vars(release_gate.os).pop('waitid', None)
                 self.assertEqual(release_gate.main([str(result)]), 7)
             self.assertEqual(result.read_text(), '7')
+
+    def test_worker_cannot_start_after_admission_closes(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            result = Path(temp)/'outcome'
+            path = release_gate.gate_state_path(result)
+            with path.open('x+b') as state:
+                release_gate.close_admission(state)
+            with patch.object(release_gate.subprocess, 'Popen') as launch:
+                self.assertEqual(release_gate.main([str(result)]), 128 + signal.SIGTERM)
+                path.unlink()
+                self.assertEqual(release_gate.main([str(result)]), 128 + signal.SIGTERM)
+                launch.assert_not_called()
+            self.assertFalse(result.exists())
 
     def test_timeout_kills_descendant_that_ignores_term_before_returning(self):
         from tools import release_gate
@@ -970,6 +993,7 @@ class ReleaseGateTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             lease, ready, result = (Path(temp)/name for name in ('lease', 'ready', 'outcome'))
+            release_gate.gate_state_path(result).touch()
             command = ('-c', launch_child, keep_running, str(lease), str(ready))
             stopped = False
             try:
