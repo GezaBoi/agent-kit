@@ -9,21 +9,24 @@ type Stage = typeof lifecycle[number];
 type Event = BoardItem["activity"][number];
 type Milestone = NonNullable<BoardItem["derived"]["lifecycle"]>;
 
-function legacyMilestone(event: Event, undatedReview: boolean): Milestone | undefined {
-  const { text } = event;
-  if (undatedReview && text === "Started work") return;
-  if (/^(?:Started work$|Changes requested\b)/i.test(text)) return { ...event, stage: "building" };
-  if (/^Release integration started\b/i.test(text)) return { ...event, stage: "in_release" };
-  if (/^Approved(?: after review\b| by\b|[.!]?$)/i.test(text)) return { ...event, stage: "approved" };
+function legacyMilestone(events: Event[], hasPr: boolean): Milestone | undefined {
+  for (const [index, event] of events.entries()) {
+    const { text } = event;
+    if (hasPr && text === "Started work") {
+      const restart = events.slice(index + 1).some(({ text }) => text === "Marked done");
+      const newerLink = events.slice(0, index).some(({ text }) => text === "Updated links");
+      if (restart && newerLink) return;
+      if (!restart) continue;
+    }
+    if (/^(?:Started work$|Changes requested\b)/i.test(text)) return { ...event, stage: "building" };
+    if (/^Release integration started\b/i.test(text)) return { ...event, stage: "in_release" };
+    if (/^Approved(?: after review\b| by\b|[.!]?$)/i.test(text)) return { ...event, stage: "approved" };
+  }
 }
 
 export function deliverableProgress(item: BoardItem) {
   const events = [...item.activity].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const evidence = item.derived.lifecycle ?? events.map((event, index) => {
-    const restart = events.slice(index + 1).some(({ text }) => text === "Marked done");
-    const newerLink = events.slice(0, index).some(({ text }) => text === "Updated links");
-    return legacyMilestone(event, Boolean(item.pr) && (!restart || newerLink));
-  }).find(Boolean);
+  const evidence = item.derived.lifecycle ?? legacyMilestone(events, Boolean(item.pr));
   const review = item.pr?.review?.trim().toLowerCase();
   const wait = activeDeliverableWait(item);
   const requests = ownerRequests(item);

@@ -253,7 +253,8 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   const done = { at: "2025-01-01T00:00:00Z", agent: "worker", text: "Marked done" };
   const restarted = { at: "2025-01-02T00:00:00Z", agent: "worker", text: "Started work" };
   const newerApproval = { at: "2025-01-03T00:00:00Z", agent: "worker", text: "Updated links" };
-  assert.equal(deliverableProgress({ ...legacy, activity: [newerApproval, restarted, done] }).stage, "Approved");
+  const olderRelease = { at: "2024-12-31T00:00:00Z", agent: "worker", text: "Release integration started" };
+  assert.equal(deliverableProgress({ ...legacy, activity: [newerApproval, restarted, done, olderRelease] }).stage, "Approved");
   assert.equal(deliverableProgress({
     ...legacy, activity: [{ ...restarted, at: newerApproval.at }, { ...done, at: restarted.at }, { ...newerApproval, at: done.at }],
   }).stage, "Building");
@@ -1298,6 +1299,7 @@ test("owner discussion verifies the orchestrator and a choice explanation is sav
   const confirmedRecipients = await f.confirmation(answer);
   await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise" }), /requires an explanation/);
   await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise", other: true }), /recorded choice/);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "revise" }), /recorded choice/);
   assert.equal(f.messages.length, 1);
   const { item } = await f.rpc(boardActionRpc, {
     ...answer, confirmedRecipients, text: "Revise", note: "Show one example.",

@@ -80,9 +80,6 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
     if ("text" in input) {
       const choiceIndex = question.choices.indexOf(input.text);
       const offeredChoice = choiceIndex >= 0;
-      if (input.other && question.choices.some((label) => label.toLowerCase() === input.text.toLowerCase())) {
-        throw new Error("Use the recorded choice when the answer matches an offered option.");
-      }
       if (input.other && (!question.free_text_allowed || !question.choices.length)) {
         throw new Error("This question does not offer an Other answer.");
       }
@@ -91,6 +88,9 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
       }
       // Older Board clients sent custom answers without an explicit marker.
       if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
+      if (answerOther && question.choices.some((label) => label.toLowerCase() === input.text.toLowerCase())) {
+        throw new Error("Use the recorded choice when the answer matches an offered option.");
+      }
       if (input.note && (answerOther || !offeredChoice)) throw new Error("An explanation must accompany a recorded choice.");
       if (!answerOther && offeredChoice && choiceNeedsNote(question, choiceIndex, item.owner_wait) && !input.note) {
         throw new Error("This choice requires an explanation.");

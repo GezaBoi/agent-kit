@@ -156,6 +156,7 @@ esac
         self.assertEqual(item['derived']['lifecycle']['stage'], 'building')
 
         self.board('add', 'New approval', '--deliverable', 'new-approval')
+        self.board('log', 'new-approval', 'Release integration started')
         self.board('done', 'new-approval')
         self.board('start', 'new-approval', '--next', 'Update the examples')
         self.board('link', 'new-approval', '--pr', json.dumps(pr))
@@ -165,6 +166,8 @@ esac
         item = self.board('show', 'new-approval')['item']
         self.assertNotIn('lifecycle', item['derived'])
         self.assertEqual(item['pr']['review'], 'approved')
+        noted = self.board('log', 'new-approval', 'Review confirmed')['item']
+        self.assertNotIn('lifecycle', noted['derived'])
 
     def test_answered_linked_wait_does_not_count_as_a_scheduled_standalone(self):
         self.board('add', 'Work', '--deliverable', 'work')
@@ -2011,7 +2014,8 @@ elif verb == 'logs':
     def test_plugin_stores_explicit_and_legacy_other_answers_with_normal_receipts(self):
         self.board('add', 'Implement board')
         for options, flag in (((), {'other': True}), (('--free-text',), {})):
-            ask = self.board('ask', 'work', 'Choose scope', '--choice', 'Approve', '--choice', 'Decline', *options)
+            ask = self.board('ask', 'work', 'Choose scope', '--choice', 'Approve', '--choice', 'Revise',
+                             '--choice-requires-note', '2', *options)
             item, question = ask['item'], ask['question']
             command = ('answer', 'work', question['id'], '--payload-stdin', '--repository-key', item['repository_key'],
                        '--if-updated-at', item['updated_at'])
@@ -2019,6 +2023,8 @@ elif verb == 'logs':
                 {'kind': 'primary', 'agentId': 'lead-full', 'workspaceId': 'workspace', 'title': 'Lead',
                  'message': 'Other: Small subset'},
             ], **flag}
+            duplicate = {**payload, 'text': 'revise'}
+            self.assertIn('use the recorded choice', self.rejected(*command, input=json.dumps(duplicate)))
             result = self.board(*command, input=json.dumps(payload))
             self.assertIs(result['question']['answer']['other'], True)
             receipt = result['item']['delivery_receipts'][-1]

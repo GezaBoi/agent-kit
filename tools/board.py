@@ -468,11 +468,11 @@ def question_answer(item, question, args, stamp, by):
     require_owner_question(question)
     require_question_available(item, question, stamp)
     choices = question['choices']
-    if args.other and any(args.text.casefold() == label.casefold() for label in choices):
-        raise ValueError('use the recorded choice when the answer matches an offered option')
     # Older plugin clients omitted the Other marker for a permitted custom answer.
     other = args.other or (getattr(args, 'payload_stdin', False) and question['free_text_allowed']
                            and bool(choices) and args.text not in choices)
+    if other and any(args.text.casefold() == label.casefold() for label in choices):
+        raise ValueError('use the recorded choice when the answer matches an offered option')
     if item['deliverable'] == design_enrollment.ITEM_ID and question['id'] == design_enrollment.QUESTION_ID:
         if other:
             raise ValueError('design enrollment requires an exact Yes or No choice')
