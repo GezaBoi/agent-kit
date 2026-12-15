@@ -35,18 +35,15 @@ async function routedRepositories<T extends { repository_key: string }>(paseo: D
 function routeRepositories<T extends { repository_key: string }>(
   repositories: T[], locations: Awaited<ReturnType<typeof verifiedLocations>>,
 ) {
-  return repositories.map((row) => {
-    const matches = locations.get(row.repository_key);
-    return { ...row, projectId: matches?.size === 1 ? [...matches.keys()][0] : null };
-  });
+  return repositories.map((row) => ({ ...row, projectId: locations.get(row.repository_key)?.projectId ?? null }));
 }
 
 async function globalLocation(paseo: Daemon, cli: BoardCli, key: string) {
-  const matches = (await verifiedLocations(paseo, cli, new Set([key]))).get(key);
-  if (matches?.size !== 1) {
+  const location = (await verifiedLocations(paseo, cli, new Set([key]))).get(key);
+  if (!location) {
     throw new Error("No unique Paseo project matches this repository. Open the work board from the intended workspace’s Command Center.");
   }
-  return [...matches.values()][0];
+  return location;
 }
 
 async function readTarget(paseo: Daemon, cli: BoardCli, target: Target) {
@@ -315,9 +312,9 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     let github: MergeApprovalGitHub | undefined;
     const defaultBranches = new Map<string, string>();
     for (const { repository_key: repositoryKey, items } of requested) {
-      const matches = locations.get(repositoryKey);
-      if (matches?.size !== 1) continue;
-      const { cwd } = [...matches.values()][0];
+      const location = locations.get(repositoryKey);
+      if (!location) continue;
+      const { cwd } = location;
       const checkout = await mergeApprovalCheckout(cli, cwd, repositoryKey, approver);
       if (!checkout) continue;
       if (!github) {

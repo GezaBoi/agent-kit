@@ -1192,6 +1192,63 @@ test("design review waits stay attached to their exact owner question and open o
   }
 });
 
+test("Queue answers through the main project when linked worktrees are registered separately", async (t) => {
+  const f = await fixture(t);
+  for (const [index, path] of [f.linked, join(f.base, "second linked tree")].entries()) {
+    if (index > 0) f.execute("git", f.repo, "worktree", "add", "--detach", path);
+    f.directory.unshift({ projectId: `linked-${index}`, projectRootPath: path, projectKind: "git" });
+  }
+  f.cli(f.linked, "with-owner", "work", "q-rate");
+  const scope = { kind: "global" } as const;
+  const list = () => f.rpc(boardListRpc, { scope, queue: true });
+  const board = await list();
+  const { cards: [card] } = projectQueue(board.repositories);
+  assert.equal(card.kind, "question");
+  assert.equal(card.repo.projectId, "project");
+  const { attention } = queueSourceModel(board, { cards: [], complete: true });
+  assert.equal(attention.projectForCard.get(card.key)?.key, f.target.repositoryKey);
+  assert.equal(attention.byWorkspace.get("linked"), 1);
+
+  const request = { ...f.target, scope, revision: card.item.updated_at, kind: "answer", questionId: card.question.id } as const;
+  const confirmedRecipients = await f.confirmation(request);
+  assert.deepEqual(confirmedRecipients, [{ kind: "primary", agentId: "reviewer" }]);
+  const result = await f.rpc(boardActionRpc, { ...request, confirmedRecipients, text: card.question.choices[1] });
+  assert.equal(result.item.questions[0].answer?.text, "Per-account");
+  assert.equal(result.deliveries[0].status, "accepted");
+  assert.deepEqual(f.messages.map(([agentId]) => agentId), ["reviewer"]);
+  assert.deepEqual(projectQueue((await list()).repositories).cards, []);
+});
+
+test("global routing keeps two projects rooted at the main checkout ambiguous", async (t) => {
+  const f = await fixture(t);
+  const alias = join(f.base, "main alias");
+  await symlink(f.repo, alias);
+  f.directory.push({ projectId: "duplicate", projectRootPath: alias, projectKind: "git" });
+  const scope = { kind: "global" } as const;
+  const { repositories } = await f.rpc(boardListRpc, { scope, queue: true });
+  assert.equal(repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)?.projectId, null);
+  await assert.rejects(f.rpc(boardShowRpc, { ...f.target, scope }), /unique Paseo project/);
+});
+
+test("global routing stays ambiguous when a matched project's root cannot be checked", async (t) => {
+  const f = await fixture(t);
+  const alias = join(f.base, "main alias");
+  await symlink(f.repo, alias);
+  f.directory.push({ projectId: "duplicate", projectRootPath: alias, projectKind: "git" });
+  f.workspaces.set("duplicate-linked", { ...f.workspaces.get("linked")!, id: "duplicate-linked", projectId: "duplicate" });
+
+  const checkoutIdentities = BoardCli.prototype.checkoutIdentities;
+  t.mock.method(BoardCli.prototype, "checkoutIdentities", async function (this: BoardCli, ...args: Parameters<typeof checkoutIdentities>) {
+    const checked = await checkoutIdentities.apply(this, args);
+    if (checked.has(alias)) checked.set(alias, null);
+    return checked;
+  });
+  const scope = { kind: "global" } as const;
+  const { repositories } = await f.rpc(boardListRpc, { scope, queue: true });
+  assert.equal(repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)?.projectId, null);
+  await assert.rejects(f.rpc(boardShowRpc, { ...f.target, scope }), /unique Paseo project/);
+});
+
 test("Queue answers a choice through the asking agent and derives Shipped on reload", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "with-owner", "work", "q-rate");
@@ -1553,7 +1610,8 @@ test("global actions use a verified linked workspace when roots disagree and rej
   assert.equal(claimed.item.claim?.by, "Casey");
   assert.deepEqual(f.messages.splice(0).map(([id]) => id), ["lead", "parent"]);
   const preview = { ...target, revision: claimed.item.updated_at, kind: "resume" } as const;
-  // A second SDK project points to the same Git repository.
+  // Neither project's root is the main checkout for this repository, even though
+  // the first project has a workspace there.
   f.directory.push({ projectId: "duplicate", projectRootPath: f.linked, projectKind: "git" });
   const global = await f.rpc(boardListRpc, { scope });
   assert.equal(global.repositories.find((row) => row.repository_key === target.repositoryKey)?.projectId, null);
@@ -1779,7 +1837,7 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
   const alias = "worktree-project";
   f.directory.push({ projectId: alias, projectRootPath: f.linked, projectKind: "git" });
   const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
-  assert.equal(repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)?.projectId, null);
+  assert.equal(repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)?.projectId, "project");
 
   // The actual checkout owns its count even if another row shares its project ID.
   f.workspaces.get("foreign")!.projectId = "project";

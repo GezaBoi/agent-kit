@@ -6,6 +6,7 @@ import type { BoardCli } from "./cli";
 export type Daemon = Pick<PluginHandlerContext["paseo"], "agents" | "workspaces" | "projects">;
 
 export type Location = { projectId: string; cwd: string };
+type ProjectMatch = Location & { isMainWorktree: boolean | null };
 
 export async function projects(paseo: Daemon) {
   try {
@@ -52,32 +53,51 @@ export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<
 }
 
 export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys: Set<string>, includeWorkspaces = false) {
-  const locations = new Map<string, Map<string, Location>>();
+  const locations = new Map<string, Location>();
   if (!keys.size) return { locations, workspaces: [] };
   const [directory, workspaces] = await Promise.all([
     projects(paseo),
     gitWorkspaceCheckouts(paseo),
   ]);
-  const candidates = new Map<string, Set<string>>();
-  for (const project of directory) {
-    candidates.set(project.projectId, new Set([project.projectRootPath]));
-  }
+  const candidates = new Map(directory.map(({ projectId, projectRootPath }) => [
+    projectId, { rootPath: projectRootPath, paths: new Set([projectRootPath]) },
+  ]));
   for (const { projectId, cwd } of workspaces) {
-    candidates.get(projectId)?.add(cwd);
+    candidates.get(projectId)?.paths.add(cwd);
   }
+  const roots = new Set<string>();
   const checkouts = new Set(includeWorkspaces ? workspaces.map(({ cwd }) => cwd) : []);
-  for (const paths of candidates.values()) {
+  for (const { rootPath, paths } of candidates.values()) {
+    roots.add(rootPath);
     for (const cwd of paths) checkouts.add(cwd);
   }
-  const checked = await cli.checkoutIdentities([...checkouts]);
-  for (const [projectId, paths] of candidates) {
+  const checked = await cli.checkoutIdentities([...checkouts], roots);
+  const matchesByKey = new Map<string, Map<string, ProjectMatch>>();
+  for (const [projectId, { rootPath, paths }] of candidates) {
+    const root = checked.get(rootPath);
     for (const cwd of paths) {
-      const key = checked.get(cwd)?.repositoryKey;
-      if (!key || !keys.has(key)) continue;
-      const matches = locations.get(key) ?? new Map<string, Location>();
-      if (!matches.has(projectId)) matches.set(projectId, { cwd, projectId });
-      locations.set(key, matches);
+      const identity = checked.get(cwd);
+      if (!identity || !keys.has(identity.repositoryKey)) continue;
+      const { repositoryKey } = identity;
+      const matches = matchesByKey.get(repositoryKey) ?? new Map<string, ProjectMatch>();
+      if (!matches.has(projectId)) {
+        // A verified workspace can match even when the project root is unavailable.
+        // In that case the project might still be rooted at the main checkout.
+        const isMainWorktree = !root ? null
+          : root.repositoryKey === repositoryKey ? root.isMainWorktree : false;
+        matches.set(projectId, { cwd, projectId, isMainWorktree });
+      }
+      matchesByKey.set(repositoryKey, matches);
     }
+  }
+  for (const [key, matches] of matchesByKey) {
+    const matchesForKey = [...matches.values()];
+    if (matchesForKey.length > 1 && matchesForKey.some(({ isMainWorktree }) => isMainWorktree === null)) continue;
+    const eligible = matchesForKey.length === 1 ? matchesForKey
+      : matchesForKey.filter(({ isMainWorktree }) => isMainWorktree === true);
+    if (eligible.length !== 1) continue;
+    const { cwd, projectId } = eligible[0];
+    locations.set(key, { cwd, projectId });
   }
   return { locations, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
 }
