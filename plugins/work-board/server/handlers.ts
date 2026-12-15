@@ -21,7 +21,7 @@ import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
 import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
-import { resolveScope, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
+import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
@@ -29,6 +29,12 @@ type Action = RpcInput<typeof boardActionRpc>;
 
 async function routedRepositories<T extends { repository_key: string }>(paseo: Daemon, cli: BoardCli, repositories: T[]) {
   const locations = await verifiedLocations(paseo, cli, new Set(repositories.map((row) => row.repository_key)));
+  return routeRepositories(repositories, locations);
+}
+
+function routeRepositories<T extends { repository_key: string }>(
+  repositories: T[], locations: Awaited<ReturnType<typeof verifiedLocations>>,
+) {
   return repositories.map((row) => {
     const matches = locations.get(row.repository_key);
     return { ...row, projectId: matches?.size === 1 ? [...matches.keys()][0] : null };
@@ -63,10 +69,19 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
   if (input.revision !== item.updated_at) {
     throw new Error("The deliverable changed. Refresh the board before acting.");
   }
-  if (input.kind === "answer" && "text" in input) {
-    const question = openQuestion(item, input.questionId);
-    if (!question.free_text_allowed && !question.choices.includes(input.text)) {
-      throw new Error("Choose one of the recorded answers.");
+  let answerOther: true | undefined;
+  if (input.kind === "answer") {
+    const question = actionableQuestion(item, input.questionId);
+    if ("text" in input) {
+      const offeredChoice = question.choices.includes(input.text);
+      if (input.other && (!question.free_text_allowed || !question.choices.length)) {
+        throw new Error("This question does not offer an Other answer.");
+      }
+      if (!question.free_text_allowed && !offeredChoice) {
+        throw new Error("Choose one of the recorded answers.");
+      }
+      // Older Board clients sent custom answers without an explicit marker.
+      if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
     }
   }
   const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, location, item, input);
@@ -75,8 +90,17 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
     location,
     item,
     ownerTitle,
+    answerOther,
     routes: notice ? [...routes, { kind: "notice" as const, ...notice }] : routes,
   };
+}
+
+function actionableQuestion(item: BoardItem, questionId: string) {
+  const question = openQuestion(item, questionId);
+  if (question.agent_check?.state === "checking") {
+    throw new Error("The agent is checking whether this question is still needed. Refresh the board before acting.");
+  }
+  return question;
 }
 
 const unsafeMessageChar = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Quotation_Mark}]/gu;
@@ -100,7 +124,7 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
     const { id, text } = openQuestion(item, action.questionId);
     const board = "agent-kit board";
     return {
-      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${quote(action.text)}. Resume from here.\n`
+      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}. Resume from here.\n`
         + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back. `
         + "Pass the new question ID up for triage if it needs the owner. "
         + `Use ${board} resolve ${item.deliverable} ${id} --note "..." when it’s handled. Chat replies are optional.`,
@@ -138,14 +162,18 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     }
   }
 
-  server.handle(boardListRpc, async ({ scope, deliverable }, { paseo }) => {
+  server.handle(boardListRpc, async ({ scope, deliverable, queue }, { paseo }) => {
     const cli = await BoardCli.forRequest();
+    if (queue && (scope.kind !== "global" || deliverable)) throw new Error("Queue requires an unfiltered global board.");
     if (scope.kind !== "global") {
       const { projectId, cwd } = await resolveScope(paseo, scope);
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
     }
-    const { repositories } = await cli.listAll(deliverable);
-    return { repositories: await routedRepositories(paseo, cli, repositories), ownerTimezone: cli.ownerTimezone };
+    const { repositories } = await cli.listAll(deliverable, queue);
+    const keys = new Set(repositories.map((row) => row.repository_key));
+    const { locations, workspaces } = await verifiedBoardDirectory(paseo, cli, keys, !deliverable);
+    return { repositories: routeRepositories(repositories, locations),
+      workspaces: deliverable ? undefined : workspaces, ownerTimezone: cli.ownerTimezone };
   });
 
   server.handle(boardFileRpc, async (input, { paseo }) => {
@@ -280,7 +308,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const approvals: RpcOutput<typeof boardMergeApprovalsRpc>["approvals"] = [];
     if (!approver) return { approvals, unavailable: false };
 
-    const { repositories } = await cli.listAll();
+    const { repositories } = await cli.listAll(undefined, true);
     const requested = repositories.filter(({ items }) => items.some(approvalNumber));
     const locations = await verifiedLocations(paseo, cli, new Set(requested.map(({ repository_key }) => repository_key)));
     let unavailable = false;
@@ -351,7 +379,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       throw new Error("The deliverable changed. Refresh Queue before acting.");
     }
     if (input.kind === "defer-question") {
-      const question = openQuestion(item, input.questionId);
+      const question = actionableQuestion(item, input.questionId);
       if (item.status === "done" || question.state !== "with_owner" || question.derived?.scheduled) {
         throw new Error("This question is no longer waiting in Queue.");
       }
@@ -361,20 +389,21 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
 
   server.handle(boardActionRpc, (input, { paseo }) => mutate(input, async () => {
     const cli = await BoardCli.forRequest(legacySend);
-    const { location, item, routes, ownerTitle } = await prepare(paseo, cli, input);
+    const { location, item, routes, ownerTitle, answerOther } = await prepare(paseo, cli, input);
     const confirmed = input.confirmedRecipients;
     if (routes.length !== confirmed.length || routes.some(({ kind, agentId }, i) =>
       kind !== confirmed[i].kind || agentId !== confirmed[i].agentId)) {
       throw new Error("The recipients changed. Review the refreshed recipients before confirming again.");
     }
     const ownerName = (await cli.list(location.cwd, input.deliverable)).project_owner;
-    const text = messages(item, input, ownerName, ownerTitle);
+    const action = input.kind === "answer" && answerOther ? { ...input, other: answerOther } : input;
+    const text = messages(item, action, ownerName, ownerTitle);
     const plan = routes.map(({ handle: _handle, ...recipient }) => {
       const message = text[recipient.kind];
       if (!message) throw new Error("A message for the board action was unavailable.");
       return { ...recipient, message };
     });
-    const result = await cli.mutate(location.cwd, input, plan, ownerName);
+    const result = await cli.mutate(location.cwd, action, plan, ownerName);
     let updated = result.item;
     const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
     for (const [index, { handle, ...recipient }] of routes.entries()) {

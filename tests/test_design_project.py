@@ -63,11 +63,13 @@ class DesignProjectTests(unittest.TestCase):
         if route:
             self.cli('board', 'with-owner', ITEM, QUESTION)
 
-    def answer(self, text, by=OWNER, *, ok=True, recipient='orchestrator'):
+    def answer(self, text, by=OWNER, *, ok=True, recipient='orchestrator', other=False):
         item = json.loads(self.cli('board', 'show', ITEM, '--json').stdout)['item']
         payload = {'text': text, 'by': by,
                    'delivery_plan': [{'kind': 'primary', 'agentId': recipient, 'workspaceId': 'workspace',
                                       'title': 'Orchestrator', 'message': 'Design enrollment answer recorded.'}]}
+        if other:
+            payload['other'] = True
         return self.cli('board', 'answer', ITEM, QUESTION, '--repository-key', item['repository_key'],
                         '--if-updated-at', item['updated_at'], '--payload-stdin', '--json',
                         ok=ok, payload=json.dumps(payload))
@@ -259,6 +261,11 @@ class DesignProjectTests(unittest.TestCase):
         result = self.cli('board', 'answer', ITEM, QUESTION, '--text', 'Yes', '--by', OWNER, ok=False)
         self.assertIn('Confirm design enrollment through Work Board', result.stderr)
         self.answer('Yes', recipient='unrelated', ok=False)
+        result = self.answer('Yes', other=True, ok=False)
+        self.assertIn('requires an exact Yes or No choice', result.stderr)
+        pending = json.loads(self.cli('board', 'show', ITEM, '--json').stdout)['item']
+        self.assertIsNone(pending['questions'][0]['answer'])
+        self.assertEqual(pending['delivery_receipts'], [])
         self.answer('Yes')
         board_file, = (self.base/'state/agent-kit/board').glob('*.json')
         state = json.loads(board_file.read_text())

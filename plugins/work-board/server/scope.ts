@@ -34,16 +34,26 @@ async function gitWorkspaceCheckouts(paseo: Daemon) {
 export async function verifiedWorkspaceRepositories(paseo: Daemon, cli: BoardCli) {
   const workspaces = await gitWorkspaceCheckouts(paseo);
   const paths = [...new Set(workspaces.map(({ cwd }) => cwd))];
-  const checked = await cli.identities(paths, { requireCheckoutRoot: true });
+  return workspaceRepositories(workspaces, await cli.checkoutIdentities(paths));
+}
+
+function workspaceRepositories(
+  workspaces: Awaited<ReturnType<typeof gitWorkspaceCheckouts>>,
+  checked: Awaited<ReturnType<BoardCli["checkoutIdentities"]>>,
+) {
   return workspaces.flatMap(({ workspaceId, cwd }) => {
-    const repositoryKey = checked.get(cwd);
-    return repositoryKey ? [{ workspaceId, repositoryKey }] : [];
+    const identity = checked.get(cwd);
+    return identity?.checkoutRoot ? [{ workspaceId, repositoryKey: identity.repositoryKey, cwd: identity.checkoutRoot }] : [];
   });
 }
 
 export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<string>) {
+  return (await verifiedBoardDirectory(paseo, cli, keys)).locations;
+}
+
+export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys: Set<string>, includeWorkspaces = false) {
   const locations = new Map<string, Map<string, Location>>();
-  if (!keys.size) return locations;
+  if (!keys.size) return { locations, workspaces: [] };
   const [directory, workspaces] = await Promise.all([
     projects(paseo),
     gitWorkspaceCheckouts(paseo),
@@ -55,21 +65,21 @@ export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<
   for (const { projectId, cwd } of workspaces) {
     candidates.get(projectId)?.add(cwd);
   }
-  const checkouts = new Set<string>();
+  const checkouts = new Set(includeWorkspaces ? workspaces.map(({ cwd }) => cwd) : []);
   for (const paths of candidates.values()) {
     for (const cwd of paths) checkouts.add(cwd);
   }
-  const checked = await cli.identities([...checkouts]);
+  const checked = await cli.checkoutIdentities([...checkouts]);
   for (const [projectId, paths] of candidates) {
     for (const cwd of paths) {
-      const key = checked.get(cwd);
+      const key = checked.get(cwd)?.repositoryKey;
       if (!key || !keys.has(key)) continue;
       const matches = locations.get(key) ?? new Map<string, Location>();
       if (!matches.has(projectId)) matches.set(projectId, { cwd, projectId });
       locations.set(key, matches);
     }
   }
-  return locations;
+  return { locations, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
 }
 
 export async function resolveScope(paseo: Daemon, scope: Exclude<BoardScope, { kind: "global" }>): Promise<Location> {

@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { View } from "react-native";
 import { BoardLinks, itemFileTarget } from "./board-links";
-import type { MergeApprovalCard } from "./queue-data";
-import { Button, Card, Copy, styles } from "./ui";
+import type { MergeApprovalCard, QueueProject } from "./queue-data";
+import { QueueCardHeader, type QueuePager } from "./queue-layout";
+import { age, Button, Card, Copy, styles } from "./ui";
 
-export function ApproveMergeCard({ card, busy, approve, skip }: {
+export function ApproveMergeCard({ card, project, pager, busy, approve, skip }: {
   card: MergeApprovalCard;
+  project: QueueProject;
+  pager: QueuePager;
   busy: boolean;
   approve: () => void;
   skip: () => void;
@@ -15,7 +18,10 @@ export function ApproveMergeCard({ card, busy, approve, skip }: {
 
   const files = itemFileTarget(card.item);
   return <Card>
-    <Copy tone="muted">{card.repo.project} · <BoardLinks text={card.item.title} target={files} /></Copy>
+    <QueueCardHeader project={project} pager={pager}>
+      <Copy tone="muted">{card.item.role || "Board agent"} · {age(card.wait.since)}</Copy>
+    </QueueCardHeader>
+    <Copy tone="muted"><BoardLinks text={card.item.title} target={files} /></Copy>
     <Copy heading="section">Approve merge</Copy>
     <Copy><BoardLinks text={card.wait.reason} target={files} /></Copy>
     <Copy>{repository} #{number}</Copy>
@@ -27,7 +33,7 @@ export function ApproveMergeCard({ card, busy, approve, skip }: {
         <Button label="Cancel" disabled={busy} press={() => setConfirming(false)} />
       </> : <>
         <Button label="Review approval" primary disabled={busy} press={() => setConfirming(true)} />
-        <Button label="Skip" disabled={busy} press={skip} />
+        <Button label="Skip" quiet disabled={busy} press={skip} />
       </>}
     </View>
   </Card>;

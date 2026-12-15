@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -18,7 +18,9 @@ import {
 } from "../client/view-data";
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
-import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
+import {
+  mergeQueue, projectQueue, questionCopy, queueAttention, queueConnectionState, queueSourceModel, queueToday, queueTurn,
+} from "../client/queue-data";
 import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
 import { BoardCli, runBoardProcess } from "./cli";
@@ -974,6 +976,146 @@ test("Queue ranks questions before standalone waits across projects and Skip is 
   assert.equal((await f.rpc(boardShowRpc, f.target)).item.status, "done");
 });
 
+test("Queue puts linked owner decisions first and separates questions being checked", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "ask", "work", "Choose rollout timing.", "--id", "q-rollout", "--by", "reviewer");
+  f.cli(f.repo, "with-owner", "work", "q-rollout");
+  f.cli(f.repo, "ask", "work", "Do we still need this?", "--id", "q-check", "--by", "reviewer");
+  f.cli(f.repo, "with-owner", "work", "q-check");
+  f.cli(f.repo, "waiting", "work", "--reason", "Decide rollout timing", "--question", "q-rollout");
+  const { repositories, workspaces } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
+  const repo = repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)!;
+  const [item] = repo.items;
+  const check = item.questions.find(({ id }) => id === "q-check")!;
+  Object.assign(check, { agent_check: {
+    state: "checking", reference: "check-1", since: "2026-01-01T00:00:00Z", deadline: "2026-01-01T01:00:00Z",
+  } });
+  const projection = projectQueue(repositories);
+  assert.deepEqual(projection.cards.flatMap((card) => card.kind === "question" ? [card.question.id] : []),
+    ["q-rollout", "q-rate"]);
+  assert.deepEqual(projection.checking.map(({ question }) => question.id), ["q-check"]);
+  assert.equal(projection.later.length, 0);
+  const closed = item.questions.find(({ id }) => id === "q-rate")!;
+  Object.assign(closed, { state: "resolved", resolution: {
+    at: "2026-01-01T00:00:00Z", note: "Superseded by q-rollout", superseded_by: "q-rollout",
+  } });
+  const updated = projectQueue(repositories);
+  assert.deepEqual(updated.history.map(({ question }) => question.id), ["q-rate"]);
+  const live = liveCards("fixture-host", { agent: {
+    id: "operator", provider: "codex", title: null, labels: {}, workspaceId: "main",
+    pendingPermissions: [{ provider: "codex", id: "approval", name: "Review plan", kind: "plan" }],
+  }, project: { projectName: "Different name", projectKey: "ignored" } });
+  const attention = queueAttention(repositories, workspaces ?? [], mergeQueue(updated.cards, live), updated.later);
+  assert.equal(attention.waiting, 2);
+  assert.equal(attention.later, 0);
+  assert.deepEqual(attention.projects, [{ key: repo.repository_key, label: repo.project, waiting: 2, later: 0 }]);
+  assert.equal(attention.byWorkspace.get("main"), 1);
+  assert.equal(attention.byWorkspace.get("linked"), 1);
+  const board = { repositories, workspaces };
+  const directory = { cards: live, complete: true };
+  const first = queueSourceModel(board, directory);
+  const remounted = queueSourceModel(board, directory);
+  assert.equal(first, remounted);
+  const updatedLive = queueSourceModel(board, { ...directory, cards: [] });
+  assert.equal(updatedLive.projection, first.projection);
+  assert.equal(updatedLive.attention.waiting, 1);
+});
+
+test("offline Queue keeps cached standalone waits without stale live requests or false empty states", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the rollout");
+  const board = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const cards = liveCards("fixture-host", { agent: {
+    id: "operator", provider: "codex", title: null, labels: {}, workspaceId: "main",
+    pendingPermissions: [{ provider: "codex", id: "approval", name: "Review plan", kind: "plan" }],
+  } });
+  const live = { cards, complete: true };
+  const ready = { isSuccess: true, isPending: false, isFetching: false };
+  assert.equal(queueSourceModel(board, live).attention.waiting, 2);
+  const offline = queueSourceModel(board, live, false);
+  assert.deepEqual(offline.boardCards.map(({ kind }) => kind), ["wait"]);
+  assert.equal(offline.attention.waiting, 1);
+  assert.equal(queueConnectionState(false, ready, live), "offline");
+  const reconnecting = { cards: [], complete: false };
+  assert.equal(queueSourceModel(board, reconnecting).attention.waiting, 1);
+  assert.equal(queueConnectionState(true, ready, reconnecting), "loading");
+  assert.equal(queueConnectionState(true, ready, { ...reconnecting, error: new Error() }), "incomplete");
+  assert.equal(queueConnectionState(true, { ...ready, isSuccess: false }, live), "incomplete");
+  assert.equal(queueConnectionState(true, ready, live), "ready");
+});
+
+test("global Queue scans the workspace catalog once and assigns no board badge for aliased checkout roots", async (t) => {
+  const f = await fixture(t);
+  const alias = join(f.base, "linked-alias");
+  const nested = join(f.linked, "nested");
+  await symlink(f.linked, alias, "dir");
+  await mkdir(nested);
+  const linkedWorkspace = f.workspaces.get("linked")!;
+  f.workspaces.set("alias", { ...linkedWorkspace, id: "alias", workspaceDirectory: alias });
+  f.workspaces.set("nested", { ...linkedWorkspace, id: "nested", workspaceDirectory: nested });
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  let projectScans = 0;
+  let workspacePages = 0;
+  f.hooks.onProjectList = () => { projectScans++; };
+  f.hooks.onWorkspaceList = () => { workspacePages++; };
+  const board = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  assert.equal(projectScans, 1);
+  assert.equal(workspacePages, 2);
+  assert.equal(board.workspaces?.find(({ workspaceId }) => workspaceId === "alias")?.cwd, f.linked);
+  assert.ok(!board.workspaces?.some(({ workspaceId }) => workspaceId === "nested"));
+  const attention = queueSourceModel(board, { cards: [], complete: true }).attention;
+  assert.equal(attention.waiting, 1);
+  assert.equal(attention.byWorkspace.get("linked"), undefined);
+  assert.equal(attention.byWorkspace.get("alias"), undefined);
+});
+
+test("fresh checking state rejects Board answer preview, answer, and deferral before any side effects", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  const answer = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(answer);
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.updated_at, answer.revision);
+  // Simulate the effective read from the CLI arriving after the owner's earlier preview.
+  const [storedQuestion] = item.questions;
+  storedQuestion.agent_check = {
+    state: "checking", reference: "q-follow-up", since: "2026-01-01T00:00:00Z", deadline: "2026-01-01T01:00:00Z",
+  };
+  await writeFile(join(f.bin, "checking-item.json"), JSON.stringify({ item }));
+  await writeFile(join(f.bin, "agent-kit"), [
+    "#!/bin/sh",
+    "printf '%s\\0' \"$@\" >> \"$WORK_BOARD_TEST_ARGV\"",
+    "if [ \"$1 $2\" = 'board show' ]; then exec cat \"${0%/*}/checking-item.json\"; fi",
+    "exec \"$WORK_BOARD_TEST_CLI\" \"$@\"",
+    "",
+  ].join("\n"), { mode: 0o700 });
+  f.hooks.onRefresh = () => assert.fail("Checking question resolved a recipient");
+  const initial = await readFile(f.argvLog, "utf8");
+  const checking = /agent is checking whether this question is still needed/;
+  await assert.rejects(f.rpc(boardPreviewRpc, answer), checking);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, text: "Per-IP", confirmedRecipients }), checking);
+  await assert.rejects(f.rpc(boardQueueActionRpc, {
+    ...f.target, revision: answer.revision, kind: "defer-question", questionId: "q-rate", notBefore: "2099-01-02",
+  }), checking);
+  const trace = (await readFile(f.argvLog, "utf8")).slice(initial.length);
+  assert.equal(trace, "board\0show\0work\0--json\0".repeat(3));
+  assert.deepEqual(f.messages, []);
+});
+
+test("Queue headings keep legacy text and render sequential lettered parts", () => {
+  assert.deepEqual(questionCopy({ text: "Choose (a) the date and (b) the time?" }),
+    { headline: "Choose", details: "", parts: ["the date", "the time?"] });
+  assert.deepEqual(questionCopy({ headline: "Choose a schedule", text: "Timing (a) earliest; (b) latest" }),
+    { headline: "Choose a schedule", details: "Timing", parts: ["earliest", "latest"] });
+  assert.deepEqual(questionCopy({ headline: "Approve review", text:
+    "Review [the notes](notes.md)\n(a) Check [part (b) evidence](evidence.md)\n(b) Confirm [the logs](logs.md)" }),
+  { headline: "Approve review", details: "Review [the notes](notes.md)",
+    parts: ["Check [part (b) evidence](evidence.md)", "Confirm [the logs](logs.md)"] });
+  assert.deepEqual(questionCopy({ text: "Preserve item (a) for later." }),
+    { headline: "Preserve item (a) for later.", details: "", parts: [] });
+});
+
 test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "with-owner", "work", "q-rate");
@@ -1075,7 +1217,7 @@ test("Queue answers a choice through the asking agent and derives Shipped on rel
   assert.equal(shipped.answers[0].delivery, answered.answers[0].delivery);
 });
 
-test("Queue saves allowed free text and distinguishes uncertain delivery from absent receipts", async (t) => {
+test("Queue records explicit and older Work Board Other answers with the usual delivery receipts", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "ask", "work", "What should we verify?", "--by", "reviewer", "--id", "q-check",
     "--choice", "Smoke test", "--free-text");
@@ -1084,17 +1226,37 @@ test("Queue saves allowed free text and distinguishes uncertain delivery from ab
   const request = { ...await f.actionTarget(), kind: "answer", questionId: "q-check" } as const;
   const text = "Smoke test\nThen verify the logs.";
   await f.rpc(boardActionRpc, { ...request, text, confirmedRecipients: await f.confirmation(request) });
+  f.cli(f.repo, "ask", "work", "What else should we verify?", "--by", "reviewer", "--id", "q-other",
+    "--choice", "Smoke test", "--free-text");
+  const explicit = { ...await f.actionTarget(), kind: "answer", questionId: "q-other" } as const;
+  const otherText = "Check [the notes](notes.md).";
+  await f.rpc(boardActionRpc, { ...explicit, text: otherText, other: true, confirmedRecipients: await f.confirmation(explicit) });
+  f.cli(f.repo, "ask", "work", "Any notes?", "--by", "reviewer", "--id", "q-text");
+  const free = { ...await f.actionTarget(), kind: "answer", questionId: "q-text" } as const;
+  const freeRecipients = await f.confirmation(free);
+  await assert.rejects(f.rpc(boardActionRpc, { ...free, text: "No notes", other: true, confirmedRecipients: freeRecipients }),
+    /does not offer an Other answer/);
+  await f.rpc(boardActionRpc, { ...free, text: "No notes", confirmedRecipients: freeRecipients });
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
   const list = await f.rpc(boardListRpc, { scope: { kind: "global" } });
   const { answers } = projectQueue(list.repositories);
   const custom = answers.find(({ question }) => question.id === "q-check");
+  const marked = answers.find(({ question }) => question.id === "q-other");
+  const plain = answers.find(({ question }) => question.id === "q-text");
   const external = answers.find(({ question }) => question.id === "q-rate");
   assert.equal(custom?.question.answer.text, text);
+  assert.equal(custom?.question.answer.other, true);
   assert.equal(custom?.delivery, "Answered · Delivery unconfirmed");
+  assert.equal(marked?.question.answer.text, otherText);
+  assert.equal(marked?.question.answer.other, true);
+  assert.equal(plain?.question.answer.other, undefined);
+  assert.equal(external?.question.answer.other, undefined);
   assert.equal(external?.delivery, "Answered · No delivery receipt");
-  assert.equal(f.messages.length, 1);
-  assert.deepEqual(f.deliveryBehaviors, ["queue"]);
-  assert.ok(f.messages[0][1].includes(JSON.stringify(text)));
+  assert.equal(f.messages.length, 3);
+  assert.deepEqual(f.deliveryBehaviors, ["queue", "queue", "queue"]);
+  assert.ok(f.messages[0][1].includes(`Other: ${JSON.stringify(text)}`));
+  assert.ok(f.messages[1][1].includes(`Other: ${JSON.stringify(otherText)}`));
+  assert.ok(!f.messages[2][1].includes("Other: "));
 });
 
 test("Queue schedules existing cards in the project owner zone and guards Done and Later", async (t) => {

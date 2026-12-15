@@ -57,7 +57,8 @@ def recorded_choice(common, overlay):
         answer = question.get('answer')
         owner = (board_store.overlay_owner_name(overlay) or board_store.configured_owner_name()
                  or board_store.DEFAULT_OWNER)
-        if isinstance(answer, dict) and answer.get('by') == owner and answer.get('text') in CHOICES:
+        if (isinstance(answer, dict) and answer.get('other') is not True
+                and answer.get('by') == owner and answer.get('text') in CHOICES):
             return answer['text']
     except (OSError, ValueError, RuntimeError):
         return None

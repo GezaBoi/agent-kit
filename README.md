@@ -519,8 +519,8 @@ applies that precedence only to deliverables with current live agent evidence.
 
 `board check --stale [--days N] [--idle-hours N] [--polling] [--all]` emits JSON with a
 `lint_command` pointer. `board check stale` accepts the same flags and returns
-the same JSON. The check leaves board records untouched, including on legacy
-boards, and sweeps stale [preview shares](docs/preview.md).
+the same JSON. It sweeps stale [preview shares](docs/preview.md) and reconciles
+conflicting owner questions. Freshness reporting itself leaves board records untouched.
 With `--all`, results include a row per known repository and can be requested from
 outside a Git checkout. The `goals` list includes open goals that have reached
 the day threshold (default 2), or have remaining steps and no active work. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
@@ -636,10 +636,11 @@ Each configured directory is a read-only preview root for that repository.
 "<repository-key>" = ["/path/to/project/evidence"]
 ```
 
-The **Waiting on you** badge on a Paseo sidebar workspace row counts that
-project's questions routed to the owner and standalone waits addressed to the
-board viewer. Zero counts are hidden. Toggle the badge under the sidebar's **Show**
-menu. The badge requires the agent-kit launcher from this release.
+The Paseo sidebar's **Work board** count matches **Waiting on you** in Queue.
+Workspace badges count Board items in that checkout and live requests from its
+agents. Zero counts are hidden. Toggle workspace badges under the sidebar's
+**Show** menu. Queue keeps cached Board items visible when a host is offline and
+enables actions after reconnecting.
 
 The viewer defaults to `[work_board].owner_name` in `machine.toml`, then the
 project overlay's `[orchestrator].owner`, then `Owner`. Use `--viewer` to
@@ -653,9 +654,18 @@ assigned checklist items, record questions on the source deliverable with
 to the Orchestrator, leaving the questions open. The Orchestrator uses
 `board seen DELIVERABLE QUESTION_ID` to acknowledge receipt and
 `board with-owner DELIVERABLE QUESTION_ID` when the decision requires the owner.
+For long questions, add `--headline "Short decision"` and keep the full context in
+the question text. Add `--recommend-choice N` and repeat `--choice-consequence 'N=TEXT'`
+to annotate the corresponding 1-based `--choice` entries. Existing choice strings
+remain the submitted answer values.
 Routing also acknowledges receipt. Repeating either command preserves the first
 timestamps. Use `board answer DELIVERABLE QUESTION_ID --text "ANSWER"` directly
-when the decision is within your authority. Answered and resolved questions
+when the decision is within your authority. If choices exist, `--text` requires an
+exact choice. Record an off-list owner decision with
+`board answer DELIVERABLE QUESTION_ID --other "ANSWER" --by "PROJECT OWNER"`.
+It appears as **Other** in history and supports normal follow-up and resolution.
+On questions with choices, `board ask --free-text` also enables **Other…** in Work Board.
+Answered and resolved questions
 are closed to triage. Board CLI question and claim commands record state.
 After a successful CLI answer, send the asker or their Lead the question ID
 and decision once.
@@ -670,13 +680,25 @@ triage. Only `with_owner` questions enter the owner question queue. A standalone
 mirrors a board question retains its raw fields and sets
 `derived.owner_wait_suppressed`. It stays out of the standalone owner queue.
 
+When an owner wait links a different question on the same deliverable, other routed
+questions appear under **Being checked** until the assigned agent confirms they are
+still needed or resolves them. The Board queues one prompt per check when a relevant
+write or the stale sweep detects the conflict. The agent can run
+`board confirm DELIVERABLE QUESTION_ID` or `board resolve DELIVERABLE QUESTION_ID --note "REASON"`.
+Use the command from the queued prompt to keep its check ID guard.
+If the agent is unavailable or the deadline passes, the question returns to Queue
+with its check outcome. Set `[board] question_check_minutes = 120` in the
+machine-local `machine.toml` to change the default two-hour deadline.
+
 When an answer arrives, use `agent-kit board ask <deliverable> "..." --follow-up q-N`
 if you need to ask another question. This opens a linked question and closes
 the answered one in the same write. When the answer is handled, use
 `agent-kit board resolve <deliverable> q-N --note "..."` to close it and record
 the outcome. Update the deliverable with `agent-kit board next <deliverable> --next "..."`
 if the next action changes. Answers awaiting either action show a “Waiting for
-agent” warning after two hours.
+agent” warning after two hours. Use `board ask DELIVERABLE "QUESTION" --supersedes q-N`
+when the new question replaces an earlier one. This closes the old question and
+leaves its resolution and the replacement ID in history.
 
 Link an approved design with `board link DELIVERABLE --design SLUG`. Local
 `list` and `show` also save a discovered `design/canvas.json` pointer and

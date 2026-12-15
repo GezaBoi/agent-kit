@@ -46,6 +46,18 @@ def preview_policy():
     return mode == 'auto', hours, helper
 
 
+def board_question_check_minutes():
+    path = config_dir() / 'machine.toml'
+    data = tomllib.loads(path.read_text()) if path.exists() else {}
+    board = data.get('board', {})
+    if not isinstance(board, dict):
+        raise ValueError('board must be a table')
+    minutes = board.get('question_check_minutes', 120)
+    if type(minutes) is not int or not 1 <= minutes <= 10080:
+        raise ValueError('board.question_check_minutes must be an integer from 1 to 10080')
+    return minutes
+
+
 def project_max(data):
     """0 means unlimited; reject booleans and invalid limits rather than silently bypassing."""
     heavy = data.get('heavy', {})

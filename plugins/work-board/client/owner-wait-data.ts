@@ -1,8 +1,8 @@
 import type { PluginWorkspaceSnapshot, RpcOutput } from "@getpaseo/plugin";
 import type { boardAttentionRpc } from "../shared/board";
 
-export function ownerWaitWorkspace(workspace: Pick<PluginWorkspaceSnapshot, "projectKind" | "id" | "archivingAt">) {
-  return workspace.projectKind === "git" && !workspace.archivingAt ? workspace.id : null;
+export function ownerWaitWorkspace(workspace: Pick<PluginWorkspaceSnapshot, "id" | "archivingAt">) {
+  return workspace.archivingAt ? null : workspace.id;
 }
 
 type WorkspaceCounts = RpcOutput<typeof boardAttentionRpc>["workspaces"];
@@ -18,7 +18,10 @@ export function ownerWaitBadge(workspaces: WorkspaceCounts, workspaceId: string)
     }
     countsByResponse.set(workspaces, counts);
   }
-  const count = counts.get(workspaceId);
+  return ownerWaitCountLabel(counts.get(workspaceId));
+}
+
+export function ownerWaitCountLabel(count: number | undefined) {
   if (!count) return null;
   return {
     label: String(count),

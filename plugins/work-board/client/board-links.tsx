@@ -32,19 +32,21 @@ export function BoardLinks({ text, target }: { text: string; target?: FileTarget
   })}</>;
 }
 
-export function Choice({ text, index, target, press, disabled, radio, selected }: {
+export function Choice({ text, index, target, press, disabled, radio, selected, recommended, consequence }: {
   text: string; index?: number; target?: FileTarget | null; press: () => void;
-  disabled?: boolean; radio?: boolean; selected?: boolean;
+  disabled?: boolean; radio?: boolean; selected?: boolean; recommended?: boolean; consequence?: string;
 }) {
   const prefix = index === undefined ? "" : `${index + 1}. `;
   const label = prefix + boardLinkLabels(text);
+  const badge = recommended ? "Recommended" : undefined;
+  const note = consequence ? boardLinkLabels(consequence) : undefined;
   if (!parseBoardLinks(text).some(({ path, href }) => href || (path && target))) {
-    return <Button label={label} press={press} disabled={disabled} radio={radio} selected={selected} />;
+    return <Button label={label} press={press} disabled={disabled} radio={radio} selected={selected} badge={badge} note={note} />;
   }
   const picking = radio || selected !== undefined;
   return <View style={styles.row}>
     <Copy>{prefix}<BoardLinks text={text} target={target} /></Copy>
-    <Button label={picking ? (selected ? "Selected" : "Select") : "Answer"} accessibilityLabel={`${picking ? "Select" : "Answer"} ${label}`}
-      press={press} disabled={disabled} radio={radio} selected={selected} />
+    <Button label={picking ? (selected ? "Selected" : "Select") : "Answer"} accessibilityLabel={[`${picking ? "Select" : "Answer"} ${label}`, badge, note].filter(Boolean).join(", ")}
+      press={press} disabled={disabled} radio={radio} selected={selected} badge={badge} note={note} />
   </View>;
 }

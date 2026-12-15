@@ -24,6 +24,7 @@ AGENT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
 REPO_KEY = re.compile(r'[a-f0-9]{64}\Z')
 OPTIONAL_FILE_LIMIT = 256 * 1024
 DAY = timedelta(days=1)
+INSTRUCTION_PROPOSALS = 'instruction_proposals'
 RUNNING = ('in_progress', 'in_review')
 DEFAULT_NEXT = 'Start work'
 DEFAULT_OWNER = 'Owner'
@@ -470,7 +471,22 @@ def active_since(row, field):
 
 def active_owner_questions(item):
     return (question for question in item['questions']
-            if question['state'] == 'with_owner' and not is_scheduled(question))
+            if question['state'] == 'with_owner' and not is_scheduled(question)
+            and (question.get('agent_check') or {}).get('state') != 'checking')
+
+
+def unanswered_question_workflow(data, deliverable, question):
+    from . import design_enrollment
+
+    if question['answer'] is not None:
+        return None
+    identifier = question['id']
+    if (deliverable, identifier) == (design_enrollment.ITEM_ID, design_enrollment.QUESTION_ID):
+        return 'design enrollment'
+    proposal = data.get(INSTRUCTION_PROPOSALS, {}).get(identifier) or {}
+    if proposal.get('status') == 'asked' and proposal['payload']['deliverable'] == deliverable:
+        return 'instruction proposal'
+    return None
 
 
 def project_schedule(item, timestamp, synthesized):
@@ -518,12 +534,17 @@ def visible_owner_wait(item, owner, viewer, *, synthesized):
 
 def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
                  repository_matches=same_repository):
+    from .board_question_check import project as project_question_check
     from .preview import link_lines, migrate_question_preview, project_question_preview, project_review_url
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
     item.setdefault('delivery_receipts', [])
     for question in item['questions']:
         migrate_question_preview(question)
         question['state'] = question_state(question)
+        check = project_question_check(item, question, timestamp)
+        question.pop('agent_check', None)
+        if check:
+            question['agent_check'] = check
     item['repository_key'] = repository['repository_key']
     item['project'] = repository['project']
     if discover_design:

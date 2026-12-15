@@ -18,6 +18,8 @@ const exec = promisify(execFile);
 const itemResult = z.object({ item: boardItem });
 const plannedResult = itemResult.extend({ receipt_id: slug });
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
+type CheckoutIdentity = { repositoryKey: string; checkoutRoot: string | null };
+class UnknownQueueFlag extends Error {}
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
 const configResult = z.object({
@@ -276,6 +278,7 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
+    allowQueueFallback = false,
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
     return runBoardProcess(async () => {
@@ -295,16 +298,30 @@ export class BoardCli {
         result.child.stdin?.end(input);
         const { stdout } = await result;
         return schema.parse(JSON.parse(stdout));
-      } catch {
+      } catch (error) {
+        const rejected = error as { code?: unknown; stderr?: unknown };
+        if (allowQueueFallback && rejected.code === 2 && typeof rejected.stderr === "string"
+          && rejected.stderr.trimEnd().endsWith("\nagent-kit board: error: unrecognized arguments: --queue")) {
+          throw new UnknownQueueFlag();
+        }
         // CLI errors can contain private paths or input.
         throw new Error(failure);
       }
     });
   }
 
-  listAll(deliverable?: string) {
-    return this.run(homedir(), ["list", "--all", ...deliverableFilter(deliverable)],
-      z.object({ repositories: z.array(boardRepository) }), "Could not read the work board.");
+  async listAll(deliverable?: string, queue = false) {
+    const args = ["list", "--all", ...deliverableFilter(deliverable)];
+    const schema = z.object({ repositories: z.array(boardRepository) });
+    const failure = "Could not read the work board.";
+    if (queue) {
+      try {
+        return await this.run(homedir(), [...args, "--queue"], schema, failure, undefined, true);
+      } catch (error) {
+        if (!(error instanceof UnknownQueueFlag)) throw error;
+      }
+    }
+    return this.run(homedir(), args, schema, failure);
   }
 
   attentionCounts() {
@@ -345,11 +362,17 @@ export class BoardCli {
   }
 
   async identities(paths: string[], { requireCheckoutRoot = false } = {}) {
-    const args = ["rev-parse", "--is-inside-work-tree", "--path-format=absolute"];
-    if (requireCheckoutRoot) args.push("--show-cdup", "--show-toplevel");
-    args.push("--git-common-dir");
-    const checked = new Map<string, string | null>();
+    const checked = await this.checkoutIdentities(paths);
+    return new Map([...checked].map(([cwd, identity]) => [
+      cwd, identity && (!requireCheckoutRoot || identity.checkoutRoot) ? identity.repositoryKey : null,
+    ]));
+  }
+
+  async checkoutIdentities(paths: string[]) {
+    const args = ["rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--show-cdup", "--git-common-dir"];
+    const checked = new Map<string, CheckoutIdentity | null>();
     const pending = paths.filter(isAbsolute).values();
+    if (!paths.length) return checked;
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: this.path };
     for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"]) {
       delete env[name];
@@ -363,21 +386,16 @@ export class BoardCli {
             const { stdout } = await exec(git, args, { cwd, env, encoding: "buffer", timeout: 3_000, killSignal: "SIGKILL" });
             const separator = stdout.indexOf(10);
             if (separator < 0 || stdout.subarray(0, separator).toString() !== "true") return null;
-            let start = separator + 1;
-            if (requireCheckoutRoot) {
-              // Git prints an empty cdup line only at the root, followed by its canonical top-level path.
-              if (stdout[start] !== 10) return null;
-              const canonical = await realpath(cwd, { encoding: "buffer" });
-              start++;
-              const rootEnd = start + canonical.length;
-              if (stdout[rootEnd] !== 10 || !stdout.subarray(start, rootEnd).equals(canonical)) return null;
-              start = rootEnd + 1;
-            }
+            const cdupEnd = stdout.indexOf(10, separator + 1);
+            if (cdupEnd < 0) return null;
+            // Git emits an empty cdup line at the checkout root, including for filesystem aliases.
+            const checkoutRoot = cdupEnd === separator + 1 ? await realpath(cwd).catch(() => null) : null;
+            const start = cdupEnd + 1;
             // Keep path bytes intact to match board_store.repository_key, including embedded newlines.
             let end = stdout.length;
             while (end > start && stdout[end - 1] === 10) end--;
             const common = await realpath(stdout.subarray(start, end), { encoding: "buffer" });
-            return createHash("sha256").update(common).digest("hex");
+            return { repositoryKey: createHash("sha256").update(common).digest("hex"), checkoutRoot };
           } catch {
             return null;
           }
@@ -411,7 +429,7 @@ export class BoardCli {
     if (kind === "answer") {
       return this.run(
         cwd, [kind, action.deliverable, action.questionId, ...guard],
-        plannedResult, failure, { text: action.text, by: ownerName, delivery_plan: plan },
+        plannedResult, failure, { text: action.text, by: ownerName, other: action.other, delivery_plan: plan },
       );
     }
     const args = [kind, action.deliverable, ...guard];

@@ -55,7 +55,7 @@ export function Copy({ children, tone = "normal", heading, lines }: {
   </Text>;
 }
 
-export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio }: {
+export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio, quiet, note, badge }: {
   label: string;
   accessibilityLabel?: string;
   press: () => void;
@@ -63,24 +63,33 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
   selected?: boolean;
   primary?: boolean;
   radio?: boolean;
+  quiet?: boolean;
+  note?: string;
+  badge?: string;
 }) {
   const { colors, fontSize } = useAppearance().theme;
   return <Pressable
-    accessibilityLabel={accessibilityLabel}
+    accessibilityLabel={accessibilityLabel ?? (note || badge ? [label, badge, note].filter(Boolean).join(", ") : undefined)}
     accessibilityRole={radio ? "radio" : "button"}
     accessibilityState={radio ? { checked: selected, disabled } : { disabled, selected }}
     disabled={disabled}
     onPress={press}
     style={({ pressed }) => ({
       minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 11, paddingVertical: 6,
-      borderRadius: 8, borderWidth: 1, flexShrink: 1, opacity: disabled ? 0.6 : pressed ? 0.75 : 1,
-      backgroundColor: primary ? colors.accent : selected ? colors.surface2 : colors.surface1,
+      borderRadius: 8, borderWidth: quiet ? 0 : 1, flexShrink: 1, opacity: disabled ? 0.6 : pressed ? 0.75 : 1,
+      backgroundColor: primary ? colors.accent : selected || (quiet && pressed) ? colors.surface2
+        : quiet ? "transparent" : colors.surface1,
       borderColor: primary || selected ? colors.accent : colors.border,
     })}
   >
-    <Text style={{ color: primary ? colors.accentForeground : colors.foreground, fontWeight: "600", fontSize: fontSize?.base ?? 13 }}>
-      {label}
-    </Text>
+    <View style={badge ? styles.split : undefined}>
+      <Text style={{ color: primary ? colors.accentForeground : quiet ? colors.foregroundMuted : colors.foreground,
+        fontWeight: "600", fontSize: fontSize?.base ?? 13, flexShrink: 1 }}>
+        {label}
+      </Text>
+      {badge && <Text style={{ color: colors.statusSuccess, fontWeight: "700", fontSize: fontSize?.sm ?? 12 }}>{badge}</Text>}
+    </View>
+    {note && <Copy tone="muted">{note}</Copy>}
   </Pressable>;
 }
 

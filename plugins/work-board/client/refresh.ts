@@ -13,8 +13,11 @@ export function earliestActivation(stamps: Iterable<string | undefined>) {
 
 export function itemActivationTimes(items: readonly BoardItem[]) {
   return items.flatMap((item) => item.status === "done" ? []
-    : [item.owner_wait, ...item.questions].flatMap((row) =>
-      row?.derived?.scheduled ? [row.derived.activation_at] : []));
+    : [
+      ...[item.owner_wait, ...item.questions].flatMap((row) =>
+        row?.derived?.scheduled ? [row.derived.activation_at] : []),
+      ...item.questions.flatMap(({ agent_check }) => agent_check?.state === "checking" ? [agent_check.deadline] : []),
+    ]);
 }
 
 type RefreshQuery = {

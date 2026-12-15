@@ -6,8 +6,8 @@ type AgentSnapshot = NonNullable<ReturnType<AgentHandle["current"]>>;
 type Permission = AgentSnapshot["pendingPermissions"][number];
 type PermissionInput = Parameters<AgentHandle["respondToPermission"]>[0];
 
-type LiveAgent = Pick<AgentSnapshot, "id" | "provider" | "title" | "labels" | "pendingPermissions" | "internal" | "archivedAt">;
-export type LiveEntry = { agent: LiveAgent; project?: { projectName: string } | null };
+type LiveAgent = Pick<AgentSnapshot, "id" | "provider" | "title" | "labels" | "pendingPermissions" | "internal" | "archivedAt" | "workspaceId">;
+export type LiveEntry = { agent: LiveAgent; project?: { projectName: string; projectKey?: string } | null };
 
 const nonBlank = z.string().refine((value) => !!value.trim() && !value.includes("\0"));
 const option = z.strictObject({ label: nonBlank, description: z.string().optional() });
@@ -43,6 +43,8 @@ export type LiveCard = {
   requestKind: Permission["kind"];
   key: string;
   project?: string;
+  projectKey?: string;
+  workspaceId?: string;
   agent: string;
   role?: string;
   title: string;
@@ -113,7 +115,8 @@ export function liveCards(hostId: string, { agent, project }: LiveEntry): LiveCa
       kind: "live",
       hostId, agentId: agent.id, requestId: request.id, requestKind: request.kind,
       key: JSON.stringify(["live", hostId, agent.id, request.id]),
-      project: project?.projectName,
+      project: project?.projectName, projectKey: project?.projectKey,
+      workspaceId: agent.workspaceId,
       agent: agent.title || agent.id, role: agent.labels.role,
       title: request.title?.trim() || (request.kind === "question" ? "Agent question" : "Agent approval"),
       form: request.id.trim() && counts.get(request.id) === 1 ? parseForm(agent.provider, request) : null,
@@ -163,6 +166,7 @@ export async function submitLiveQuestion(
   card: LiveCard,
   answers: readonly LiveAnswer[],
   stillVisible: () => boolean,
+  beforeDispatch: () => boolean = () => true,
 ): Promise<LiveSubmitResult> {
   const response = liveResponse(card, answers);
   const fingerprint = card.form?.signature;
@@ -174,6 +178,7 @@ export async function submitLiveQuestion(
   if (!snapshot || snapshot.agent.id !== card.agentId) return "changed";
   const current = liveCards(card.hostId, snapshot).find(({ requestId }) => requestId === card.requestId);
   if (current?.form?.signature !== fingerprint || !stillVisible()) return "changed";
+  if (!beforeDispatch()) return "invalid";
   try {
     await handle.respondToPermission(response);
   } catch {

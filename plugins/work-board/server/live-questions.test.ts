@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
-import { observeLiveQuestions } from "../client/live-question-directory";
+import { hostLiveDirectory, liveDirectory, liveSubmissionLimit, observeLiveQuestions } from "../client/live-question-directory";
 import {
   checkLiveDispatch, liveCards, liveResponse, openLiveChat, submitLiveQuestion,
   type LiveAnswer, type LiveCard, type LiveEntry,
@@ -257,6 +257,428 @@ test("directory publishes the reconnect first page and newer removals while the 
   assert.equal(released, 1);
 });
 
+type LivePage = { entries: LiveEntry[]; pageInfo: { hasMore: boolean; nextCursor: string | null } };
+type LiveObserver = { snapshot(page: LivePage): void; error(error: unknown): void };
+const lostConnection = () => Object.assign(new Error("Connection lost"), { code: "DAEMON_CONNECTION_LOST" });
+const tickEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+const livePage = (entries: LiveEntry[], cursor?: string): LivePage =>
+  ({ entries, pageInfo: { hasMore: !!cursor, nextCursor: cursor ?? null } });
+
+function liveTransport(readPage?: (signal: AbortSignal) => Promise<LivePage>, setup?: (signal: AbortSignal) => Promise<void>) {
+  const observers: LiveObserver[] = [];
+  const signals: AbortSignal[] = [];
+  let releases = 0;
+  let unsubscribes = 0;
+  const agents = {
+    list: async ({ subscribe, signal }: { subscribe?: object; signal: AbortSignal }) => {
+      if (!subscribe) {
+        assert.ok(readPage);
+        return readPage(signal);
+      }
+      signals.push(signal);
+      if (setup) await setup(signal);
+      return { subscription: {
+        subscribe: (observer: LiveObserver) => {
+          observers.push(observer);
+          return () => { unsubscribes++; };
+        },
+        release: async () => { releases++; },
+      } };
+    },
+  } as unknown as PluginPaseoApi["agents"];
+  return { agents, observers, signals, releases: () => releases, unsubscribes: () => unsubscribes };
+}
+
+test("a dropped continuation read recreates the live stream and rebuilds the full baseline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = entry("claude", [request("claude")]);
+  const tail = entry("codex", [request("codex")]);
+  let pageReads = 0;
+  const transport = liveTransport(async () => {
+    if (++pageReads === 1) throw lostConnection();
+    return livePage([tail]);
+  });
+  const directory = liveDirectory(transport.agents, host);
+  const stop = directory.subscribe(() => {});
+  t.after(stop);
+  await Promise.resolve();
+  transport.observers[0].snapshot(livePage([first], "next"));
+  await tickEventLoop();
+  assert.equal(transport.releases(), 1);
+  assert.equal(transport.unsubscribes(), 1);
+  assert.equal(directory.snapshot().recovering, true);
+
+  t.mock.timers.tick(249);
+  assert.equal(transport.signals.length, 1);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  transport.observers[0].snapshot(livePage([]));
+  assert.equal(directory.snapshot().recovering, true);
+  transport.observers[1].snapshot(livePage([first], "next"));
+  await tickEventLoop();
+  assert.equal(pageReads, 2);
+  assert.equal(directory.snapshot().complete, true);
+  assert.equal(directory.snapshot().recovering, undefined);
+  assert.deepEqual(directory.snapshot().cards.map(({ agentId }) => agentId), [first.agent.id, tail.agent.id]);
+});
+
+test("an established stream failure aborts its page read and keeps the previous complete snapshot read-only", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let pendingSignal: AbortSignal | undefined;
+  let finishPage!: (page: LivePage) => void;
+  const pending = new Promise<LivePage>((resolve) => { finishPage = resolve; });
+  const transport = liveTransport((signal) => { pendingSignal = signal; return pending; });
+  const old = entry("claude", [request("claude")]);
+  const fresh = entry("codex", [request("codex")]);
+  const directory = liveDirectory(transport.agents, host);
+  const stop = directory.subscribe(() => {});
+  t.after(stop);
+  await Promise.resolve();
+  const original = transport.observers[0];
+  original.snapshot(livePage([old]));
+  const [cached] = directory.snapshot().cards;
+  original.snapshot(livePage([], "next"));
+  await tickEventLoop();
+  original.error(lostConnection());
+  original.error(lostConnection());
+  assert.equal(pendingSignal?.aborted, true);
+  assert.equal(transport.releases(), 1);
+  assert.deepEqual(directory.snapshot().cards, [cached]);
+  assert.equal(directory.submissionBlock(cached), "connection");
+  assert.equal(directory.beginSubmission(cached), undefined);
+  t.mock.timers.tick(250);
+  await Promise.resolve();
+  transport.observers[1].snapshot(livePage([fresh]));
+  finishPage(livePage([old]));
+  await tickEventLoop();
+  assert.equal(transport.signals.length, 2);
+  assert.deepEqual(directory.snapshot().cards.map(({ agentId }) => agentId), [fresh.agent.id]);
+  assert.equal(directory.submissionBlock(directory.snapshot().cards[0]), undefined);
+});
+
+test("stopping live recovery cancels scheduled retries and releases a late setup handle", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let finishSetup!: () => void;
+  const pending = new Promise<void>((resolve) => { finishSetup = resolve; });
+  let setups = 0;
+  const transport = liveTransport(undefined, async () => { if (++setups === 2) await pending; });
+  const directory = liveDirectory(transport.agents, host);
+  const stop = directory.subscribe(() => {});
+  await tickEventLoop();
+  transport.observers[0].error(lostConnection());
+  t.mock.timers.tick(250);
+  assert.equal(transport.signals.length, 2);
+  stop();
+  assert.equal(transport.signals[1].aborted, true);
+  finishSetup();
+  await tickEventLoop();
+  assert.equal(transport.releases(), 2);
+  assert.equal(transport.observers.length, 1);
+
+  const stopAgain = directory.subscribe(() => {});
+  await tickEventLoop();
+  transport.observers[1].error(lostConnection());
+  stopAgain();
+  t.mock.timers.tick(5_000);
+  assert.equal(transport.signals.length, 3);
+});
+
+test("incomplete baselines keep the live retry budget and permanent or offline failures bypass it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const transport = liveTransport(async () => { throw lostConnection(); });
+  const directory = liveDirectory(transport.agents, host);
+  const stop = directory.subscribe(() => {});
+  t.after(stop);
+  await Promise.resolve();
+  for (const [round, delay] of [250, 500, 1000, 5_000].entries()) {
+    transport.observers[round].snapshot(livePage([], "next"));
+    await tickEventLoop();
+    t.mock.timers.tick(delay);
+    await Promise.resolve();
+  }
+  assert.equal(transport.signals.length, 4);
+  assert.ok(directory.snapshot().error);
+  for (const failure of [new Error("Permission denied"), new Error("Paseo host is disconnected: fixture-host")]) {
+    const failing = liveTransport();
+    const retry = liveDirectory(failing.agents, host);
+    const end = retry.subscribe(() => {});
+    await Promise.resolve();
+    failing.observers[0].error(failure);
+    t.mock.timers.tick(5_000);
+    assert.equal(failing.signals.length, 1);
+    assert.ok(retry.snapshot().error);
+    end();
+  }
+});
+
+test("fresh complete snapshots do not replenish the retry budget while the stream flaps", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const transport = liveTransport();
+  const directory = liveDirectory(transport.agents, host);
+  const stop = directory.subscribe(() => {});
+  t.after(stop);
+  await Promise.resolve();
+  for (const [round, delay] of [250, 500, 1000, 5_000].entries()) {
+    const observer = transport.observers[round];
+    observer.snapshot(livePage([]));
+    assert.equal(directory.snapshot().complete, true);
+    observer.error(lostConnection());
+    t.mock.timers.tick(delay);
+    await Promise.resolve();
+  }
+  assert.equal(transport.signals.length, 4);
+  assert.equal(transport.releases(), 4);
+  assert.ok(directory.snapshot().error);
+});
+
+for (const snapshot of ["complete", "partial"] as const) {
+  test(`an outage after a stable stream and a ${snapshot} snapshot gets a fresh retry budget`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    const transport = liveTransport();
+    const directory = liveDirectory(transport.agents, host);
+    const stop = directory.subscribe(() => {});
+    t.after(stop);
+    await Promise.resolve();
+    for (const [round, delay] of [250, 500, 1000].entries()) {
+      transport.observers[round].error(lostConnection());
+      t.mock.timers.tick(delay);
+      await Promise.resolve();
+    }
+    const stable = transport.observers[3];
+    stable.snapshot(livePage([]));
+    t.mock.timers.tick(10_000);
+    stable.snapshot(livePage([], snapshot === "partial" ? "next" : undefined));
+    stable.error(lostConnection());
+    assert.equal(directory.snapshot().error, undefined);
+    t.mock.timers.tick(249);
+    assert.equal(transport.signals.length, 4);
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(transport.signals.length, 5);
+    transport.observers[4].snapshot(livePage([]));
+    assert.equal(directory.snapshot().complete, true);
+  });
+}
+
+test("reopening a live directory drops the previous connection's requests", async () => {
+  type Observer = { snapshot(page: { entries: LiveEntry[]; pageInfo: { hasMore: false } }): void };
+  const observers: Observer[] = [];
+  let releases = 0;
+  const agents = {
+    list: async () => ({ subscription: {
+      subscribe: (observer: Observer) => { observers.push(observer); return () => {}; },
+      release: async () => { releases++; },
+    } }),
+  } as unknown as Pick<PluginPaseoApi["agents"], "list">;
+  const directory = liveDirectory(agents, host);
+  const stop = directory.subscribe(() => {});
+  await Promise.resolve();
+  const [disconnected] = observers;
+  const prior = entry("claude", [request("claude")]);
+  disconnected.snapshot({ entries: [prior], pageInfo: { hasMore: false } });
+  assert.equal(directory.snapshot().cards.length, 1);
+  stop();
+  assert.equal(releases, 1);
+  const stopAgain = directory.subscribe(() => {});
+  try {
+    await Promise.resolve();
+    disconnected.snapshot({ entries: [prior], pageInfo: { hasMore: false } });
+    assert.deepEqual(directory.snapshot(), { cards: [], complete: false });
+    const [, reconnected] = observers;
+    reconnected.snapshot({ entries: [entry("codex", [request("codex")])], pageInfo: { hasMore: false } });
+    assert.deepEqual(directory.snapshot().cards.map(({ form }) => form?.provider), ["codex"]);
+  } finally {
+    stopAgain();
+  }
+});
+
+for (const timing of ["after dispatch", "in flight"] as const) {
+  test(`reconnect keeps the live answer guard if disconnect happens ${timing}`, async () => {
+    const permission = request("codex");
+    const same = entry("codex", [permission]);
+    const [card] = liveCards(host, same);
+    type Observer = { snapshot(page: { entries: LiveEntry[]; pageInfo: { hasMore: false } }): void };
+    const observers: Observer[] = [];
+    let sent = 0;
+    let dispatched!: () => void;
+    let finishDispatch!: () => void;
+    const started = new Promise<void>((resolve) => { dispatched = resolve; });
+    const pending = new Promise<void>((resolve) => { finishDispatch = resolve; });
+    const agents = {
+      list: async () => ({ subscription: {
+        subscribe: (observer: Observer) => { observers.push(observer); return () => {}; },
+        release: async () => {},
+      } }),
+      ref: () => ({
+        address: { agentId: card.agentId, serverId: host },
+        refresh: async () => same,
+        respondToPermission: async () => { sent++; dispatched(); await pending; },
+      }),
+    } as unknown as PluginPaseoApi["agents"];
+    const directory = liveDirectory(agents, host);
+    const submit = async () => {
+      let attempt: ReturnType<typeof directory.beginSubmission>;
+      const result = await submitLiveQuestion(agents, card, [choose], () => true, () => {
+        attempt = directory.beginSubmission(card);
+        return Boolean(attempt);
+      });
+      if (attempt && (result === "waiting" || result === "unconfirmed")) {
+        directory.finishSubmission(attempt, result);
+      }
+      return result;
+    };
+    const stop = directory.subscribe(() => {});
+    await Promise.resolve();
+    observers[0].snapshot({ entries: [same], pageInfo: { hasMore: false } });
+    const first = submit();
+    await started;
+    if (timing === "after dispatch") {
+      finishDispatch();
+      assert.equal(await first, "waiting");
+    }
+    stop();
+    assert.equal(directory.submissionStatus(card), "unconfirmed");
+
+    const stopAgain = directory.subscribe(() => {});
+    try {
+      await Promise.resolve();
+      observers[1].snapshot({ entries: [same], pageInfo: { hasMore: false } });
+      assert.equal(await submit(), "invalid");
+      assert.equal(sent, 1);
+      finishDispatch();
+      assert.equal(await first, "waiting");
+      assert.equal(directory.submissionStatus(card), "unconfirmed");
+
+      const replacement = entry("codex", [{ ...permission, description: "Updated question" }]);
+      observers[1].snapshot({ entries: [replacement], pageInfo: { hasMore: false } });
+      assert.equal(directory.submissionStatus(card), undefined);
+      const [next] = directory.snapshot().cards;
+      assert.ok(directory.beginSubmission(next));
+    } finally {
+      finishDispatch();
+      stopAgain();
+    }
+  });
+}
+
+test("incomplete live snapshots cap reservations without eviction until the whole directory is available", async () => {
+  const permissions = Array.from({ length: liveSubmissionLimit + 1 }, (_, index) => request("codex", `request-${index}`));
+  const full = entry("codex", permissions);
+  type Page = { entries: LiveEntry[]; pageInfo: { hasMore: boolean; nextCursor: string | null } };
+  type Observer = { snapshot(page: Page): void; update(message: unknown): void };
+  let resolveTail!: (page: Page) => void;
+  const tail = new Promise<Page>((resolve) => { resolveTail = resolve; });
+  let observer!: Observer;
+  const agents = {
+    list: async ({ subscribe }: { subscribe?: object }) => subscribe ? { subscription: {
+      subscribe: (next: Observer) => { observer = next; return () => {}; },
+      release: async () => {},
+    } } : tail,
+  } as unknown as PluginPaseoApi["agents"];
+  const directory = liveDirectory(agents, host);
+  const stop = directory.subscribe(() => {});
+  try {
+    await Promise.resolve();
+    observer.snapshot({ entries: [full], pageInfo: { hasMore: true, nextCursor: "tail" } });
+    const cards = directory.snapshot().cards;
+    const candidate = cards.at(-1)!;
+    for (const card of cards.slice(0, -1)) assert.ok(directory.beginSubmission(card));
+    assert.equal(directory.submissionBlock(candidate), "capacity");
+    assert.equal(directory.beginSubmission(candidate), undefined);
+    observer.update({ type: "agent_update", payload: {
+      kind: "upsert", agent: { ...full.agent, pendingPermissions: permissions.slice(1) },
+    } });
+    assert.equal(directory.snapshot().complete, false);
+    assert.equal(directory.submissionStatus(cards[0]), "waiting");
+    assert.equal(directory.beginSubmission(candidate), undefined);
+
+    resolveTail({ entries: [], pageInfo: { hasMore: false, nextCursor: null } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(directory.snapshot().complete, true);
+    assert.equal(directory.submissionStatus(cards[0]), undefined);
+    assert.equal(directory.submissionBlock(candidate), undefined);
+    assert.ok(directory.beginSubmission(candidate));
+  } finally {
+    stop();
+  }
+});
+
+test("overlapping live wrappers share requests, and only the active fresh directory can retire reservations", async () => {
+  type Page = { entries: LiveEntry[]; pageInfo: { hasMore: false } };
+  type Observer = { snapshot(page: Page): void };
+  function wrapper() {
+    const observers: Observer[] = [];
+    const api = { agents: { list: async () => ({ subscription: {
+      subscribe: (observer: Observer) => { observers.push(observer); return () => {}; },
+      release: async () => {},
+    } }) } } as unknown as PluginPaseoApi;
+    return { observers, directory: hostLiveDirectory(api, host) };
+  }
+  const old = wrapper();
+  const next = wrapper();
+  const shown = entry("codex", ["first", "second", "third"].map((id) => request("codex", id)));
+  const first = request("codex", "first");
+  const baseline = (entries: LiveEntry[]): Page => ({ entries, pageInfo: { hasMore: false } });
+  const oldStop = old.directory.subscribe(() => {});
+  let stopNext: (() => void) | undefined;
+  try {
+    await Promise.resolve();
+    old.observers[0].snapshot(baseline([entry("codex", [first])]));
+    const [existing] = old.directory.snapshot().cards;
+    assert.ok(old.directory.beginSubmission(existing));
+
+    stopNext = next.directory.subscribe(() => {});
+    await Promise.resolve();
+    next.observers[0].snapshot(baseline([shown]));
+    const [, newCard, unused] = next.directory.snapshot().cards;
+    const reserved = next.directory.beginSubmission(newCard)!;
+    assert.ok(reserved);
+    assert.deepEqual(old.directory.snapshot().cards, next.directory.snapshot().cards);
+    assert.equal(old.directory.submissionBlock(unused), "connection");
+    assert.equal(old.directory.beginSubmission(unused), undefined);
+    old.observers[0].snapshot(baseline([]));
+    old.directory.interruptSubmissions();
+    assert.equal(next.directory.finishSubmission(reserved, "waiting"), true);
+
+    stopNext();
+    stopNext = undefined;
+    await Promise.resolve();
+    assert.equal(old.directory.submissionStatus(newCard), "unconfirmed");
+    assert.equal(old.directory.snapshot().complete, false);
+    assert.equal(old.directory.beginSubmission(unused), undefined);
+    old.observers[0].snapshot(baseline([]));
+    next.observers[0].snapshot(baseline([]));
+    assert.equal(old.directory.submissionStatus(newCard), "unconfirmed");
+    old.observers[1].snapshot(baseline([]));
+    assert.equal(old.directory.submissionStatus(newCard), undefined);
+  } finally {
+    stopNext?.();
+    oldStop();
+  }
+});
+
+test("inactive live hosts release empty state and retain unresolved reservations", async () => {
+  const hosts = new Map();
+  type Observer = { snapshot(page: { entries: LiveEntry[]; pageInfo: { hasMore: false } }): void };
+  let observer!: Observer;
+  const agents = { list: async () => ({ subscription: {
+    subscribe: (next: Observer) => { observer = next; return () => {}; },
+    release: async () => {},
+  } }) } as unknown as PluginPaseoApi["agents"];
+  const directory = liveDirectory(agents, host, hosts);
+  const stop = directory.subscribe(() => {});
+  await Promise.resolve();
+  observer.snapshot({ entries: [entry("codex", [request("codex")])], pageInfo: { hasMore: false } });
+  assert.ok(directory.beginSubmission(directory.snapshot().cards[0]));
+  stop();
+  assert.equal(hosts.size, 1);
+  const stopAgain = directory.subscribe(() => {});
+  await Promise.resolve();
+  observer.snapshot({ entries: [], pageInfo: { hasMore: false } });
+  stopAgain();
+  assert.equal(hosts.size, 0);
+});
+
 test("directory retries transient setup and stops retrying after its budget", { timeout: 5000 }, async (t) => {
   const transient = new Error("Transport closed (code 1006)");
   let attempts = 0;
@@ -277,7 +699,7 @@ test("directory retries transient setup and stops retrying after its budget", { 
   await new Promise<void>((resolve, reject) => {
     t.after(observeLiveQuestions(agents, host, (cards, complete, error) => {
       if (error) return reject(error);
-      assert.equal(complete, true);
+      if (!complete) return;
       assert.equal(cards.length, 1);
       resolve();
     }));
@@ -286,7 +708,9 @@ test("directory retries transient setup and stops retrying after its budget", { 
 
   failing = true;
   const error = await new Promise<Error | undefined>((resolve) => {
-    t.after(observeLiveQuestions(agents, host, (_cards, _complete, failure) => resolve(failure)));
+    t.after(observeLiveQuestions(agents, host, (_cards, _complete, failure) => {
+      if (failure) resolve(failure);
+    }));
   });
   assert.match(error?.message ?? "", /Could not load live questions/);
   assert.equal(attempts, 6);

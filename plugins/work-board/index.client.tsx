@@ -1,5 +1,5 @@
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardCommands } from "./client/commands";
 import { FileViewer } from "./client/file-viewer";
@@ -9,8 +9,18 @@ import { OwnerWaitBadge, ownerWaitIcon } from "./client/owner-wait-badge";
 import { BoardPill } from "./client/pills";
 import { QueueScreen } from "./client/queue";
 import { choiceActions, queueActionScope } from "./client/queue-data";
+import { useQueueSource } from "./client/queue-source";
 import { BoardAppearance } from "./client/ui";
 import { agentPanelId, fileScreenId, goalScreenId, queueScreenId, screenId } from "./client/scope";
+
+function QueueSidebar({ host, currentScreen, openScreen }: PluginSidebarItemProps) {
+  const { attention } = useQueueSource(host.id);
+  const count = attention.waiting;
+  return <SidebarRow icon="LayoutGrid" active={currentScreen?.screenId === queueScreenId}
+    trailing={count > 0 ? <WorkspaceRowBadge tone="warning" label={String(count)}
+      accessibilityLabel={`${count} waiting on you`} /> : undefined}
+    onPress={() => openScreen({ screenId: queueScreenId })} />;
+}
 
 export default function contribute(client: PluginClientContext) {
   const removers = [
@@ -49,10 +59,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSidebarHeaderItem({
       id: "work-board", title: "Work board",
-      Component: ({ currentScreen, openScreen }: PluginSidebarItemProps) => {
-        return <SidebarRow icon="LayoutGrid" active={currentScreen?.screenId === queueScreenId}
-          onPress={() => openScreen({ screenId: queueScreenId })} />;
-      },
+      Component: QueueSidebar,
     }),
     client.addAgentPanel({
       id: agentPanelId, title: "Work board", icon: "LayoutGrid",

@@ -1,66 +1,73 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import { useActionHandler, useActionScope, useAgent, useHosts, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { View } from "react-native";
+import { ScrollView, View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
 import { linkedDesignReview, openDesignReview } from "./design-review";
 import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
-import { goalLabelsByDeliverable, goalStatusSummary } from "./goal-data";
-import { Later } from "./later";
+import { goalLabelsByDeliverable } from "./goal-data";
+import { LaterRow } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
-import { observeLiveQuestions } from "./live-question-directory";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
-import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueItemSummary, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
-import { QueueChoices, QueueLayout } from "./queue-layout";
+import {
+  checkOutcome, choiceActions, mergeQueue, projectQueue, questionCopy, queueActionScope, queueConnectionState,
+  queueItemSummary, queueProjectFor, queueToday,
+  type MergeApprovalCard, type QueueAnswer, type QueueCard, type QueueProject,
+} from "./queue-data";
+import {
+  ProjectLabel, QueueBody, QueueCardHeader, QueueChoices, QueueCountControl, QueueDisclosure, QueueIndex, QueueLayout,
+  type QueuePager,
+} from "./queue-layout";
+import { globalQueueScope, useQueueSource } from "./queue-source";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
 import { age, Button, Card, Copy, Input, styles } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
-import type { MergeApprovalCard } from "./queue-data";
 
-const globalScope = { kind: "global" } as const;
+import { ownerQuestionSince } from "./view-data";
+
 const liveVerificationDelayMs = 4_000;
-type LiveDirectory = { cards: LiveCard[]; complete: boolean; error?: Error };
 
 export function QueueScreen(props: PluginScreenProps) {
   return <Surface {...props}><QueueContent key={props.host.id} {...props} /></Surface>;
 }
 
 function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScreenProps) {
-  const board = useBoardList(host.id, globalScope);
-  const goals = useGoalList({ scope: globalScope }, host.id);
+  const { board, boardCards, directory, live, online, projection, attention } = useQueueSource(host.id);
+  const goals = useGoalList({ scope: globalQueueScope }, host.id, online);
   const cache = useQueryClient();
   const { agents } = usePaseo();
-  const hostOnline = useHosts().find((candidate) => candidate.serverId === host.id)?.status === "online";
   const goalLabels = useMemo(() => goalLabelsByDeliverable(goals.data?.repositories ?? []), [goals.data]);
-  const goalSummary = goalStatusSummary(goals.data?.repositories ?? []);
-  const projection = useMemo(() => projectQueue(board.data?.repositories ?? [], goalLabels), [board.data, goalLabels]);
+  const [width, setWidth] = useState(0);
+  const compact = layout.compact || (width > 0 && width < 720);
+  const [tab, setTab] = useState<"waiting" | "later">("waiting");
+  const [project, setProject] = useState<QueueProject | null>(null);
+  const [selected, setSelected] = useState<string>();
+  const [showChecking, setShowChecking] = useState(false);
   const [skipped, setSkipped] = useState<ReadonlySet<string>>(() => new Set());
   const [lastAnswerKey, setLastAnswerKey] = useState<string>();
   const [showHistory, setShowHistory] = useState(false);
   const [historyLimit, setHistoryLimit] = useState(10);
+  const historyBoard = useBoardList(host.id, globalQueueScope, undefined, { enabled: online && showHistory });
+  const history = useMemo(() => showHistory && historyBoard.data
+    ? projectQueue(historyBoard.data.repositories).history.filter(({ repo }) => !project || repo.repository_key === project.key)
+    : [], [showHistory, historyBoard.data, project]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [approved, setApproved] = useState<MergeApprovalCard["approval"]>();
   const busy = useRef(false);
-  const [live, setLive] = useState<LiveDirectory>();
-  const [liveRefresh, setLiveRefresh] = useState(0);
-  const latestLive = useRef<LiveDirectory | undefined>(undefined);
   const checkTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const mounted = useRef(false);
-  const submitted = useRef(new Set<string>());
-  const [liveStatuses, setLiveStatuses] = useState<ReadonlyMap<string, "waiting" | "unconfirmed">>(new Map());
-  const [changed, setChanged] = useState<ReadonlyMap<string, string>>(new Map());
   const listApprovals = useRpc(boardMergeApprovalsRpc);
   const approveMerge = useRpc(boardMergeApproveRpc);
   const approvalsKey = [...boardKey(host.id), "merge-approvals"];
   const approvals = useBoardQuery(host.id, {
-    queryKey: approvalsKey, queryFn: () => listApprovals({}), refetchInterval: boardRefreshMs,
+    queryKey: approvalsKey, queryFn: () => listApprovals({}), enabled: online, refetchInterval: boardRefreshMs,
   });
 
   useEffect(() => {
@@ -69,34 +76,44 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       mounted.current = false;
       for (const timer of checkTimers.current.values()) clearTimeout(timer);
       checkTimers.current.clear();
+      directory.interruptSubmissions();
     };
-  }, []);
+  }, [directory]);
 
   useEffect(() => {
-    setLive(undefined);
-    if (!hostOnline) return;
-    const stop = observeLiveQuestions(agents, host.id, (cards, complete, error) => {
-      const directory = { cards, complete, error };
-      latestLive.current = directory;
-      setLive(directory);
-    });
-    return () => {
-      latestLive.current = undefined;
-      stop();
-    };
-  }, [agents, host.id, hostOnline, liveRefresh]);
+    if (online) return;
+    for (const timer of checkTimers.current.values()) clearTimeout(timer);
+    checkTimers.current.clear();
+    directory.interruptSubmissions();
+  }, [directory, online]);
 
-  const liveCards = live?.cards.filter(({ key, form }) => !form || changed.get(key) !== form.signature) ?? [];
-  const boardCards = live?.complete || live?.error ? projection.cards : projection.cards.filter(({ kind }) => kind === "question");
-  const { card, skippedCount } = queueTurn(mergeQueue(boardCards, liveCards,
-    approvals.isSuccess ? approvals.data.approvals : []), skipped);
-  const currentGoal = card && card.kind !== "live" && goalLabels.get(`${card.repo.repository_key}/${card.item.deliverable}`);
+  const allCards = mergeQueue(boardCards, live.cards, online ? approvals.data?.approvals : undefined);
+  const projectMatches = (key: string) => !project || key === project.key;
+  const filtered = allCards.filter((row) => projectMatches(queueProjectFor(row, attention.projectForCard).key));
+  const available = filtered.filter(({ key }) => !skipped.has(key));
+  const card = available.find(({ key }) => key === selected) ?? available[0];
+  const skippedCount = filtered.length - available.length;
+  const index = card ? available.indexOf(card) : 0;
+  const laterRows = projection.later.filter(({ project: rowProject }) => projectMatches(rowProject.key));
+  const connection = queueConnectionState(online, board, live);
+  const pager: QueuePager = {
+    index, size: available.length, disabled: pending,
+    previous: index > 0 ? () => select(available[index - 1].key) : undefined,
+    next: index + 1 < available.length ? () => select(available[index + 1].key) : undefined,
+  };
+  const displayedProjects = attention.projects.filter((row) => row[tab] || row.key === project?.key);
+  if (project && !displayedProjects.some((row) => row.key === project.key)) {
+    displayedProjects.push({ ...project, waiting: 0, later: 0 });
+  }
+  displayedProjects.sort((a, b) => b[tab] - a[tab] || a.label.localeCompare(b.label));
+  const currentGoal = card?.kind === "question" || card?.kind === "wait"
+    ? goalLabels.get(`${card.repo.repository_key}/${card.item.deliverable}`) : undefined;
   const lastAnswer = projection.answers.find(({ key }) => key === lastAnswerKey);
   const today = board.data?.ownerTimezone
     ? queueToday(board.data.repositories, Date.now(), board.data.ownerTimezone) : null;
 
   async function act(run: () => Promise<unknown>) {
-    if (busy.current) return;
+    if (!online || busy.current) return;
     busy.current = true;
     setPending(true);
     setError(undefined);
@@ -110,10 +127,29 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
     }
   }
 
-  function skip(key: string) {
+  function select(key?: string) {
     if (busy.current) return;
     setError(undefined);
+    setSelected(key);
+  }
+
+  function skip(key: string) {
+    if (busy.current) return;
+    select(available[index + 1]?.key ?? available[0]?.key);
     setSkipped((current) => new Set([...current, key]));
+  }
+
+  function switchTab(next: "waiting" | "later") {
+    if (busy.current || tab === next) return;
+    select();
+    setProject(null);
+    setTab(next);
+  }
+
+  function filter(next: QueueProject | null) {
+    if (busy.current) return;
+    select();
+    setProject(next);
   }
 
   function approve(card: MergeApprovalCard) {
@@ -132,109 +168,146 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
 
   function answerLive(target: LiveCard, answers: readonly LiveAnswer[]) {
     const signature = target.form?.signature;
-    if (!signature || submitted.current.has(target.key)) return;
+    if (!signature || directory.submissionStatus(target) || directory.submissionBlock(target)) return;
     void act(async () => {
-      const result = await submitLiveQuestion(agents, target, answers, () =>
-        latestLive.current?.cards.some(({ key, form }) => key === target.key && form?.signature === signature) === true);
-      if (!mounted.current) return;
-      if (result === "changed") {
-        setChanged((current) => new Map(current).set(target.key, signature));
-      } else if (result === "waiting" || result === "unconfirmed") {
-        submitted.current.add(target.key);
-        const observedGone = () => {
-          const directory = latestLive.current;
-          return directory?.complete === true && !directory.cards.some(({ key }) => key === target.key);
-        };
-        if (!observedGone()) setLiveStatuses((current) => new Map(current).set(target.key, result));
-        if (result === "waiting" && !observedGone()) {
-          const timer = setTimeout(async () => {
-            const outcome = observedGone() ? "gone" : await checkLiveDispatch(agents, target);
-            if (checkTimers.current.get(target.key) !== timer) return;
-            checkTimers.current.delete(target.key);
-            if (observedGone() || outcome === "gone") {
-              setChanged((current) => new Map(current).set(target.key, signature));
-              setLiveStatuses((current) => {
-                const next = new Map(current);
-                next.delete(target.key);
-                return next;
-              });
-            } else {
-              setLiveStatuses((current) => new Map(current).set(target.key, "unconfirmed"));
-            }
-          }, liveVerificationDelayMs);
-          checkTimers.current.set(target.key, timer);
+      const stillVisible = () => directory.snapshot().cards.some(({ key, form }) =>
+        key === target.key && form?.signature === signature);
+      let attempt: ReturnType<typeof directory.beginSubmission>;
+      const result = await submitLiveQuestion(agents, target, answers, stillVisible, () => {
+        attempt = directory.beginSubmission(target);
+        return Boolean(attempt);
+      });
+      if (result === "changed" && mounted.current && stillVisible()) directory.hide(target.key, signature);
+      if (!attempt || (result !== "waiting" && result !== "unconfirmed")) return;
+      const waiting = directory.finishSubmission(attempt, result);
+      if (!waiting || !mounted.current) return;
+      const submitted = attempt;
+      const timerKey = submitted.key;
+      const timer = setTimeout(async () => {
+        if (checkTimers.current.get(timerKey) !== timer) return;
+        if (!directory.isWaiting(submitted)) {
+          checkTimers.current.delete(timerKey);
+          return;
         }
-      }
+        const outcome = await checkLiveDispatch(agents, target);
+        if (checkTimers.current.get(timerKey) !== timer) return;
+        checkTimers.current.delete(timerKey);
+        if (!directory.isWaiting(submitted)) return;
+        if (outcome === "gone") directory.hide(target.key, signature);
+        directory.markUnconfirmed(submitted);
+      }, liveVerificationDelayMs);
+      checkTimers.current.set(timerKey, timer);
     });
   }
 
-  return <QueueLayout compact={layout.compact}>
-    <View style={styles.split}>
-      <Copy heading="page">Queue</Copy>
-      <View style={styles.row}>
-        <Button label="Projects" press={() => openScreen({ screenId })} />
-        <Button label="Goals" press={() => openScreen({ screenId: goalScreenId })} />
-        <Button label={board.isFetching || approvals.isFetching ? "Refreshing…" : "Refresh"}
-          disabled={board.isFetching || approvals.isFetching || pending} press={() => {
-            setError(undefined);
-            void board.refetch();
-            void goals.refetch();
-            void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "preview"] });
-            latestLive.current = undefined;
-            setLive(undefined);
-            setChanged(new Map());
-            setLiveRefresh((current) => current + 1);
-            void approvals.refetch();
-          }} />
+  const activeProject = card && queueProjectFor(card, attention.projectForCard);
+  const chips = <>
+    <QueueCountControl label="All projects" count={attention[tab]} selected={!project}
+      disabled={pending} press={() => filter(null)} />
+    {displayedProjects.map((row) => <QueueCountControl key={row.key} label={row.label} count={row[tab]}
+      projectKey={row.key} selected={project?.key === row.key} disabled={pending} press={() => filter(row)} />)}
+  </>;
+  return <View style={{ width: "100%" }} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
+    <QueueLayout compact={compact}>
+      <View style={styles.split}>
+        <Copy heading="page">Queue</Copy>
+        <View style={styles.row}>
+          <Button label="Projects" quiet press={() => openScreen({ screenId })} />
+          <Button label={board.isFetching || approvals.isFetching ? "Refreshing…" : "Refresh"}
+            quiet disabled={!online || board.isFetching || approvals.isFetching || pending} press={() => {
+              setError(undefined);
+              void board.refetch();
+              if (showHistory) void historyBoard.refetch();
+              void goals.refetch();
+              void cache.invalidateQueries({ queryKey: [...boardKey(host.id), "preview"] });
+              directory.refresh();
+              void approvals.refetch();
+            }} />
+        </View>
       </View>
-    </View>
-    {board.isError && <Copy tone="warning">{errorText(board.error)}</Copy>}
-    {live?.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
-    {(approvals.isError || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
-    {approved && <View accessibilityLiveRegion="polite">
-      <Copy tone="success">Approved {approved.repository} #{approved.number} at {approved.head}</Copy>
-    </View>}
-    {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
-    {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
-    {currentGoal && <Copy tone="muted"><BoardLinks text={currentGoal.title}
-      target={{ scope: globalScope, goalId: currentGoal.goalId, repositoryKey: currentGoal.repositoryKey }} /> · {currentGoal.status}</Copy>}
-    {lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
-    {card?.kind === "merge-approval" ? <ApproveMergeCard key={`${card.key}/${card.approval.revision}/${card.approval.approver}`}
-      card={card} busy={pending} approve={() => approve(card)} skip={() => skip(card.key)} />
-      : card?.kind === "live" ? <LiveQuestionCard key={card.key} card={card} busy={pending}
-      status={liveStatuses.get(card.key) ?? (submitted.current.has(card.key) ? "unconfirmed" : undefined)}
-      answer={(answers) => answerLive(card, answers)}
-      skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />
-      : card ? <CurrentCard key={card.key} card={card} hostId={host.id} desktop={layout.platform === "web"}
-        navigation={navigation} busy={pending} act={act} skip={() => skip(card.key)}
-        answering={() => setLastAnswerKey(card.key)} />
-      : board.data && live?.complete && !board.isError && !live.error ? <Card><Copy heading="section">
-        {skippedCount ? "You’ve reached the end of Queue" : "Nothing needs you"}
-      </Copy></Card> : (board.isFetching || (!live?.complete && !live?.error)) && <Copy tone="muted">Loading Queue…</Copy>}
-    {skippedCount > 0 && <View style={styles.row}>
-      <Button label={`Revisit skipped (${skippedCount})`} disabled={pending}
-        press={() => { setError(undefined); setSkipped(new Set()); }} />
-    </View>}
-    <Later rows={projection.later} theme={theme} />
-    {projection.answers.length > 0 && <View style={styles.stack}>
-      <View style={styles.row}>
-        <Button label={showHistory ? "Hide answer history" : "Answer history"} selected={showHistory}
-          press={() => setShowHistory(!showHistory)} />
-      </View>
-      {showHistory && projection.answers.slice(0, historyLimit).map((row) => <Card key={row.key} muted>
-        <Copy tone="muted"><BoardLinks text={queueItemSummary(row.repo, row.item, goalLabels)} target={itemFileTarget(row.item)} /></Copy>
-        <Copy><BoardLinks text={row.question.text} target={itemFileTarget(row.item)} /></Copy>
-        <Copy tone="muted"><BoardLinks text={row.question.answer.text} target={itemFileTarget(row.item)} /></Copy>
-        <AnswerStatus row={row} />
-      </Card>)}
-      {showHistory && projection.answers.length > historyLimit && <View style={styles.row}>
-        <Button label="Show more" press={() => setHistoryLimit(historyLimit + 10)} />
+      {!online && <View accessibilityLiveRegion="polite">
+        <Copy tone="warning">This host is offline. Reconnect to act on Queue items.</Copy>
       </View>}
-    </View>}
-    {today ? <Copy tone="muted">{today.answered} answered today · {today.shipped} shipped today</Copy>
-      : board.data && <Copy tone="warning">Check the board owner time zone to see today’s totals.</Copy>}
-    {goalSummary && <Copy tone="muted">Goals · {goalSummary}</Copy>}
-  </QueueLayout>;
+      <View style={styles.row}>
+        <QueueCountControl label="Waiting on you" count={attention.waiting} selected={tab === "waiting"}
+          disabled={pending} press={() => switchTab("waiting")} />
+        <QueueCountControl label="Later" count={attention.later} selected={tab === "later"}
+          disabled={pending} press={() => switchTab("later")} />
+      </View>
+      {displayedProjects.length > 0 && (compact
+        ? <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6, paddingVertical: 2 }}>{chips}</ScrollView>
+        : <View style={styles.row}>{chips}</View>)}
+      {projection.checking.length > 0 && <QueueDisclosure
+        label={`Being checked (${projection.checking.length})${project ? " · All projects" : ""}`}
+        expanded={showChecking} press={() => setShowChecking(!showChecking)}>
+        {projection.checking.map(({ key, repo, item, question }) => <Card key={key} muted>
+          <ProjectLabel project={{ key: repo.repository_key, label: repo.project }} />
+          <Copy heading="item"><BoardLinks text={questionCopy(question).headline} target={itemFileTarget(item)} /></Copy>
+          <Copy tone="muted"><BoardLinks text={item.title} target={itemFileTarget(item)} /> · {question.id}</Copy>
+        </Card>)}
+      </QueueDisclosure>}
+      {online && board.isError && <Copy tone="warning">{errorText(board.error)}</Copy>}
+      {online && live.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
+      {online && (approvals.isError || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
+      {approved && <View accessibilityLiveRegion="polite">
+        <Copy tone="success">Approved {approved.repository} #{approved.number} at {approved.head}</Copy>
+      </View>}
+      {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
+      {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
+      {lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
+      {tab === "later" ? (laterRows.length
+        ? laterRows.map((row) => <LaterRow key={row.key} row={row} theme={theme} />)
+        : <QueueEmpty connection={connection} label="Nothing scheduled for later" />)
+        : card && activeProject ? <QueueBody index={!compact && <QueueIndex cards={available}
+          projectForCard={attention.projectForCard} selected={card.key} disabled={pending} select={select} />}>
+          {card.kind === "merge-approval" ? <ApproveMergeCard key={`${card.key}/${card.approval.revision}/${card.approval.approver}`}
+            card={card} project={activeProject} pager={pager} busy={pending} approve={() => approve(card)} skip={() => skip(card.key)} />
+            : card.kind === "live" ? <LiveQuestionCard key={card.key} card={card} project={activeProject} pager={pager} busy={pending}
+              status={directory.submissionStatus(card)}
+              submissionBlock={card.form ? directory.submissionBlock(card) : undefined}
+              answer={(answers) => answerLive(card, answers)}
+              skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />
+              : <CurrentCard key={card.key} card={card} project={activeProject} pager={pager} goal={currentGoal}
+                hostId={host.id} desktop={layout.platform === "web"} navigation={navigation}
+                busy={pending} readOnly={!online} act={act} skip={() => skip(card.key)} answering={() => setLastAnswerKey(card.key)} />}
+        </QueueBody> : <QueueEmpty connection={connection}
+          label={skippedCount ? "You’ve reached the end of Queue" : projection.checking.some(({ repo }) => projectMatches(repo.repository_key))
+            ? "No decisions ready while agents check these questions" : "Nothing needs you"} />}
+      {tab === "waiting" && skippedCount > 0 && <View style={styles.row}>
+        <Button label={`Revisit skipped (${skippedCount})`} quiet disabled={pending}
+          press={() => { select(); setSkipped(new Set()); }} />
+      </View>}
+      <QueueDisclosure label="Question history"
+        expanded={showHistory} press={() => setShowHistory(!showHistory)}>
+        {online && historyBoard.isError && <Copy tone="warning">{errorText(historyBoard.error)}</Copy>}
+        {online && historyBoard.isPending && <Copy tone="muted">Loading question history…</Copy>}
+        {!online && !historyBoard.data && <Copy tone="muted">Reconnect to load question history.</Copy>}
+        {historyBoard.isSuccess && !history.length && <Copy tone="muted">No question history</Copy>}
+        {history.slice(0, historyLimit).map((row) => <Card key={row.key} muted>
+          <Copy tone="muted"><BoardLinks text={queueItemSummary(row.repo, row.item, goalLabels)} target={itemFileTarget(row.item)} /></Copy>
+          <Copy><BoardLinks text={row.question.text} target={itemFileTarget(row.item)} /></Copy>
+          {row.question.answer && <Copy tone="muted">{row.question.answer.other && "Other: "}
+            <BoardLinks text={row.question.answer.text} target={itemFileTarget(row.item)} />
+          </Copy>}
+          {row.question.resolution && <Copy tone="muted"><BoardLinks text={row.question.resolution.note}
+            target={itemFileTarget(row.item)} /></Copy>}
+          {"delivery" in row && <AnswerStatus row={row} />}
+        </Card>)}
+        {history.length > historyLimit && <Button label="Show more" quiet press={() => setHistoryLimit(historyLimit + 10)} />}
+      </QueueDisclosure>
+      {today ? <Copy tone="muted">{today.answered} answered today · {today.shipped} shipped today</Copy>
+        : board.data && <Copy tone="warning">Check the board owner time zone to see today’s totals.</Copy>}
+      <View style={styles.row}>
+        <Button label={`Goals · ${attention.waiting} waiting on you · ${attention.later} later`}
+          quiet press={() => openScreen({ screenId: goalScreenId })} />
+      </View>
+    </QueueLayout>
+  </View>;
+}
+
+function QueueEmpty({ connection, label }: { connection: ReturnType<typeof queueConnectionState>; label: string }) {
+  if (connection === "ready") return <Card><Copy heading="section">{label}</Copy></Card>;
+  return connection === "loading" ? <Copy tone="muted">Loading Queue…</Copy> : null;
 }
 
 function AnswerStatus({ row }: { row: QueueAnswer }) {
@@ -244,18 +317,24 @@ function AnswerStatus({ row }: { row: QueueAnswer }) {
   </View>;
 }
 
-function AskingAgent({ agentId, fallbackRole, title }: { agentId: string; fallbackRole?: string | null; title?: string }) {
+function AskingAgent({ agentId, fallbackRole, title, since }: {
+  agentId: string; fallbackRole?: string | null; title?: string; since: string;
+}) {
   const name = useAgent(agentId, (agent) => agent.title);
   const role = useAgent(agentId, (agent) => agent.labels.role);
-  return <Copy tone="muted" lines={1}>{title || name || agentId}{(role || fallbackRole) && ` · ${role || fallbackRole}`}</Copy>;
+  return <Copy tone="muted">{title || name || role || fallbackRole || "Board agent"} · {age(since)}</Copy>;
 }
 
-function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answering }: {
+function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, busy, readOnly, act, skip, answering }: {
   card: QueueCard;
+  project: QueueProject;
+  pager: QueuePager;
+  goal?: { title: string; goalId: string; repositoryKey: string };
   hostId: string;
   desktop: boolean;
   navigation: PluginScreenProps["navigation"];
   busy: boolean;
+  readOnly: boolean;
   act: (run: () => Promise<unknown>) => Promise<void>;
   skip: () => void;
   answering: () => void;
@@ -267,10 +346,12 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
   const files = itemFileTarget(item);
   const actionTarget = target && { ...target, revision: item.updated_at };
   const [draft, setDraft] = useState("");
+  const [writingOther, setWritingOther] = useState(false);
   const [scheduling, setScheduling] = useState(false);
   const [date, setDate] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
-  const preview = usePreview(actionTarget && question
+  const [showBackground, setShowBackground] = useState(false);
+  const preview = usePreview(!readOnly && actionTarget && question
     ? { ...actionTarget, kind: "answer", questionId: question.id } : null);
   const delivery = useDelivery(preview);
   const recipients = confirmation(preview);
@@ -287,27 +368,33 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
     onSuccess: ({ item: updated }) => { updateBoardItem(cache, hostId, updated); },
     onSettled: () => { refreshBoardLists(cache, hostId); },
   });
-  const accept = !!(actionTarget && question && recipients) && !busy && !scheduling;
+  const locked = busy || readOnly;
+  const accept = !!(actionTarget && question && recipients) && !locked && !scheduling;
   const scope = useActionScope(queueActionScope, { active: desktop && accept && !inputFocused });
   const agentId = question?.asked_by ?? item.owner;
   const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
     !answer && (state === "with_owner" || derived?.scheduled));
-  const since = card.kind === "question" ? `Asked ${age(card.question.asked_at)}` : `Waiting ${age(card.wait.since)}`;
-  const context = item.next || (item.goal !== item.title && item.goal) || since;
+  const since = card.kind === "question" ? ownerQuestionSince(card.question) : card.wait.since;
+  const linked = question?.id === item.owner_wait?.question_id ? item.owner_wait : null;
+  const otherWait = Boolean(question && item.owner_wait?.question_id && !linked);
+  const check = question?.agent_check;
+  const content = question ? questionCopy(question) : { headline: card.kind === "wait" ? card.wait.reason : "", details: "", parts: [] };
+  const context = [...new Set([linked?.reason, otherWait ? undefined : item.next, item.goal !== item.title ? item.goal : undefined])]
+    .filter((text): text is string => Boolean(text && text !== content.headline && text !== question?.text));
   const notBefore = date.trim();
   const validDate = boardNotBefore.safeParse(notBefore).success;
 
-  function answer(text: string) {
+  function answer(text: string, other?: true) {
     if (!accept || !actionTarget || !recipients || !question || !text.trim()) return;
     void act(() => {
       answering();
       return delivery.mutateAsync({ ...actionTarget, kind: "answer", questionId: question.id,
-        text, confirmedRecipients: recipients });
+        text, other, confirmedRecipients: recipients });
     });
   }
 
   function saveLater() {
-    if (!actionTarget || !validDate || busy) return;
+    if (!actionTarget || !validDate || locked) return;
     const input = card.kind === "question"
       ? { ...actionTarget, kind: "defer-question" as const, questionId: card.question.id, notBefore }
       : { ...actionTarget, kind: "defer-wait" as const, waitSince: card.wait.since, notBefore };
@@ -315,22 +402,41 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
   }
 
   function markDone() {
-    if (!actionTarget || card.kind !== "wait" || busy) return;
+    if (!actionTarget || card.kind !== "wait" || locked) return;
     void act(() => action.mutateAsync({ ...actionTarget, kind: "done", waitSince: card.wait.since }));
   }
 
   function reviewDesign() {
-    if (!designReview || busy || !navigation?.openBrowser) return;
+    if (!designReview || locked || !navigation?.openBrowser) return;
     void act(async () => openDesignReview(navigation, designReview, hostId));
   }
 
   return <Card>
-    <Copy tone="muted">{card.repo.project}</Copy>
-    <Copy heading="section"><BoardLinks text={item.title} target={files} /></Copy>
-    {agentId ? <AskingAgent agentId={agentId} title={primary?.title}
-      fallbackRole={agentId === item.owner ? item.role : null} /> : item.role && <Copy tone="muted">{item.role}</Copy>}
-    <Copy heading="item"><BoardLinks text={card.kind === "question" ? card.question.text : card.wait.reason} target={files} /></Copy>
-    <Copy tone="muted" lines={1}><BoardLinks text={context} target={files} /></Copy>
+    <QueueCardHeader project={project} pager={pager}>
+      {agentId ? <AskingAgent agentId={agentId} title={primary?.title} since={since}
+        fallbackRole={agentId === item.owner ? item.role : null} />
+        : <Copy tone="muted">{item.role ? `${item.role} · ` : ""}{age(since)}</Copy>}
+    </QueueCardHeader>
+    <Copy tone="muted">
+      {goal && <><BoardLinks text={goal.title}
+        target={{ scope: globalQueueScope, goalId: goal.goalId, repositoryKey: goal.repositoryKey }} /> › </>}
+      <BoardLinks text={item.title} target={files} />
+    </Copy>
+    <Copy heading="section"><BoardLinks text={content.headline} target={files} /></Copy>
+    {content.details && <Copy><BoardLinks text={content.details} target={files} /></Copy>}
+    {content.parts.length > 0 && <View role="list" style={styles.stack}>
+      {content.parts.map((part, partIndex) => <View role="listitem" key={partIndex} style={{ flexDirection: "row", gap: 6 }}>
+        <Copy>{String.fromCharCode(97 + partIndex)}.</Copy>
+        <View style={{ flex: 1, minWidth: 0 }}><Copy><BoardLinks text={part} target={files} /></Copy></View>
+      </View>)}
+    </View>}
+    {check && <Copy tone={check.state === "confirmed" ? "success" : "warning"}>{checkOutcome[check.state]}
+      {check.note && check.note !== checkOutcome[check.state] && <> · <BoardLinks text={check.note} target={files} /></>}
+    </Copy>}
+    {context.length > 0 && <QueueDisclosure label="Background" expanded={showBackground}
+      press={() => setShowBackground(!showBackground)}>
+      {context.map((text) => <Copy key={text}><BoardLinks text={text} target={files} /></Copy>)}
+    </QueueDisclosure>}
     {item.owner_wait?.design_preview_status && question?.id === item.owner_wait.question_id &&
       <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
     {designReview && !navigation?.openBrowser &&
@@ -340,31 +446,35 @@ function CurrentCard({ card, hostId, desktop, navigation, busy, act, skip, answe
     {question && !scheduling && <>
       {question.choices.slice(0, choiceActions.length).map((choice, index) => <ChoiceBinding key={index}
         id={choiceActions[index]} scope={scope} enabled={desktop && accept && !inputFocused} answer={() => answer(choice)} />)}
-      {target && preview.isError ? <Copy tone="warning">{errorText(preview.error)}</Copy>
-        : target && !recipients && <Copy tone="muted">Checking recipient…</Copy>}
-      <QueueChoices choices={question.choices} target={files} disabled={!accept} answer={answer} />
-      {question.free_text_allowed && <View style={styles.stack}>
-        <Input label="Your answer" value={draft} change={setDraft} focus={setInputFocused} disabled={!accept} />
+      {!readOnly && (target && preview.isError ? <Copy tone="warning">{errorText(preview.error)}</Copy>
+        : target && !recipients && <Copy tone="muted">Checking recipient…</Copy>)}
+      <QueueChoices choices={question.choices} details={question.choice_details} target={files} disabled={!accept} answer={answer} />
+      {question.free_text_allowed && question.choices.length > 0 && <Button label="Other…" quiet
+        selected={writingOther} disabled={!accept} press={() => setWritingOther(!writingOther)} />}
+      {question.free_text_allowed && (writingOther || !question.choices.length) && <View style={styles.stack}>
+        <Input label={writingOther ? "Other answer" : "Your answer"} value={draft}
+          change={setDraft} focus={setInputFocused} disabled={!accept} />
         <View style={styles.row}>
-          <Button label="Send answer" primary disabled={!accept || !draft.trim()} press={() => answer(draft)} />
+          <Button label="Send answer" primary disabled={!accept || !draft.trim()}
+            press={() => answer(draft, question.choices.length ? true : undefined)} />
         </View>
       </View>}
     </>}
     {scheduling ? <View style={styles.stack}>
       <Copy tone="muted">Use the project’s owner time zone. A date alone starts at midnight.</Copy>
       <Input label="Not before" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM"
-        value={date} change={setDate} disabled={busy} singleLine />
+        value={date} change={setDate} disabled={locked} singleLine />
       <View style={styles.row}>
-        <Button label="Schedule" primary disabled={busy || !validDate || !target} press={saveLater} />
+        <Button label="Schedule" primary disabled={locked || !validDate || !target} press={saveLater} />
         <Button label="Cancel" disabled={busy} press={() => { setScheduling(false); setInputFocused(false); }} />
       </View>
     </View> : <View style={styles.row}>
-      {card.kind === "wait" && <Button label="Done" primary disabled={busy || !target || doneBlocked} press={markDone} />}
-      <Button label="Later" disabled={busy || !target} press={() => setScheduling(true)} />
-      {designReview && <Button label="Review design" disabled={busy || !navigation?.openBrowser} press={reviewDesign} />}
-      <ChatButton target={agentId ? target : null} disabled={busy}
+      {card.kind === "wait" && <Button label="Done" primary disabled={locked || !target || doneBlocked} press={markDone} />}
+      <Button label="Later" quiet disabled={locked || !target} press={() => setScheduling(true)} />
+      {designReview && <Button label="Review design" disabled={locked || !navigation?.openBrowser} press={reviewDesign} />}
+      <ChatButton target={agentId ? target : null} quiet disabled={locked}
         destination={question ? { kind: "asker", questionId: question.id } : { kind: "owner" }} />
-      <Button label="Skip" disabled={busy} press={skip} />
+      <Button label="Skip" quiet disabled={busy} press={skip} />
     </View>}
   </Card>;
 }

@@ -1,8 +1,10 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import { boardCodeAndLinkSpans } from "../shared/board-links";
 import type { FileTarget } from "../shared/file-preview";
-import type { Repository } from "./data";
+import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
+import type { LiveDirectory } from "./live-question-directory";
 import type { LiveCard } from "./live-questions";
 import { laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder, visibleOwnerWait } from "./view-data";
 
@@ -12,10 +14,16 @@ type ItemRow = { repo: Repository; item: BoardItem; key: string };
 export type QueueCard = ItemRow & (
   { kind: "question"; question: Question } | { kind: "wait"; wait: OwnerWait }
 );
+type QueueQuestion = Extract<QueueCard, { kind: "question" }>;
 type Approval = RpcOutput<typeof boardMergeApprovalsRpc>["approvals"][number];
 export type MergeApprovalCard = ItemRow & { kind: "merge-approval"; approval: Approval; wait: OwnerWait };
 type AnswerRow = ItemRow & { question: Question & { answer: NonNullable<Question["answer"]> } };
 export type QueueAnswer = AnswerRow & { delivery: string; tone: "success" | "warning"; shipped: boolean };
+type QueueResolution = ItemRow & { question: Question & { resolution: NonNullable<Question["resolution"]> } };
+export type QueueHistory = QueueAnswer | QueueResolution;
+export type ActiveQueueCard = QueueCard | MergeApprovalCard | LiveCard;
+export type QueueProject = { key: string; label: string };
+const unknownProject: QueueProject = { key: "unknown", label: "Unknown project" };
 
 function recordedAnswer(row: AnswerRow): QueueAnswer {
   const { item, question } = row;
@@ -37,16 +45,23 @@ export function queueItemSummary(repo: Repository, item: BoardItem, labels?: Ret
 }
 
 export function projectQueue(repositories: readonly Repository[], goalLabels?: ReturnType<typeof goalLabelsByDeliverable>) {
-  const questions: (QueueCard & { kind: "question" })[] = [];
+  const questions: QueueQuestion[] = [];
+  const checking: QueueQuestion[] = [];
   const waits: (QueueCard & { kind: "wait" })[] = [];
-  const later: (ReturnType<typeof laterRows>[number] & { title: string; target: FileTarget })[] = [];
+  const later: (ReturnType<typeof laterRows>[number] & { title: string; target: FileTarget; project: QueueProject })[] = [];
   const answers: QueueAnswer[] = [];
+  const resolved: QueueResolution[] = [];
   for (const repo of repositories) {
     for (const item of repo.items) {
       for (const question of item.questions) {
         if (question.answer) {
           answers.push(recordedAnswer({ repo, item, question: { ...question, answer: question.answer },
             key: questionKey(item, question.id) }));
+        } else if (question.resolution) {
+          resolved.push({ repo, item, question: { ...question, resolution: question.resolution },
+            key: questionKey(item, question.id) });
+        } else if (question.agent_check?.state === "checking" && item.status !== "done") {
+          checking.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
         }
       }
       if (item.status === "done") continue;
@@ -58,7 +73,7 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
       }
       for (const row of laterRows(item)) {
-        later.push({ ...row, title: queueItemSummary(repo, item, goalLabels),
+        later.push({ ...row, title: queueItemSummary(repo, item, goalLabels), project: boardProject(repo),
           target: { scope: { kind: "global" }, repositoryKey: item.repository_key, deliverable: item.deliverable } });
       }
     }
@@ -67,7 +82,167 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
   waits.sort((a, b) => urgentItemOrder(a.item, b.item));
   later.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   answers.sort((a, b) => Date.parse(b.question.answer.at) - Date.parse(a.question.answer.at));
-  return { cards: [...questions, ...waits], later, answers };
+  const history: QueueHistory[] = [...answers, ...resolved];
+  const stamp = ({ question }: QueueHistory) => Date.parse(question.answer?.at ?? question.resolution?.at ?? "");
+  history.sort((a, b) => stamp(b) - stamp(a));
+  checking.sort((a, b) => ownerQuestionOrder(a.question, b.question));
+  return { cards: [...prioritizeOwnerWait(questions), ...waits], later, checking, answers, history };
+}
+
+// Keep each deliverable's chronological slots, with its linked request first.
+function prioritizeOwnerWait(questions: QueueQuestion[]) {
+  const groups = new Map<BoardItem, QueueQuestion[]>();
+  for (const card of questions) {
+    const group = groups.get(card.item) ?? [];
+    groups.set(card.item, group);
+    group.push(card);
+  }
+  for (const [item, group] of groups) {
+    const linked = group.findIndex(({ question }) => question.id === item.owner_wait?.question_id);
+    if (linked > 0) group.unshift(...group.splice(linked, 1));
+  }
+  const positionByItem = new Map<BoardItem, number>();
+  return questions.map(({ item }) => {
+    const index = positionByItem.get(item) ?? 0;
+    positionByItem.set(item, index + 1);
+    return groups.get(item)![index];
+  });
+}
+
+function boardProject(repo: Repository): QueueProject {
+  return { key: repo.repository_key, label: repo.project };
+}
+
+export function queueProjectFor(card: ActiveQueueCard, projects: ReadonlyMap<string, QueueProject>) {
+  const key = card.kind === "merge-approval" ? questionKey(card.item, "wait/standalone") : card.key;
+  return projects.get(key) ?? (card.kind === "live" ? unknownProject : boardProject(card.repo));
+}
+
+export function queueAttention(
+  repositories: readonly Repository[],
+  workspaces: readonly QueueWorkspace[],
+  cards: readonly ActiveQueueCard[],
+  later: ReturnType<typeof projectQueue>["later"],
+) {
+  const byWorkspace = new Map<string, number>();
+  const byKey = new Map(repositories.map((repo) => [repo.repository_key, repo]));
+  const byProjectId = new Map<string, Repository | null>();
+  const workspaceById = new Map(workspaces.map((row) => [row.workspaceId, row]));
+  const checkoutKey = (repositoryKey: string, cwd: string) => JSON.stringify([repositoryKey, cwd]);
+  const byCheckout = new Map<string, string | null>();
+  for (const repo of repositories) {
+    if (repo.projectId) byProjectId.set(repo.projectId, byProjectId.has(repo.projectId) ? null : repo);
+  }
+  for (const { repositoryKey, cwd, workspaceId } of workspaces) {
+    const key = checkoutKey(repositoryKey, cwd);
+    byCheckout.set(key, byCheckout.has(key) ? null : workspaceId);
+  }
+  function workspaceId(card: ActiveQueueCard) {
+    return card.kind === "live" ? card.workspaceId
+      : byCheckout.get(checkoutKey(card.repo.repository_key, card.item.worktree));
+  }
+  const projects = new Map<string, QueueProject & { waiting: number; later: number }>();
+  const projectForCard = new Map<string, QueueProject>();
+  function count(project: QueueProject, tab: "waiting" | "later") {
+    const row = projects.get(project.key) ?? { ...project, waiting: 0, later: 0 };
+    row[tab]++;
+    projects.set(project.key, row);
+  }
+  for (const card of cards) {
+    const workspace = workspaceId(card);
+    let project: QueueProject;
+    if (card.kind === "live") {
+      const match = workspace && workspaceById.get(workspace);
+      const repo = (match ? byKey.get(match.repositoryKey) : undefined)
+        ?? (card.projectKey ? byProjectId.get(card.projectKey) : undefined);
+      project = repo ? boardProject(repo) : card.projectKey
+        ? { key: `paseo:${card.projectKey}`, label: card.project || unknownProject.label }
+        : unknownProject;
+    } else project = boardProject(card.repo);
+    projectForCard.set(card.key, project);
+    count(project, "waiting");
+    if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
+  }
+  for (const { project } of later) count(project, "later");
+  return { waiting: cards.length, later: later.length, projects: [...projects.values()],
+    projectForCard, byWorkspace };
+}
+
+const emptyBoard: BoardList = { repositories: [] };
+export const offlineLive: LiveDirectory = { cards: [], complete: false };
+
+export function queueConnectionState(
+  online: boolean, board: { isSuccess: boolean; isPending: boolean; isFetching: boolean }, live: LiveDirectory,
+) {
+  if (!online) return "offline";
+  if (board.isSuccess && live.complete && !live.error) return "ready";
+  if (board.isPending || board.isFetching || (!live.complete && !live.error)) return "loading";
+  return "incomplete";
+}
+
+type QueueModel = {
+  projection: ReturnType<typeof projectQueue>;
+  boardCards: readonly QueueCard[];
+  attention: ReturnType<typeof queueAttention>;
+};
+
+const boardProjections = new WeakMap<BoardList, ReturnType<typeof projectQueue>>();
+const sourceModels = new WeakMap<BoardList, WeakMap<LiveDirectory, QueueModel>>();
+
+// All rows on a host receive the same immutable query response and live snapshot.
+export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirectory, online = true): QueueModel {
+  if (!online) live = offlineLive;
+  let byLive = sourceModels.get(board);
+  if (!byLive) {
+    byLive = new WeakMap();
+    sourceModels.set(board, byLive);
+  }
+  const cached = byLive.get(live);
+  if (cached) return cached;
+  let projection = boardProjections.get(board);
+  if (!projection) {
+    projection = projectQueue(board.repositories);
+    boardProjections.set(board, projection);
+  }
+  const boardCards = projection.cards;
+  const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards), projection.later);
+  const model = { projection, boardCards, attention };
+  byLive.set(live, model);
+  return model;
+}
+
+export function questionCopy({ headline, text }: Pick<Question, "headline" | "text">) {
+  const plain = { headline: headline || text, details: headline && headline !== text ? text : "", parts: [] };
+  const spans = boardCodeAndLinkSpans(text);
+  const marks = [...text.matchAll(/(?:^|\s)\(([a-z])\)\s+/gi)].filter((mark) => {
+    const marker = mark.index + mark[0].indexOf("(");
+    return !spans.some(({ start, end }) => marker >= start && marker < end);
+  });
+  const sequential = marks.length >= 2 && marks.every((mark, index) =>
+    mark[1].toLowerCase().charCodeAt(0) === 97 + index);
+  if (!sequential) return plain;
+  const parts = marks.map((mark, index) => {
+    const next = marks[index + 1]?.index;
+    const part = text.slice(mark.index + mark[0].length, next).trim();
+    return next === undefined ? part : part.replace(/\s+and$/i, "").replace(/;$/, "");
+  });
+  if (parts.some((part) => !part)) return plain;
+  const intro = text.slice(0, marks[0].index).trim();
+  return { headline: headline || intro || "Review this request", details: headline && intro !== headline ? intro : "", parts };
+}
+
+export const checkOutcome: Record<NonNullable<Question["agent_check"]>["state"], string> = {
+  checking: "Being checked",
+  confirmed: "Still needed",
+  unconfirmed: "Agent did not confirm",
+  no_agent: "No agent",
+};
+
+export function queueCardTitle(card: ActiveQueueCard) {
+  if (card.kind === "live") return card.form?.fields[0]?.question ?? card.title;
+  if (card.kind === "merge-approval") return "Approve merge";
+  if (card.kind === "wait") return card.wait.reason;
+  return questionCopy(card.question).headline;
 }
 
 export function mergeQueue(cards: readonly QueueCard[], live: readonly LiveCard[], approvals: readonly Approval[] = []) {
