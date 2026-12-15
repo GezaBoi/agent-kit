@@ -726,13 +726,18 @@ singular-they wording, with delimiters in display names escaped.
 The plugin checks project membership, recipient worktrees and parent routing.
 If the confirmed recipient IDs or roles change, review the refreshed preview and
 confirm again. An archived owner routes to the first live parent in the verified
-chain, with an Orchestrator notice when available. An archived question asker
-cannot receive an answer. The plugin passes private action and receipt data to
-the CLI as bounded JSON on stdin. The CLI saves the action and intended
-deliveries together before the plugin sends. `Accepted by Paseo` means the SDK
-accepted the send. Pending or uncertain outcomes appear as `Delivery unconfirmed` after
-reload. Check the recipient chat before following up. The plugin never
-automatically replays a delivery.
+chain, with an Orchestrator notice when available. The plugin rejects an
+archived asker when preparing an answer. The plugin passes private action and
+receipt data to the CLI as bounded JSON on stdin. The CLI saves the action and
+intended deliveries together before the plugin sends.
+
+The plugin rechecks each confirmed recipient immediately before dispatch and
+skips the send if the recheck finds the recipient archived or cannot verify the
+recipient. Paseo's SDK refresh and enqueue are separate calls, so a recipient
+can still be archived between them. `Accepted by Paseo` means the SDK accepted
+the send. Pending or uncertain outcomes, including a skipped send after the
+action was saved, appear as `Delivery unconfirmed`. Check the recipient chat
+before following up. The plugin never automatically replays a delivery.
 
 ### Owner walk-through (`/o`)
 
