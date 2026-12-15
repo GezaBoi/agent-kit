@@ -76,6 +76,16 @@ function agentResolver(paseo: Daemon, cli: BoardCli, location: Location, reposit
 
 type ResolveAgent = ReturnType<typeof agentResolver>;
 
+export async function resolveDiscussionRecipient(
+  paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem, recipient: Pick<Route, "agentId" | "workspaceId">,
+) {
+  const { agent, route } = await agentResolver(paseo, cli, location, item.repository_key)(recipient.agentId);
+  if (agent.archivedAt || route.workspaceId !== recipient.workspaceId || !isOrchestratorRole(agent.labels.role)) {
+    throw new Error("The discussion recipient is no longer an active Orchestrator in this project.");
+  }
+  return route;
+}
+
 export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, location: Location, repositoryKey: string, goal: BoardGoal) {
   const owners = new Map<string, Set<string>>();
   for (const item of goal.deliverables) {
@@ -196,5 +206,6 @@ export async function resolveBoardChat(
   }
   const target = await resolveAgent(id);
   if (target.agent.archivedAt) throw new Error("The selected agent is archived.");
+  if (!designer && !isOrchestratorRole(target.agent.labels.role)) throw new Error("The selected Orchestrator changed.");
   return target.route;
 }

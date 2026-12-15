@@ -8,6 +8,7 @@ import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { readableAgentName } from "./agent-name";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
+import { Disclosure } from "./board-summary";
 import { ChoiceNote } from "./choice-note";
 import { linkedDesignReview, openDesignReview } from "./design-review";
 import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
@@ -35,16 +36,16 @@ import { age, Button, Card, Chip, Copy, Input, styles } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
 
-import { ownerQuestionSince } from "./view-data";
 
 const liveVerificationDelayMs = 4_000;
 type QueueTab = "waiting" | "answers" | "later";
 
 export function QueueScreen(props: PluginScreenProps) {
-  return <Surface {...props}><QueueContent key={props.host.id} {...props} /></Surface>;
+  const { repositoryKey, deliverable } = props.params;
+  return <Surface {...props}><QueueContent key={`${props.host.id}/${repositoryKey ?? ""}/${deliverable ?? ""}`} {...props} /></Surface>;
 }
 
-function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScreenProps) {
+function QueueContent({ host, layout, theme, openScreen, navigation, params }: PluginScreenProps) {
   const { board, boardCards, directory, live, online, projection, attention } = useQueueSource(host.id);
   const goals = useGoalList({ scope: globalQueueScope }, host.id, online);
   const cache = useQueryClient();
@@ -64,7 +65,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const history = useMemo(() => historyBoard.data ? projectQueue(historyBoard.data.repositories).history : [], [historyBoard.data]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
-  const [approved, setApproved] = useState(false);
+  const [approved, setApproved] = useState<MergeApprovalCard>();
   const busy = useRef(false);
   const checkTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const mounted = useRef(false);
@@ -96,7 +97,11 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const projectMatches = (key: string) => !project || key === project.key;
   const filtered = allCards.filter((row) => projectMatches(queueProjectFor(row, attention.projectForCard).key));
   const available = filtered.filter(({ key }) => !skipped.has(key));
-  const card = available.find(({ key }) => key === selected) ?? available[0];
+  const requested = (row: typeof available[number]) => row.kind !== "live"
+    && row.item.repository_key === params.repositoryKey && row.item.deliverable === params.deliverable;
+  const card = (selected === undefined
+    ? available.find((row) => row.kind === "merge-approval" && requested(row)) ?? available.find(requested)
+    : available.find(({ key }) => key === selected)) ?? available[0];
   const skippedCount = filtered.length - available.length;
   const index = card ? available.indexOf(card) : 0;
   const laterRows = projection.later.filter(({ project: rowProject }) => projectMatches(rowProject.key));
@@ -141,7 +146,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   function select(key?: string) {
     if (busy.current) return;
     setError(undefined);
-    setSelected(key);
+    setApproved(undefined);
+    setSelected(key ?? "");
   }
 
   function skip(key: string) {
@@ -165,9 +171,10 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
 
   function approve(card: MergeApprovalCard) {
     void act(async () => {
+      setApproved(undefined);
       try {
         await approveMerge({ ...card.approval, confirmed: true });
-        setApproved(true);
+        setApproved(card);
         cache.setQueryData<typeof approvals.data>(approvalsKey, (data) => data && {
           ...data, approvals: data.approvals.filter((row) => mergeApprovalKey(row) !== mergeApprovalKey(card.approval)),
         });
@@ -254,7 +261,11 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       {online && live.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
       {online && (approvals.isError || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
       {approved && <View accessibilityLiveRegion="polite">
-        <Copy tone="success">Merge approved</Copy>
+        <Copy tone="success">Merge approved for <BoardLinks text={approved.item.title} target={itemFileTarget(approved.item)} /></Copy>
+        <Disclosure label="Review receipt">
+          <Copy>{approved.approval.repository} #{approved.approval.number}</Copy>
+          <Copy>Commit {approved.approval.head}</Copy>
+        </Disclosure>
       </View>}
       {error && <View accessibilityLiveRegion="polite"><Copy tone="warning">{error}</Copy></View>}
       {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
@@ -429,7 +440,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, navigation, bu
   const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
     !answer && (state === "with_owner" || derived?.scheduled));
   const waitingOutside = Boolean(item.waiting_on_others?.length);
-  const since = card.kind === "question" ? ownerQuestionSince(card.question) : card.wait.since;
+  const since = card.kind === "question" ? card.since : card.wait.since;
   const linked = question?.id === item.owner_wait?.question_id ? item.owner_wait : null;
   const otherWait = Boolean(question && item.owner_wait?.question_id && !linked);
   const check = question?.agent_check;
@@ -452,7 +463,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, navigation, bu
 
   function choose(index: number) {
     if (!question || !accept) return;
-    if (!choiceNeedsNote(question, index)) return answer(question.choices[index]);
+    if (!choiceNeedsNote(question, index, item.owner_wait)) return answer(question.choices[index]);
     setWritingOther(false);
     setInputFocused(false);
     setNoting(index);

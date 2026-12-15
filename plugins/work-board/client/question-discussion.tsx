@@ -1,9 +1,9 @@
-import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useHosts, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
 import { View } from "react-native";
-import { boardChatRpc, boardDiscussionRpc, type BoardItem } from "../shared/board";
+import { boardDiscussionRpc, type BoardItem } from "../shared/board";
 import { errorText, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { Button, Copy } from "./ui";
 
@@ -12,8 +12,8 @@ const unconfirmed = "Context delivery could not be confirmed. Check the orchestr
 export function QuestionDiscussion({ target, item, question, disabled, host, navigation }: {
   target: Target; item: BoardItem; question: BoardItem["questions"][number]; disabled?: boolean;
 } & Pick<PluginScreenProps, "host" | "navigation">) {
-  const chat = useRpc(boardChatRpc);
   const discuss = useRpc(boardDiscussionRpc);
+  const online = useHosts().some(({ serverId, status }) => serverId === host.id && status === "online");
   const toast = useToast();
   const cache = useQueryClient();
   const opening = useRef(false);
@@ -21,25 +21,14 @@ export function QuestionDiscussion({ target, item, question, disabled, host, nav
     .find(({ kind, question_id }) => kind === "discuss" && question_id === question.id)?.recipients[0];
   const action = useMutation({
     retry: false,
+    networkMode: "always",
     mutationFn: async () => {
-      if (!navigation) return;
-      const previous = receipt(item);
-      if (previous) {
-        navigation.openAgent({ agentId: previous.agentId, serverId: host.id });
-        return;
-      }
-      const { agentId } = await chat({ ...target, destination: { kind: "orchestrator" } });
-      const result = discuss({ ...target, revision: item.updated_at, questionId: question.id, agentId }).then(({ item }) => {
-        updateBoardItem(cache, host.id, item);
-        if (receipt(item)?.status === "unconfirmed") toast.error(unconfirmed);
-        return item;
-      });
-      try {
-        navigation.openAgent({ agentId, serverId: host.id });
-      } finally {
-        await result;
-      }
-      return result;
+      const { item: updated, agentId } = await discuss({ ...target, revision: item.updated_at, questionId: question.id });
+      updateBoardItem(cache, host.id, updated);
+      if (!agentId) toast.error("The orchestrator changed before the context could be sent.");
+      else if (receipt(updated)?.status === "unconfirmed") toast.error(unconfirmed);
+      if (agentId) navigation?.openAgent({ agentId, serverId: host.id });
+      return updated;
     },
     onError: (error) => { toast.error(errorText(error)); },
     onSettled: () => {
@@ -51,8 +40,8 @@ export function QuestionDiscussion({ target, item, question, disabled, host, nav
   return <>
     <Button label={action.isPending ? "Opening orchestrator chat…"
       : delivery ? "Open orchestrator chat" : "Iterate with orchestrator"}
-      disabled={disabled || action.isPending || !navigation} press={() => {
-        if (opening.current) return;
+      disabled={disabled || action.isPending || !navigation || !online} press={() => {
+        if (opening.current || !online) return;
         opening.current = true;
         action.mutate();
       }} />

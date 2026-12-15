@@ -5,6 +5,7 @@ import type { ReactElement } from "react";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
 import type { BoardGoal } from "../shared/board";
+import { boardQuestion } from "../shared/board";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
 const nativeMock = `
@@ -92,6 +93,20 @@ test("Later navigation has a plain title while non-navigable titles keep their f
   const standalone = LaterRow({ row, theme }).props.children[0];
   assert.equal(standalone.props.children.type, BoardLinks);
   assert.equal(standalone.props.children.props.text, row.title);
+});
+
+test("expanded Board requests retain linked evidence even with the summary hidden", async () => {
+  const { QuestionSummary } = await import("../client/question-details");
+  const { BoardLinks } = await import("../client/board-links");
+  const question = boardQuestion.parse({
+    id: "q-review", text: "Approve [the design](design.md)?", choices: ["Accept"], answer: null,
+    free_text_allowed: false, asked_by: "agent", asked_at: "2026-01-01T00:00:00Z",
+  });
+  const target = { scope: { kind: "global" } as const, repositoryKey: "a".repeat(64), deliverable: "work" };
+  const background = QuestionSummary({ question, target, hideSummary: true }).props.children[2];
+  const link = background.props.children[0][0].props.children;
+  assert.equal(link.type, BoardLinks);
+  assert.equal(link.props.text, question.text);
 });
 
 test("Goal overview title links are siblings of the goal navigation control", async () => {

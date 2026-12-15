@@ -195,7 +195,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
         {question.choices.map((label, index) => <Choice key={index} text={label} target={files}
           selected={editingNote && choice === index} disabled={disabled}
           press={() => {
-            if (!choiceNeedsNote(question, index)) return submit(label);
+            if (!choiceNeedsNote(question, index, item.owner_wait)) return submit(label);
             setChoice(index);
             setCustom(false);
           }} />)}

@@ -9,9 +9,9 @@ type Stage = typeof lifecycle[number];
 type Event = BoardItem["activity"][number];
 type Milestone = NonNullable<BoardItem["derived"]["lifecycle"]>;
 
-function legacyMilestone(event: Event, pr: BoardItem["pr"]): Milestone | undefined {
+function legacyMilestone(event: Event, undatedReview: boolean): Milestone | undefined {
   const { text } = event;
-  if (pr && text === "Started work") return;
+  if (undatedReview && text === "Started work") return;
   if (/^(?:Started work$|Changes requested\b)/i.test(text)) return { ...event, stage: "building" };
   if (/^Release integration started\b/i.test(text)) return { ...event, stage: "in_release" };
   if (/^Approved(?: after review\b| by\b|[.!]?$)/i.test(text)) return { ...event, stage: "approved" };
@@ -19,7 +19,8 @@ function legacyMilestone(event: Event, pr: BoardItem["pr"]): Milestone | undefin
 
 export function deliverableProgress(item: BoardItem) {
   const events = [...item.activity].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const evidence = item.derived.lifecycle ?? events.map((event) => legacyMilestone(event, item.pr)).find(Boolean);
+  const evidence = item.derived.lifecycle ?? events.map((event, index) => legacyMilestone(event,
+    Boolean(item.pr) && !events.slice(index + 1).some(({ text }) => text === "Marked done"))).find(Boolean);
   const review = item.pr?.review?.trim().toLowerCase();
   const wait = activeDeliverableWait(item);
   const requests = ownerRequests(item);

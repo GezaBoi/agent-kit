@@ -142,6 +142,30 @@ esac
         self.assertEqual(answered['question']['answer']['note'], 'Show one example.')
         self.assertIn('already answered', self.rejected('discuss', 'work', identifier))
 
+    def test_legacy_restart_takes_precedence_over_the_previous_pr_approval(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        pr = dict(number=17, url='https://example.test/pull/17', review='approved', ci=None)
+        self.board('link', 'work', '--pr', json.dumps(pr))
+        self.board('done', 'work')
+        self.board('start', 'work', '--next', 'Update the guide')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        del data['items']['work']['_lifecycle']
+        path.write_text(json.dumps(data))
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['derived']['lifecycle']['stage'], 'building')
+
+    def test_answered_linked_wait_does_not_count_as_a_scheduled_standalone(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Which approach works?', '--choice', 'Accept')['question']['id']
+        self.board('waiting', 'work', '--question', question, '--reason', 'Review the approach',
+                   '--not-before', '2099-12-16')
+        item = self.board('answer', 'work', question, '--text', 'Accept')['item']
+        self.assertEqual(item['owner_wait']['question_id'], question)
+        self.assertEqual(item['derived']['scheduled_count'], 0)
+        self.assertFalse(item['derived']['waiting_on_you'])
+        self.assertNotIn('derived', item['owner_wait'])
+
     def test_lint_is_read_only_for_empty_and_legacy_boards(self):
         self.assertEqual(self.board('lint')['findings'], [])
         self.assertFalse(self.state.exists())

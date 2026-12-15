@@ -1,4 +1,4 @@
-import type { BoardItem } from "../shared/board";
+import { linkedOwnerRequest, type BoardItem } from "../shared/board";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 
 type Question = BoardItem["questions"][number];
@@ -52,6 +52,7 @@ export function ownerRequests(item: BoardItem) {
   if (!wait || item.claim || !item.derived.waiting_on_you) return requests;
   const linked = wait.question_id ?? wait.derived?.linked_question_id;
   if (linked && requests.some(({ question }) => question?.id === linked)) return requests;
+  if (wait.question_id && !linkedOwnerRequest(item, wait.question_id)) return requests;
   const question = linked ? item.questions.find(({ id }) => id === linked) ?? null : null;
   requests.push({ question, text: question?.text ?? wait.reason, since: activeSince(wait.since, wait.derived?.activation_at) });
   return requests;
@@ -110,7 +111,8 @@ export function laterRows(item: BoardItem) {
   }
   const wait = item.owner_wait;
   const schedule = wait?.derived;
-  if (wait && schedule?.scheduled && schedule.activation_at && schedule.activation_input && !schedule.linked_question_id) {
+  if (wait && !wait.question_id && schedule?.scheduled && schedule.activation_at
+    && schedule.activation_input && !schedule.linked_question_id) {
     rows.push({ key: questionKey(item, "wait/standalone"), ...ownerRequestCopy(wait.reason, "Review the scheduled request"),
       parts: [],
       at: schedule.activation_at, label: fromLabel(schedule.activation_input) });

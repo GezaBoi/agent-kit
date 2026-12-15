@@ -5,7 +5,7 @@ export const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
 export const repositoryKey = z.string().length(64).regex(/^[a-f0-9]+$/);
 const id = z.string().min(1).max(256);
 const timestamp = z.iso.datetime();
-const designReviewUrl = z.string().superRefine((value, ctx) => {
+const previewUrl = (minLoopbackPort: number) => z.string().superRefine((value, ctx) => {
   if (/[\s\u0000-\u0020\u007f\\]/u.test(value)) {
     ctx.addIssue({ code: "custom", message: "unsafe design URL" });
     return;
@@ -15,12 +15,14 @@ const designReviewUrl = z.string().superRefine((value, ctx) => {
   const tailnet = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net(?::([0-9]+))?(?:[/?#].*)?$/u.exec(value);
   const portText = loopback?.[1] ?? tailnet?.[1];
   const port = portText === undefined ? 443 : Number(portText);
-  if ((!loopback && !tailnet) || (loopback && port < 8400)
+  if ((!loopback && !tailnet) || (loopback && port < minLoopbackPort)
     || (portText !== undefined && (String(port) !== portText || port < 1 || port > 65535))
     || (tailnet && portText === "443")) {
     ctx.addIssue({ code: "custom", message: "expected a loopback or registered tailnet preview URL" });
   }
 });
+const designReviewUrl = previewUrl(8400);
+const storedPreviewUrl = previewUrl(1);
 const actionText = z.string().trim()
   // Match the CLI's additional edge whitespace before composing the persisted delivery plan.
   .transform((value) => value.replace(/^[\s\u001c-\u001f\u0085]+|[\s\u001c-\u001f\u0085]+$/gu, ""))
@@ -84,7 +86,7 @@ export const boardQuestion = z.object({
   seen_at: timestamp.optional(),
   with_owner_at: timestamp.optional(),
   discussion_started_at: timestamp.optional(),
-  preview: z.object({ local_url: designReviewUrl, tailnet_url: designReviewUrl.nullable() }).optional(),
+  preview: z.object({ local_url: storedPreviewUrl, tailnet_url: storedPreviewUrl.nullable() }).optional(),
   answer: z.object({ text: z.string(), by: z.string(), at: timestamp, other: z.literal(true).optional(),
     note: z.string().optional() }).nullable(),
   follow_up_to: slug.optional(),
@@ -370,9 +372,15 @@ export const boardActionRpc = defineRpc({
 
 export const boardDiscussionRpc = defineRpc({
   name: "board.discuss",
-  input: z.strictObject({ ...actionTarget, questionId: slug, agentId: id }),
-  output: z.object({ item: boardItem }),
+  input: z.strictObject({ ...actionTarget, questionId: slug }),
+  output: z.object({ item: boardItem, agentId: id.nullable() }),
 });
+
+export function linkedOwnerRequest(item: BoardItem, questionId: string) {
+  const wait = item.owner_wait;
+  return item.status !== "done" && !item.claim && item.derived.waiting_on_you && !item.derived.owner_wait_suppressed
+    && !wait?.derived?.scheduled && wait?.question_id === questionId ? wait : null;
+}
 
 export const boardNotBefore = z.string().regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/);
 export const boardQueueActionRpc = defineRpc({

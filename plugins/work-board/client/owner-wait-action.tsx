@@ -1,4 +1,4 @@
-import { useRpc } from "@getpaseo/plugin/client";
+import { useHosts, useRpc } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { View } from "react-native";
@@ -10,7 +10,8 @@ import { BoardLinks, itemFileTarget } from "./board-links";
 import { Disclosure } from "./board-summary";
 import { errorText, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { sinceLabel, type GoalAsk } from "./goal-data";
-import { Button, Copy, styles } from "./ui";
+import { queueScreenId } from "./scope";
+import { Button, Copy, styles, useAppearance } from "./ui";
 import { activeDeliverableWait } from "./view-data";
 
 export function StandaloneWait({ ask, target, scope, now, hideSummary }: {
@@ -30,16 +31,23 @@ export function StandaloneWait({ ask, target, scope, now, hideSummary }: {
 
 function MarkOwnerWaitDone({ item, target }: { item: BoardItem; target: Target | null }) {
   const { host } = useBoardActions();
+  const { openScreen } = useAppearance();
+  const online = useHosts().some(({ serverId, status }) => serverId === host.id && status === "online");
   const call = useRpc(boardQueueActionRpc);
   const cache = useQueryClient();
   const [confirm, setConfirm] = useState(false);
   const mutation = useMutation({
     mutationFn: call,
+    networkMode: "always",
     retry: false,
     onSuccess: ({ item: updated }) => { updateBoardItem(cache, host.id, updated); },
     onSettled: () => { refreshBoardLists(cache, host.id); },
   });
   const wait = activeDeliverableWait(item);
+  if (wait?.pr_number) {
+    return <Button label="Review approval in Queue" disabled={!openScreen} press={() =>
+      openScreen?.({ screenId: queueScreenId, params: { repositoryKey: item.repository_key, deliverable: item.deliverable } })} />;
+  }
   if (!target || !wait || wait.question_id || item.status === "done" || item.waiting_on_others?.length
     || item.questions.some(({ answer, state, derived }) => !answer && (state === "with_owner" || derived?.scheduled))) {
     return null;
@@ -48,12 +56,12 @@ function MarkOwnerWaitDone({ item, target }: { item: BoardItem; target: Target |
     {confirm ? <>
       <Copy>Mark {boardLinkLabels(item.title)} done?</Copy>
       <View style={styles.row}>
-        <Button label="Confirm done" primary disabled={mutation.isPending} press={() => mutation.mutate({
-          ...target, revision: item.updated_at, kind: "done", waitSince: wait.since,
-        })} />
+        <Button label="Confirm done" primary disabled={!online || mutation.isPending} press={() => {
+          if (online) mutation.mutate({ ...target, revision: item.updated_at, kind: "done", waitSince: wait.since });
+        }} />
         <Button label="Cancel" disabled={mutation.isPending} press={() => setConfirm(false)} />
       </View>
-    </> : <Button label="Mark done" press={() => setConfirm(true)} />}
+    </> : <Button label="Mark done" disabled={!online} press={() => setConfirm(true)} />}
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)}</Copy>}
   </View>;
 }

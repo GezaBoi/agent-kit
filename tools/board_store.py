@@ -53,9 +53,12 @@ def lifecycle_stage(note):
 def lifecycle_evidence(item):
     if milestone := item.get('_lifecycle'):
         return milestone
-    for event in item['activity']:
-        # A legacy start predates the saved PR snapshot without dating its review.
-        if item['pr'] and event['text'] == 'Started work':
+    activity = item['activity']
+    for index, event in enumerate(activity):
+        # A legacy PR snapshot has no review timestamp. A recorded restart can
+        # displace it when the activity shows completion before that start.
+        if (item['pr'] and event['text'] == 'Started work'
+                and not any(previous['text'] == 'Marked done' for previous in activity[index+1:])):
             continue
         if stage := lifecycle_stage(event['text']):
             return {**event, 'stage': stage}
@@ -577,23 +580,26 @@ def unanswered_question_workflow(data, deliverable, question):
 
 def project_schedule(item, timestamp, synthesized):
     wait = item['owner_wait']
+    reference = (wait or {}).get('question_id')
     linked = None
     if wait and item['status'] != 'done':
         linked = next((question for question in item['questions'] if question['state'] in OPEN_QUESTIONS
-                       and (question['id'] == wait.get('question_id')
+                       and (question['id'] == reference
                             or (synthesized and question['text'] == wait['reason']))), None)
     for question in item['questions']:
         if question['state'] in OPEN_QUESTIONS:
             schedule = scheduled_projection(timestamp, question, wait if question is linked else None)
             if schedule.get('activation_at'):
                 question['derived'] = schedule
+    questions = sum(is_scheduled(question) for question in item['questions'])
+    if reference and linked is None:
+        return questions
     wait_schedule = scheduled_projection(timestamp, wait, linked)
     if wait_schedule.get('activation_at'):
         if linked is not None:
             wait_schedule['linked_question_id'] = linked['id']
         wait['derived'] = wait_schedule
 
-    questions = sum(is_scheduled(question) for question in item['questions'])
     return questions + bool(wait_schedule['scheduled'] and linked is None)
 
 

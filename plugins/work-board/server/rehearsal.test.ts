@@ -907,6 +907,12 @@ test("Queue approval requires a current linked owner wait and the canonical chec
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /verify merge approval/);
   await f.setGitHub();
   assert.equal((await f.listApprovals()).approvals.length, 1);
+  await writeFile(f.machine, `[work_board]\nsend = true\nmerge_train_approver = "${approver}"\n`);
+  const guarded = await f.rpc(boardShowRpc, f.target);
+  await assert.rejects(f.rpc(boardQueueActionRpc, {
+    ...f.target, revision: guarded.item.updated_at, kind: "done", waitSince: guarded.item.owner_wait!.since,
+  }), /Use the verified approval in Queue/);
+  assert.equal((await f.listApprovals()).approvals.length, 1);
   f.cli(f.repo, "waiting", "work", "--reason", "Wait for a deployment");
   assert.equal((await f.queue())[0].kind, "wait");
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
@@ -1229,26 +1235,26 @@ test("owner discussion verifies the orchestrator and a choice explanation is sav
   const f = await fixture(t);
   f.cli(f.repo, "ask", "work", "(a) Read the example (b) Check the result",
     "--headline", "Is the new setup clear?", "--by", "reviewer", "--id", "q-design",
-    "--choice", "Accept", "--choice", "Revise", "--choice-requires-note", "2");
+    "--choice", "Accept", "--choice", "Revise");
   f.cli(f.repo, "with-owner", "work", "q-design");
+  f.cli(f.repo, "waiting", "work", "--reason", "Review the setup", "--question", "q-design",
+    "--design-url", "http://127.0.0.1:8412/preview", "--design-workspace", "main");
+  assert.throws(() => f.cli(f.repo, "answer", "work", "q-design", "--text", "Revise"), /requires an explanation/);
   const initial = { ...await f.actionTarget(), questionId: "q-design" };
-  await assert.rejects(f.rpc(boardDiscussionRpc, { ...initial, agentId: "reviewer" }), /orchestrator changed/);
-  assert.equal(f.messages.length, 0);
-  const { agentId } = await f.rpc(boardChatRpc, { ...f.target, destination: { kind: "orchestrator" } });
-  assert.equal(agentId, "parent");
   let release!: () => void;
   const hold = new Promise<void>((resolve) => { release = resolve; });
   let sending!: () => void;
   const started = new Promise<void>((resolve) => { sending = resolve; });
   f.hooks.onSend = async () => { sending(); await hold; };
-  const first = f.rpc(boardDiscussionRpc, { ...initial, agentId });
+  const first = f.rpc(boardDiscussionRpc, initial);
   try {
     await Promise.race([started, first]);
-    await assert.rejects(f.rpc(boardDiscussionRpc, { ...initial, agentId }), /already in progress/);
+    await assert.rejects(f.rpc(boardDiscussionRpc, initial), /already in progress/);
   } finally {
     release();
   }
   const discussed = await first;
+  assert.equal(discussed.agentId, "parent");
   const current = discussed.item.questions.find(({ id }) => id === initial.questionId)!;
   assert.equal(current.state, "with_owner");
   assert.ok(current.discussion_started_at);
@@ -1256,12 +1262,17 @@ test("owner discussion verifies the orchestrator and a choice explanation is sav
   assert.deepEqual(f.messages.map(([to]) => to), ["parent"]);
   assert.deepEqual(f.deliveryBehaviors, ["queue"]);
   assert.equal(discussed.item.delivery_receipts.find(({ kind }) => kind === "discuss")?.recipients[0].status, "accepted");
-  assert.match(f.messages[0][1], /Is the new setup clear\?\n- Read the example\n- Check the result/);
-  assert.match(f.messages[0][1], /Accept, Revise \(note required\)/);
-  const active = { ...initial, revision: discussed.item.updated_at, agentId };
-  await f.rpc(boardDiscussionRpc, active);
+  assert.match(f.messages[0][1], /"Is the new setup clear\?"\n- "Read the example"\n- "Check the result"/);
+  assert.match(f.messages[0][1], /"Accept", "Revise" \(note required\)/);
+  f.directory.push({ projectId: "mirror", projectRootPath: f.repo, projectKind: "git" });
+  f.workspaces.set("mirror", { ...f.workspaces.get("main")!, id: "mirror", projectId: "mirror" });
+  await assert.rejects(f.rpc(boardDiscussionRpc, { ...initial, scope: { kind: "workspace", workspaceId: "mirror" } }),
+    /outside this Paseo project/);
+  f.agents.get("reviewer")!.labels.role = "Orchestrator";
+  assert.equal((await f.rpc(boardDiscussionRpc, initial)).agentId, "parent");
+  delete f.agents.get("reviewer")!.labels.role;
   assert.equal(f.messages.length, 1);
-  const answer = { ...f.target, revision: active.revision, questionId: initial.questionId, kind: "answer" as const };
+  const answer = { ...f.target, revision: discussed.item.updated_at, questionId: initial.questionId, kind: "answer" as const };
   const confirmedRecipients = await f.confirmation(answer);
   await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise" }), /requires an explanation/);
   assert.equal(f.messages.length, 1);
@@ -1270,11 +1281,20 @@ test("owner discussion verifies the orchestrator and a choice explanation is sav
   });
   assert.equal(item.questions.find(({ id }) => id === initial.questionId)?.answer?.note, "Show one example.");
   assert.match(f.messages[1][1], /"Revise"\. Explanation: "Show one example\."\./);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  let refreshes = 0;
+  f.hooks.onRefresh = (id) => {
+    if (id === "parent" && ++refreshes === 2) f.agents.get(id)!.labels.role = "Worker";
+  };
+  const relabeled = await f.rpc(boardDiscussionRpc, { ...await f.actionTarget(), questionId: "q-rate" });
+  assert.equal(relabeled.agentId, null);
+  assert.equal(f.messages.length, 2);
+  assert.equal(relabeled.item.delivery_receipts.at(-1)?.recipients[0].status, "unconfirmed");
 });
 
 test("Queue keeps a linked legacy question and its unconfirmed discussion available", async (t) => {
   const f = await fixture(t);
-  const body = "See file:///tmp/example and PR 12 before you choose.";
+  const body = "Choose a step. (a) Merge PR 12. (b) Delay release.";
   f.cli(f.repo, "ask", "work", body, "--by", "reviewer", "--id", "q-layout", "--choice", "Accept");
   f.cli(f.repo, "waiting", "work", "--reason", "Decide if the layout is ready", "--question", "q-layout");
   const load = () => f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
@@ -1283,18 +1303,30 @@ test("Queue keeps a linked legacy question and its unconfirmed discussion availa
   assert.equal(attention.waiting, 1);
   const card = projection.cards[0];
   assert.equal(card.kind, "question");
+  assert.equal(card.since, card.item.owner_wait?.since);
   assert.deepEqual(queueRequestCopy(card), {
-    headline: `Review the request for ${card.item.title}`, details: body, parts: [],
+    headline: "Choose a step.", details: "(a) Merge PR 12.", parts: ["Delay release."],
   });
-  f.cli(f.repo, "with-owner", "work", "q-layout");
-  f.cli(f.repo, "waiting", "work", "--reason", "Decide if the layout is ready", "--question", "q-layout",
+  f.cli(f.repo, "claim", "work");
+  assert.equal(queueSourceModel(await load(), { cards: [], complete: true }).attention.waiting, 0);
+  assert.deepEqual((await f.rpc(boardAttentionRpc, {})).workspaces, []);
+  f.cli(f.repo, "resume", "work");
+  const { item: later } = await f.rpc(boardQueueActionRpc, {
+    ...await f.actionTarget(), kind: "defer-question", questionId: "q-layout", notBefore: "2099-12-16",
+  });
+  assert.equal(later.questions.find(({ id }) => id === "q-layout")?.derived?.scheduled, true);
+  f.cli(f.repo, "ask", "work", body, "--by", "reviewer", "--id", "q-replacement", "--choice", "Accept",
+    "--supersedes", "q-layout");
+  f.cli(f.repo, "with-owner", "work", "q-replacement");
+  f.cli(f.repo, "waiting", "work", "--reason", "Decide if the layout is ready", "--question", "q-replacement",
     "--design-url", "http://127.0.0.1:8401/preview", "--design-workspace", "main");
   f.sendFailures.add("parent");
-  const input = { ...await f.actionTarget(), questionId: "q-layout", agentId: "parent" };
+  const input = { ...await f.actionTarget(), questionId: "q-replacement" };
   await f.rpc(boardDiscussionRpc, input);
   await f.rpc(boardDiscussionRpc, input);
   assert.equal(f.messages.length, 1);
-  assert.match(f.messages[0][1], /Preview: http:\/\/127\.0\.0\.1:8401\/preview/);
+  assert.match(f.messages[0][1], /Preview: "http:\/\/127\.0\.0\.1:8401\/preview"/);
+  assert.match(f.messages[0][1], /Background: "\(a\) Merge PR 12\."/);
   assert.deepEqual(f.deliveryBehaviors, ["queue"]);
   const refreshed = queueSourceModel(await load(), { cards: [], complete: true });
   assert.equal(refreshed.attention.waiting, 1);
@@ -1302,6 +1334,18 @@ test("Queue keeps a linked legacy question and its unconfirmed discussion availa
   assert.equal(current.kind, "question");
   assert.equal(current.question.discussion_started_at, undefined);
   assert.equal(current.item.delivery_receipts.find(({ kind }) => kind === "discuss")?.recipients[0].status, "unconfirmed");
+});
+
+test("global Queue can read a historical preview served from a lower port", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "ask", "work", "Review the example.\n\nLocal preview: http://127.0.0.1:3000\nTailnet preview unavailable: Local server only",
+    "--by", "reviewer", "--id", "q-legacy");
+  f.cli(f.repo, "with-owner", "work", "q-legacy");
+  const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const { cards } = projectQueue(repositories);
+  const row = cards.find((card) => card.kind === "question" && card.question.id === "q-legacy");
+  assert.equal(row?.kind, "question");
+  assert.equal(row.question.preview?.local_url, "http://127.0.0.1:3000");
 });
 
 test("outside waits stay visible in compact Queue data and reject owner actions", async (t) => {

@@ -65,9 +65,20 @@ export function questionCopy({ headline, text: original }: Pick<Question, "headl
   };
 }
 
-export function choiceNeedsNote(question: Question, index: number) {
+export function choiceNeedsNote(question: Question, index: number, wait: BoardItem["owner_wait"]) {
+  const designReview = question.preview || (wait?.question_id === question.id && wait.design_url && wait.design_workspace);
   return Boolean(question.choice_details?.[index]?.requires_note
-    || (question.preview && question.choices[index]?.toLowerCase() === "revise"));
+    || (designReview && question.choices[index]?.toLowerCase() === "revise"));
+}
+
+const unsafeMessageChar = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Quotation_Mark}]/gu;
+
+export function quoteBoardMessage(value: string) {
+  return JSON.stringify(value).replace(unsafeMessageChar, (char) => {
+    if (char === '"') return char;
+    return Array.from({ length: char.length }, (_, i) =>
+      "\\u" + char.charCodeAt(i).toString(16).padStart(4, "0")).join("");
+  });
 }
 
 export function discussionContext(item: BoardItem, question: Question) {
@@ -75,17 +86,17 @@ export function discussionContext(item: BoardItem, question: Question) {
   const linked = item.owner_wait?.question_id === question.id ? item.owner_wait.design_url : undefined;
   const preview = linked ?? question.preview?.tailnet_url ?? question.preview?.local_url;
   const choices = question.choices.map((label, index) =>
-    `${label}${choiceNeedsNote(question, index) ? " (note required)" : ""}`);
+    `${quoteBoardMessage(label)}${choiceNeedsNote(question, index, item.owner_wait) ? " (note required)" : ""}`);
   if (question.free_text_allowed) choices.push("a custom answer");
   const background = [...details].slice(0, 1600).join("");
   return [
     `I'd like to discuss this Work Board question before deciding. Keep it open until I give an explicit answer.`,
-    `Deliverable: ${boardLinkLabels(item.title)}`,
-    `Question: ${boardLinkLabels(headline)}`,
-    ...parts.map((part) => `- ${boardLinkLabels(part)}`),
-    preview && `Preview: ${preview}`,
+    `Deliverable: ${quoteBoardMessage(boardLinkLabels(item.title))}`,
+    `Question: ${quoteBoardMessage(boardLinkLabels(headline))}`,
+    ...parts.map((part) => `- ${quoteBoardMessage(boardLinkLabels(part))}`),
+    preview && `Preview: ${quoteBoardMessage(preview)}`,
     choices.length && `Choices: ${choices.join(", ")}`,
-    !parts.length && background && `Background: ${background}${background.length < details.length ? "…" : ""}`,
+    background && `Background: ${quoteBoardMessage(background + (background.length < details.length ? "…" : ""))}`,
     `Board reference: ${item.deliverable} / ${question.id}`,
   ].filter(Boolean).join("\n");
 }

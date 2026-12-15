@@ -1,5 +1,5 @@
 import type { RpcOutput } from "@getpaseo/plugin";
-import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import { linkedOwnerRequest, mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
 import { boardLinkLabels } from "../shared/board-links";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
@@ -7,7 +7,7 @@ import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveDirectory } from "./live-question-directory";
 import type { LiveCard } from "./live-questions";
-import { activeDeliverableWait, laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder } from "./view-data";
+import { activeDeliverableWait, activeSince, laterRows, ownerQuestions, ownerQuestionSince, questionKey, urgentItemOrder } from "./view-data";
 
 export { questionCopy } from "../shared/question-copy";
 
@@ -15,7 +15,7 @@ type Question = BoardItem["questions"][number];
 type OwnerWait = NonNullable<BoardItem["owner_wait"]>;
 type ItemRow = { repo: Repository; item: BoardItem; key: string };
 export type QueueCard = ItemRow & (
-  { kind: "question"; question: Question } | { kind: "wait"; wait: OwnerWait }
+  { kind: "question"; question: Question; since: string } | { kind: "wait"; wait: OwnerWait }
 );
 type QueueQuestion = Extract<QueueCard, { kind: "question" }>;
 export type QueueOutside = ItemRow & {
@@ -70,7 +70,7 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
           resolved.push({ repo, item, question: { ...question, resolution: question.resolution },
             key: questionKey(item, question.id) });
         } else if (!question.outside_wait && question.agent_check?.state === "checking" && item.status !== "done") {
-          checking.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
+          checking.push({ kind: "question", repo, item, question, since: ownerQuestionSince(question), key: questionKey(item, question.id) });
         }
       }
       if (item.status === "done") continue;
@@ -81,16 +81,17 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
       }
       const owner = ownerQuestions(item);
       for (const question of owner) {
-        questions.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
+        questions.push({ kind: "question", repo, item, question, since: ownerQuestionSince(question), key: questionKey(item, question.id) });
       }
       const wait = activeDeliverableWait(item);
       if (item.derived.waiting_on_you && wait) {
         const linked = wait.question_id ?? wait.derived?.linked_question_id;
         if (!linked) waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
-        else {
+        else if (linkedOwnerRequest(item, linked)) {
           const question = item.questions.find(({ id }) => id === linked);
           if (question && !owner.includes(question)) {
-            questions.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
+            questions.push({ kind: "question", repo, item, question, since: activeSince(wait.since, wait.derived?.activation_at),
+              key: questionKey(item, question.id) });
           }
         }
       }
@@ -100,14 +101,14 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
       }
     }
   }
-  questions.sort((a, b) => ownerQuestionOrder(a.question, b.question));
+  questions.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
   waits.sort((a, b) => urgentItemOrder(a.item, b.item));
   later.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   answers.sort((a, b) => Date.parse(b.question.answer.at) - Date.parse(a.question.answer.at));
   const history: QueueHistory[] = [...answers, ...resolved];
   const stamp = ({ question }: QueueHistory) => Date.parse(question.answer?.at ?? question.resolution?.at ?? "");
   history.sort((a, b) => stamp(b) - stamp(a));
-  checking.sort((a, b) => ownerQuestionOrder(a.question, b.question));
+  checking.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
   outside.sort((a, b) => Date.parse(a.wait.next_check_in_at) - Date.parse(b.wait.next_check_in_at)
     || a.key.localeCompare(b.key));
   return { cards: [...prioritizeOwnerWait(questions), ...waits], later, checking, answers, history, outside };

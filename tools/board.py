@@ -483,9 +483,12 @@ def question_answer(item, question, args, stamp, by):
     chosen = not other and args.text in choices
     index = choices.index(args.text) if chosen else -1
     details = question.get('choice_details') or []
+    wait = item['owner_wait'] or {}
+    design_review = question.get('preview') or (
+        wait.get('question_id') == question['id'] and wait.get('design_url') and wait.get('design_workspace'))
     requires_note = chosen and (
         (index < len(details) and details[index].get('requires_note'))
-        or (args.text.casefold() == 'revise' and question.get('preview')))
+        or (args.text.casefold() == 'revise' and design_review))
     note = re.sub(r'^[\s\ufeff]+|[\s\ufeff]+$', '', getattr(args, 'note', None) or '')
     if requires_note and not note:
         raise ValueError('this choice requires an explanation; provide --note')
@@ -530,7 +533,7 @@ def discuss_question(item, args, stamp, by):
     require_question_available(item, question, stamp)
     wait = item['owner_wait']
     if (store.question_state(question) != 'with_owner'
-            and (not wait or wait.get('question_id') != question['id']
+            and (item['claim'] or not wait or wait.get('question_id') != question['id']
                  or wait['for'].casefold() not in (args.project_owner.casefold(), args.viewer.casefold()))):
         raise ValueError('this question is not waiting for the owner')
     linked = wait if wait and wait.get('question_id') == question['id'] else None
@@ -1026,6 +1029,11 @@ def listing(items, repo, args, timestamp):
     return {**repo, 'items': list(queue_items(projected, timestamp) if queue else projected)}
 
 
+def queue_owner_wait(item):
+    return item['derived']['waiting_on_you'] and not (
+        item['claim'] and (item['owner_wait'] or {}).get('question_id'))
+
+
 def queue_items(items, timestamp):
     cutoff = timestamp - 2*store.DAY
 
@@ -1037,11 +1045,11 @@ def queue_items(items, timestamp):
         questions = item['questions']
         answers = {row['id'] for row in questions if recent((row['answer'] or {}).get('at'))}
         wait = item['owner_wait'] or {}
-        linked = wait.get('question_id') if item['derived']['waiting_on_you'] else None
+        linked = wait.get('question_id') if queue_owner_wait(item) else None
         item['questions'] = [row for row in questions if row['id'] in answers
                              or (active and (row['state'] == 'with_owner' or store.is_scheduled(row)
                                              or row['id'] == linked or board_outside.active(row)))]
-        standalone = (item['derived']['waiting_on_you'] and not wait.get('question_id')) or store.is_scheduled(wait)
+        standalone = not wait.get('question_id') and (queue_owner_wait(item) or store.is_scheduled(wait))
         if not (item['questions'] or (active and (standalone or item['waiting_on_others']))
                 or recent(item.get('done_at'))):
             continue
@@ -1061,7 +1069,7 @@ def attention_count(data, viewer, timestamp, repository_matches):
         if saved['status'] == 'done':
             continue
         item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
-        count += item['derived']['waiting_on_you']
+        count += queue_owner_wait(item)
         count += sum(1 for _ in store.active_owner_questions(item))
         for row in [item['owner_wait'], *item['questions']]:
             if not row:
