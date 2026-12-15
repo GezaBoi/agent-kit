@@ -10,7 +10,12 @@ const nativeMock = `
   export const View = "View", Pressable = "Pressable", ScrollView = "ScrollView",
     Text = "Text", TextInput = "TextInput", StyleSheet = { create: (styles) => styles };
 `;
-const pluginMock = "export async function openExternalUrl() {} export function useRpc() {} export function usePaseo() {}";
+const pluginMock = `
+  export async function openExternalUrl() {}
+  export function useRpc() {}
+  export function usePaseo() {}
+  export function useHosts() { return []; }
+`;
 const loader = `
   export function resolve(specifier, context, next) {
     if (specifier === "react-native") {

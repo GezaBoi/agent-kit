@@ -21,7 +21,7 @@ import { registerBoardCommands } from "../client/commands";
 import { mergeQueue, projectQueue, queueToday, queueTurn } from "../client/queue-data";
 import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
-import { runBoardProcess } from "./cli";
+import { BoardCli, runBoardProcess } from "./cli";
 import contribute from "../index.server";
 import {
   boardActionRpc,
@@ -484,6 +484,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   ]);
 
   const messages: [string, string][] = [];
+  const deliveryBehaviors: (string | undefined)[] = [];
   const sendFailures = new Set<string>();
   const hooks = {
     onRefresh: (_id: string) => {},
@@ -522,9 +523,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
             },
           };
         },
-        send: async (message: string) => {
+        send: async (message: string, options?: { activeTurnBehavior?: string }) => {
           await hooks.onSend(id);
           messages.push([id, message]);
+          deliveryBehaviors.push(options?.activeTurnBehavior);
           if (sendFailures.has(id)) throw new Error("Uncertain send acknowledgement");
         },
       }),
@@ -569,7 +571,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     const { recipients } = await rpc(boardPreviewRpc, preview);
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
-  return { repo, linked, foreign, cli, agents, workspaces, messages, hooks, sendFailures, rpc, target, actionTarget,
+  return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
 
@@ -1091,6 +1093,7 @@ test("Queue saves allowed free text and distinguishes uncertain delivery from ab
   assert.equal(custom?.delivery, "Answered · Delivery unconfirmed");
   assert.equal(external?.delivery, "Answered · No delivery receipt");
   assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.deliveryBehaviors, ["queue"]);
   assert.ok(f.messages[0][1].includes(JSON.stringify(text)));
 });
 
@@ -1246,6 +1249,7 @@ test("configured owner precedence drives messages and saved action attribution",
   assert.doesNotMatch(f.messages[0][1], /\b(?:he|she|him|her)\b/i);
   assert.match(f.messages[1][1], /FYI — Owner finished handling/);
   assert.match(f.messages[1][1], /unless they ask/);
+  assert.deepEqual(f.deliveryBehaviors, ["queue", "queue", "queue", "queue", "queue"]);
   const argv = (await readFile(f.argvLog, "utf8")).split("\0");
   for (const owner of [overlayOwner, "Machine Owner", "Owner"]) {
     assert.ok(argv.every((arg) => !arg.includes(owner)), "Configured owner data reached CLI arguments");
@@ -1650,6 +1654,43 @@ test("an archive between preview and confirm requires a new confirmation", async
   assert.equal((await f.actionTarget()).revision, preview.revision);
   await f.rpc(boardActionRpc, { ...preview, confirmedRecipients: changed });
   assert.deepEqual(f.messages.map(([id]) => id), ["parent"]);
+});
+
+test("an asker archived after the answer is saved receives no message", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  const mutate = BoardCli.prototype.mutate;
+  t.mock.method(BoardCli.prototype, "mutate", async function (this: BoardCli, ...args: Parameters<typeof mutate>) {
+    const saved = await mutate.apply(this, args);
+    f.agents.get("reviewer")!.archivedAt = "2026-01-01T00:00:00Z";
+    return saved;
+  });
+
+  const answered = await f.rpc(boardActionRpc, { ...preview, text: "Per-IP", confirmedRecipients });
+  assert.deepEqual(f.messages, []);
+  assert.deepEqual(answered.deliveries.map(({ agentId, status }) => [agentId, status]), [["reviewer", "unconfirmed"]]);
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.questions[0].answer?.text, "Per-IP");
+  assert.deepEqual(item.delivery_receipts[0].recipients, answered.deliveries);
+});
+
+test("a notice recipient archived during primary delivery receives no message", async (t) => {
+  const f = await fixture(t);
+  const preview = { ...await f.actionTarget(), kind: "claim" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  f.hooks.onSend = async (id) => {
+    if (id === "lead") f.agents.get("parent")!.archivedAt = "2026-01-01T00:00:00Z";
+  };
+
+  const claimed = await f.rpc(boardActionRpc, { ...preview, confirmedRecipients });
+  assert.deepEqual(f.messages.map(([id]) => id), ["lead"]);
+  assert.deepEqual(claimed.deliveries.map(({ agentId, status }) => [agentId, status]), [
+    ["lead", "accepted"], ["parent", "unconfirmed"],
+  ]);
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  assert.equal(item.claim?.by, "Casey");
+  assert.deepEqual(item.delivery_receipts[0].recipients, claimed.deliveries);
 });
 
 test("agent-authored fields cannot insert quotation boundaries or raw controls", async (t) => {

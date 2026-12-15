@@ -1,5 +1,5 @@
 import { useRpc, type PluginScreenParams, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useMutationState, useQuery } from "@tanstack/react-query";
+import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
 import { View } from "react-native";
 import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
@@ -9,6 +9,7 @@ import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
 import { findGoal, goalAsks, goalProgress, goalStatusLabel } from "./goal-data";
 import { GoalsOverview, sinceLabel } from "./goals-sidebar";
+import { useBoardQuery } from "./query";
 import { boardRefreshMs } from "./scope";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
@@ -42,7 +43,7 @@ function GoalContent({ params, host, navigation, open }: Props) {
   const goalId = slug.safeParse(params.goalId).data;
   const deliverable = slug.safeParse(params.deliverable).data;
   const scope = goalScope(params);
-  const list = useGoalList({ scope, repositoryKey: key });
+  const list = useGoalList({ scope, repositoryKey: key }, host.id);
   const repo = list.data?.repositories.find((row) => row.repository_key === key);
   const goal = repo && findGoal(repo.goals, goalId);
   const item = goal?.deliverables.find((row) => row.repository_key === key && row.deliverable === deliverable);
@@ -74,12 +75,11 @@ function LeadChat({ repo, goal, scope, host, navigation }: Pick<PluginScreenProp
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
   const input = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
-  const lead = useQuery({
+  const lead = useBoardQuery(host.id, {
     queryKey: [...goalKey, "lead", input],
     queryFn: () => lookup(input),
     enabled: Boolean(navigation && repo.projectId && goal.deliverables.some(({ owner }) => owner)),
     refetchInterval: boardRefreshMs,
-    retry: false,
   });
   async function open() {
     setOpening(true);

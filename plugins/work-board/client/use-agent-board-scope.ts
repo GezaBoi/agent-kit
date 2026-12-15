@@ -1,6 +1,6 @@
 import { useAgent, usePaseo, useWorkspace } from "@getpaseo/plugin/client";
-import { useQuery } from "@tanstack/react-query";
 import { boardKey } from "./data";
+import { useBoardQuery } from "./query";
 import { boardRefreshMs, isOrchestrator, resolveAgentBoard } from "./scope";
 
 export function useAgentBoardScope(hostId: string, workspaceId: string, agentId: string) {
@@ -8,12 +8,11 @@ export function useAgentBoardScope(hostId: string, workspaceId: string, agentId:
   const projectId = useWorkspace(workspaceId, (workspace) =>
     workspace.projectKind === "git" && !workspace.archivingAt ? workspace.projectId : null);
   const paseo = usePaseo();
-  return useQuery({
+  return useBoardQuery(hostId, {
     queryKey: [...boardKey(hostId), "agent-scope", agentId, projectId, labels],
     enabled: Boolean(labels && projectId),
     queryFn: () => labels && projectId ? resolveAgentBoard(paseo, labels, hostId, projectId) : null,
     initialData: labels && projectId && isOrchestrator(labels) ? { kind: "project" } as const : undefined,
-    retry: false,
     refetchInterval: boardRefreshMs,
   });
 }

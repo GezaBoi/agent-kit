@@ -378,11 +378,18 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     let updated = result.item;
     const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
     for (const [index, { handle, ...recipient }] of routes.entries()) {
-      let status: "accepted" | "unconfirmed" = "accepted";
+      let status: "accepted" | "unconfirmed" = "unconfirmed";
       try {
-        await handle.send(plan[index].message);
+        // Paseo 0.20.0 has separate refresh and enqueue calls, so an archive can
+        // still race between this liveness check and the daemon accepting the send.
+        const agent = (await handle.refresh())?.agent;
+        if (agent?.id === recipient.agentId && agent.workspaceId === recipient.workspaceId
+          && !agent.internal && !agent.archivedAt) {
+          await handle.send(plan[index].message, { activeTurnBehavior: "queue" });
+          status = "accepted";
+        }
       } catch {
-        status = "unconfirmed";
+        // A failed refresh or send leaves the saved delivery unconfirmed.
       }
       ({ item: updated } = await cli.recordDelivery(location.cwd, input, result.receipt_id, recipient.agentId, status));
       deliveries.push({ ...recipient, status });

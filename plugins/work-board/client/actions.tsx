@@ -2,11 +2,12 @@ import { BoardLinks, Choice, itemFileTarget } from "./board-links";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
 import { boardKey, errorText, goalKey, recipientName, refreshBoardLists, updateBoardItem, type Target } from "./data";
+import { useBoardQuery } from "./query";
 import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
@@ -90,11 +91,10 @@ export function DeliveryStatus({ item, questionId, showAccepted = true }: {
 export function usePreview(input: Preview | null) {
   const { host } = useBoardActions();
   const preview = useRpc(boardPreviewRpc);
-  return useQuery({
+  return useBoardQuery(host.id, {
     queryKey: [...boardKey(host.id), "preview", input],
     queryFn: () => input ? preview(input) : Promise.resolve(null),
     enabled: input !== null,
-    retry: false,
     staleTime: 15_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,

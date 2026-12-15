@@ -1,6 +1,7 @@
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 import { collectPages } from "../shared/pages";
 import { liveCards, type LiveCard, type LiveEntry } from "./live-questions";
+import { boardReadRetry } from "./query-recovery";
 
 const query = { scope: "active", filter: { includeArchived: false }, page: { limit: 100 } } as const;
 
@@ -15,6 +16,8 @@ export function observeLiveQuestions(
   let duringBaseline: Map<string, LiveEntry | null> | null = null;
   let complete = false;
   let error: Error | undefined;
+  let setupRequest: AbortController | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let pageRequest: AbortController | undefined;
   let release: (() => void) | undefined;
 
@@ -22,16 +25,39 @@ export function observeLiveQuestions(
     if (!stopped) update([...entries.values()].flatMap((entry) => liveCards(hostId, entry)), complete, error);
   }
   function failed() {
+    if (stopped) return;
     error = new Error("Could not load live questions from this Paseo host.");
     report();
   }
 
-  void agents.list({ ...query, subscribe: {} }).then(({ subscription }) => {
+  async function subscribe(attempt = 0) {
+    const controller = new AbortController();
+    setupRequest = controller;
+    let result;
+    try {
+      result = await agents.list({ ...query, signal: controller.signal, subscribe: {} });
+    } catch (failure) {
+      if (stopped) return;
+      if (boardReadRetry.retry(attempt, failure)) {
+        retryTimer = setTimeout(() => { void subscribe(attempt + 1).catch(failed); }, boardReadRetry.retryDelay(attempt));
+      } else {
+        failed();
+      }
+      return;
+    } finally {
+      setupRequest = undefined;
+    }
+    const { subscription } = result;
     if (stopped) {
       void subscription.release().catch(() => {});
       return;
     }
-    const unsubscribe = subscription.subscribe({
+    let unsubscribe: (() => void) | undefined;
+    release = () => {
+      unsubscribe?.();
+      void subscription.release().catch(() => {});
+    };
+    unsubscribe = subscription.subscribe({
       snapshot: (first) => {
         if (stopped) return;
         const loading = ++generation;
@@ -87,15 +113,13 @@ export function observeLiveQuestions(
         failed();
       },
     });
+  }
 
-    release = () => {
-      unsubscribe();
-      void subscription.release().catch(() => {});
-    };
-  }).catch(failed);
-
+  void subscribe().catch(failed);
   return () => {
     stopped = true;
+    clearTimeout(retryTimer);
+    setupRequest?.abort();
     pageRequest?.abort();
     release?.();
   };

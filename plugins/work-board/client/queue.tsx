@@ -1,6 +1,6 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useActionHandler, useActionScope, useAgent, useHosts, usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
@@ -14,6 +14,7 @@ import { Later } from "./later";
 import { LiveQuestionCard } from "./live-question-card";
 import { observeLiveQuestions } from "./live-question-directory";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
+import { useBoardQuery } from "./query";
 import { choiceActions, mergeQueue, projectQueue, queueActionScope, queueItemSummary, queueToday, queueTurn, type QueueAnswer, type QueueCard } from "./queue-data";
 import { QueueChoices, QueueLayout } from "./queue-layout";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
@@ -32,9 +33,10 @@ export function QueueScreen(props: PluginScreenProps) {
 
 function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScreenProps) {
   const board = useBoardList(host.id, globalScope);
-  const goals = useGoalList({ scope: globalScope });
+  const goals = useGoalList({ scope: globalScope }, host.id);
   const cache = useQueryClient();
   const { agents } = usePaseo();
+  const hostOnline = useHosts().find((candidate) => candidate.serverId === host.id)?.status === "online";
   const goalLabels = useMemo(() => goalLabelsByDeliverable(goals.data?.repositories ?? []), [goals.data]);
   const goalSummary = goalStatusSummary(goals.data?.repositories ?? []);
   const projection = useMemo(() => projectQueue(board.data?.repositories ?? [], goalLabels), [board.data, goalLabels]);
@@ -57,8 +59,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   const listApprovals = useRpc(boardMergeApprovalsRpc);
   const approveMerge = useRpc(boardMergeApproveRpc);
   const approvalsKey = [...boardKey(host.id), "merge-approvals"];
-  const approvals = useQuery({
-    queryKey: approvalsKey, queryFn: () => listApprovals({}), refetchInterval: boardRefreshMs, retry: false,
+  const approvals = useBoardQuery(host.id, {
+    queryKey: approvalsKey, queryFn: () => listApprovals({}), refetchInterval: boardRefreshMs,
   });
 
   useEffect(() => {
@@ -71,6 +73,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
   }, []);
 
   useEffect(() => {
+    setLive(undefined);
+    if (!hostOnline) return;
     const stop = observeLiveQuestions(agents, host.id, (cards, complete, error) => {
       const directory = { cards, complete, error };
       latestLive.current = directory;
@@ -80,7 +84,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
       latestLive.current = undefined;
       stop();
     };
-  }, [agents, host.id, liveRefresh]);
+  }, [agents, host.id, hostOnline, liveRefresh]);
 
   const liveCards = live?.cards.filter(({ key, form }) => !form || changed.get(key) !== form.signature) ?? [];
   const boardCards = live?.complete || live?.error ? projection.cards : projection.cards.filter(({ kind }) => kind === "question");

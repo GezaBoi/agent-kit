@@ -1,9 +1,9 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Image, Text, View } from "react-native";
 import { boardFileRpc, type FileTarget } from "../shared/file-preview";
 import { BoardLinks } from "./board-links";
+import { useBoardQuery } from "./query";
 import { BoardAppearance, Copy, Page, styles, useAppearance } from "./ui";
 
 export function FileViewer(props: PluginScreenProps) {
@@ -25,14 +25,13 @@ function FileContent({ host, params, layout }: PluginScreenProps) {
       ...(params.goalId ? { goalId: params.goalId } : { deliverable: params.deliverable }),
     }),
   }).data;
-  const preview = useQuery({
+  const preview = useBoardQuery(host.id, {
     queryKey: ["work-board-file", host.id, input],
     queryFn: () => {
       if (!input) throw new Error("Invalid file reference.");
       return call(input);
     },
     enabled: Boolean(input),
-    retry: false,
     gcTime: 0,
     refetchOnWindowFocus: false,
   });

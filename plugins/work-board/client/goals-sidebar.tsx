@@ -149,7 +149,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
   openDeliverables?: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
   walkthrough?: Pick<PluginScreenProps, "host" | "navigation">;
 }) {
-  const list = useGoalList({ scope, repositoryKey, sidebar: true });
+  const list = useGoalList({ scope, repositoryKey, sidebar: true }, walkthrough?.host.id);
   const now = list.dataUpdatedAt;
   const model = goalOverview(list.data?.repositories ?? [], now);
   const [showDone, setShowDone] = useState(false);
