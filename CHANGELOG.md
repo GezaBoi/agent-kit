@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.13
 
 - Release runs its full unittest gate through the configured heavy scheduler. The 30-minute timeout now starts when the suite starts, not while it waits in the queue. A timed-out suite's process group is terminated. Cancelling a release, whether queued or running, either withdraws its scheduler request or waits until the admitted gate worker has finished cleanup before the release journal is released.
 - Make Work Board Queue scannable with project-first cards, matching attention counts, project filters, and a wide queue index while preserving one-tap answers and keyboard shortcuts.
