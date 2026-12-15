@@ -38,6 +38,7 @@ class ReleaseTests(unittest.TestCase):
                     'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
                     'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
                     'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
+                    'AGENT_KIT_PYTHON': sys.executable,
                     'AGENT_KIT_CONFIG_HOME': str(self.config), 'AGENT_KIT_DATA_HOME': str(self.data),
                     'HEAVY_STATE_DIR': str(self.base/'heavy'), 'FIXTURE_CALLS': str(self.calls),
                     'FIXTURE_FAIL_TEST': str(self.base/'fail-test')}
@@ -46,8 +47,16 @@ class ReleaseTests(unittest.TestCase):
         self.script(self.fake/'paseo', '[ "$*" = "plugin reload work-board" ] || exit 99\n'
                     'echo "paseo $*" >> "$FIXTURE_CALLS"\n')
         self.script(self.fake/'gh', 'echo gh >> "$FIXTURE_CALLS"\nexit 99\n')
-        shutil.copytree(ROOT, self.source, ignore=shutil.ignore_patterns(
-            '.git', '__pycache__', 'tests', 'node_modules', '.DS_Store'))
+        skip = shutil.ignore_patterns('.git', '__pycache__', 'tests', 'node_modules', '.DS_Store')
+
+        def ignore_fixture_files(directory, names):
+            ignored = skip(directory, names)
+            # The fixture defines its own scheduler policy in machine.toml.
+            if Path(directory) == ROOT:
+                ignored.add('agent-kit.toml')
+            return ignored
+
+        shutil.copytree(ROOT, self.source, ignore=ignore_fixture_files)
         tests = self.source/'tests'
         tests.mkdir()
         (tests/'test_gate.py').write_text(
@@ -474,7 +483,8 @@ class ReleaseTests(unittest.TestCase):
         self.scheduler('shift 8\nexec "$@" 2>"$FIXTURE_WORKER_STDERR"\n')
         timeout.touch()
         run = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
-        self.assertIn('full unittest gate timed out', run.stderr, worker_stderr.read_text())
+        diagnostic = worker_stderr.read_text() if worker_stderr.exists() else run.stderr
+        self.assertIn('full unittest gate timed out', run.stderr, diagnostic)
         self.assertIn('Release files and full unittest gate | timed out', run.stdout)
         self.assertNotIn('inspect the failure', run.stderr)
         self.assertIn('Resume', run.stdout)

@@ -952,6 +952,11 @@ cleanliness/exclusions, plain worktrees and Husky chaining, release tampering,
 conflict preservation, checkpoint safety and one-shot background notification.
 Live no-tools instruction discovery probes are recorded in `docs/probes.md`.
 
+When changing the release gate, run `python3 -m unittest discover -s tests -p
+test_release.py -v` on Python 3.11, 3.12, 3.13 and 3.14. The fixture CLI and
+gate worker use the unittest interpreter. On hosts with a scheduler, run each
+check through `agent-kit heavy unit-test --`.
+
 ### Durable evidence (0.4.0)
 
 Worktrees are disposable after merge. Commit durable reports or write logs,
