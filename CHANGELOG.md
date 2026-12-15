@@ -1,3 +1,7 @@
+# Unreleased
+
+- Use the stable agent-kit link for managed Impeccable hooks and discover Python from a portable entry point. Document macOS and Linux prerequisites and add an isolated setup smoke matrix.
+
 # 0.9.12
 
 - Usage reports and context audits: count each Claude Code, Codex and OpenCode call once by its immutable identity across replays and rollout formats, reconcile cached Codex usage per call, price usage with component-aware rates that report gaps instead of guessing, attribute tool output and context carry to the right calls, align weekly report windows, and read transcripts with bounded memory without exposing private content.

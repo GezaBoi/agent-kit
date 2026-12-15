@@ -56,7 +56,11 @@ def board_config(path, *, setting='agent_kit', desired=None):
     if desired is None:
         if isinstance(current, str) and Path(current).is_absolute() and shutil.which(current):
             return None
-        desired = str(ROOT / 'agent-kit')
+        launcher = ROOT / 'agent-kit'
+        link = command_link.default_destination()
+        if link.is_symlink() and link.resolve() == launcher:
+            launcher = link
+        desired = str(launcher)
         if not shutil.which(desired):
             raise ValueError('Make the agent-kit runner executable.')
     if current == desired:
@@ -362,7 +366,7 @@ class Guide:
         if self.pending_reload():
             actions.append(f'Reload the previously saved Paseo configuration and clear {self.reload_marker} on success.')
         if self.board_change:
-            actions.append(f'Set work_board.agent_kit in {self.board_change.path} to {ROOT / "agent-kit"}.')
+            actions.append(f'Set the Work Board launcher in {self.board_change.path}.')
         if self.checks['Work Board']['status'] == 'pending':
             if self.plugins_enabled is False:
                 actions.append('Enable trusted unsandboxed plugins on the local daemon. ' + self.reload_detail())
@@ -427,15 +431,16 @@ class Guide:
         self.check('Machine profiles', 'ready', 'Applied the approved settings.')
 
     def board_runner(self):
-        change = self.board_change
+        change = board_config(self.managed_path('machine.toml'))
         if not change:
             return
+        launcher = tomllib.loads(change.after.data.decode())['work_board']['agent_kit']
         default = Path.home() / '.config/agent-kit/machine.toml'
         confirm_path = (
             'Confirm that the local Paseo daemon uses this configuration path before approving. '
             if change.path != default else ''
         )
-        if approve(f'Set work_board.agent_kit in {change.path} to {ROOT / "agent-kit"}. ' + confirm_path):
+        if approve(f'Set work_board.agent_kit in {change.path} to {launcher}. ' + confirm_path):
             with machine_setup.machine_lock():
                 machine_setup.atomic_write(change.path, change.after, change.before)
             self.check('Board runner path', 'unverified',

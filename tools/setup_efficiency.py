@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from tools import machine_setup, weekly_usage
+from tools import command_link, machine_setup, weekly_usage
 from tools.quota_log import state_directory
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -157,10 +157,12 @@ def quota_loaded(path, argv=None):
 
 
 def quota_config(home, state):
-    program = [sys.executable, '-B', str(ROOT / 'sync.py'), 'usage', 'quota', 'record',
+    launcher = command_link.installed_launcher(ROOT / 'agent-kit')
+    program = [str(launcher), 'usage', 'quota', 'record',
                '--paseo-home', str(home), '--state-dir', str(state)]
     return machine_setup.Snapshot(plistlib.dumps({
         'Label': QUOTA_LABEL, 'ProgramArguments': program, 'StartInterval': 900,
+        'EnvironmentVariables': command_link.background_environment(),
         'RunAtLoad': True, 'ProcessType': 'Background',
     }), 0o600)
 
@@ -171,7 +173,10 @@ def quota_plan(home):
     path = quota_destination()
     state = state_directory().absolute()
     before = machine_setup.snapshot(path, private=True)
-    desired = quota_config(home, state)
+    try:
+        desired = quota_config(home, state)
+    except ValueError as error:
+        return blocked(str(error))
     if before not in (machine_setup.ABSENT, desired):
         return blocked('A different quota LaunchAgent file exists at the managed path. Review it before changing it.')
     argv = plistlib.loads(desired.data)['ProgramArguments']
@@ -185,7 +190,8 @@ def quota_plan(home):
 
     def apply():
         with machine_setup.machine_lock():
-            if machine_setup.snapshot(path, private=True) != before or quota_loaded(path, argv if before == desired else None):
+            if (quota_config(home, state) != desired or machine_setup.snapshot(path, private=True) != before
+                    or quota_loaded(path, argv if before == desired else None)):
                 raise ValueError('The quota LaunchAgent changed. Review a new plan.')
             if before == machine_setup.ABSENT:
                 machine_setup.atomic_write(path, desired, before)
@@ -213,12 +219,17 @@ def uninstall(argv):
         try:
             config = plistlib.loads(before.data)
             program = config['ProgramArguments']
-            if (config['Label'] != QUOTA_LABEL or not isinstance(program, list) or len(program) != 10
+            if (config['Label'] != QUOTA_LABEL or not isinstance(program, list)
                     or any(not isinstance(argument, str) or not argument or argument != argument.strip()
-                           or any(ord(char) < 32 for char in argument) for argument in program)
-                    or any(not Path(program[index]).is_absolute() for index in (0, 7, 9))
-                    or program[1:6] != ['-B', str(ROOT / 'sync.py'), 'usage', 'quota', 'record']
-                    or program[6:10:2] != ['--paseo-home', '--state-dir']):
+                           or any(ord(char) < 32 for char in argument) for argument in program)):
+                raise ValueError()
+            default = command_link.default_destination()
+            stable_launcher = default.parent.resolve() / default.name
+            stable = program[:4] == [str(stable_launcher), 'usage', 'quota', 'record']
+            legacy = program[1:6] == ['-B', str(ROOT / 'sync.py'), 'usage', 'quota', 'record']
+            if (not (stable and len(program) == 8 or legacy and len(program) == 10)
+                    or program[-4::2] != ['--paseo-home', '--state-dir']
+                    or any(not Path(program[index]).is_absolute() for index in (0, -3, -1))):
                 raise ValueError()
         except (ValueError, KeyError, TypeError, plistlib.InvalidFileException):
             raise ValueError('The quota LaunchAgent file is foreign or belongs to a different kit checkout.') from None
@@ -249,14 +260,20 @@ def schedule_plan(guide, provider, requested_timezone=None):
     cli = shutil.which('paseo')
     if not cli or not Path(cli).is_absolute():
         return blocked('The weekly schedule requires a local Paseo CLI at an absolute path.')
-    argv = [sys.executable, '-B', str(ROOT / 'sync.py'), 'usage', 'weekly',
+    try:
+        launcher = command_link.installed_launcher(ROOT / 'agent-kit')
+        python = command_link.background_python()
+    except ValueError as error:
+        return blocked(str(error))
+    argv = [str(launcher), 'usage', 'weekly',
             '--paseo-home', str(guide.home), '--recipient', destination, '--timezone', timezone,
             '--paseo-cli', cli]
-    if any(re.search(r'[\x00-\x1f\x7f]', value) for value in argv):
+    if any(re.search(r'[\x00-\x1f\x7f]', value) for value in [python, *argv]):
         return blocked('The weekly schedule requires local paths without control characters.')
+    command = f'AGENT_KIT_PYTHON={shlex.quote(python)} exec {shlex.join(argv)}'
     prompt = ('Run the exact local command below once. It handles report collection and approved delivery. '
               'Report its exit status in this run. Do not retry delivery, send messages yourself, or change files.\n\n'
-              + shlex.join(argv))
+              + shlex.join(['/bin/sh', '-c', command]))
     review = {
         'name': SCHEDULE_NAME, 'cron': CRON, 'timezone': timezone, 'provider': provider,
         'recipient': {'id': destination, 'role': weekly_usage.MAIN_ROLE, 'daemon': str(guide.home)},
@@ -295,7 +312,9 @@ def schedule_plan(guide, provider, requested_timezone=None):
     def apply():
         with guide.reload_lock():
             if (lookup() is not None or verified_destination() != destination
-                    or shutil.which('paseo') != cli or weekly_usage.zone(requested_timezone).key != timezone):
+                    or shutil.which('paseo') != cli or weekly_usage.zone(requested_timezone).key != timezone
+                    or command_link.installed_launcher(ROOT / 'agent-kit') != launcher
+                    or command_link.background_python() != python):
                 raise ValueError('The weekly schedule inputs changed. Review a new plan.')
             guide.paseo('schedule', 'create', '--name', SCHEDULE_NAME, '--cron', CRON, '--timezone', timezone,
                         '--provider', provider, '--archive-on-finish', '--cwd', str(ROOT), prompt, timeout=30)
@@ -304,4 +323,4 @@ def schedule_plan(guide, provider, requested_timezone=None):
                 raise ValueError('Paseo could not verify the created weekly schedule. Inspect its configuration before retrying.')
         return {'ok': True, 'status': 'scheduled'}
 
-    return 'ready', review, {'argv': argv, 'cron': CRON, 'provider': provider}, apply
+    return 'ready', review, {'argv': argv, 'python': python, 'cron': CRON, 'provider': provider}, apply

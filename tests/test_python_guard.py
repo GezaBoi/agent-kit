@@ -41,22 +41,13 @@ class PythonGuardTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stderr,
                                  f'agent-kit needs Python 3.11+ (found {self.old_python}); '
-                                 'set AGENT_KIT_PYTHON or put Homebrew python3 on PATH\n')
+                                 'set AGENT_KIT_PYTHON or put Python 3.11+ on PATH\n')
 
-    def test_homebrew_fallback(self):
-        for candidate in ('/opt/homebrew/bin/python3', '/usr/local/bin/python3'):
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                probe = self.invoke(candidate, '-c', 'import sys; sys.exit(sys.version_info < (3, 11))')
-                if probe.returncode:
-                    self.skipTest(f'{candidate} must be Python 3.11+')
-                break
-        else:
-            self.skipTest('Homebrew Python is unavailable')
-        for entry in (ROOT/'tools/heavy', ROOT/'agent-kit'):
-            with self.subTest(entry=entry):
-                result = self.invoke(entry, '--help')
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn('usage:', result.stdout)
+    def test_launcher_with_override(self):
+        self.env['AGENT_KIT_PYTHON'] = sys.executable
+        result = self.invoke(ROOT/'agent-kit', '--help')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('usage:', result.stdout)
 
     def test_reexec_marker_does_not_reach_children(self):
         self.env['AGENT_KIT_PYTHON'] = sys.executable

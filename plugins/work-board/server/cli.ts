@@ -174,7 +174,6 @@ function readHostPython<Schema extends z.ZodType>(
   const candidates = new Set([
     process.env.AGENT_KIT_PYTHON ?? "",
     ...directories.map((directory) => join(directory, "python3")),
-    "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
   ].filter(isAbsolute));
   return runBoardProcess(async () => {
     for (const python of candidates) {

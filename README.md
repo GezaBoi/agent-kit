@@ -5,6 +5,22 @@ standard library, Git and POSIX shell; no package installation required. Optiona
 integrations: GitHub CLI for PR watching, Paseo CLI for notifications. No profiles,
 daemons, LaunchAgents or project rollout are installed automatically.
 
+## Platforms and prerequisites
+
+The core CLI targets macOS and Linux with Git, Python 3.11+ and a POSIX
+`/bin/sh`. The launchers work independently of your login shell. Install
+Python using your platform's package manager or a user-local environment and
+put its `python3` on PATH. If another interpreter comes first, set
+`AGENT_KIT_PYTHON` to an absolute executable path. Work Board needs the same
+Python support in the **Paseo daemon's** environment. See the
+[manual setup and fresh-install smoke test](docs/onboarding.md) for Paseo and
+provider prerequisites.
+
+The optional quota LaunchAgent requires a macOS login session. To record quota
+on Linux, run `agent-kit usage quota record` explicitly. The managed Impeccable
+install supports macOS and Linux on arm64 and x64 and requires Node.js 18.19+.
+Windows is outside the tested scope.
+
 ## Use
 
 For agent-assisted setup, paste this repository’s URL into a new agent chat in
@@ -25,7 +41,9 @@ By default this creates `~/.local/bin/agent-kit`, pointing to the checkout's
 `agent-kit` executable. Use `--bin-dir DIR` if agents use another directory.
 Check visibility from each agent's own shell with `command -v agent-kit`. Run
 `agent-kit link --check` there once the command is visible to verify that PATH
-selects the installed link. The apply step never edits shell or daemon settings.
+selects the installed link. The apply step never edits shell or daemon settings. If you move the checkout,
+remove the old symlink after verifying it points to that checkout and reinstall
+the link from the new location.
 
 The link selects the pinned private release by the current repository's Git
 common directory, or the `.agent-kit/` copy in the current shared worktree.

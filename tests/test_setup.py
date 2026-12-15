@@ -559,6 +559,14 @@ else:
                         DO_NOT_TRACK='0', IMPECCABLE_NO_TELEMETRY='0',
                         IMPECCABLE_NO_UPDATE_CHECK='0', TEST_IMPECCABLE_UNRELATED='keep')
         interview = self.impeccable_interview(providers)
+        self.assertEqual(self.impeccable_fixture_plan(interview)['impeccable-install']['state'], 'blocked')
+        subprocess.run([ROOT / 'agent-kit', 'link', '--apply'], env=self.env, check=True, capture_output=True)
+        python = node.with_name('python3')
+        old_python = python.with_name('python-old')
+        for path in (old_python, python.with_name('python-new')):
+            path.symlink_to(sys.executable)
+        python.symlink_to(old_python.name)
+        self.env.pop('AGENT_KIT_PYTHON')
         claude_hooks = self.claude / 'settings.json'
         codex_hooks = Path(self.env['CODEX_HOME']) / 'hooks.json'
         codex_config = codex_hooks.with_name('config.toml')
@@ -597,6 +605,9 @@ else:
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertEqual((root / 'home').stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.impeccable_fixture_plan(interview)['impeccable-install']['state'], 'complete')
+        python.unlink()
+        python.symlink_to('python-new')
+        old_python.unlink()
         self.assertEqual(codex_config.read_text(), 'approval_policy = "on-request"\n')
         self.assertEqual(other_skill.read_text(), 'Existing skill.\n')
         cli = self.cli('impeccable', 'detect', '--json', 'fixture.css')
@@ -634,6 +645,9 @@ else:
                 if tool:
                     self.assertIn(tool, group['matcher'])
                 command = group['hooks'][0]['command']
+                self.assertIn(str(self.home / '.local/bin/agent-kit'), command)
+                self.assertNotIn(str(ROOT), command)
+                self.assertNotIn(str(old_python), command)
                 payload = {'hook_event_name': event, 'cwd': str(self.project),
                            'session_id': 'example', 'stop_hook_active': False}
                 if provider == 'claude' and tool:
@@ -730,6 +744,10 @@ else:
     @unittest.skipUnless(os.environ.get('AGENT_KIT_TEST_IMPECCABLE_DOWNLOAD') == '1'
                          or os.environ.get('AGENT_KIT_TEST_IMPECCABLE_ARCHIVES'), 'requires pinned release archives')
     def test_impeccable_pinned_rehearsal(self):
+        if os.environ.get('AGENT_KIT_TEST_IMPECCABLE_ARCHIVES'):
+            subprocess.run([ROOT / 'agent-kit', 'link', '--apply'], env=self.env, check=True, capture_output=True)
+        else:
+            self.cli('link', '--apply')
         node = shutil.which('node')
         self.assertIsNotNone(node)
         (self.base / 'bin/node').symlink_to(node)
@@ -957,7 +975,7 @@ def steps(session):
         self.assertTrue((self.config / 'setup-completed').is_file())
         after = machine.read_text()
         self.assertIn(before.split('send')[1], after)
-        self.assertEqual(tomllib.loads(after)['work_board']['agent_kit'], str(self.source / 'agent-kit'))
+        self.assertEqual(tomllib.loads(after)['work_board']['agent_kit'], str(self.home / '.local/bin/agent-kit'))
         self.assertFalse(tomllib.loads(after)['work_board']['send'])
         self.assertEqual(stat.S_IMODE(machine.stat().st_mode), 0o640)
         self.assertEqual(self.git(self.project, 'status', '--porcelain'), '')

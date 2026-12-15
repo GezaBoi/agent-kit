@@ -118,6 +118,12 @@ print(json.dumps(result))
 
 
 class EfficiencySetupTests(unittest.TestCase):
+    def setUp(self):
+        launcher = Path('/example/.local/bin/agent-kit')
+        self.enterContext(patch.object(setup_efficiency.command_link, 'installed_launcher', return_value=launcher))
+        self.enterContext(patch.object(setup_efficiency.command_link, 'default_destination', return_value=launcher))
+        self.enterContext(patch.object(setup_efficiency.command_link, 'background_python', return_value='/example/bin/python3'))
+
     def test_exact_recipient_requires_role_live_id_and_no_parent(self):
         verify = weekly_usage.verified_recipient
         self.assertEqual(verify([listed()], inspected), APPROVED)
