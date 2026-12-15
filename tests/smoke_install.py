@@ -33,12 +33,12 @@ const client = createHostClient('unix://' + socket, {
 });
 try {
   await client.connect();
-  const result = await client.invokePluginRpc('work-board', 'board.list', {
+  const result = await client.invokePluginRpc('work-board', 'board.goals', {
     scope: { kind: 'workspace', workspaceId },
-    deliverable: 'test-item',
   });
-  const items = result.repositories.flatMap(repository => repository.items);
-  if (!items.some(item => item.deliverable === 'test-item' && item.goal === 'Verify installation')) {
+  const goals = result.repositories.flatMap(repository => repository.goals);
+  const items = goals.find(goal => goal.id === 'test-install')?.deliverables ?? [];
+  if (!items.some(item => item.deliverable === 'test-item')) {
     throw new Error('Work Board RPC did not return the saved goal-linked item');
   }
 } finally {
@@ -176,8 +176,9 @@ def run_case(root, source, ref, providers, tools):
 
             board('goal', 'create', 'Verify installation', '--id', 'test-install')
             board('add', 'Round trip', '--deliverable', 'test-item', '--goal-id', 'test-install')
-            stored = json.loads(run('agent-kit', 'board', 'show', 'test-item', '--json', cwd=linked))
-            if stored['item']['deliverable'] != 'test-item' or stored['item']['goal'] != 'Verify installation':
+            stored = json.loads(run('agent-kit', 'board', 'goal', 'list', '--json', cwd=linked))
+            items = next(goal['deliverables'] for goal in stored['goals'] if goal['id'] == 'test-install')
+            if not any(item['deliverable'] == 'test-item' for item in items):
                 raise RuntimeError('Linked worktree could not read the recorded board item.')
             run('node', '--input-type=module', '-e', READ_BOARD_RPC, str(bin_dir / 'paseo'),
                 str(state), str(root / 'p.sock'), workspace['workspaceId'], timeout=20)
