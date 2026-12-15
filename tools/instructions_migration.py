@@ -820,6 +820,7 @@ def relocate_sheets(root, plan, documents, source_dir, destination, external_gui
             root, plan.edits, file_moves, plan.emptied_directories
         )
         problems.update(residual)
+    plan.notes.extend(f'External link needs review: {entry}' for entry in sorted(external))
     if problems:
         plan.notes.extend(sorted(problems))
         return Plan(nested=plan.nested, notes=plan.notes)
@@ -830,7 +831,6 @@ def relocate_sheets(root, plan, documents, source_dir, destination, external_gui
     if file_moves:
         plan.notes.append('Review and stage the moved paths separately after application.')
         plan.notes.append('External inbound links outside this checkout may need updates using the old and new sheet paths.')
-    plan.notes.extend(f'External link needs review: {entry}' for entry in sorted(external))
     return plan
 
 

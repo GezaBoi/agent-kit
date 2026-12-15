@@ -1,9 +1,10 @@
 """Plan link changes for rule sheets whose paths will change."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from functools import lru_cache
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -28,15 +29,11 @@ TABLE_CELL = re.compile(r'(?:^|(?<=\|))(?P<cell>(?:\\\||[^|])+)')
 COMMENTS = re.compile(r'<!--.*?(?:-->|$)', re.S)
 MANAGED = re.compile(re.escape(BEGIN) + r'.*?' + re.escape(END), re.S)
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?^(?:---|\.\.\.)[ \t]*\r?$', re.S | re.M)
-# The audit treats these as path boundaries, independent of document syntax.
-PATH_TOKEN = re.compile(r'''[^\s<>()\[\]{}"'`|\\=,:;?!#]+''')
-QUOTED_PATH = re.compile(r"""<([^<>]+)>|"([^"]+)"|'([^']+)'""")
-REMOTE_URL = re.compile(r'''\bhttps?://[^\s<>()\[\]{}"'`|\\]+''', re.I)
+MARKDOWN_ESCAPE = re.compile(r'\\([!-/:-@\[-`{-~])')
 
 
-def repository_files(root, *, tracked_only=False):
-    options = () if tracked_only else ('--others', '--exclude-standard')
-    files = layout.git_output(root, 'ls-files', '-z', '--cached', *options)
+def repository_files(root):
+    files = layout.git_output(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
     return sorted({path for path in os.fsdecode(files).split('\0') if path and not path.endswith('/')})
 
 
@@ -175,18 +172,19 @@ def marker_mask(text):
     return re.sub(r'[^\r\n]', ' ', text)
 
 
-def audit_path_tokens(text, spellings):
-    for number, line in enumerate(text.splitlines(), 1):
-        line = REMOTE_URL.sub(lambda match: marker_mask(match[0]), line)
-        for match in PATH_TOKEN.finditer(line):
-            yield number, match[0]
-        for match in QUOTED_PATH.finditer(line):
-            value = match[match.lastindex]
-            if not PATH_TOKEN.fullmatch(value):
-                yield number, value
-        if spellings:
-            for match in spellings.finditer(unquote(line)):
-                yield number, match[0]
+def decoded_path_text(line):
+    line = MARKDOWN_ESCAPE.sub(r'\1', line)
+    line = html.unescape(unquote(html.unescape(line)))
+    return MARKDOWN_ESCAPE.sub(r'\1', line).casefold()
+
+
+def directory_context(line, start, end):
+    left = line[start - 1:start]
+    right = line[end:end + 1]
+    return (left in ('\\', '/', '@', '<', '"', "'", '`')
+            or right in ('\\', '/', '#', '?', ')', '>')
+            or line[:start].rstrip().endswith(('(', '=', ':', '[['))
+            or not line[:start].strip() and not line[end:].strip())
 
 
 def audit_contents(root, path):
@@ -205,110 +203,92 @@ def audit_contents(root, path):
     return None if b'\0' in data else data.decode('utf-8', errors='surrogateescape')
 
 
+def projected_config_paths(lines, files, directories):
+    """Mask path values emitted by the supported instruction config edit."""
+    file_keys = {json.dumps(path, ensure_ascii=False) for path in files}
+    rule_paths = {json.dumps(path, ensure_ascii=False) for path in directories}
+    for index, line in enumerate(lines):
+        key, equals, value = line.partition(' = ')
+        if equals and (key == 'rules_path' and value in rule_paths or key in file_keys and value.isdecimal()):
+            lines[index] = ''
+
+
 def audit_relocation(root, edits, moves, removed):
-    """Compare local path occurrences in the captured and proposed checkout."""
-    old_paths = {root / path: path for path in (*moves, *removed)}
-    basenames = {path.name for path in old_paths}
-    tracked = set(repository_files(root, tracked_only=True))
+    """Look for retiring names in text, independent of how links are written."""
     paths = set(repository_files(root))
-    aliases = {path for path in paths if (root / path).is_symlink()}
-    basenames.update(Path(path).name for path in aliases)
-    edit_by_path = {edit.path: edit for edit in edits}
-
-    def file_identity(path):
-        try:
-            stat = path.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        return stat.st_dev, stat.st_ino
-
-    identities = {identity: name for path, name in old_paths.items() if (identity := file_identity(path))}
-
-    def former_target(path, through_alias):
-        if path in old_paths:
-            return old_paths[path]
-        if through_alias and path.is_relative_to(root):
-            return identities.get(file_identity(path))
-        return None
-
-    @lru_cache(maxsize=16384)
-    def resolve(path):
-        try:
-            return path.resolve(strict=False)
-        except (OSError, RuntimeError) as error:
-            raise ValueError(f'cannot resolve a possible relocation reference: {path.relative_to(root)}') from error
-
-    alias_targets = {alias: resolve(root / alias) for alias in aliases}
-    spellings = set(old_paths)
-    spellings.update(root / alias / old.relative_to(target) for alias, target in alias_targets.items()
-                     for old in old_paths if old.is_relative_to(target))
-
-    @lru_cache(maxsize=16384)
-    def locate(parent, value):
-        raw = unquote(value).removeprefix('@')
-        if posixpath.basename(raw) not in ('.', '..'):
-            raw = raw.rstrip('.')
-        if not raw or '/' not in raw and raw not in basenames:
-            return ()
-        relative = raw.lstrip('/')
-        candidates = [root / relative]
-        if not raw.startswith('/'):
-            candidates.append(root / parent / relative)
-        elif Path(raw).is_relative_to(root):
-            candidates.append(Path(raw))
-        targets = set()
-        for candidate in dict.fromkeys(candidates):
-            lexical = Path(posixpath.normpath(candidate))
-            if not lexical.is_relative_to(root):
-                continue
-            physical = resolve(candidate)
-            through_alias = physical != lexical or candidate.is_symlink()
-            if target := former_target(physical, through_alias):
-                targets.add((target, through_alias))
-            elif lexical in old_paths:
-                targets.add((old_paths[lexical], False))
-        return tuple(sorted(targets))
-
-    @lru_cache(maxsize=1024)
-    def literal_spellings(parent):
-        # A filename can contain characters that normally separate tokens.
-        exceptional = {name for path in spellings for name in (
-            path.relative_to(root).as_posix(), posixpath.relpath(path, root / parent)
-        ) if not PATH_TOKEN.fullmatch(name)}
-        if exceptional:
-            forms = '|'.join(re.escape(name) for name in sorted(exceptional, key=lambda x: (-len(x), x)))
-            return re.compile(r'(?<![\w/.-])(?:' + forms + r')(?![\w/.-])')
-        return None
-
-    def references(path, text, whole_file):
-        if text is None:
-            return set()
-        parent = posixpath.dirname(path)
-        tokens = (audit_path_tokens(text, literal_spellings(parent)) if whole_file
-                  else document_links(text, path))
-        return {(path, number, target, alias) for number, value in tokens for target, alias in locate(parent, value)}
-
+    by_path = {edit.path: edit for edit in edits}
+    retiring = set(moves) | set(removed)
+    retiring_folded = {path.casefold() for path in retiring}
+    file_names = {Path(path).name.casefold() for path in moves}
+    planned_files = set(moves.values()) | {edit.path for edit in edits if edit.after is not None}
+    planned_dirs = {parent.as_posix() for path in planned_files for parent in Path(path).parents}
+    planned_paths = planned_files | planned_dirs
+    names = defaultdict(set)
     before_hits, residual = set(), set()
-    moved_paths = moves.keys() | set(moves.values())
-    for path in sorted(paths | edit_by_path.keys()):
-        edit = edit_by_path.get(path)
-        whole_file = path in tracked or path in moved_paths
-        if not (whole_file or is_document(path)):
-            continue
-        if edit is not None:
-            before, after = edit.before, edit.after
-        else:
-            before = after = audit_contents(root, path)
-        hits = references(path, before, whole_file)
-        before_hits.update(hits)
-        residual.update(hits if before == after else references(path, after, whole_file))
 
-    # A Git-visible symlink is also a reference in its own right.
-    for alias, target in alias_targets.items():
-        if name := former_target(target, through_alias=True):
-            hit = (alias, 1, name, True)
-            before_hits.add(hit)
-            residual.add(hit)
+    for path in retiring:
+        names[Path(path).name.casefold()].add((path, False))
+    for path in paths:
+        alias = root / path
+        if not alias.is_symlink():
+            continue
+        try:
+            target = alias.resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            raise ValueError(f'cannot resolve a possible relocation alias: {path}') from error
+        for former in retiring:
+            destination = (root / former).as_posix().casefold()
+            if target.as_posix().casefold() == destination:
+                hit = (path, 1, former, True)
+                before_hits.add(hit)
+                residual.add(hit)
+            if Path(destination).is_relative_to(target.as_posix().casefold()):
+                names[alias.name.casefold()].add((former, True))
+
+    alternatives = '|'.join(re.escape(name) for name in sorted(names, key=lambda x: (-len(x), x)))
+    occurrence = re.compile(r'(?<![\w.-])(?:' + alternatives + r')(?![\w-])')
+
+    def scan(path, lines):
+        for number, line in enumerate(lines, 1):
+            decoded = decoded_path_text(line)
+            for match in occurrence.finditer(decoded):
+                if match[0] in file_names or directory_context(decoded, *match.span()):
+                    for former, alias in names[match[0]]:
+                        yield path, number, former, alias
+
+    @lru_cache(maxsize=16384)
+    def covered(source, value):
+        # A supported span is safe only when its projected destination
+        # exists or is supplied by the approved edits.
+        try:
+            _, path, target = local_target(value, source, root, projected_dirs=planned_dirs)
+            if not target or target.casefold() in retiring_folded:
+                return False
+            if target in planned_paths:
+                return target in planned_dirs or not path.endswith('/')
+            file = layout.safe_path(root, target)
+            return file.is_dir() if path.endswith('/') else file.exists()
+        except (OSError, ValueError):
+            return False
+
+    for path in sorted(paths | by_path.keys()):
+        edit = by_path.get(path)
+        before, after = (edit.before, edit.after) if edit else (audit_contents(root, path),) * 2
+        before_hits.update(scan(path, (before or '').splitlines()))
+        lines = (after or '').splitlines()
+        hits = set(scan(path, lines))
+        if not hits:
+            continue
+        if path == layout.CONFIG_NAME:
+            projected_config_paths(lines, planned_files, planned_dirs)
+        elif is_document(path):
+            for number, _, spans in link_lines(after, path):
+                original_line = line = lines[number - 1]
+                for start, end in spans:
+                    if covered(path, original_line[start:end]):
+                        line = line[:start] + marker_mask(line[start:end]) + line[end:]
+                lines[number - 1] = line
+        residual.update(scan(path, lines))
 
     inventory = hashlib.sha256(json.dumps(sorted(before_hits)).encode('ascii')).hexdigest()
     problems = [
@@ -346,7 +326,7 @@ def link_spans(line, visible, *, table=False, claude=False):
                     yield start + match.start(group), start + match.end(group)
 
 
-def local_target(value, source, root=None):
+def local_target(value, source, root=None, *, projected_dirs=()):
     url = urlsplit(value)
     if url.scheme or url.netloc:
         return url, '', None
@@ -358,8 +338,10 @@ def local_target(value, source, root=None):
         if part == '..':
             if not parts:
                 raise ValueError('link escapes the worktree')
-            if root is not None and not layout.safe_path(root, '/'.join(parts)).is_dir():
-                raise ValueError('link traverses a missing directory')
+            directory = '/'.join(parts)
+            if root is not None and directory not in projected_dirs:
+                if not layout.safe_path(root, directory).is_dir():
+                    raise ValueError('link traverses a missing directory')
             parts.pop()
         elif part not in ('', '.'):
             parts.append(part)

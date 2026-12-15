@@ -22,16 +22,20 @@ relative links inside moved sheets, image links to assets that stay in
 place, and links to directories emptied by the move. Code examples and
 source files stay intact. Routes can use Markdown links or standalone
 paths in cells, including code-formatted paths. After computing the
-rewrites, the preview scans tracked text for references to the original
-sheet paths and emptied directories. Remaining path occurrences,
-including references in unsupported syntax, literal examples, and
-symlink aliases, block the move and list their file and line.
+rewrites, the preview scans Git-visible text files, including untracked
+files. It matches moved filenames and emptied directory names in paths
+without regard to case, after decoding common path escapes. Occurrences
+outside supported links with valid destinations block the move and list
+their file and line. This includes literal examples, unsupported syntax,
+and paths through symlink aliases. Resolve flagged references by hand
+or convert them to supported links before running a new preview.
 
 The table keeps its rows and points them at the moved sheets. The preview
 lists rows that need review, such as links to an external site or a non-sheet
 file. It also shows each old and new sheet path and flags external URLs in
-the inspected repository that still point to those paths. Links stored
-outside the checkout need to be updated at their source. When the planner
+the inspected repository that still point to those paths. External URLs
+that use those names can also block the move. Links stored outside the
+checkout need to be updated at their source. When the planner
 finds competing tables or directories, it shows the candidates for owner
 review.
 After migration, run `agent-kit instructions check` to validate routing

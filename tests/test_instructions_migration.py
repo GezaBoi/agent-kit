@@ -582,9 +582,9 @@ class MigrationTest(unittest.TestCase):
         self.write('docs/setup.md', '# Setup\n\n[guide]: topics/build.md#build\n\nRead [guide].\n')
         self.write('src/AGENTS.md', '[Guide](../docs/topics/more/safety.md#safe).\n')
         self.write('src/CLAUDE.md', '@AGENTS.md\n')
-        self.write('README.md', '<a href="docs/topics/build.md#build">Build</a>\n\n'
-                   '[External](https://example.org/repo/blob/main/docs/topics/build.md#build)\n')
+        self.write('README.md', '<a href="docs/topics/build.md#build">Build</a>\n')
         plan = self.plan()
+        self.assertTrue(plan.edits, plan.notes)
         edits = self.edits(plan)
         self.assertEqual((self.root / 'AGENTS.md').read_text(), guides)
         self.assertFalse((self.root / 'docs/rules').exists())
@@ -596,10 +596,20 @@ class MigrationTest(unittest.TestCase):
         self.assertIn('[guide]: rules/build.md#build', edits['docs/setup.md'][1])
         self.assertIn('](../docs/rules/more/safety.md#safe)', edits['src/AGENTS.md'][1])
         self.assertIn('href="docs/rules/build.md#build"', edits['README.md'][1])
-        self.assertIn('https://example.org/repo/blob/main/docs/topics/build.md#build', '\n'.join(plan.notes))
         report = self.apply_preview(plan)
         self.assertTrue(report['ok'], report)
         self.assertEqual(report['reachable_rules'], ['docs/rules/build.md', 'docs/rules/more/safety.md'])
+
+    def test_move_with_unchanged_rules_path_setting_sharing_the_old_directory_name(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](handbook/rules/build.md) |\n')
+        self.write('handbook/rules/build.md', '# Build\n')
+        self.write(migration.layout.CONFIG_NAME, 'rules_path = "docs/rules"\n')
+        plan = self.plan()
+        self.assertEqual(plan.file_moves, {'handbook/rules/build.md': 'docs/rules/build.md'}, plan.notes)
+        self.assertNotIn(migration.layout.CONFIG_NAME, self.edits(plan))
+        report = self.apply_preview(plan)
+        self.assertTrue(report['ok'], report)
 
     def test_relocation_rename_map_rewrites_routes_and_intra_sheet_links(self):
         self.write('AGENTS.md', '## Task guides\n\n| File | Contents |\n| --- | --- |\n'
@@ -607,6 +617,7 @@ class MigrationTest(unittest.TestCase):
         self.write('docs/topics/build.md', '# Build\n\n[Follow-up](<nested/Old notes.md#follow-up>).\n')
         self.write('docs/topics/nested/Old notes.md', '# Follow-up\n\n[Build](../build.md#build).\n')
         plan = self.plan(renames=['build.md=advanced/build-guide.md', 'nested/Old notes.md=follow-up.md'])
+        self.assertTrue(plan.edits, plan.notes)
         edits = self.edits(plan)
         self.assertIn('`docs/rules/advanced/build-guide.md`', edits['AGENTS.md'][1])
         self.assertIn('](<../nested/follow-up.md#follow-up>)', edits['docs/rules/advanced/build-guide.md'][1])
@@ -677,6 +688,63 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual((self.root / '.git/index').read_bytes(), before)
         self.assertFalse((self.root / 'docs/rules').exists())
 
+    def test_coarse_audit_blocks_untracked_nested_links(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        note = '[Open [build guide]](docs/topics/build.md)\n'
+        self.write('README.md', note)
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn('README.md:1', '\n'.join(plan.notes))
+        self.assertEqual((self.root / 'README.md').read_text(), note)
+
+    def test_coarse_audit_decodes_escaped_and_percent_encoded_destinations(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build%28legacy%29.md) |\n')
+        self.write('docs/topics/build(legacy).md', '# Legacy build\n')
+        self.write('README.md', r'[Open [legacy]](docs/topics/build\(legacy\).md)' + '\n'
+                   '[Open [legacy]](docs/topics/%62uild(legacy%29.md)\n')
+        self.track('README.md')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        for line in (1, 2):
+            self.assertIn(f'README.md:{line}', '\n'.join(plan.notes))
+
+    def test_coarse_audit_blocks_case_different_paths(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('README.md', '[Build](docs/topics/BUILD.md)\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn('README.md:1', '\n'.join(plan.notes))
+
+    def test_coarse_audit_blocks_unknown_syntax_in_untracked_text(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        self.write('setup.note', 'expand!(lookup&sol;BU&#73;LD&percnt;2Emd)\nlookup: TOPICS\n')
+        self.write('.gitignore', '/local.note\n')
+        self.write('local.note', 'expand!(lookup/build.md)\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn('setup.note:1', '\n'.join(plan.notes))
+        self.assertIn('setup.note:2', '\n'.join(plan.notes))
+        self.assertNotIn('local.note', '\n'.join(plan.notes))
+        self.assertFalse((self.root / 'docs/rules').exists())
+
+    def test_coarse_audit_lists_remote_urls_with_old_paths(self):
+        self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                   '| Build | [Build](docs/topics/build.md) |\n')
+        self.write('docs/topics/build.md', '# Build\n')
+        url = 'https://example.org/repo/blob/main/docs/topics/build.md#build'
+        self.write('README.md', f'[External]({url})\n')
+        plan = self.plan()
+        self.assertEqual(plan.edits, [])
+        self.assertIn('README.md:1', '\n'.join(plan.notes))
+        self.assertIn(url, '\n'.join(plan.notes))
+
     def test_move_blocks_on_an_inbound_symlink_alias(self):
         self.write('AGENTS.md', '## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
                    '| Build | [Build](docs/topics/build.md) |\n')
@@ -702,6 +770,14 @@ class MigrationTest(unittest.TestCase):
                   """<span data-example='href="docs/topics/build.md"'>Example</span>\n""")
         self.write('README.md', readme)
         self.write('script.py', f'HELP = "{example}"\n')
+        blocked = self.plan()
+        self.assertEqual(blocked.edits, [])
+        self.assertIn('README.md:3', '\n'.join(blocked.notes))
+        self.assertIn('script.py:1', '\n'.join(blocked.notes))
+        readme = readme.replace('docs/topics/build.md', 'docs/examples/sample.md')
+        readme = readme.replace('docs/examples/sample.md', 'docs/topics/build.md', 1)
+        self.write('README.md', readme)
+        self.write('script.py', 'HELP = "[Example](docs/examples/sample.md)"\n')
         edits = self.edits(self.plan())
         self.assertEqual(edits['README.md'][1], readme.replace('docs/topics/', 'docs/rules/', 1))
         self.assertNotIn('script.py', edits)

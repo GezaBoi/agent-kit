@@ -423,6 +423,7 @@ class InstructionsProposalsTest(unittest.TestCase):
         plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
                                        '--deliverable', 'review', '--rename', 'nested/build.md=compile.md',
                                        '--migrate-claude'))
+        self.assertIn('proposal', plan, plan['notes'])
         identifier = plan['proposal']['id']
         self.assertTrue(sheet.is_file())
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
@@ -532,7 +533,7 @@ class InstructionsProposalsTest(unittest.TestCase):
 
     def test_relocation_revalidates_inbound_paths_before_the_first_journaled_write(self):
         identifier = self.approved_relocation(journaled=True)
-        (self.root/'README.md').write_text('[Build](docs/topics/build.md)\n')
+        (self.root/'README.md').write_text('[Open [build guide]](docs/topics/build.md)\n')
         self.assert_relocation_invalidated_without_writes(identifier, r'README\.md:1')
 
 
