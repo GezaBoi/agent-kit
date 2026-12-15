@@ -1,5 +1,6 @@
 # Unreleased
 
+- Release runs its full unittest gate through the configured heavy scheduler. The 30-minute timeout now starts when the suite starts, not while it waits in the queue. A timed-out suite's process group is terminated. Cancelling a release, whether queued or running, either withdraws its scheduler request or waits until the admitted gate worker has finished cleanup before the release journal is released.
 - Make Work Board Queue scannable with project-first cards, matching attention counts, project filters, and a wide queue index while preserving one-tap answers and keyboard shortcuts.
 - Keep cached owner waits visible and read-only when the host is offline. Recover live Queue requests after transient read and subscription failures.
 - Add optional Board question headlines and choice annotations, and close replaced questions with `board ask --supersedes`. Route conflicting owner questions to the assigned agent for confirmation, with a visible queue fallback when the agent is unavailable or the check times out.
