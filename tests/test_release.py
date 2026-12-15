@@ -1,4 +1,5 @@
 """Release acceptance scenarios through real CLI commands and isolated Git repositories."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -6,8 +7,10 @@ import pty
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -38,6 +41,7 @@ class ReleaseTests(unittest.TestCase):
                     'HEAVY_STATE_DIR': str(self.base/'heavy'), 'FIXTURE_CALLS': str(self.calls),
                     'FIXTURE_FAIL_TEST': str(self.base/'fail-test')}
         self.env.pop('HEAVY_SCHEDULER', None)
+        self.env.pop('HEAVY_JOB_CLASS', None)
         self.script(self.fake/'paseo', '[ "$*" = "plugin reload work-board" ] || exit 99\n'
                     'echo "paseo $*" >> "$FIXTURE_CALLS"\n')
         self.script(self.fake/'gh', 'echo gh >> "$FIXTURE_CALLS"\nexit 99\n')
@@ -135,6 +139,17 @@ class ReleaseTests(unittest.TestCase):
 
     def seen(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def scheduler(self, body, *, project_max=0):
+        scheduler = self.fake/'scheduler'
+        self.config.mkdir()
+        (self.config/'machine.toml').write_text(
+            f'heavy_scheduler = {json.dumps(str(scheduler))}\n[heavy]\nproject_max = {project_max}\n')
+        self.script(scheduler,
+                    '[ "$1" = "--project" ] && [ "$2" = "$PWD/.git" ] && '
+                    f'[ "$5" = "--project-max" ] && [ "$6" = "{project_max}" ] && '
+                    '[ "$7" = "unit-test" ] && [ "$8" = "--" ] || exit 99\n'
+                    'echo scheduler >> "$FIXTURE_CALLS"\n' + body)
 
     def prompt(self, answer, *args, while_waiting=None):
         master, slave = pty.openpty()
@@ -256,21 +271,55 @@ class ReleaseTests(unittest.TestCase):
         self.release('--apply', '--yes')
         self.assertEqual(self.seen(), ['gate', 'gate'])
 
+    def test_nested_release_apply_stops_before_changing_the_checkout(self):
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        self.scheduler('[ -z "$HEAVY_JOB_CLASS" ] || exit 125\n'
+                       'shift 8\nHEAVY_JOB_CLASS=unit-test exec "$@"\n', project_max=1)
+        run = self.cli('heavy', 'unit-test', '--', self.source/'agent-kit',
+                       'release', TAG, '--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn(f'agent-kit release {TAG} --branch candidate --apply', run.stderr)
+        self.assertEqual(self.seen(), ['scheduler'])
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), self.initial)
+        self.assertEqual((self.source/'VERSION').read_text(), '0.9.2\n')
+        self.assertEqual((self.source/'CHANGELOG.md').read_bytes(), self.changelog)
+        self.assertFalse(list((self.source/'.git').glob('agent-kit-release*')))
+
+    def test_scheduler_exit_124_is_reported_as_admission_failure(self):
+        self.scheduler('exit 124\n')
+        run = self.release('--apply', '--yes', code=2)
+        self.assertIn('scheduler admission', run.stderr)
+        self.assertIn('exit 124', run.stderr)
+        self.assertNotIn('timed out', run.stdout + run.stderr)
+        self.assertEqual(self.seen(), ['scheduler'])
+
+    def test_unittest_exit_124_is_reported_as_test_failure(self):
+        (self.source/'tests'/'test_exit.py').write_text('import os\nos._exit(124)\n')
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        self.scheduler('shift 8\nexec "$@"\n')
+        run = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn('full unittest gate failed (exit 124)', run.stderr)
+        self.assertNotIn('timed out', run.stdout + run.stderr)
+        self.assertEqual(self.seen(), ['scheduler'])
+
     def test_release_gate_uses_machine_scheduler_and_can_resume_after_timeout(self):
-        scheduler = self.fake/'scheduler'
         timeout = self.base/'gate-timeout'
         self.env['FIXTURE_GATE_TIMEOUT'] = str(timeout)
-        self.config.mkdir()
-        (self.config/'machine.toml').write_text(f'heavy_scheduler = {json.dumps(str(scheduler))}\n')
-        self.script(scheduler,
-                    '[ "$1" = "--project" ] && [ "$2" = "$PWD/.git" ] && '
-                    '[ "$7" = "unit-test" ] && [ "$8" = "--" ] || exit 99\n'
-                    'echo scheduler >> "$FIXTURE_CALLS"\n'
-                    '[ ! -f "$FIXTURE_GATE_TIMEOUT" ] || exit 124\n'
-                    'shift 8\nexec "$@"\n')
+        (self.source/'tests'/'test_first_timeout.py').write_text(
+            'import os, time\nfrom pathlib import Path\n'
+            'if Path(os.environ["FIXTURE_GATE_TIMEOUT"]).exists():\n    time.sleep(20)\n')
+        worker = self.source/'tools'/'release_gate.py'
+        worker.write_text(worker.read_text().replace('GATE_TIMEOUT_MINUTES = 30',
+                                                     'GATE_TIMEOUT_MINUTES = 1 / 60'))
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        worker_stderr = self.base/'worker-stderr'
+        self.env['FIXTURE_WORKER_STDERR'] = str(worker_stderr)
+        self.scheduler('shift 8\nexec "$@" 2>"$FIXTURE_WORKER_STDERR"\n')
         timeout.touch()
-        run = self.release('--apply', '--yes', code=2)
-        self.assertIn('full unittest gate timed out after 30 min; no test result', run.stderr)
+        run = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn('full unittest gate timed out', run.stderr, worker_stderr.read_text())
         self.assertIn('Release files and full unittest gate | timed out', run.stdout)
         self.assertNotIn('inspect the failure', run.stderr)
         self.assertIn('Resume', run.stdout)
@@ -736,14 +785,51 @@ exec {real_git} "$@"
 
 
 class ReleaseGateTests(unittest.TestCase):
-    def test_gate_worker_signals_timeout_separately_from_test_failure(self):
+    def test_timeout_kills_descendant_that_ignores_term_before_returning(self):
         from tools import release_gate
 
-        with patch.object(release_gate.subprocess, 'run',
-                          side_effect=subprocess.TimeoutExpired('unittest', 1800)) as run:
-            self.assertEqual(release_gate.main(), 124)
-        self.assertEqual(run.call_args.kwargs['timeout'], 1800)
+        keep_running = (
+            'import fcntl, os, signal, sys, time\n'
+            'from pathlib import Path\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'with open(sys.argv[1], "w") as lease:\n'
+            '    fcntl.flock(lease, fcntl.LOCK_EX)\n'
+            '    Path(sys.argv[2]).write_text(str(os.getpid()))\n'
+            '    time.sleep(20)\n')
+        launch_child = (
+            'import subprocess, sys\n'
+            'subprocess.Popen([sys.executable, "-c", *sys.argv[1:]]).wait()\n')
+        kill_group = os.killpg
+        signals = []
 
-        with patch.object(release_gate.subprocess, 'run',
-                          return_value=subprocess.CompletedProcess('unittest', 1)):
-            self.assertEqual(release_gate.main(), 1)
+        def delayed_kill(group, signum):
+            # Model SIGKILL returning before the descendant has stopped. Its
+            # leader has already exited on TERM, so waiting on that PID is insufficient.
+            signals.append(signum)
+            if signum != signal.SIGKILL or signals.count(signal.SIGKILL) > 1:
+                kill_group(group, signum)
+
+        with tempfile.TemporaryDirectory() as temp:
+            lease, ready, result = (Path(temp)/name for name in ('lease', 'ready', 'outcome'))
+            command = ('-c', launch_child, keep_running, str(lease), str(ready))
+            stopped = False
+            try:
+                with (patch.object(release_gate, 'GATE', command),
+                      patch.object(release_gate, 'GATE_TIMEOUT_MINUTES', 1 / 60),
+                      patch.object(release_gate.os, 'killpg', side_effect=delayed_kill),
+                      patch.object(sys, 'argv', [str(ROOT/'tools/release_gate.py'), str(result)])):
+                    self.assertEqual(release_gate.main(), 124)
+                self.assertTrue(ready.is_file(), 'descendant failed to start before fixture timed out')
+                self.assertEqual(signals[0], signal.SIGTERM)
+                with lease.open('r') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.fail('unittest descendant still holds its lease after timeout')
+                stopped = True
+            finally:
+                if not stopped and ready.exists():
+                    try:
+                        os.kill(int(ready.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass

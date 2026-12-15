@@ -79,14 +79,16 @@ agent-kit release v0.9.3 --branch feat/first --branch feat/second
 agent-kit release v0.9.3 --branch feat/first --branch feat/second --apply
 ```
 
-Type `yes` after reviewing the printed plan, or use `--apply --yes` for explicit
-noninteractive approval. Release rechecks the approved plan, fast-forwards
-main, updates `VERSION` and the top changelog heading, and runs the full unittest
-suite through `agent-kit heavy unit-test`. Without a configured scheduler it runs
-directly. The 30-minute test timeout starts when the suite runs. Release records
-the tested tree in a release commit, creates the local tag, then pushes the exact
-commit to main and the tag in one atomic, non-forced push. Origin must support
-atomic pushes.
+Run `release --apply` directly from the main checkout so the unittest gate can
+obtain its own scheduler admission. Type `yes` after reviewing the printed plan,
+or use `--apply --yes` for explicit noninteractive approval. Release rechecks
+the approved plan, fast-forwards main, updates `VERSION` and the top changelog
+heading, and runs the full unittest suite through `agent-kit heavy unit-test`.
+Without a configured scheduler it runs directly. The 30-minute test timeout
+starts when the suite runs. On timeout, the worker terminates the suite's process
+group before reporting the failure. Release records the tested tree in a release
+commit, creates the local tag, then pushes the exact commit to main and the tag in
+one atomic, non-forced push. Origin must support atomic pushes.
 
 For changes under `plugins/` since the latest reachable published version, use
 the plan's visual checklist in the Paseo browser on the exact candidate.

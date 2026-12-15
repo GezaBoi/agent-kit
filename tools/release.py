@@ -16,7 +16,7 @@ from sync import ROOT, atomic, digest, existing_worktrees, identity, load_regist
 from tools.evidence import private_dirs
 from tools.machine import evidence_directory, project_context
 from tools.registry_paths import checkout_identity, registered_root
-from tools.release_gate import GATE, GATE_TIMED_OUT, GATE_TIMEOUT_MINUTES
+from tools.release_gate import GATE, GATE_TIMEOUT_MINUTES
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
 SMOKE_PATHS = {
@@ -56,7 +56,7 @@ def capture(repo, args, label, allowed=(0,), timeout=90, *, output=True):
                                 stderr=subprocess.DEVNULL, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         raise ReleaseError(f'{label} could not complete') from None
-    if result.returncode not in allowed:
+    if allowed is not None and result.returncode not in allowed:
         raise ReleaseError(f'{label} failed (exit {result.returncode})')
     return result
 
@@ -420,6 +420,34 @@ def release_lock(path):
         yield
 
 
+def gate_timed_out(repo):
+    with tempfile.TemporaryDirectory(prefix='agent-kit-release-gate-') as directory:
+        outcome_file = Path(directory)/'outcome'
+        runner = capture(repo, (str(ROOT/'agent-kit'), 'heavy', 'unit-test', '--',
+                                sys.executable, str(ROOT/'tools/release_gate.py'), str(outcome_file)),
+                         'full unittest gate', allowed=None, timeout=None, output=False)
+        try:
+            outcome = outcome_file.read_bytes()
+        except FileNotFoundError:
+            raise ReleaseError('full unittest gate failed before worker startup '
+                               f'(scheduler admission or worker launch, heavy runner exit {runner.returncode}). '
+                               'Check agent-kit heavy status before retrying') from None
+
+    if outcome == b'timeout':
+        return True
+    try:
+        code = int(outcome)
+    except ValueError:
+        raise ReleaseError('full unittest gate worker did not report a completed result '
+                           f'(heavy runner exit {runner.returncode})') from None
+    if code:
+        raise ReleaseError(f'full unittest gate failed (exit {code}). Run {GATE_COMMAND} in this checkout '
+                           'to inspect the failure before retrying')
+    if runner.returncode:
+        raise ReleaseError(f'heavy runner failed (exit {runner.returncode}) after the full unittest gate passed')
+    return False
+
+
 def publish(repo, plan, state, save, rows):
     tag = plan['tag']
     tag_ref = f'refs/tags/{tag}'
@@ -446,17 +474,9 @@ def publish(repo, plan, state, save, rows):
         expected = release_files(repo, tag, candidate)
         for name, value in expected.items():
             write_bytes(repo/name, value, mode=0o644)
-        if not commit:
-            try:
-                result = capture(repo, (str(ROOT/'agent-kit'), 'heavy', 'unit-test', '--',
-                                        sys.executable, str(ROOT/'tools/release_gate.py')),
-                                 'full unittest gate', allowed=(0, GATE_TIMED_OUT), timeout=None, output=False)
-            except ReleaseError as error:
-                raise ReleaseError(f'{error}. Run {GATE_COMMAND} in this checkout '
-                                   'to inspect the failure before retrying') from None
-            if result.returncode == GATE_TIMED_OUT:
-                rows[-1] = (rows[-1][0], 'timed out')
-                raise ReleaseError(f'full unittest gate timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
+        if not commit and gate_timed_out(repo):
+            rows[-1] = (rows[-1][0], 'timed out')
+            raise ReleaseError(f'full unittest gate timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
         check_checkout(repo, plan, state)
         for name, value in expected.items():
             if (repo/name).read_bytes() != value:
@@ -607,6 +627,9 @@ def main(argv=None):
             show_smoke(plan)
             record_smoke(repo, plan, args)
             return 0
+        if args.apply and not (state or {}).get('commit') and 'HEAVY_JOB_CLASS' in os.environ:
+            raise ReleaseError(f'release needs its own scheduler admission. Run {resume} directly '
+                               'from the main checkout outside the heavy job')
         check_checkout(repo, plan, state)
         evidence_ok = plan['plugin'] and not skip and read_evidence(repo, plan)
         show_plan(plan, published, skip, evidence_ok)
