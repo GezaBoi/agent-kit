@@ -428,7 +428,7 @@ For machine-wide kit coordination, see [Main Orchestrator setup](docs/main-orche
 ## Work board
 
 `agent-kit board` records project deliverables, status, next action, blockers,
-checklists, questions and linked design. Its verbs are `list`, `show`, `add`,
+checklists, questions and linked design. Its verbs include `list`, `show`, `add`, `about`,
 `start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `lint`, `ask`, `answer`,
 `resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
 The plugin also uses `identity` for Git verification and `delivery` to record
@@ -446,7 +446,8 @@ recorded before assigning any work. For example, run these from your repository.
 
 ```sh
 agent-kit board goal create "Make onboarding easier" --id onboarding --step "Review the setup guide"
-agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding
+agent-kit board goal about onboarding --about "A new contributor can set up without help." --about "Done when a first-time contributor can run the sample."
+agent-kit board add "Update the guide" --deliverable guide --goal-id onboarding --about "Give new contributors one path from checkout to a working example."
 agent-kit board goal attach onboarding existing-deliverable
 agent-kit board goal step add onboarding "Get feedback" --phase "Review"
 agent-kit board goal step add onboarding "Publish the guide" --deliverable guide
@@ -469,12 +470,38 @@ completion state. Unlink or remove any referencing steps before moving a
 deliverable to another goal. `board add --goal "legacy text"` still sets the
 deliverable's goal text and can be combined with `--goal-id`.
 
-A goal shows **Done** once all attached deliverables and steps are complete and
-there is at least one deliverable or step. Adding or reopening work can change
-that projected status. Explicit closure takes precedence and requires no
-running deliverables. Reopen an explicitly closed goal before editing its steps,
+A goal projects as **Done** once all attached deliverables and steps are complete
+and there is at least one deliverable or step. In the plugin, a named goal with
+completed steps shows **Ready to close** until someone records its closure.
+Adding or reopening work can change the projected status. Explicit closure
+takes precedence and requires no running deliverables. Reopen an explicitly closed goal before editing its steps,
 starting or moving its deliverables, or adding work to it. Reopening retains
 earlier closure records.
+
+### Writing for the Work Board
+
+- Give goals two to four short About points covering the outcome, why it matters,
+  and what counts as finished. Give a deliverable one sentence about what it
+  changes and why. Use About to add context beyond the title.
+- About is optional. Pass `--about` once per point when creating goals or
+  deliverables. Use `board goal about GOAL --about "…"` or
+  `board about DELIVERABLE --about "…"` to replace the list, or `--clear` to
+  remove it. Each record accepts up to four one-line points of 240 characters each.
+  Existing entries without About still work.
+- Write the next action in human terms with a verb and the person or role who
+  acts. For example, “Release lead adds this to the next release.” Keep remaining
+  scope in the checklist. Put commit hashes, PR numbers, paths and other
+  evidence after the summary or in the activity log. If a blocker needs an
+  explanation, say who can unblock it and what they need.
+- Lead owner questions with one line stating the decision. Set it with
+  `board ask --headline`. Give two or three key points in the body marked
+  `(a)`, `(b)` and, if needed, `(c)`. Put longer context in its own paragraph
+  before the points and use descriptive link labels for evidence.
+- Record milestones as they happen. Start a log entry with “Approved after
+  review” or “Release integration started” when that step actually happened.
+  Use “Changes requested” when a review sends work back to the author. Work Board
+  keeps the latest milestone available after older activity drops out of the log.
+  Mark the deliverable done once its promised outcome is complete.
 
 Open goals show **Active** when an open deliverable's owner was last known to be
 running or initializing, then **Waiting on owner** for an actionable owner wait.
@@ -503,7 +530,7 @@ Local goal JSON has `repository_key`, `project`, `project_owner`, `cwd`,
 `workspace_root` and `goals`. Global JSON wraps repository entries in
 `repositories` and omits `workspace_root`. Identify a goal by the repository
 key and its `id`. Each goal includes `title`, `implicit`, `status`, timestamps
-`created_at`, `updated_at` and `done_at`, `steps`, `remaining_steps`, the current
+`created_at`, `updated_at` and `done_at`, optional `about` points, `steps`, `remaining_steps`, the current
 `closure`, `prior_closures`, and the last `parked` note. Grouped goals include
 `aliases`. Scheduled goals report `activation_at`, and idle goals report
 `idle_hours`. Step records have `id`, `text`, `created_at`, nullable
@@ -591,11 +618,25 @@ deliverables skips stale escalation until activation. Remaining goal steps and
 independent deliverable work, including explicit next actions, retain normal
 stale checks.
 
+Older questions can use a short line from the saved text, with the original
+wording available under the question's background.
+
+Use `--choice-requires-note N` to ask for a reason with the Nth choice. A
+design preview's **Revise** choice requires a note by default. Answer it with
+`board answer DELIVERABLE QUESTION_ID --text Revise --note "What should change"`
+or use the inline field on the card. **Accept** submits immediately when the
+recipients are ready. **Iterate with orchestrator** queues the decision and its
+context behind the orchestrator's current turn and opens that chat. Clicking
+again opens the same chat. The question stays open until the owner answers or
+a new question supersedes it.
+
 Select **Work board goals** under **Settings → Sidebar → Sidebar view** to see
 goals across the daemon's repositories. **Project goals** in an existing board
-opens the scoped goal list. The first open step supplies the phase chip. The
-chip counts distinct labels in step order, including completed steps. An
-unlabeled first open step shows its ordinal out of all retained steps.
+opens the scoped goal list. Each goal shows its About text when present,
+completed steps and how many decisions need you. Open a goal to see steps
+grouped by state and the deliverables working on them. Phase labels appear
+on their steps. The project board also shows agents working or waiting in
+that repository's checkout and worktrees.
 
 Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
 `request_user_input` forms visible in the selected host's agent directory.
@@ -654,10 +695,26 @@ assigned checklist items, record questions on the source deliverable with
 to the Orchestrator, leaving the questions open. The Orchestrator uses
 `board seen DELIVERABLE QUESTION_ID` to acknowledge receipt and
 `board with-owner DELIVERABLE QUESTION_ID` when the decision requires the owner.
-For long questions, add `--headline "Short decision"` and keep the full context in
+For owner questions, add `--headline "Short decision"` and keep the full context in
 the question text. Add `--recommend-choice N` and repeat `--choice-consequence 'N=TEXT'`
 to annotate the corresponding 1-based `--choice` entries. Existing choice strings
 remain the submitted answer values.
+Use `--blocks "Publish the guide"` to record the work a decision is holding up.
+Route each independent owner decision with `board with-owner`. The item’s
+`owner_waits` lists actionable routed questions and standalone waits. Answers
+and schedules apply to each question independently. The singular `owner_wait`
+continues to reflect the explicit `board waiting` record and existing checkpoint
+behavior.
+
+For the Board 1.0 contract, each question keeps its local `id` (`q-N`) and adds a
+globally unique `global_id`. `asker_identity` records the originating agent and
+`recipient_identity` records the intended recipient. The asker has `kind: "agent"`
+and an `id`. The recipient has `kind: "owner"` or `kind: "outside"` and a `name`.
+`origin_host` is an opaque
+identifier for the local Board state. Legacy questions receive a stable ID on
+read and have a null `origin_host`. These fields are displayed for reference.
+Routing and delivery remain machine-local.
+
 Routing also acknowledges receipt. Repeating either command preserves the first
 timestamps. Use `board answer DELIVERABLE QUESTION_ID --text "ANSWER"` directly
 when the decision is within your authority. If choices exist, `--text` requires an
@@ -665,6 +722,57 @@ exact choice. Record an off-list owner decision with
 `board answer DELIVERABLE QUESTION_ID --other "ANSWER" --by "PROJECT OWNER"`.
 It appears as **Other** in history and supports normal follow-up and resolution.
 On questions with choices, `board ask --free-text` also enables **Other…** in Work Board.
+Add context without changing a question’s state with
+`board question-note DELIVERABLE QUESTION_ID --note "CONTEXT"`. The `notes`
+entries retain their text, author (`by`), and timestamp (`at`).
+Use `board withdraw DELIVERABLE QUESTION_ID --reason "REASON"` to close an
+unanswered question and retain the reason, actor, and timestamp in `withdrawal`.
+The `ask` command warns on stderr when a similar question is still open.
+
+Use `board answer DELIVERABLE q-1 --also q-2 --text "ANSWER"` to record the
+same answer for several questions. Repeat `--also` to add questions from the
+same deliverable. All targets must accept the answer before the Board saves
+the bundle. A bundled response adds `questions` in command order and retains
+the first result in `question`.
+
+For a question waiting on an outside person, use
+`board ask DELIVERABLE "QUESTION" --waiting-on "PERSON" --check-in 3d`.
+Use the same options on `board waiting DELIVERABLE --question q-N` for an
+existing question. Omit `--question` to move an existing standalone owner wait
+outside, or add `--reason "REASON"` to create a standalone wait. Check-in intervals
+accept minutes (`m`), hours (`h`), days (`d`), or weeks
+(`w`). The Board records the person, reason, start, interval and next check-in
+in `outside_wait` as `person`, `reason`, `since`, `interval_seconds`, and
+`next_check_in_at`. The item’s `waiting_on_others` lists active outside waits
+with an optional `question_id`. The Queue shows them in **Waiting on others**.
+When all remaining work is waiting outside, `derived.outside_only` is true
+and the stale sweep skips the deliverable.
+
+Record the reply with `board outside-answer DELIVERABLE q-N --text "REPLY"`.
+Omit `q-N` for a standalone wait. Add `--handoff` to return the decision to
+the owner. If a standalone owner wait already exists, the handoff creates an
+independent owner question. Every reply keeps its person, text, recorder and time in
+`outside_answers` as `person`, `text`, `by`, and `at`. The `answer` field
+continues to record the owner decision.
+
+At each due check-in, the Board queues one prompt for the assigned agent.
+`last_check_in` records the attempt time (`at`) and `status` of `queued`,
+`unconfirmed`, or `no_agent`. Check-ins resume on the configured cadence.
+The Board also groups aged unanswered questions into one local digest per
+owning orchestrator. Each question contributes once. A scheduled question
+starts accruing age at activation, and time waiting outside is excluded.
+The digest follows the assigned agent’s verified local orchestrator ancestry.
+With no verified recipient, a question remains eligible for a later digest.
+
+Set `[work_board].question_reminder_days` in `machine.toml` to change the
+seven-day threshold. A value of `0` disables the digest. The
+`question_reminder_quiet_hours` setting defaults to `["20:00", "08:00"]` in
+the project owner’s time zone. Use two local `HH:MM` times or an empty array
+for all-day delivery. Quiet hours apply to digests. Outside check-ins follow
+their explicit cadence. Board writes and the stale sweep start the local
+reminder worker when pending work exists. `board reminders` processes due
+notifications immediately, and `board reminders --wake` starts the worker.
+
 Answered and resolved questions
 are closed to triage. Board CLI question and claim commands record state.
 After a successful CLI answer, send the asker or their Lead the question ID

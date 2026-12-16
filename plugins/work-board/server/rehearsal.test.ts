@@ -20,7 +20,8 @@ import {
 import { boardPillLabel, canOpenAgentBoard, isOrchestrator, resolveAgentBoard } from "../client/scope";
 import { registerBoardCommands } from "../client/commands";
 import {
-  mergeQueue, projectQueue, questionCopy, queueAttention, queueConnectionState, queueSourceModel, queueToday, queueTurn,
+  mergeQueue, projectQueue, questionCopy, queueAttention, queueConnectionState, queueRequestCopy, queueSourceModel,
+  queueToday, queueTurn, requestedApprovalCard,
 } from "../client/queue-data";
 import { linkedDesignReview, openDesignReview } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
@@ -30,6 +31,7 @@ import {
   boardActionRpc,
   boardAttentionRpc,
   boardChatRpc,
+  boardDiscussionRpc,
   boardGoalListRpc,
   boardItem,
   boardListRpc,
@@ -155,25 +157,126 @@ test("global goals batch checkout validation and use no per-goal Paseo reads", a
   assert.equal(argv.filter((arg) => arg === "identity").length, 0);
 });
 
-test("goal progress uses the first open step and counts distinct phases in step order", async () => {
-  const { goalProgress } = await import("../client/goal-data");
-  const done = "2024-01-01T00:00:00Z";
-  const steps = [
-    { id: "s1", text: "Define", created_at: done, completed_at: done, phase: "Plan" },
-    { id: "s2", text: "Build", created_at: done, completed_at: null, phase: "Build" },
-    { id: "s3", text: "More build", created_at: done, completed_at: null, phase: "Build" },
-    { id: "s4", text: "Verify", created_at: done, completed_at: null, phase: "Verify" },
-  ];
-  assert.equal(goalProgress(steps).chip, "Build · 2/3");
-  assert.deepEqual(goalProgress(steps).phases, [
-    { label: "Plan", state: "done" }, { label: "Build", state: "current" }, { label: "Verify", state: "pending" },
+test("goal progress uses linked deliverables and routes each design wait once", async (t) => {
+  const { goalAsks, goalProgress, goalStatusLabel, readyToClose } = await import("../client/goal-data");
+  const { deliverableProgress } = await import("../client/deliverable-data");
+  const f = await fixture(t);
+  const load = async () => {
+    const { repositories: [repo] } = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
+    const goal = repo.goals.find(({ id }) => id === "release")!;
+    return { goal, asks: goalAsks(repo, goal, Date.now()) };
+  };
+  assert.throws(() => f.cli(f.repo, "goal", "create", "Blank", "--about", "\uFEFF"), /expected nonempty text/);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release", "--about", "\uFEFF One supported setup path");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "goal", "step", "add", "release", "Review the design", "--deliverable", "work");
+  f.cli(f.repo, "waiting", "work", "--reason", "Choose the rate limit", "--question", "q-rate");
+  const ordinary = await load();
+  assert.deepEqual(ordinary.asks.map(({ question }) => question?.id), ["q-rate"]);
+  assert.equal(goalProgress(ordinary.goal, ordinary.asks).groups[0].state, "Needs you");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
+    "--design-url", "http://127.0.0.1:8401/preview", "--design-workspace", "main");
+  f.cli(f.repo, "add", "Build the guide", "--deliverable", "guide", "--goal-id", "release", "--about", "Explain setup");
+  f.cli(f.repo, "goal", "step", "add", "release", "Write the guide", "--deliverable", "guide");
+  f.cli(f.repo, "start", "guide", "--next", "Draft the first example");
+  f.cli(f.repo, "goal", "step", "add", "release", "Announce the change");
+  const { goal, asks } = await load();
+  assert.deepEqual(goal.about, ["One supported setup path"]);
+  assert.deepEqual(asks.map(({ question }) => question?.id), ["q-rate"]);
+  assert.deepEqual(goalProgress(goal, asks).groups.map(({ state, steps }) =>
+    [state, steps.map(({ step }) => step.text)]), [
+    ["Needs you", ["Review the design"]],
+    ["Underway", ["Write the guide"]],
+    ["Not started", ["Announce the change"]],
   ]);
-  const unlabeled = { id: "s0", text: "Find a tester", created_at: done, completed_at: null };
-  assert.equal(goalProgress([steps[0], unlabeled, ...steps.slice(1)]).chip, "2 of 5 steps");
-  assert.equal(goalProgress([steps[0], steps[2], steps[3]]).chip, "Build · 2/3");
-  assert.equal(goalProgress([steps[0], steps[3]]).chip, "Verify · 2/2");
-  assert.equal(goalProgress([steps[0], steps[3]].map(({ phase: _phase, ...step }) => step)).chip, "2 of 2 steps");
-  assert.equal(goalProgress([steps[0]]).chip, null);
+  assert.equal(readyToClose(goal), false);
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  const answered = await load();
+  assert.equal(answered.asks.length, 0);
+  assert.notEqual(goalStatusLabel(answered.goal), "Waiting on owner");
+  assert.notEqual(deliverableProgress(answered.goal.deliverables.find(({ deliverable }) => deliverable === "work")!).label, "Needs you");
+  assert.ok(goalProgress(answered.goal, answered.asks).groups.every(({ state }) => state !== "Needs you"));
+  f.cli(f.repo, "done", "work");
+  f.cli(f.repo, "done", "guide");
+  f.cli(f.repo, "goal", "park", "release", "--reason", "After the next release");
+  f.cli(f.repo, "goal", "step", "complete", "release", goal.steps[2].id);
+  const completed = await load();
+  assert.equal(completed.asks.length, 0);
+  assert.equal(goalProgress(completed.goal).done, 3);
+  assert.equal(goalStatusLabel(completed.goal), "Ready to close");
+  f.cli(f.repo, "goal", "done", "release", "--as-owner");
+  assert.equal(goalStatusLabel((await load()).goal), "Done");
+});
+
+test("deliverable summaries derive milestones, unblockers and verified agent work", async (t) => {
+  const { deliverableAbout, deliverableHistory, deliverableNext, deliverableNextCopy, deliverableProgress } =
+    await import("../client/deliverable-data");
+  const { currentAgentWork } = await import("../client/view-data");
+  const f = await fixture(t);
+  const read = async () => (await f.rpc(boardShowRpc, f.target)).item;
+  const item = await read();
+  assert.equal(deliverableProgress(item).label, "Planned");
+  assert.equal(currentAgentWork({ id: "lead", labels: {} }, [item]), undefined);
+  assert.equal(currentAgentWork({ id: "lead", labels: { deliverable: "work" } }, [item]), item);
+  assert.deepEqual(deliverableAbout({ ...item, about: [item.title, "Keep setup short"] }), ["Keep setup short"]);
+  assert.equal(deliverableNext({ ...item, about: ["Keep setup short."], next: "Keep setup short" }), undefined);
+  assert.deepEqual(deliverableNextCopy({ ...item, next: "Update the setup guide. Check PR #17." }),
+    { headline: "Update the setup guide.", details: "Check PR #17." });
+  assert.deepEqual(deliverableNextCopy({ ...item, next: "Confirm exact head abc1234 in PR #17." }),
+    { headline: "", details: "Confirm exact head abc1234 in PR #17." });
+
+  f.cli(f.repo, "log", "work", "Approved after review. Examples checked.");
+  f.cli(f.repo, "next", "work", "--next", "Reviewed and approved. Include the guide in the next release.");
+  const approved = await read();
+  assert.equal(deliverableProgress(approved).label, "Approved");
+  assert.equal(deliverableNext(approved), "Include the guide in the next release.");
+  assert.equal(deliverableHistory(deliverableProgress(approved)).featured?.text,
+    "Approved after review. Examples checked.");
+  f.cli(f.repo, "log", "work", "Release integration started");
+  for (let index = 0; index < 10; index++) f.cli(f.repo, "log", "work", `Verified example ${index + 1}`);
+  const integrating = await read();
+  assert.ok(!integrating.activity.some(({ text }) => text === "Release integration started"));
+  assert.equal(deliverableProgress(integrating).label, "In release");
+  assert.equal(deliverableHistory(deliverableProgress(integrating)).heading, "Release integration started");
+  f.cli(f.repo, "link", "work", "--pr", '{"number":17,"url":"https://example.test/pull/17","review":"approved","ci":null}');
+  const linked = await read();
+  assert.equal(deliverableProgress(linked).label, "Approved");
+  const at = linked.updated_at;
+  assert.equal(deliverableProgress({
+    ...linked, derived: { ...linked.derived, lifecycle: undefined },
+    activity: [
+      { at, agent: "reviewer", text: "Updated links" },
+      { at: "2025-01-01T00:00:00Z", agent: "worker", text: "Started work" },
+    ],
+  }).stage, "Approved");
+  const legacy = { ...linked, derived: { ...linked.derived, lifecycle: undefined } };
+  const done = { at: "2025-01-01T00:00:00Z", agent: "worker", text: "Marked done" };
+  const restarted = { at: "2025-01-02T00:00:00Z", agent: "worker", text: "Started work" };
+  const newerApproval = { at: "2025-01-03T00:00:00Z", agent: "worker", text: "Updated links" };
+  const olderRelease = { at: "2024-12-31T00:00:00Z", agent: "worker", text: "Release integration started" };
+  assert.equal(deliverableProgress({ ...legacy, activity: [newerApproval, restarted, done, olderRelease] }).stage, "Approved");
+  assert.equal(deliverableProgress({
+    ...legacy, activity: [{ ...restarted, at: newerApproval.at }, { ...done, at: restarted.at }, { ...newerApproval, at: done.at }],
+  }).stage, "Building");
+  f.cli(f.repo, "log", "work", "Changes requested: revise the examples");
+  f.cli(f.repo, "log", "work", "Approved budget only");
+  f.cli(f.repo, "link", "work", "--pr", '{"number":17,"url":"https://example.test/pull/17","review":"approved","ci":"passed"}');
+  const requested = deliverableProgress(await read());
+  assert.equal(requested.label, "In progress");
+  assert.equal(deliverableHistory(requested).heading, "Changes requested");
+  f.cli(f.repo, "waiting", "work", "--waiting-on", "Release lead", "--check-in", "1d", "--reason", "Confirm the guide can ship");
+  const waiting = deliverableProgress(await read());
+  assert.equal(waiting.reason?.text, "Confirm the guide can ship");
+  assert.equal(waiting.label, "Waiting on others");
+  f.cli(f.repo, "block", "work", "--text", "The sample fails to install");
+  const blocked = deliverableProgress(await read());
+  assert.equal(blocked.label, "Blocked");
+  assert.equal(blocked.reason?.text, "The sample fails to install");
+  f.cli(f.repo, "start", "work", "--next", "Update the guide");
+  assert.equal(deliverableProgress(await read()).stage, "Building");
+  f.cli(f.repo, "check", "flag", "work", "findings", "--note", "Review the new example");
+  assert.equal(deliverableProgress(await read()).stage, "In review");
 });
 
 test("goal sidebar keeps one row per goal and one oldest-first row per actionable ask", async (t) => {
@@ -256,7 +359,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });
 
-test("goal sidebar groups parked goals and omits only empty parked implicit goals", async (t) => {
+test("goal sidebar hides empty implicit goals and preserves deliberately parked work", async (t) => {
   const { goalOverview } = await import("../client/goal-data");
   const { boardGoalListRpc } = await import("../shared/board");
   const f = await fixture(t);
@@ -280,7 +383,7 @@ test("goal sidebar groups parked goals and omits only empty parked implicit goal
 
   const before = goalOverview(await list(true), Date.now());
   const beforeLocal = before.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
-  assert.ok(beforeLocal.rows.some(({ goal }) => goal.id === leftover.id));
+  assert.ok(!beforeLocal.rows.some(({ goal }) => goal.id === leftover.id));
   f.cli(f.repo, "goal", "park", leftover.id, "--reason", "Superseded");
   assert.ok(localRepo(await list()).goals.some(({ id }) => id === leftover.id));
   const sidebar = await list(true);
@@ -297,6 +400,11 @@ test("goal sidebar groups parked goals and omits only empty parked implicit goal
   const parkedOnly = goalOverview([{ ...local.repo, goals: local.parked.map(({ goal }) => goal) }], Date.now());
   assert.equal(parkedOnly.groups[0].rows.length, 0);
   assert.equal(parkedOnly.groups[0].parked.length, 2);
+
+  f.cli(f.repo, "goal", "about", leftover.id, "--about", "Retain the migration decision");
+  const withContext = goalOverview(await list(true), Date.now());
+  const localWithContext = withContext.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
+  assert.ok(localWithContext.parked.some(({ goal }) => goal.id === leftover.id));
 });
 
 test("goal RPC verifies scopes and opens only a unique attached Lead", async (t) => {
@@ -313,6 +421,9 @@ test("goal RPC verifies scopes and opens only a unique attached Lead", async (t)
   assert.equal(local.goals.find(({ id }) => id === "release")!.steps[0].phase, "Review");
   const projectOverview = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
   assert.deepEqual(projectOverview.repositories.map(({ repository_key }) => repository_key), [repositoryKey]);
+  f.workspaces.set("other-repo", { id: "other-repo", projectId: "project", projectKind: "git", workspaceDirectory: f.foreign });
+  const roster = await f.rpc(boardGoalListRpc, { scope, repositoryKey, roster: true });
+  assert.deepEqual(roster.repositories[0].workspaceIds?.sort(), ["linked", "main"]);
   const target = { scope, repositoryKey, goalId: "release" };
   const global = { ...target, scope: { kind: "global" } as const };
   assert.equal((await f.rpc(boardGoalLeadRpc, target)).lead?.agentId, "lead");
@@ -408,6 +519,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     PASEO_HOME: join(base, "paseo"),
     PASEO_AGENT_ID: "",
     AGENT_KIT_WORK_BOARD_SEND: legacySend,
+    AGENT_KIT_BOARD_REMINDER_AUTOSTART: "0",
     PYTHONDONTWRITEBYTECODE: "1",
     WORK_BOARD_TEST_ARGV: argvLog,
     WORK_BOARD_TEST_CLI: join(kit, "agent-kit"),
@@ -805,6 +917,23 @@ test("Queue approval requires a current linked owner wait and the canonical chec
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /verify merge approval/);
   await f.setGitHub();
   assert.equal((await f.listApprovals()).approvals.length, 1);
+  const [approval] = await f.queue();
+  assert.equal(approval.kind, "merge-approval");
+  const request = { ...f.target, number: approval.approval.number };
+  const differentProject = { ...approval, item: { ...approval.item, repository_key: "f".repeat(64) } };
+  const ordinary = { ...approval, kind: "wait" } as const;
+  assert.equal(requestedApprovalCard([differentProject], request, true), undefined);
+  assert.equal(requestedApprovalCard([differentProject, ordinary], request, false), undefined);
+  assert.equal(requestedApprovalCard([differentProject, ordinary], request, true), ordinary);
+  assert.equal(requestedApprovalCard([differentProject, approval], request, false), approval);
+  await writeFile(f.machine, `[work_board]\nsend = true\nmerge_train_approver = "${approver}"\n`);
+  const guarded = await f.rpc(boardShowRpc, f.target);
+  const finish = { ...f.target, revision: guarded.item.updated_at, kind: "done", waitSince: guarded.item.owner_wait!.since } as const;
+  await assert.rejects(f.rpc(boardQueueActionRpc, finish), /Use the verified approval in Queue/);
+  assert.equal((await f.listApprovals()).approvals.length, 1);
+  await f.setGitHub({ reviews: [[f.review]] });
+  assert.equal((await f.rpc(boardQueueActionRpc, finish)).item.status, "done");
+  f.cli(f.repo, "start", "work", "--next", "Wait for a deployment");
   f.cli(f.repo, "waiting", "work", "--reason", "Wait for a deployment");
   assert.equal((await f.queue())[0].kind, "wait");
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
@@ -939,7 +1068,7 @@ test("Queue ranks questions before standalone waits across projects and Skip is 
   const { cards, later } = projectQueue(repositories);
   assert.deepEqual(cards.map((card) => card.kind === "question" ? card.question.id : card.wait.reason),
     ["q-stage", "q-rate", "Verify the handoff", "Confirm the rollout"]);
-  assert.deepEqual(later.map(({ text }) => text), ["In the future", "Schedule this?"]);
+  assert.deepEqual(later.map(({ headline }) => headline), ["In the future", "Schedule this?"]);
   const live = ["claude", "codex"].flatMap((provider) => {
     const questions = [{ ...(provider === "codex" ? { id: "decision" } : {}), header: "Decision",
       question: "Proceed?", options: [{ label: "Proceed" }] }];
@@ -1010,7 +1139,7 @@ test("Queue puts linked owner decisions first and separates questions being chec
   const attention = queueAttention(repositories, workspaces ?? [], mergeQueue(updated.cards, live), updated.later);
   assert.equal(attention.waiting, 2);
   assert.equal(attention.later, 0);
-  assert.deepEqual(attention.projects, [{ key: repo.repository_key, label: repo.project, waiting: 2, later: 0 }]);
+  assert.deepEqual(attention.projects, [{ key: repo.repository_key, label: repo.project, waiting: 2, later: 0, outside: 0 }]);
   assert.equal(attention.byWorkspace.get("main"), 1);
   assert.equal(attention.byWorkspace.get("linked"), 1);
   const board = { repositories, workspaces };
@@ -1115,6 +1244,183 @@ test("Queue headings keep legacy text and render sequential lettered parts", () 
     parts: ["Check [part (b) evidence](evidence.md)", "Confirm [the logs](logs.md)"] });
   assert.deepEqual(questionCopy({ text: "Preserve item (a) for later." }),
     { headline: "Preserve item (a) for later.", details: "", parts: [] });
+  assert.deepEqual(questionCopy({ headline: "Approve the layout?", text:
+    "Compare the options. (a) Start here (b) Check this (c) Confirm timing (d) Extra evidence\n\nLocal preview: http://127.0.0.1:8401" }),
+  { headline: "Approve the layout?", details: "Compare the options.\n\n(d) Extra evidence\n\nLocal preview: http://127.0.0.1:8401",
+    parts: ["Start here", "Check this", "Confirm timing"] });
+  assert.deepEqual(questionCopy({ text: "Approve the layout. Evidence is at file:///tmp/example." }),
+    { headline: "Approve the layout.", details: "Evidence is at file:///tmp/example.", parts: [] });
+});
+
+test("owner discussion verifies the orchestrator and a choice explanation is saved and delivered", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "ask", "work", "(a) Read the example (b) Check the result",
+    "--headline", "Is [the new setup](file:///tmp/DESIGN.md) clear?", "--by", "reviewer", "--id", "q-design",
+    "--choice", "Accept", "--choice", "Revise", "--free-text");
+  f.cli(f.repo, "with-owner", "work", "q-design");
+  f.cli(f.repo, "waiting", "work", "--reason", "Review the setup", "--question", "q-design",
+    "--design-url", "http://127.0.0.1:8412/preview", "--design-workspace", "main");
+  assert.throws(() => f.cli(f.repo, "answer", "work", "q-design", "--text", "Revise"), /requires an explanation/);
+  assert.throws(() => f.cli(f.repo, "answer", "work", "q-design", "--other", "Revise"), /use the recorded choice/);
+  const initial = { ...await f.actionTarget(), questionId: "q-design" };
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  let sending!: () => void;
+  const started = new Promise<void>((resolve) => { sending = resolve; });
+  f.hooks.onSend = async () => { sending(); await hold; };
+  const first = f.rpc(boardDiscussionRpc, initial);
+  try {
+    await Promise.race([started, first]);
+    await assert.rejects(f.rpc(boardDiscussionRpc, initial), /already in progress/);
+  } finally {
+    release();
+  }
+  const discussed = await first;
+  assert.equal(discussed.agentId, "parent");
+  const current = discussed.item.questions.find(({ id }) => id === initial.questionId)!;
+  assert.equal(current.state, "with_owner");
+  assert.ok(current.discussion_started_at);
+  assert.equal(current.answer, null);
+  assert.deepEqual(f.messages.map(([to]) => to), ["parent"]);
+  assert.deepEqual(f.deliveryBehaviors, ["queue"]);
+  assert.equal(discussed.item.delivery_receipts.find(({ kind }) => kind === "discuss")?.recipients[0].status, "accepted");
+  assert.ok(f.messages[0][1].includes('"Is [the new setup](file:///tmp/DESIGN.md) clear?"\n- "Read the example"\n- "Check the result"'));
+  assert.match(f.messages[0][1], /"Accept", "Revise" \(note required\)/);
+  f.directory.push({ projectId: "mirror", projectRootPath: f.repo, projectKind: "git" });
+  f.workspaces.set("mirror", { ...f.workspaces.get("main")!, id: "mirror", projectId: "mirror" });
+  await assert.rejects(f.rpc(boardDiscussionRpc, { ...initial, scope: { kind: "workspace", workspaceId: "mirror" } }),
+    /outside this Paseo project/);
+  f.agents.get("reviewer")!.labels.role = "Orchestrator";
+  await writeFile(f.machine, "[work_board]\nsend = false\n");
+  assert.equal((await f.rpc(boardDiscussionRpc, initial)).agentId, "parent");
+  await writeFile(f.machine, "[work_board]\nsend = true\n");
+  delete f.agents.get("reviewer")!.labels.role;
+  assert.equal(f.messages.length, 1);
+  const answer = { ...f.target, revision: discussed.item.updated_at, questionId: initial.questionId, kind: "answer" as const };
+  const confirmedRecipients = await f.confirmation(answer);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise" }), /requires an explanation/);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "Revise", other: true }), /recorded choice/);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, confirmedRecipients, text: "revise" }), /recorded choice/);
+  assert.equal(f.messages.length, 1);
+  const { item } = await f.rpc(boardActionRpc, {
+    ...answer, confirmedRecipients, text: "Revise", note: "Show one example.",
+  });
+  assert.equal(item.questions.find(({ id }) => id === initial.questionId)?.answer?.note, "Show one example.");
+  assert.match(f.messages[1][1], /"Revise"\. Explanation: "Show one example\."\./);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  let refreshes = 0;
+  f.hooks.onRefresh = (id) => {
+    if (id === "parent" && ++refreshes === 2) f.agents.get(id)!.labels.role = "Worker";
+  };
+  const relabeled = await f.rpc(boardDiscussionRpc, { ...await f.actionTarget(), questionId: "q-rate" });
+  assert.equal(relabeled.agentId, null);
+  assert.equal(f.messages.length, 2);
+  assert.equal(relabeled.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
+  f.agents.get("reviewer")!.labels.role = "Orchestrator";
+  const retried = await f.rpc(boardDiscussionRpc, { ...await f.actionTarget(), questionId: "q-rate" });
+  assert.equal(retried.agentId, "reviewer");
+  assert.equal(retried.item.delivery_receipts.at(-1)?.recipients[0].status, "accepted");
+  assert.deepEqual(f.messages.map(([to]) => to), ["parent", "reviewer", "reviewer"]);
+});
+
+test("Queue keeps a linked legacy question and its unconfirmed discussion available", async (t) => {
+  const f = await fixture(t);
+  const body = "Choose a step. (a) Merge PR 12. (b) Delay release.";
+  f.cli(f.repo, "ask", "work", body, "--by", "reviewer", "--id", "q-layout", "--choice", "Accept");
+  f.cli(f.repo, "waiting", "work", "--reason", "Decide if the layout is ready", "--question", "q-layout");
+  const load = () => f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const data = await load();
+  const { projection, attention } = queueSourceModel(data, { cards: [], complete: true });
+  assert.equal(attention.waiting, 1);
+  const card = projection.cards[0];
+  assert.equal(card.kind, "question");
+  assert.equal(card.since, card.item.owner_wait?.since);
+  assert.deepEqual(queueRequestCopy(card), {
+    headline: "Choose a step.", details: "(a) Merge PR 12.", parts: ["Delay release."],
+  });
+  f.cli(f.repo, "claim", "work");
+  assert.equal(queueSourceModel(await load(), { cards: [], complete: true }).attention.waiting, 0);
+  assert.deepEqual((await f.rpc(boardAttentionRpc, {})).workspaces, []);
+  f.cli(f.repo, "resume", "work");
+  const { item: later } = await f.rpc(boardQueueActionRpc, {
+    ...await f.actionTarget(), kind: "defer-question", questionId: "q-layout", notBefore: "2099-12-16",
+  });
+  assert.equal(later.questions.find(({ id }) => id === "q-layout")?.derived?.scheduled, true);
+  f.cli(f.repo, "ask", "work", body, "--by", "reviewer", "--id", "q-replacement", "--choice", "Accept",
+    "--supersedes", "q-layout");
+  f.cli(f.repo, "with-owner", "work", "q-replacement");
+  f.cli(f.repo, "waiting", "work", "--reason", "Decide if the layout is ready", "--question", "q-replacement",
+    "--design-url", "http://127.0.0.1:8401/preview", "--design-workspace", "main");
+  f.sendFailures.add("parent");
+  const input = { ...await f.actionTarget(), questionId: "q-replacement" };
+  await f.rpc(boardDiscussionRpc, input);
+  await f.rpc(boardDiscussionRpc, input);
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0][1], /Preview: "http:\/\/127\.0\.0\.1:8401\/preview"/);
+  assert.match(f.messages[0][1], /Background: "\(a\) Merge PR 12\."/);
+  assert.deepEqual(f.deliveryBehaviors, ["queue"]);
+  const refreshed = queueSourceModel(await load(), { cards: [], complete: true });
+  assert.equal(refreshed.attention.waiting, 1);
+  const current = refreshed.projection.cards[0];
+  assert.equal(current.kind, "question");
+  assert.equal(current.question.discussion_started_at, undefined);
+  assert.equal(current.item.delivery_receipts.find(({ kind }) => kind === "discuss")?.recipients[0].status, "unconfirmed");
+});
+
+test("global Queue can read a historical preview served from a lower port", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "ask", "work", "Review the example.\n\nLocal preview: http://127.0.0.1:3000\nTailnet preview unavailable: Local server only",
+    "--by", "reviewer", "--id", "q-legacy");
+  f.cli(f.repo, "with-owner", "work", "q-legacy");
+  const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const { cards } = projectQueue(repositories);
+  const row = cards.find((card) => card.kind === "question" && card.question.id === "q-legacy");
+  assert.equal(row?.kind, "question");
+  assert.equal(row.question.preview?.local_url, "http://127.0.0.1:3000");
+});
+
+test("outside waits stay visible in compact Queue data and reject owner actions", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the sign layout");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  const answer = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(answer);
+  f.cli(f.repo, "waiting", "work", "--question", "q-rate", "--waiting-on", "Print shop", "--check-in", "3d");
+  f.cli(f.repo, "question-note", "work", "q-rate", "--note", "Check the latest proof");
+  f.cli(f.foreign, "waiting", "work", "--reason", "Confirm room access", "--waiting-on", "Venue desk", "--check-in", "1d");
+  const current = await f.actionTarget();
+  const data = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const { projection, attention } = queueSourceModel(data, { cards: [], complete: true });
+  assert.deepEqual(projection.outside.map((row) => [row.wait.person, row.question?.id]), [
+    ["Venue desk", undefined], ["Print shop", "q-rate"],
+  ]);
+  assert.equal(attention.waiting, 1);
+  assert.equal(attention.projects.filter(({ waiting, outside }) => waiting === 0 && outside === 1).length, 1);
+  const question = projection.outside[1].question!;
+  assert.ok(question.global_id);
+  assert.ok(question.origin_host);
+  assert.deepEqual(question.recipient_identity, { kind: "outside", name: "Print shop" });
+  assert.equal(question.notes?.[0].text, "Check the latest proof");
+
+  f.hooks.onRefresh = () => assert.fail("Outside wait resolved an answer recipient");
+  const outside = /waiting on someone else/;
+  await assert.rejects(f.rpc(boardPreviewRpc, { ...answer, ...current }), outside);
+  await assert.rejects(f.rpc(boardActionRpc, { ...answer, ...current, text: "Per-IP", confirmedRecipients }), outside);
+  await assert.rejects(f.rpc(boardQueueActionRpc, {
+    ...current, kind: "defer-question", questionId: "q-rate", notBefore: "2099-01-02",
+  }), outside);
+  const wait = projection.cards.find(({ kind }) => kind === "wait");
+  assert.ok(wait?.kind === "wait");
+  await assert.rejects(f.rpc(boardQueueActionRpc, { ...current, kind: "done", waitSince: wait.wait.since }),
+    /active outside waits/);
+  assert.deepEqual(f.messages, []);
+
+  f.cli(f.repo, "outside-answer", "work", "q-rate", "--text", "Either layout is printable", "--handoff");
+  const after = projectQueue((await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true })).repositories);
+  assert.equal(after.outside.length, 1);
+  const returned = after.cards.find(({ kind }) => kind === "question");
+  assert.ok(returned?.kind === "question");
+  assert.equal(returned.question.outside_answers?.[0].text, "Either layout is printable");
 });
 
 test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {
@@ -1294,7 +1600,7 @@ test("Queue answers a choice through the asking agent and derives Shipped on rel
   assert.equal(f.messages.length, 1);
   const answered = projectQueue((await global()).repositories);
   assert.deepEqual(answered.cards, []);
-  assert.equal(answered.answers[0].delivery, `Answered, sent to ${f.agents.get("reviewer")?.title}`);
+  assert.equal(answered.answers[0].delivery, "Answer sent");
   assert.equal(answered.answers[0].shipped, false);
   f.cli(f.repo, "done", "work");
   const shipped = projectQueue((await global()).repositories);
@@ -1369,7 +1675,7 @@ test("Queue schedules existing cards in the project owner zone and guards Done a
   const projected = await f.rpc(boardListRpc, { scope: { kind: "global" } });
   assert.equal(projected.ownerTimezone, "America/Los_Angeles");
   assert.deepEqual(projectQueue(projected.repositories).cards, []);
-  assert.deepEqual(projectQueue(projected.repositories).later.map(({ text }) => text), [question, "Review independently"]);
+  assert.deepEqual(projectQueue(projected.repositories).later.map(({ headline }) => headline), [question, "Review independently"]);
   await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: wait.updated_at }), /mark the wait done/);
   f.cli(f.repo, "waiting", "work", "--reason", "Review independently");
   const current = await f.rpc(boardShowRpc, f.target);
@@ -1704,7 +2010,7 @@ test("Later preserves independent active asks in Goals and All Deliverables", as
   const now = Date.now();
   const model = goalOverview(repositories, now);
   assert.deepEqual(model.waiting.map(({ text }) => text).sort(), ["Active wait", question].sort());
-  assert.deepEqual(model.later.map(({ text }) => text).sort(),
+  assert.deepEqual(model.later.map(({ headline }) => headline).sort(),
     ["Scheduled decision", "Scheduled open question", "Scheduled wait"]);
   assert.ok(model.later.every(({ label }) => label.startsWith("from Wed 16 Dec")));
 
@@ -1727,7 +2033,7 @@ test("Later preserves independent active asks in Goals and All Deliverables", as
   const scheduled = mixed.questions.find(({ id }) => id === "q-later")!;
   const at = Date.parse(scheduled.derived!.activation_at!);
   const activated = { ...scheduled, derived: { ...scheduled.derived!, scheduled: false } };
-  const entry = model.later.find(({ text }) => text === "Scheduled decision")!;
+  const entry = model.later.find(({ headline }) => headline === "Scheduled decision")!;
   const goal = { ...entry.goal, deliverables: [{ ...mixed, questions: [activated] }] };
   const activeRepo = { ...entry.repo, goals: [goal] };
   const questionAsk = (timestamp: number) => goalOverview([activeRepo], timestamp).waiting.find((ask) => ask.question)!;

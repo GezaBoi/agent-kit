@@ -10,7 +10,9 @@ Maintain deliverables, acceptance, slice and finding checklists, next actions, b
 
 Send the CLI answer and ID once to the asker or their Lead. Record unanswered owner decisions with `board answer --by "PROJECT OWNER"`. Ask again with `board ask --follow-up q-N` or close the answered question with `board resolve --note`. Update changed next actions with `board next --next`.
 
-In `board ask`, use `--headline` for long questions, `--recommend-choice N` and `--choice-consequence N=TEXT` for choices, and `--supersedes q-N` for replacements. Use `board answer --other TEXT` for off-list decisions. Resolve questions answered in chat. For an agent check, run `board confirm` if still needed or `board resolve --note`.
+In `board ask`, write one plain-language decision in `--headline` and two or three lettered points `(a)`, `(b)`, `(c)` in the body. Explain what you need from the owner and why. Put technical references in the background. Use `--recommend-choice N`, `--choice-consequence N=TEXT` and `--choice-requires-note N` where they help the owner decide. Use `board answer --other TEXT` for off-list decisions. For an agent check, run `board confirm` if still needed or `board resolve --note`.
+
+When the owner uses **Iterate with orchestrator**, discuss the question in chat and leave it open while exploring the options. Record an answer on the owner's behalf only with their explicit wording. Use the exact choice and `--note` when the choice requires an explanation. When the discussion changes the question, use `board ask --supersedes q-N` to replace it and route the new question through the board.
 
 On a "Lead finished" notification, check the board for open dependencies and make sure each has an active owner.
 

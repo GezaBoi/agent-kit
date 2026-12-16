@@ -2,10 +2,11 @@ import { useState } from "react";
 import { View } from "react-native";
 import { BoardLinks, Choice } from "./board-links";
 import { boardLinkLabels } from "../shared/board-links";
+import { ownerRequestCopy } from "../shared/question-copy";
 import type { LiveSubmissionBlock } from "./live-question-directory";
 import { liveResponse, type LiveAnswer, type LiveCard } from "./live-questions";
 import type { QueueProject } from "./queue-data";
-import { QueueCardHeader, type QueuePager } from "./queue-layout";
+import { QueueCardHeader, QueueDisclosure, type QueuePager } from "./queue-layout";
 import { Button, Card, Copy, Input, styles, SubmitHint } from "./ui";
 
 type Props = {
@@ -25,9 +26,11 @@ export function LiveQuestionCard({ card, project, pager, busy, compact, status, 
   const form = card.form;
   const target = { agentId: card.agentId, requestId: card.requestId };
   const [draft, setDraft] = useState<{ signature: string; answers: readonly LiveAnswer[] }>();
+  const [expanded, setExpanded] = useState<number>();
   const answers = draft?.signature === form?.signature && draft
     ? draft.answers : form?.fields.map(() => ({ choices: [], text: "" })) ?? [];
   const disabled = busy || !!status || !!submissionBlock;
+  const title = ownerRequestCopy(card.title, "Review the live request");
   const canSend = !disabled && liveResponse(card, answers) !== null;
 
   function send() {
@@ -43,11 +46,16 @@ export function LiveQuestionCard({ card, project, pager, busy, compact, status, 
     <QueueCardHeader project={project} pager={pager}>
       <Copy tone="muted">{card.agent}{card.role && card.role !== card.agent && ` · ${card.role}`}</Copy>
     </QueueCardHeader>
-    {!form && <Copy heading="section"><BoardLinks text={card.title} target={target} /></Copy>}
+    {!form && <Copy heading="section"><BoardLinks text={title.headline} target={target} /></Copy>}
     {form ? form.fields.map((field, index) => {
       const fieldAnswer = answers[index];
+      const { headline, details } = ownerRequestCopy(field.question, "Review the live question");
       return <View style={styles.stack} key={index}>
-        <Copy heading={index === 0 ? "section" : "item"}><BoardLinks text={field.question} target={target} /></Copy>
+        <Copy heading={index === 0 ? "section" : "item"}><BoardLinks text={headline} target={target} /></Copy>
+        {details && <QueueDisclosure label="Question background" expanded={index === expanded}
+          press={() => setExpanded(index === expanded ? undefined : index)}>
+          <Copy><BoardLinks text={details} target={target} /></Copy>
+        </QueueDisclosure>}
         {field.multiSelect && field.options.length > 0 && <Copy tone="muted">Select one or more options.</Copy>}
         {field.options.map(({ label, description }, optionIndex) => {
           const selected = fieldAnswer.choices.includes(optionIndex);
@@ -69,6 +77,10 @@ export function LiveQuestionCard({ card, project, pager, busy, compact, status, 
           <Copy tone="warning">Enter one custom answer without commas, or open chat.</Copy>}
       </View>;
     }) : <Copy tone="muted">Open chat to review and respond.</Copy>}
+    {!form && title.details && <QueueDisclosure label="Background" expanded={expanded === 0}
+      press={() => setExpanded(expanded === 0 ? undefined : 0)}>
+      <Copy><BoardLinks text={title.details} target={target} /></Copy>
+    </QueueDisclosure>}
     {status && <View accessibilityLiveRegion="polite">
       <Copy tone={status === "unconfirmed" ? "warning" : "muted"}>
         {status === "waiting" ? "Waiting for Paseo to update this request." : "Response unconfirmed. Open chat to check the request."}

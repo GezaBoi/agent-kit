@@ -1,23 +1,44 @@
 import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/board";
-import { laterRows, ownerQuestions, ownerQuestionSince } from "./view-data";
+import { emptyImplicitGoal } from "../shared/board";
+import { deliverableProgress } from "./deliverable-data";
+import { laterRows, ownerRequests } from "./view-data";
 
 const dayMs = 86_400_000;
 
-export function goalProgress(steps: readonly GoalStep[]) {
-  const index = steps.findIndex((step) => step.completed_at === null);
-  const current = steps[index]?.phase?.trim();
-  const labels = new Map<string, boolean>();
-  for (const step of steps) {
-    const label = step.phase?.trim();
-    if (label) labels.set(label, (labels.get(label) ?? true) && step.completed_at !== null);
+export function sinceLabel(since: string, now: number) {
+  const date = new Date(since);
+  const label = date.toDateString() === new Date(now).toDateString() ? "today"
+    : date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return `since ${label}`;
+}
+
+const stepStates = ["Needs you", "Underway", "Blocked", "Waiting", "Scheduled", "Not started", "Done"] as const;
+type StepState = typeof stepStates[number];
+
+export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, asks: readonly GoalAsk[] = []) {
+  const items = new Map(goal.deliverables.map((item) => [item.deliverable, item]));
+  const attention = new Set(asks.map(({ item }) => item.deliverable));
+  const groups = new Map<StepState, { step: GoalStep; item?: BoardItem }[]>(stepStates.map((state) => [state, []]));
+  for (const step of goal.steps) {
+    const item = step.deliverable ? items.get(step.deliverable) : undefined;
+    const progress = item && deliverableProgress(item);
+    const state = step.completed_at ? "Done" : item && attention.has(item.deliverable) ? "Needs you"
+      : progress?.attention === "Blocked" ? "Blocked" : progress?.attention === "Scheduled" ? "Scheduled"
+      : progress?.attention ? "Waiting" : progress?.stage && progress.stage !== "Done" ? "Underway" : "Not started";
+    groups.get(state)!.push({ step, item });
   }
-  const phases = [...labels].map(([label, complete]) => ({
-    label, state: label === current ? "current" : complete ? "done" : "pending",
-  }));
-  const chip = index < 0 ? null : current
-    ? `${current} · ${phases.findIndex(({ label }) => label === current) + 1}/${phases.length}`
-    : `${index + 1} of ${steps.length} steps`;
-  return { chip, phases };
+  return {
+    total: goal.steps.length,
+    done: groups.get("Done")!.length,
+    underway: groups.get("Underway")!.length,
+    groups: [...groups].flatMap(([state, steps]) => steps.length ? [{ state, steps }] : []),
+  };
+}
+
+export function readyToClose(goal: BoardGoal) {
+  return !goal.implicit && !goal.closure && goal.steps.length > 0
+    && goal.steps.every(({ completed_at }) => completed_at !== null)
+    && goal.deliverables.every(({ status }) => status === "done");
 }
 
 export type GoalAsk = {
@@ -34,20 +55,11 @@ export type GoalAsk = {
 export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): GoalAsk[] {
   if (goal.status === "done") return [];
   const asks: GoalAsk[] = [];
-  const waits = new Map(goal.owner_waits.filter((wait) => !wait.question_id).map((wait) => [wait.deliverable, wait]));
   for (const item of goal.deliverables) {
-    if (item.claim || item.status === "done" || item.repository_key !== repo.repository_key) continue;
-    function add(question: GoalAsk["question"], text: string, since: string) {
+    if (item.status === "done" || item.repository_key !== repo.repository_key) continue;
+    for (const { question, text, since } of ownerRequests(item)) {
       asks.push({ repo, goal, item, question, text, since, aged: now - Date.parse(since) >= 2 * dayMs,
         key: `${repo.repository_key}/${goal.id}/${item.deliverable}/${question ? `question/${question.id}` : "wait"}` });
-    }
-
-    for (const question of ownerQuestions(item)) {
-      add(question, question.text, ownerQuestionSince(question));
-    }
-    const wait = waits.get(item.deliverable);
-    if (wait && item.derived.waiting_on_you) {
-      add(null, wait.reason, wait.since);
     }
   }
   return asks.sort(oldestFirst);
@@ -64,6 +76,7 @@ const statusNames = {
 } satisfies Record<BoardGoal["status"], string>;
 
 export function goalStatusLabel(goal: BoardGoal): string {
+  if (readyToClose(goal)) return "Ready to close";
   const label = statusNames[goal.status];
   if (goal.status === "active" && goal.live_running_status === "in_review") return "In review";
   if (goal.status === "scheduled" && goal.activation_at) {
@@ -94,7 +107,9 @@ export function goalLabelsByDeliverable(repos: readonly GoalRepository[]) {
 export function goalStatusSummary(repos: readonly GoalRepository[]) {
   const counts = new Map<BoardGoal["status"], number>();
   for (const { goals } of repos) {
-    for (const { status } of goals) counts.set(status, (counts.get(status) ?? 0) + 1);
+    for (const goal of goals) {
+      if (!emptyImplicitGoal(goal)) counts.set(goal.status, (counts.get(goal.status) ?? 0) + 1);
+    }
   }
   return stages.flatMap((status) => counts.has(status) ? `${statusNames[status]} ${counts.get(status)}` : []).join(" · ");
 }
@@ -109,21 +124,23 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
   const groups = repos.flatMap((repo) => {
     const parked: { goal: BoardGoal; asks: GoalAsk[] }[] = [];
     const rows = repo.goals.flatMap((goal) => {
-      if (goal.status === "done") {
+      if (emptyImplicitGoal(goal)) return [];
+      if (goal.status === "done" && !readyToClose(goal)) {
         if (goal.done_at && now - Date.parse(goal.done_at) < 7 * dayMs) recent.push({ repo, goal });
         return [];
       }
       const asks = goalAsks(repo, goal, now);
       waiting.push(...asks);
-      if (goal.parked) {
+      if (goal.parked && !readyToClose(goal)) {
         parked.push({ goal, asks });
         return [];
       }
       return [{ goal, asks }];
     });
     if (!rows.length && !parked.length) return [];
-    const updated = repo.goals.reduce((latest, goal) => Math.max(latest, Date.parse(goal.updated_at)), -Infinity);
-    rows.sort((a, b) => stages.indexOf(a.goal.status) - stages.indexOf(b.goal.status) || newestGoalFirst(a, b));
+    const updated = [...rows, ...parked].reduce((latest, { goal }) => Math.max(latest, Date.parse(goal.updated_at)), -Infinity);
+    const rank = (goal: BoardGoal) => readyToClose(goal) ? 1 : stages.indexOf(goal.status);
+    rows.sort((a, b) => rank(a.goal) - rank(b.goal) || newestGoalFirst(a, b));
     parked.sort(newestGoalFirst);
     return [{ repo, rows, parked, updated }];
   });

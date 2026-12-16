@@ -6,27 +6,25 @@ import type { FileTarget } from "../shared/file-preview";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
-import { goalOverview, goalProgress, goalStatusLabel, type GoalAsk } from "./goal-data";
+import { goalOverview, goalProgress, goalStatusLabel, sinceLabel, type GoalAsk } from "./goal-data";
+import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
+import { ProjectAgents } from "./project-agents";
+import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
+import { QuestionCard } from "./actions";
+import { StandaloneWait } from "./owner-wait-action";
+import { scopedTarget } from "./views";
 
 // The SDK's theme type omits the typography tokens exposed by newer clients.
 type Theme = PluginSidebarViewProps["theme"] & { fontSize?: { sm?: number; base?: number } };
 type OpenGoal = (params: PluginScreenParams) => void;
 
-export function sinceLabel(since: string, now: number) {
-  const date = new Date(since);
-  const today = new Date(now);
-  const label = date.toDateString() === today.toDateString() ? "today"
-    : date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  return `since ${label}`;
-}
-
 function RowText({ theme, text, small, muted, warning, target, lines = 1 }: {
   theme: Theme; text: string; small?: boolean; muted?: boolean; warning?: boolean; target?: FileTarget; lines?: number;
 }) {
   const linked = target && hasLinks(text);
-  return <Text numberOfLines={linked ? undefined : lines} style={{
+  return <Text numberOfLines={linked || !lines ? undefined : lines} style={{
     color: warning ? theme.colors.statusWarning : muted ? theme.colors.foregroundMuted : theme.colors.foreground,
     fontSize: theme.fontSize?.sm ?? 12, lineHeight: small ? 15 : 17,
     fontWeight: small ? "400" : "600", flexShrink: 1, minWidth: 0,
@@ -37,38 +35,26 @@ function hasLinks(text: string) {
   return parseBoardLinks(text).some(({ path, href }) => path || href);
 }
 
-function statusLine(goal: BoardGoal, now: number) {
-  const label = goalStatusLabel(goal);
-  if (goal.status === "done" && goal.done_at) return `${label} ${sinceLabel(goal.done_at, now).replace(/^since /, "")}`;
-  if (goal.status === "idle" && goal.parked && !hasLinks(goal.parked.reason)) return `${label} · ${goal.parked.reason}`;
-  if (goal.status === "active" && goal.live_running_status === "in_review") {
-    const review = goal.deliverables.find((item) => item.status === "in_review");
-    const pr = review?.pr;
-    if (pr) return `${label} · PR #${pr.number}${pr.review ? ` · ${pr.review}` : ""}`;
-  }
-  if (goal.status === "active") {
-    const count = goal.remaining_steps.length;
-    return [label, count ? `${count} ${count === 1 ? "step" : "steps"} left` : ""].filter(Boolean).join(" · ");
-  }
-  return label;
-}
-
-export function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
+export function GoalRow({ theme, repo, goal, asks, open, scope }: {
   theme: Theme; repo: Pick<GoalRepository, "repository_key">; goal: BoardGoal; asks: GoalAsk[]; scope: BoardScope;
-  now: number; open: OpenGoal;
+  open: OpenGoal;
 }) {
   const { colors } = theme;
-  const phase = goal.status !== "done" && goalProgress(goal.steps).chip;
+  const progress = goalProgress(goal, asks);
   const muted = goal.status === "idle" || goal.status === "scheduled" || goal.status === "done";
-  const pointer = asks[0] ? `↑ Waiting on you ${sinceLabel(asks[0].since, now)}` : null;
-  const running = goal.status === "active";
-  const summary = pointer && !running ? pointer : statusLine(goal, now);
+  const pointer = `${asks.length} needs you`;
+  const summary = goal.status === "waiting_on_owner" && asks.length ? "" : goalStatusLabel(goal);
+  const counts = progress.total ? `${progress.done} of ${progress.total} steps done` : "";
   const files = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
   const titleLinks = hasLinks(goal.title);
-  const current = running ? goal.deliverables.find((item) => item.status === "in_progress") : undefined;
-  const next = current?.next;
-  const nextLinks = next && hasLinks(next);
-  const parked = goal.status === "idle" ? goal.parked?.reason : undefined;
+  const actionable = !goal.parked && goal.status !== "done" ? goal.deliverables.filter((item) =>
+    item.repository_key === repo.repository_key && item.next !== "Start work" && deliverableNextCopy(item)?.headline
+    && !deliverableProgress(item).attention) : [];
+  const current = actionable.find((item) => deliverableProgress(item).stage) ?? actionable[0];
+  const next = current && deliverableNextCopy(current)?.headline;
+  const title = boardLinkLabels(goal.title);
+  const about = goal.about?.find((point) => boardLinkLabels(point).toLowerCase() !== title.toLowerCase());
+  const parked = goal.parked?.reason;
   const parkedLinks = parked && hasLinks(parked);
   return <View style={{ borderWidth: 1, borderRadius: 6, borderColor: colors.border, backgroundColor: colors.surface1 }}>
     {titleLinks && <View style={{ paddingHorizontal: 10, paddingTop: 6 }}>
@@ -76,7 +62,7 @@ export function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
     </View>}
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${boardLinkLabels(goal.title)}, ${summary}${pointer && running ? `, ${pointer}` : ""}${phase ? `, ${phase}` : ""}`}
+      accessibilityLabel={[title, about && boardLinkLabels(about), summary, counts, pointer].filter(Boolean).join(", ")}
       onPress={() => open({ repositoryKey: repo.repository_key, goalId: goal.id })}
       style={({ pressed }) => ({
         minHeight: 44, paddingHorizontal: 10, paddingVertical: 6, gap: 8, flexDirection: "row",
@@ -85,61 +71,80 @@ export function GoalRow({ theme, repo, goal, asks, now, open, scope }: {
       })}
     >
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        {!titleLinks && <RowText theme={theme} text={boardLinkLabels(goal.title)} muted={muted} lines={2} />}
-        <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 6 }}>
-          {phase && <View style={{ maxWidth: "48%", flexShrink: 1, borderRadius: 4, paddingHorizontal: 5, backgroundColor: colors.surface2 }}>
-            <RowText theme={theme} text={phase} small />
-          </View>}
-          <RowText theme={theme} text={boardLinkLabels(next && !nextLinks ? `${summary} · ${next}` : summary)} small muted warning={Boolean(pointer && !running)} />
-        </View>
-        {pointer && running && <RowText theme={theme} text={pointer} small warning />}
+        {!titleLinks && <RowText theme={theme} text={title} muted={muted} lines={2} />}
+        {about && <RowText theme={theme} text={boardLinkLabels(about)} small lines={0} />}
+        <RowText theme={theme} text={[summary, counts, pointer].filter(Boolean).join(" · ")} small muted
+          warning={asks.length > 0} lines={0} />
+        {next && <RowText theme={theme} text={`Next · ${boardLinkLabels(next)}`} small muted lines={0} />}
+        {parked && !parkedLinks && <RowText theme={theme} text={parked} small muted lines={0} />}
       </View>
       <Text accessible={false} style={{ color: colors.foregroundMuted }}>›</Text>
     </Pressable>
-    {(nextLinks || parkedLinks) && <View style={{ paddingHorizontal: 10, paddingBottom: 6, gap: 2 }}>
-      {nextLinks && current && <RowText theme={theme} text={next} target={itemFileTarget(current, scope)} small muted />}
+    {parkedLinks && <View style={{ paddingHorizontal: 10, paddingBottom: 6, gap: 2 }}>
       {parkedLinks && <RowText theme={theme} text={parked} target={files} small muted />}
     </View>}
   </View>;
 }
 
-function WaitRow({ ask, theme, now, open, compact, scope }: { ask: GoalAsk; theme: Theme; now: number; open: OpenGoal; compact: boolean; scope: BoardScope }) {
+function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
+  ask: GoalAsk; theme: Theme; now: number; open: OpenGoal; compact: boolean; scope: BoardScope; inline: boolean;
+}) {
   const { colors } = theme;
-  const where = `${ask.repo.project} · ${ask.goal.title}`;
+  const [expanded, setExpanded] = useState(false);
+  const itemTitle = boardLinkLabels(ask.item.title);
+  const where = `for ${itemTitle} · ${ask.repo.project}`;
+  const fallback = `Review the request for ${itemTitle}`;
+  const { headline, parts } = ask.question ? questionCopy(ask.question, fallback)
+    : { ...ownerRequestCopy(ask.text, fallback), parts: [] };
+  const title = boardLinkLabels(headline);
   const wait = `${sinceLabel(ask.since, now)}${ask.aged ? ` · ${Math.floor((now - Date.parse(ask.since)) / 86_400_000)}d` : ""}`;
+  const openGoal = () => open({
+    repositoryKey: ask.repo.repository_key, goalId: ask.goal.id, askDeliverable: ask.item.deliverable,
+    ...(ask.question ? { questionId: ask.question.id } : {}),
+  });
   return <View style={{ minHeight: 44, paddingHorizontal: 10, paddingVertical: 7, gap: 3, borderBottomWidth: 1,
     borderColor: colors.border, backgroundColor: colors.surface1 }}>
-    <Pressable accessibilityRole="button" accessibilityLabel={`${boardLinkLabels(where)}, ${wait}`}
-      onPress={() => open({
-        repositoryKey: ask.repo.repository_key, goalId: ask.goal.id, askDeliverable: ask.item.deliverable,
-        ...(ask.question ? { questionId: ask.question.id } : {}),
-      })}
-      style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
-      <View style={{ flex: 1, minWidth: 0 }}><RowText theme={theme} text={`${boardLinkLabels(where)} ›`} lines={2} /></View>
+    <Pressable accessibilityRole="button" accessibilityLabel={`${title}, ${where}, ${wait}`}
+      accessibilityState={inline ? { expanded } : undefined}
+      onPress={() => inline ? setExpanded(!expanded) : openGoal()}
+      style={{ flexDirection: "row", alignItems: "center", minHeight: 44, justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+      <View style={{ flex: 1, minWidth: 0 }}><RowText theme={theme} text={title} lines={0} /></View>
       {!compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
+      <Text accessible={false} style={{ color: colors.foregroundMuted }}>{inline && expanded ? "⌄" : "›"}</Text>
     </Pressable>
-    <RowText theme={theme} text={ask.question ? `Question · ${ask.text}` : ask.text}
-      target={itemFileTarget(ask.item, scope)} lines={2} small muted />
+    <RowText theme={theme} text={where} lines={0} small muted />
+    {parts.map((part, index) => <RowText key={index} theme={theme}
+      text={`• ${boardLinkLabels(part)}`} lines={0} small />)}
     {compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
+    {ask.question?.discussion_started_at && !expanded &&
+      <RowText theme={theme} text="Discussing with orchestrator" lines={0} small warning />}
+    {inline && expanded && (ask.question ? <QuestionCard item={ask.item} question={ask.question}
+      target={scopedTarget(ask.repo, ask.item, scope.kind === "workspace" ? scope : undefined)} now={now} overview hideSummary />
+      : <StandaloneWait ask={ask} scope={scope} now={now}
+        target={scopedTarget(ask.repo, ask.item, scope.kind === "workspace" ? scope : undefined)} hideSummary />)}
+    {inline && expanded && <Pressable accessibilityRole="link" onPress={openGoal}
+      style={{ minHeight: 44, justifyContent: "center" }}>
+      <RowText theme={theme} text="Open goal ›" small muted />
+    </Pressable>}
   </View>;
 }
 
-function ProjectGoals({ group, theme, now, open, scope }: {
-  group: ReturnType<typeof goalOverview>["groups"][number]; theme: Theme; now: number; open: OpenGoal; scope: BoardScope;
+function ProjectGoals({ group, theme, open, scope }: {
+  group: ReturnType<typeof goalOverview>["groups"][number]; theme: Theme; open: OpenGoal; scope: BoardScope;
 }) {
   const { repo, rows, parked } = group;
   const [showParked, setShowParked] = useState(false);
   return <View style={{ gap: 4 }}>
     <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontWeight: "700",
       fontSize: theme.fontSize?.sm ?? 12 }}>{repo.project} · {rows.length} {rows.length === 1 ? "goal" : "goals"}</Text>
-    {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} now={now} open={open} scope={scope} />)}
+    {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} open={open} scope={scope} />)}
     {parked.length > 0 && <>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: showParked }}
-        style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowParked((shown) => !shown)}>
+        style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setShowParked((shown) => !shown)}>
         <RowText theme={theme} text={`Parked (${parked.length}) · ${showParked ? "Hide" : "Show"}`} small muted />
       </Pressable>
       {showParked && parked.map((row) => <GoalRow key={row.goal.id} {...row}
-        repo={repo} theme={theme} now={now} open={open} scope={scope} />)}
+        repo={repo} theme={theme} open={open} scope={scope} />)}
     </>}
   </View>;
 }
@@ -149,12 +154,12 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
   openDeliverables?: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
   walkthrough?: Pick<PluginScreenProps, "host" | "navigation">;
 }) {
-  const list = useGoalList({ scope, repositoryKey, sidebar: true }, walkthrough?.host.id);
+  const projectScoped = scope.kind !== "global" || Boolean(repositoryKey);
+  const list = useGoalList({ scope, repositoryKey, ...(projectScoped && walkthrough ? { roster: true } : {}) }, walkthrough?.host.id);
   const now = list.dataUpdatedAt;
   const model = goalOverview(list.data?.repositories ?? [], now);
   const [showDone, setShowDone] = useState(false);
   const workspaceId = scope.kind === "workspace" ? scope.workspaceId : undefined;
-  const projectScoped = Boolean(workspaceId || repositoryKey);
   const project = projectScoped ? list.data?.repositories[0] : undefined;
   const openGoal: OpenGoal = (params) => open(workspaceId ? { ...params, workspaceId } : params);
   return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
@@ -163,18 +168,18 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
       <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14,
         fontWeight: "700" }}>Work board</Text>
       {projectScoped && !projectOnly && <Pressable accessibilityRole="link" onPress={() => open({})}
-        style={{ minHeight: 36, justifyContent: "center" }}>
+        style={{ minHeight: 44, justifyContent: "center" }}>
         <RowText theme={theme} text="All projects" small muted />
       </Pressable>}
       {openDeliverables && (!projectScoped || project) && <Pressable accessibilityRole="link"
         onPress={() => openDeliverables(project
           ? { repositoryKey: project.repository_key, ...(workspaceId ? { workspaceId } : {}) } : {})}
-        style={{ minHeight: 36, justifyContent: "center" }}>
+        style={{ minHeight: 44, justifyContent: "center" }}>
         <RowText theme={theme} text="All deliverables" small muted />
       </Pressable>}
       <Pressable accessibilityRole="button" accessibilityLabel="Refresh work board"
         accessibilityState={{ disabled: list.isFetching }} disabled={list.isFetching} hitSlop={6}
-        onPress={() => { void list.refetch(); }} style={{ minHeight: 36, justifyContent: "center" }}>
+        onPress={() => { void list.refetch(); }} style={{ minHeight: 44, justifyContent: "center" }}>
         <RowText theme={theme} text={list.isFetching ? "Refreshing…" : "Refresh"} small muted />
       </Pressable>
     </View>
@@ -188,7 +193,8 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
         <Text accessibilityRole="header" style={{ color: theme.colors.statusWarning, fontWeight: "700",
           fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you ({model.waiting.length})</Text>
         {model.waiting.length > 0 && <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 7, overflow: "hidden" }}>
-          {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal} compact={layout.compact} scope={scope} />)}
+          {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal}
+            compact={layout.compact} scope={scope} inline={Boolean(walkthrough)} />)}
         </View>}
       </View>
       <Later theme={theme} rows={model.later.map(({ repo, goal, item, ...row }) => ({
@@ -197,15 +203,17 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
       }))} />
       {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
       {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
-        group={group} theme={theme} now={now} open={openGoal} scope={scope} />)}
+        group={group} theme={theme} open={openGoal} scope={scope} />)}
       {model.recent.length > 0 && <View style={{ gap: 4 }}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: showDone }}
-          style={{ minHeight: 36, justifyContent: "center" }} onPress={() => setShowDone(!showDone)}>
+          style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setShowDone(!showDone)}>
           <RowText theme={theme} text={`${model.recent.length} done this week · ${showDone ? "Hide" : "Show ›"}`} small muted />
         </Pressable>
         {showDone && model.recent.map(({ repo, goal }) => <GoalRow key={`${repo.repository_key}/${goal.id}`}
-          repo={repo} goal={goal} asks={[]} theme={theme} now={now} open={openGoal} scope={scope} />)}
+          repo={repo} goal={goal} asks={[]} theme={theme} open={openGoal} scope={scope} />)}
       </View>}
+      {project?.projectId && walkthrough && <ProjectAgents key={project.projectId}
+        {...walkthrough} repo={project} theme={theme} now={now} />}
     </>}
   </ScrollView>;
 }

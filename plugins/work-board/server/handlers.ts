@@ -4,6 +4,7 @@ import {
   boardActionRpc,
   boardAttentionRpc,
   boardChatRpc,
+  boardDiscussionRpc,
   boardGoalLeadRpc,
   boardGoalListRpc,
   boardListRpc,
@@ -12,15 +13,19 @@ import {
   boardPreviewRpc,
   boardQueueActionRpc,
   boardShowRpc,
+  discussionReceipt,
+  emptyImplicitGoal,
+  linkedOwnerRequest,
   type BoardGoal,
   type BoardItem,
 } from "../shared/board";
+import { choiceNeedsNote, discussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
 import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
-import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
 import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
@@ -70,7 +75,8 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
   if (input.kind === "answer") {
     const question = actionableQuestion(item, input.questionId);
     if ("text" in input) {
-      const offeredChoice = question.choices.includes(input.text);
+      const choiceIndex = question.choices.indexOf(input.text);
+      const offeredChoice = choiceIndex >= 0;
       if (input.other && (!question.free_text_allowed || !question.choices.length)) {
         throw new Error("This question does not offer an Other answer.");
       }
@@ -79,6 +85,14 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
       }
       // Older Board clients sent custom answers without an explicit marker.
       if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
+      if (answerOther && question.choices.some((label, index) =>
+        label.toLowerCase() === input.text.toLowerCase() && choiceNeedsNote(question, index, item.owner_wait))) {
+        throw new Error("Use the recorded choice when the answer matches an offered option that requires an explanation.");
+      }
+      if (input.note && (answerOther || !offeredChoice)) throw new Error("An explanation must accompany a recorded choice.");
+      if (!answerOther && offeredChoice && choiceNeedsNote(question, choiceIndex, item.owner_wait) && !input.note) {
+        throw new Error("This choice requires an explanation.");
+      }
     }
   }
   const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, item, input);
@@ -94,21 +108,13 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
 
 function actionableQuestion(item: BoardItem, questionId: string) {
   const question = openQuestion(item, questionId);
+  if (question.outside_wait || item.waiting_on_others?.some((wait) => wait.question_id === questionId)) {
+    throw new Error("This question is waiting on someone else. Refresh the board before acting.");
+  }
   if (question.agent_check?.state === "checking") {
     throw new Error("The agent is checking whether this question is still needed. Refresh the board before acting.");
   }
   return question;
-}
-
-const unsafeMessageChar = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Quotation_Mark}]/gu;
-
-function quote(value: string) {
-  return JSON.stringify(value).replace(unsafeMessageChar, (char) => {
-    // JSON already escapes ASCII double quotes, including the surrounding pair.
-    if (char === '"') return char;
-    return Array.from({ length: char.length }, (_, i) =>
-      "\\u" + char.charCodeAt(i).toString(16).padStart(4, "0")).join("");
-  });
 }
 
 function displayName(value: string) {
@@ -121,7 +127,8 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
     const { id, text } = openQuestion(item, action.questionId);
     const board = "agent-kit board";
     return {
-      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}. Resume from here.\n`
+      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}.`
+        + (action.note ? ` Explanation: ${quote(action.note)}.` : "") + " Resume from here.\n"
         + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back. `
         + "Pass the new question ID up for triage if it needs the owner. "
         + `Use ${board} resolve ${item.deliverable} ${id} --note "..." when it’s handled. Chat replies are optional.`,
@@ -240,17 +247,21 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     return { workspaces, ...(nextActivation ? { next_activation: nextActivation } : {}) };
   });
 
-  server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar }, { paseo }) => {
+  server.handle(boardGoalListRpc, async ({ scope, repositoryKey, sidebar, roster }, { paseo }) => {
     const cli = await BoardCli.forRequest();
     const visible = (goals: BoardGoal[]) => sidebar
-      ? goals.filter((goal) => !(goal.implicit && goal.parked && !goal.deliverables.length))
+      ? goals.filter((goal) => !emptyImplicitGoal(goal))
       : goals;
+    const workspaceIds = (workspaces: Awaited<ReturnType<typeof verifiedWorkspaceRepositories>>, key: string) =>
+      workspaces.filter(({ repositoryKey }) => repositoryKey === key).map(({ workspaceId }) => workspaceId);
     if (scope.kind === "global") {
       const { repositories } = await cli.goalsAll();
       const matching = repositories.filter((row) => !repositoryKey || row.repository_key === repositoryKey);
-      return { repositories: await routedRepositories(paseo, cli, matching.map((repo) => ({
+      const verified = await verifiedBoardDirectory(paseo, cli, new Set(matching.map((row) => row.repository_key)), Boolean(roster));
+      return { repositories: routeRepositories(matching.map((repo) => ({
         ...repo, goals: visible(repo.goals),
-      }))) };
+        ...(roster ? { workspaceIds: workspaceIds(verified.workspaces, repo.repository_key) } : {}),
+      })), verified.locations) };
     }
     const { projectId, cwd } = await resolveScope(paseo, scope);
     if (repositoryKey && await cli.identity(cwd) !== repositoryKey) {
@@ -260,7 +271,9 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     if (repositoryKey && repo.repository_key !== repositoryKey) {
       throw new Error("The selected workspace or project belongs to a different board repository.");
     }
-    return { repositories: [{ ...repo, goals: visible(repo.goals), projectId }] };
+    const workspaces = roster ? await verifiedWorkspaceRepositories(paseo, cli) : null;
+    return { repositories: [{ ...repo, goals: visible(repo.goals), projectId,
+      ...(workspaces ? { workspaceIds: workspaceIds(workspaces, repo.repository_key) } : {}) }] };
   });
 
   server.handle(boardGoalLeadRpc, async ({ scope, repositoryKey, goalId }, { paseo }) => {
@@ -293,6 +306,41 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { agentId, title } = await resolveBoardChat(paseo, cli, location, item, input.destination);
     return { agentId, title };
   });
+
+  server.handle(boardDiscussionRpc, (input, { paseo }) => mutate(input, async () => {
+    const cli = await BoardCli.forRequest();
+    const { item, location } = await readTarget(paseo, cli, input);
+    const question = actionableQuestion(item, input.questionId);
+    const previous = discussionReceipt(item, question.id);
+    if (previous && previous.status !== "not_sent") {
+      const { agentId } = await resolveDiscussionRecipient(paseo, cli, location, item, previous);
+      return { item, agentId };
+    }
+    const writer = await BoardCli.forRequest(legacySend);
+    if (item.updated_at !== input.revision) {
+      throw new Error("The deliverable changed. Refresh the board before discussing.");
+    }
+    if (item.status === "done" || question.derived?.scheduled
+      || (question.state !== "with_owner" && !linkedOwnerRequest(item, question.id))) {
+      throw new Error("This question is no longer waiting for the owner.");
+    }
+    const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
+    const message = discussionContext(item, question);
+    const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
+    const { receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
+    let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
+    let agentId: string | null = null;
+    try {
+      const route = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
+      agentId = route.agentId;
+      status = "unconfirmed";
+      await route.handle.send(message, { activeTurnBehavior: "queue" });
+      status = "accepted";
+    } catch {
+      // Only a failure before calling send can safely be retried.
+    }
+    return { ...await writer.recordDelivery(location.cwd, input, receipt_id, recipient.agentId, status), agentId };
+  }));
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {
     const { routes } = await prepare(paseo, await BoardCli.forRequest(legacySend), input);
@@ -377,8 +425,23 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     }
     if (input.kind === "defer-question") {
       const question = actionableQuestion(item, input.questionId);
-      if (item.status === "done" || question.state !== "with_owner" || question.derived?.scheduled) {
+      if (item.status === "done" || question.derived?.scheduled
+        || (question.state !== "with_owner" && !linkedOwnerRequest(item, question.id))) {
         throw new Error("This question is no longer waiting in Queue.");
+      }
+    }
+    if (input.kind === "done") {
+      if (item.waiting_on_others?.length) throw new Error("This deliverable has active outside waits.");
+      const number = approvalNumber(item);
+      const approver = number && configuredApprover(cli);
+      const checkout = approver && await mergeApprovalCheckout(cli, location.cwd, item.repository_key, approver);
+      if (number && approver && checkout) {
+        const { repository, policy } = checkout;
+        const github = await MergeApprovalGitHub.connect(cli, approver, reviewAttempts);
+        const base = await github.defaultBranch(repository);
+        if (await github.approvalPending({ repository, number }, policy, base)) {
+          throw new Error("Use the verified approval in Queue for this pull request.");
+        }
       }
     }
     return cli.queueAction(location.cwd, input);

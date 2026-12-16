@@ -1,20 +1,28 @@
 import type { RpcOutput } from "@getpaseo/plugin";
-import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
-import { boardCodeAndLinkSpans } from "../shared/board-links";
+import { linkedOwnerRequest, mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import { boardLinkLabels } from "../shared/board-links";
+import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
 import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveDirectory } from "./live-question-directory";
 import type { LiveCard } from "./live-questions";
-import { laterRows, ownerQuestionOrder, ownerQuestions, questionKey, urgentItemOrder, visibleOwnerWait } from "./view-data";
+import { activeDeliverableWait, activeSince, laterRows, ownerQuestions, ownerQuestionSince, questionKey, urgentItemOrder } from "./view-data";
+
+export { questionCopy } from "../shared/question-copy";
 
 type Question = BoardItem["questions"][number];
 type OwnerWait = NonNullable<BoardItem["owner_wait"]>;
 type ItemRow = { repo: Repository; item: BoardItem; key: string };
 export type QueueCard = ItemRow & (
-  { kind: "question"; question: Question } | { kind: "wait"; wait: OwnerWait }
+  { kind: "question"; question: Question; since: string } | { kind: "wait"; wait: OwnerWait }
 );
 type QueueQuestion = Extract<QueueCard, { kind: "question" }>;
+export type QueueOutside = ItemRow & {
+  project: QueueProject;
+  wait: NonNullable<BoardItem["waiting_on_others"]>[number];
+  question?: Question;
+};
 type Approval = RpcOutput<typeof boardMergeApprovalsRpc>["approvals"][number];
 export type MergeApprovalCard = ItemRow & { kind: "merge-approval"; approval: Approval; wait: OwnerWait };
 type AnswerRow = ItemRow & { question: Question & { answer: NonNullable<Question["answer"]> } };
@@ -25,13 +33,22 @@ export type ActiveQueueCard = QueueCard | MergeApprovalCard | LiveCard;
 export type QueueProject = { key: string; label: string };
 const unknownProject: QueueProject = { key: "unknown", label: "Unknown project" };
 
+export function requestedApprovalCard(cards: readonly ActiveQueueCard[], request: {
+  repositoryKey: string; deliverable: string; number: number;
+}, checked: boolean) {
+  const matching = cards.filter((card) => card.kind !== "live" && card.kind !== "question"
+    && card.item.repository_key === request.repositoryKey && card.item.deliverable === request.deliverable
+    && card.wait.pr_number === request.number);
+  return matching.find(({ kind }) => kind === "merge-approval") ?? (checked ? matching[0] : undefined);
+}
+
 function recordedAnswer(row: AnswerRow): QueueAnswer {
   const { item, question } = row;
   const receipt = item.delivery_receipts.find((entry) => entry.kind === "answer" && entry.question_id === question.id);
   const primary = receipt?.recipients.find(({ kind }) => kind === "primary");
   return {
     ...row,
-    delivery: primary?.status === "accepted" ? `Answered, sent to ${primary.title || primary.agentId}`
+    delivery: primary?.status === "accepted" ? "Answer sent"
       : primary ? "Answered · Delivery unconfirmed"
       : "Answered · No delivery receipt",
     tone: primary?.status === "accepted" ? "success" : "warning",
@@ -51,6 +68,7 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
   const later: (ReturnType<typeof laterRows>[number] & { title: string; target: FileTarget; project: QueueProject })[] = [];
   const answers: QueueAnswer[] = [];
   const resolved: QueueResolution[] = [];
+  const outside: QueueOutside[] = [];
   for (const repo of repositories) {
     for (const item of repo.items) {
       for (const question of item.questions) {
@@ -60,17 +78,31 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         } else if (question.resolution) {
           resolved.push({ repo, item, question: { ...question, resolution: question.resolution },
             key: questionKey(item, question.id) });
-        } else if (question.agent_check?.state === "checking" && item.status !== "done") {
-          checking.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
+        } else if (!question.outside_wait && question.agent_check?.state === "checking" && item.status !== "done") {
+          checking.push({ kind: "question", repo, item, question, since: ownerQuestionSince(question), key: questionKey(item, question.id) });
         }
       }
       if (item.status === "done") continue;
-      for (const question of ownerQuestions(item)) {
-        questions.push({ kind: "question", repo, item, question, key: questionKey(item, question.id) });
+      for (const wait of item.waiting_on_others ?? []) {
+        const question = item.questions.find(({ id }) => id === wait.question_id);
+        outside.push({ repo, item, project: boardProject(repo), wait, question,
+          key: questionKey(item, wait.question_id ?? "outside/standalone") });
       }
-      const wait = visibleOwnerWait(item);
-      if (item.derived.waiting_on_you && wait && !wait.question_id) {
-        waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
+      const owner = ownerQuestions(item);
+      for (const question of owner) {
+        questions.push({ kind: "question", repo, item, question, since: ownerQuestionSince(question), key: questionKey(item, question.id) });
+      }
+      const wait = activeDeliverableWait(item);
+      if (item.derived.waiting_on_you && wait) {
+        const linked = wait.question_id ?? wait.derived?.linked_question_id;
+        if (!linked) waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
+        else if (linkedOwnerRequest(item, linked)) {
+          const question = item.questions.find(({ id }) => id === linked);
+          if (question && !owner.includes(question)) {
+            questions.push({ kind: "question", repo, item, question, since: activeSince(wait.since, wait.derived?.activation_at),
+              key: questionKey(item, question.id) });
+          }
+        }
       }
       for (const row of laterRows(item)) {
         later.push({ ...row, title: queueItemSummary(repo, item, goalLabels), project: boardProject(repo),
@@ -78,15 +110,17 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
       }
     }
   }
-  questions.sort((a, b) => ownerQuestionOrder(a.question, b.question));
+  questions.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
   waits.sort((a, b) => urgentItemOrder(a.item, b.item));
   later.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   answers.sort((a, b) => Date.parse(b.question.answer.at) - Date.parse(a.question.answer.at));
   const history: QueueHistory[] = [...answers, ...resolved];
   const stamp = ({ question }: QueueHistory) => Date.parse(question.answer?.at ?? question.resolution?.at ?? "");
   history.sort((a, b) => stamp(b) - stamp(a));
-  checking.sort((a, b) => ownerQuestionOrder(a.question, b.question));
-  return { cards: [...prioritizeOwnerWait(questions), ...waits], later, checking, answers, history };
+  checking.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
+  outside.sort((a, b) => Date.parse(a.wait.next_check_in_at) - Date.parse(b.wait.next_check_in_at)
+    || a.key.localeCompare(b.key));
+  return { cards: [...prioritizeOwnerWait(questions), ...waits], later, checking, answers, history, outside };
 }
 
 // Keep each deliverable's chronological slots, with its linked request first.
@@ -123,6 +157,7 @@ export function queueAttention(
   workspaces: readonly QueueWorkspace[],
   cards: readonly ActiveQueueCard[],
   later: ReturnType<typeof projectQueue>["later"],
+  outside: readonly QueueOutside[] = [],
 ) {
   const byWorkspace = new Map<string, number>();
   const byKey = new Map(repositories.map((repo) => [repo.repository_key, repo]));
@@ -141,10 +176,10 @@ export function queueAttention(
     return card.kind === "live" ? card.workspaceId
       : byCheckout.get(checkoutKey(card.repo.repository_key, card.item.worktree));
   }
-  const projects = new Map<string, QueueProject & { waiting: number; later: number }>();
+  const projects = new Map<string, QueueProject & { waiting: number; later: number; outside: number }>();
   const projectForCard = new Map<string, QueueProject>();
-  function count(project: QueueProject, tab: "waiting" | "later") {
-    const row = projects.get(project.key) ?? { ...project, waiting: 0, later: 0 };
+  function count(project: QueueProject, tab: "waiting" | "later" | "outside") {
+    const row = projects.get(project.key) ?? { ...project, waiting: 0, later: 0, outside: 0 };
     row[tab]++;
     projects.set(project.key, row);
   }
@@ -164,6 +199,7 @@ export function queueAttention(
     if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
   }
   for (const { project } of later) count(project, "later");
+  for (const { project } of outside) count(project, "outside");
   return { waiting: cards.length, later: later.length, projects: [...projects.values()],
     projectForCard, byWorkspace };
 }
@@ -205,30 +241,11 @@ export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirect
     boardProjections.set(board, projection);
   }
   const boardCards = projection.cards;
-  const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards), projection.later);
+  const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards),
+    projection.later, projection.outside);
   const model = { projection, boardCards, attention };
   byLive.set(live, model);
   return model;
-}
-
-export function questionCopy({ headline, text }: Pick<Question, "headline" | "text">) {
-  const plain = { headline: headline || text, details: headline && headline !== text ? text : "", parts: [] };
-  const spans = boardCodeAndLinkSpans(text);
-  const marks = [...text.matchAll(/(?:^|\s)\(([a-z])\)\s+/gi)].filter((mark) => {
-    const marker = mark.index + mark[0].indexOf("(");
-    return !spans.some(({ start, end }) => marker >= start && marker < end);
-  });
-  const sequential = marks.length >= 2 && marks.every((mark, index) =>
-    mark[1].toLowerCase().charCodeAt(0) === 97 + index);
-  if (!sequential) return plain;
-  const parts = marks.map((mark, index) => {
-    const next = marks[index + 1]?.index;
-    const part = text.slice(mark.index + mark[0].length, next).trim();
-    return next === undefined ? part : part.replace(/\s+and$/i, "").replace(/;$/, "");
-  });
-  if (parts.some((part) => !part)) return plain;
-  const intro = text.slice(0, marks[0].index).trim();
-  return { headline: headline || intro || "Review this request", details: headline && intro !== headline ? intro : "", parts };
 }
 
 export const checkOutcome: Record<NonNullable<Question["agent_check"]>["state"], string> = {
@@ -239,10 +256,17 @@ export const checkOutcome: Record<NonNullable<Question["agent_check"]>["state"],
 };
 
 export function queueCardTitle(card: ActiveQueueCard) {
-  if (card.kind === "live") return card.form?.fields[0]?.question ?? card.title;
-  if (card.kind === "merge-approval") return "Approve merge";
-  if (card.kind === "wait") return card.wait.reason;
-  return questionCopy(card.question).headline;
+  if (card.kind === "live") return card.form
+    ? ownerRequestCopy(card.form.fields[0]?.question ?? card.title, "Review the live question").headline
+    : ownerRequestCopy(card.title, "Review the live request").headline;
+  if (card.kind === "merge-approval") return ownerRequestCopy(card.wait.reason, "Approve merge").headline;
+  return queueRequestCopy(card).headline;
+}
+
+export function queueRequestCopy(card: QueueCard) {
+  const fallback = `Review the request for ${boardLinkLabels(card.item.title)}`;
+  return card.kind === "question" ? questionCopy(card.question, fallback)
+    : { ...ownerRequestCopy(card.wait.reason, fallback), parts: [] };
 }
 
 export function mergeQueue(cards: readonly QueueCard[], live: readonly LiveCard[], approvals: readonly Approval[] = []) {

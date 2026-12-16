@@ -33,17 +33,15 @@ export async function listProjectOrchestrators(agents: { list: AgentList }, proj
 type Project = { repository_key: string; projectId: string | null };
 export type RefreshProject = () => Promise<{ repositories: Project[] } | undefined>;
 
-export async function startOwnerWalkthrough({
-  repo, refreshProject, refreshOrchestrators, agentId, explicitlyChosen, send, openAgent,
-}: {
+type RevalidateOptions = {
   repo: Project;
   refreshProject: RefreshProject;
   refreshOrchestrators: () => Promise<{ agentId: string }[] | undefined>;
   agentId: string;
   explicitlyChosen: boolean;
-  send: ReturnType<Agents["ref"]>["send"];
-  openAgent: () => void;
-}) {
+};
+
+async function revalidateOrchestrator({ repo, refreshProject, refreshOrchestrators, agentId, explicitlyChosen }: RevalidateOptions) {
   const board = await refreshProject();
   if (!repo.projectId || !board?.repositories.some((row) =>
     row.repository_key === repo.repository_key && row.projectId === repo.projectId)) {
@@ -53,6 +51,30 @@ export async function startOwnerWalkthrough({
   if (!current?.some((agent) => agent.agentId === agentId) || (!explicitlyChosen && current.length !== 1)) {
     return { kind: "changed", multiple: Boolean(current && current.length > 1) } as const;
   }
+  return { kind: "current" } as const;
+}
+
+export async function openOwnerOrchestrator({
+  ...options
+}: RevalidateOptions & { openAgent: () => void }) {
+  const result = await revalidateOrchestrator(options);
+  if (result.kind === "changed") return result;
+  try {
+    options.openAgent();
+  } catch {
+    return { kind: "navigation-failed" } as const;
+  }
+  return { kind: "opened" } as const;
+}
+
+export async function startOwnerWalkthrough({
+  repo, refreshProject, refreshOrchestrators, agentId, explicitlyChosen, send, openAgent,
+}: RevalidateOptions & {
+  send: ReturnType<Agents["ref"]>["send"];
+  openAgent: () => void;
+}) {
+  const result = await revalidateOrchestrator({ repo, refreshProject, refreshOrchestrators, agentId, explicitlyChosen });
+  if (result.kind === "changed") return result;
   await send("/o", { activeTurnBehavior: "queue" });
   try {
     openAgent();

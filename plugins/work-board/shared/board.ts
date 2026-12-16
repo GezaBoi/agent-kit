@@ -5,7 +5,7 @@ export const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
 export const repositoryKey = z.string().length(64).regex(/^[a-f0-9]+$/);
 const id = z.string().min(1).max(256);
 const timestamp = z.iso.datetime();
-const designReviewUrl = z.string().superRefine((value, ctx) => {
+const previewUrl = (minLoopbackPort: number) => z.string().superRefine((value, ctx) => {
   if (/[\s\u0000-\u0020\u007f\\]/u.test(value)) {
     ctx.addIssue({ code: "custom", message: "unsafe design URL" });
     return;
@@ -15,12 +15,14 @@ const designReviewUrl = z.string().superRefine((value, ctx) => {
   const tailnet = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net(?::([0-9]+))?(?:[/?#].*)?$/u.exec(value);
   const portText = loopback?.[1] ?? tailnet?.[1];
   const port = portText === undefined ? 443 : Number(portText);
-  if ((!loopback && !tailnet) || (loopback && port < 8400)
+  if ((!loopback && !tailnet) || (loopback && port < minLoopbackPort)
     || (portText !== undefined && (String(port) !== portText || port < 1 || port > 65535))
     || (tailnet && portText === "443")) {
     ctx.addIssue({ code: "custom", message: "expected a loopback or registered tailnet preview URL" });
   }
 });
+const designReviewUrl = previewUrl(8400);
+const storedPreviewUrl = previewUrl(1);
 const actionText = z.string().trim()
   // Match the CLI's additional edge whitespace before composing the persisted delivery plan.
   .transform((value) => value.replace(/^[\s\u001c-\u001f\u0085]+|[\s\u001c-\u001f\u0085]+$/gu, ""))
@@ -43,6 +45,20 @@ const schedule = {
   }).optional(),
 };
 
+const outsideWait = z.object({
+  person: z.string(),
+  reason: z.string(),
+  since: timestamp,
+  interval_seconds: z.number().int().positive(),
+  next_check_in_at: timestamp,
+  last_check_in: z.object({ at: timestamp, status: z.enum(["queued", "unconfirmed", "no_agent"]) }).optional(),
+});
+const outsideAnswer = z.object({ person: z.string(), text: z.string(), by: z.string(), at: timestamp });
+const questionIdentity = z.object({ kind: z.string(), id: z.string().optional(), name: z.string().optional() });
+const ownerWaitEntry = z.object({
+  deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
+});
+
 export const boardQuestion = z.object({
   ...schedule,
   id: slug,
@@ -52,14 +68,27 @@ export const boardQuestion = z.object({
   choice_details: z.array(z.object({
     recommended: z.boolean().optional(),
     consequence: z.string().optional(),
+    requires_note: z.boolean().optional(),
   })).optional(),
   free_text_allowed: z.boolean(),
   asked_by: z.string(),
   asked_at: timestamp,
+  global_id: z.string().optional(),
+  asker_identity: questionIdentity.optional(),
+  recipient_identity: questionIdentity.optional(),
+  origin_host: z.string().nullish(),
+  blocks: z.string().optional(),
+  outside_wait: outsideWait.optional(),
+  outside_answers: z.array(outsideAnswer).optional(),
+  notes: z.array(z.object({ text: z.string(), by: z.string(), at: timestamp })).optional(),
+  withdrawal: z.object({ reason: z.string(), by: z.string(), at: timestamp }).optional(),
   state: z.enum(["open", "seen", "with_owner", "answered", "resolved"]).optional(),
   seen_at: timestamp.optional(),
   with_owner_at: timestamp.optional(),
-  answer: z.object({ text: z.string(), by: z.string(), at: timestamp, other: z.literal(true).optional() }).nullable(),
+  discussion_started_at: timestamp.optional(),
+  preview: z.object({ local_url: storedPreviewUrl, tailnet_url: storedPreviewUrl.nullable() }).optional(),
+  answer: z.object({ text: z.string(), by: z.string(), at: timestamp, other: z.literal(true).optional(),
+    note: z.string().optional() }).nullable(),
   follow_up_to: slug.optional(),
   supersedes: slug.optional(),
   resolution: z.object({ note: z.string(), at: timestamp, superseded_by: slug.optional() }).optional(),
@@ -82,10 +111,17 @@ const confirmedRecipient = z.strictObject({
   agentId: id,
 });
 const recipient = confirmedRecipient.extend({ workspaceId: id, title: z.string() });
-const deliveryStatus = z.enum(["pending", "accepted", "unconfirmed"]);
+const deliveryStatus = z.enum(["pending", "accepted", "unconfirmed", "not_sent"]);
 const delivery = z.object({ ...recipient.shape, status: deliveryStatus });
 
+const aboutPoint = z.string().trim().min(1).refine(
+  (point) => [...point].length <= 240 && !/[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/.test(point),
+  "About points must be one line of at most 240 characters",
+);
+const about = z.array(aboutPoint).max(4).optional();
+
 export const boardItem = z.object({
+  about,
   repository_key: repositoryKey,
   project: z.string(),
   deliverable: slug,
@@ -104,6 +140,10 @@ export const boardItem = z.object({
     design_url: designReviewUrl.optional(), design_workspace: id.optional(),
     design_preview_status: z.string().optional(),
   }).nullable(),
+  owner_waits: z.array(ownerWaitEntry).optional(),
+  waiting_on_others: z.array(outsideWait.extend({ deliverable: slug, question_id: slug.optional() })).optional(),
+  outside_wait: outsideWait.optional(),
+  outside_answers: z.array(outsideAnswer).optional(),
   blockers: z.array(z.object({ text: z.string(), severity: z.string(), since: timestamp })),
   checklist: z.array(z.object({
     id: slug,
@@ -127,7 +167,7 @@ export const boardItem = z.object({
   claim: boardClaim.nullable(),
   delivery_receipts: z.array(z.object({
     id: slug,
-    kind: z.enum(["answer", "claim", "resume"]),
+    kind: z.enum(["answer", "claim", "resume", "discuss"]),
     question_id: slug.nullable(),
     recipients: z.array(delivery),
   })),
@@ -140,6 +180,10 @@ export const boardItem = z.object({
   updated_at: timestamp,
   activity: z.array(z.object({ at: timestamp, agent: z.string().nullable(), text: z.string() })),
   derived: z.object({
+    lifecycle: z.object({
+      stage: z.enum(["building", "in_review", "approved", "in_release"]),
+      at: timestamp, agent: z.string().nullable(), text: z.string(),
+    }).optional(),
     stale: z.boolean(),
     overdue: z.boolean(),
     waiting_on_you: z.boolean(),
@@ -147,6 +191,7 @@ export const boardItem = z.object({
     scheduled_only: z.boolean().optional(),
     scheduled_count: z.number().int().nonnegative().optional(),
     owner_wait_suppressed: z.boolean().optional(),
+    outside_only: z.boolean().optional(),
     open_question_count: z.number().int().nonnegative(),
     attention_suppressed: z.boolean(),
     active: z.boolean(),
@@ -182,6 +227,7 @@ const goalStatus = z.enum(["active", "waiting_on_owner", "scheduled", "blocked",
 const compareTimestamps = (a: string, b: string) => Date.parse(a) - Date.parse(b);
 
 const boardGoal = z.object({
+  about,
   id: slug,
   aliases: z.array(slug).optional(),
   title: z.string(),
@@ -196,9 +242,7 @@ const boardGoal = z.object({
   activation_at: timestamp.nullable().default(null),
   idle_hours: z.number().int().nonnegative().nullable().default(null),
   deliverables: z.array(boardItem),
-  owner_waits: z.array(z.object({
-    deliverable: slug, question_id: slug.optional(), for: z.string(), reason: z.string(), since: timestamp,
-  })),
+  owner_waits: z.array(ownerWaitEntry),
   running_status: z.enum(["in_progress", "in_review"]).nullish(),
   live_running_status: z.enum(["in_progress", "in_review"]).nullish(),
   wait_since: timestamp.nullable(),
@@ -226,8 +270,12 @@ export const goalRepository = boardRepository.omit({ items: true }).extend({ goa
 
 export const boardGoalListRpc = defineRpc({
   name: "board.goals",
-  input: z.strictObject({ scope: boardScope, repositoryKey: repositoryKey.optional(), sidebar: z.boolean().optional() }),
-  output: z.object({ repositories: z.array(goalRepository.extend({ projectId: id.nullable() })) }),
+  input: z.strictObject({
+    scope: boardScope, repositoryKey: repositoryKey.optional(), sidebar: z.boolean().optional(), roster: z.boolean().optional(),
+  }),
+  output: z.object({ repositories: z.array(goalRepository.extend({
+    projectId: id.nullable(), workspaceIds: z.array(id).optional(),
+  })) }),
 });
 
 export const boardGoalLeadRpc = defineRpc({
@@ -255,6 +303,7 @@ export const boardChatRpc = defineRpc({
     destination: z.discriminatedUnion("kind", [
       z.strictObject({ kind: z.literal("owner") }),
       z.strictObject({ kind: z.literal("designer") }),
+      z.strictObject({ kind: z.literal("orchestrator") }),
       z.strictObject({ kind: z.literal("checklist"), checkId: slug }),
       z.strictObject({ kind: z.literal("asker"), questionId: slug }),
     ]),
@@ -310,7 +359,8 @@ export const boardPreviewRpc = defineRpc({
 export const boardActionRpc = defineRpc({
   name: "board.action",
   input: z.discriminatedUnion("kind", [
-    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText, other: z.literal(true).optional() }),
+    z.strictObject({ ...actionTarget, ...answer, ...confirmation, text: actionText, other: z.literal(true).optional(),
+      note: actionText.optional() }),
     z.strictObject({ ...actionTarget, ...claim, ...confirmation, note: actionText.optional() }),
     z.strictObject({ ...actionTarget, ...resume, ...confirmation, note: actionText.optional() }),
   ]),
@@ -319,6 +369,23 @@ export const boardActionRpc = defineRpc({
     deliveries: z.array(delivery),
   }),
 });
+
+export const boardDiscussionRpc = defineRpc({
+  name: "board.discuss",
+  input: z.strictObject({ ...actionTarget, questionId: slug }),
+  output: z.object({ item: boardItem, agentId: id.nullable() }),
+});
+
+export function discussionReceipt(item: BoardItem, questionId: string) {
+  return item.delivery_receipts.filter(({ kind, question_id }) => kind === "discuss" && question_id === questionId)
+    .at(-1)?.recipients[0];
+}
+
+export function linkedOwnerRequest(item: BoardItem, questionId: string) {
+  const wait = item.owner_wait;
+  return item.status !== "done" && !item.claim && item.derived.waiting_on_you && !item.derived.owner_wait_suppressed
+    && !wait?.derived?.scheduled && wait?.question_id === questionId ? wait : null;
+}
 
 export const boardNotBefore = z.string().regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/);
 export const boardQueueActionRpc = defineRpc({
@@ -369,3 +436,8 @@ export type BoardItem = z.infer<typeof boardItem>;
 export type BoardGoal = z.infer<typeof boardGoal>;
 export type GoalStep = z.infer<typeof goalStep>;
 export type GoalRepository = z.output<typeof boardGoalListRpc.output>["repositories"][number];
+
+export function emptyImplicitGoal(goal: BoardGoal) {
+  return goal.implicit && !goal.deliverables.length && !goal.steps.length
+    && !goal.about?.length && !goal.closure && !goal.prior_closures.length;
+}

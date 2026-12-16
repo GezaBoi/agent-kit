@@ -1,19 +1,23 @@
 import { useRpc, type PluginScreenParams, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
 import { boardLinkLabels } from "../shared/board-links";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
-import { findGoal, goalAsks, goalProgress, goalStatusLabel } from "./goal-data";
-import { GoalsOverview, sinceLabel } from "./goals-sidebar";
+import { About, Disclosure, ProgressLine } from "./board-summary";
+import { AgentName } from "./agent-name";
+import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
+import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose } from "./goal-data";
+import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
+import { StandaloneWait } from "./owner-wait-action";
 import { boardRefreshMs } from "./scope";
-import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useColors } from "./ui";
+import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useAppearance, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
-import { DeliverableView, scopedTarget, statusLabel } from "./views";
+import { DeliverableView, scopedTarget } from "./views";
 
 type Props = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "params" | "openScreen"> & {
   open: (params: PluginScreenParams) => void;
@@ -30,11 +34,12 @@ function goalScope(params: PluginScreenParams) {
 
 export function GoalScreen(props: Props) {
   return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen: props.openScreen }}>
-    {props.params.goalId ? <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
-      <Page><GoalContent key={props.host.id} {...props} /></Page>
-    </BoardActions.Provider> : <GoalsOverview {...props} scope={goalScope(props.params)}
-      repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
-      walkthrough={{ host: props.host, navigation: props.navigation }} />}
+    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
+      {props.params.goalId ? <Page><GoalContent key={props.host.id} {...props} /></Page>
+        : <GoalsOverview {...props} scope={goalScope(props.params)}
+          repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
+          walkthrough={{ host: props.host, navigation: props.navigation }} />}
+    </BoardActions.Provider>
   </BoardAppearance.Provider>;
 }
 
@@ -61,9 +66,10 @@ function GoalContent({ params, host, navigation, open }: Props) {
     {repo && params.goalId && !goal && <Copy tone="muted">This goal is no longer on the board.</Copy>}
     {repo && goal && (deliverable
       ? item ? <DeliverableView key={item.deliverable} repo={repo} item={item}
-        scope={scope.kind === "workspace" || repo.projectId ? scope : undefined} now={now} />
+        scope={scope.kind === "workspace" || repo.projectId ? scope : undefined} now={now} goal={goal}
+        openGoal={(stepId) => open({ ...parent, stepId: stepId ?? "" })} />
         : <Copy tone="muted">This deliverable is no longer attached to the goal.</Copy>
-      : <GoalDetail key={`${key}/${goal.id}`} repo={repo} goal={goal} scope={scope}
+      : <GoalDetail key={`${key}/${goal.id}/${params.stepId ?? ""}`} repo={repo} goal={goal} scope={scope}
         hostId={host.id} now={now} params={params} openItem={(slug) => open({ ...parent, deliverable: slug })} />)}
   </View>;
 }
@@ -104,19 +110,27 @@ function LeadChat({ repo, goal, scope, host, navigation }: Pick<PluginScreenProp
   </>;
 }
 
-function PhaseProgress({ steps }: { steps: BoardGoal["steps"] }) {
+function GoalDeliverableRow({ item, now, press, projectOwner }: {
+  item: BoardGoal["deliverables"][number]; now: number; press: () => void; projectOwner: string;
+}) {
   const colors = useColors();
-  const { phases } = goalProgress(steps);
-  if (!phases.length) return null;
-  return <View accessibilityLabel="Phase progress" style={styles.row}>
-    {phases.map(({ label, state }) => <View key={label} style={{ gap: 3, minWidth: 65, flexBasis: "28%", flexGrow: 1 }}>
-      <View style={{ height: 4, borderRadius: 2, backgroundColor: state === "current" ? colors.accent
-        : state === "done" ? colors.statusSuccess : colors.surface2 }} />
-      <Copy tone={state === "done" ? "success" : state === "pending" ? "muted" : "normal"}>
-        {label}{state === "done" ? " ✓" : state === "current" ? " · Current" : ""}
-      </Copy>
-    </View>)}
-  </View>;
+  const { label, latest } = deliverableProgress(item);
+  const title = boardLinkLabels(item.title);
+  const next = deliverableNextCopy(item)?.headline;
+  return <Pressable accessibilityRole="button" accessibilityLabel={[title, label, next && boardLinkLabels(next)].filter(Boolean).join(", ")} onPress={press}
+    style={({ pressed }) => ({ minHeight: 44, padding: 10, gap: 3, borderBottomWidth: 1,
+      borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}>
+    <View style={styles.split}>
+      <Copy heading="item">{title}</Copy>
+      <Chip tone={label === "Needs you" ? "warning" : label === "Blocked" ? "danger" : label === "Done" ? "success" : "muted"}>{label}</Chip>
+    </View>
+    {next && <Copy>{boardLinkLabels(next)}</Copy>}
+    <View style={styles.row}>
+      <AgentName id={item.claim?.by ?? item.owner} role={item.claim ? null : item.role} projectOwner={projectOwner}
+        fallback={item.claim ? "Claimed by an agent" : item.owner ? "Deliverable owner" : "Unassigned"} />
+      {latest && <Copy tone="muted">Activity {age(latest, now)}</Copy>}
+    </View>
+  </Pressable>;
 }
 
 function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
@@ -137,59 +151,98 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
   const resolved = goal.deliverables.flatMap((item) => item.repository_key === repo.repository_key
     ? item.questions.filter((q) => q.answer && (recent.has(questionKey(item, q.id))
       || (item === focusItem && q.id === params.questionId))).map((question) => ({ item, question })) : []);
-  const progress = goalProgress(goal.steps);
-  const status = goal.status === "waiting_on_owner" && asks.length ? "Waiting on you" : goalStatusLabel(goal);
+  const colors = useColors();
+  const { layout } = useAppearance();
+  const [width, setWidth] = useState(0);
+  const items = goal.deliverables.filter((item) => item.repository_key === repo.repository_key);
+  const progress = goalProgress({ ...goal, deliverables: items }, asks);
+  const wide = !layout.compact && width >= 740;
+  const status = goalStatusLabel(goal);
+  const focusStep = params.stepId;
+  const columns = wide ? { flexDirection: "row" as const, gap: 18, alignItems: "flex-start" as const } : styles.section;
+  const column = wide ? { ...styles.stack, flex: 1 } : styles.stack;
   return <>
     <View style={styles.stack}>
       <View style={styles.row}>
         <Chip>{repo.project}</Chip>
-        {progress.chip && <Chip>{progress.chip}</Chip>}
-        <Chip tone={status === "Waiting on you" ? "warning" : goal.status === "done" ? "success" : "muted"}>{status}</Chip>
-        {asks.length > 0 && status !== "Waiting on you" && <Chip tone="warning">Waiting on you</Chip>}
+        {(goal.status !== "waiting_on_owner" || !asks.length) &&
+          <Chip tone={readyToClose(goal) || goal.status === "done" ? "success" : "muted"}>{status}</Chip>}
       </View>
       <Copy heading="page"><BoardLinks text={goal.title} target={goalFiles} /></Copy>
-      <Copy tone="muted">Created {age(goal.created_at, now)} · Updated {age(goal.updated_at, now)}</Copy>
+      <About points={goal.about} title={goal.title} target={goalFiles} />
       {goal.parked && goal.status !== "done" && <Copy tone="muted"><BoardLinks text={goal.parked.reason} target={goalFiles} /></Copy>}
-      <PhaseProgress steps={goal.steps} />
-    </View>
-    {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>
-      <View style={styles.split}>
-        <Copy tone="warning">Waiting on you</Copy>
-        <Copy tone={ask.aged ? "warning" : "muted"}>{sinceLabel(ask.since, now)}</Copy>
+      <View style={{ ...styles.row, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
+        borderRadius: 8, padding: 10, alignItems: "flex-start" }}>
+        {progress.total > 0 && <View style={{ ...styles.stack, flex: 1 }}>
+          <Copy heading="item">{progress.done} of {progress.total}</Copy>
+          <Copy tone="muted">steps done</Copy>
+          <ProgressLine done={progress.done} total={progress.total} label="Steps done" />
+        </View>}
+        <View style={{ ...styles.stack, flex: 1 }}>
+          <Copy heading="item">{progress.total ? progress.underway : items.filter((item) => {
+            const state = deliverableProgress(item);
+            return !state.attention && state.stage && state.stage !== "Done";
+          }).length}</Copy>
+          <Copy tone="muted">{progress.total ? "steps underway" : "deliverables underway"}</Copy>
+        </View>
+        <View style={{ ...styles.stack, flex: 1 }}>
+          <Copy heading="item" tone={asks.length ? "warning" : "normal"}>{asks.length}</Copy>
+          <Copy tone={asks.length ? "warning" : "muted"}>needs you</Copy>
+        </View>
       </View>
+      {readyToClose(goal) && <Copy tone="success">All steps and deliverables are finished. The owner or orchestrator can record closure.</Copy>}
+    </View>
+    {pendingAsks.length > 0 && <Copy heading="section">Waiting on you</Copy>}
+    {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>
       {ask.question ? <QuestionCard item={ask.item} question={ask.question}
-        target={scopedTarget(repo, ask.item, actionScope)} now={now} overview /> : <Copy><BoardLinks text={ask.text} target={itemFileTarget(ask.item, scope)} /></Copy>}
+        target={scopedTarget(repo, ask.item, actionScope)} now={now} overview />
+        : <StandaloneWait ask={ask} scope={scope} now={now} target={scopedTarget(repo, ask.item, actionScope)} />}
       <Button label={`Open ${boardLinkLabels(ask.item.title)} ›`} press={() => openItem(ask.item.deliverable)} />
     </Card>)}
     {resolved.map(({ item, question }) => <QuestionCard key={questionKey(item, question.id)}
       item={item} question={question} target={scopedTarget(repo, item, actionScope)} now={now} overview />)}
     {focusItem && !focusedAsk && !resolved.some(({ item, question }) => item === focusItem && question.id === params.questionId) &&
       <Button label={`Open ${boardLinkLabels(focusItem.title)} ›`} press={() => openItem(focusItem.deliverable)} />}
-    <View style={styles.stack}>
-      <Copy heading="section">Remaining steps · {goal.remaining_steps.length} of {goal.steps.length}</Copy>
-      {goal.remaining_steps.length === 0 && <Copy tone="muted">No remaining steps recorded.</Copy>}
-      {goal.remaining_steps.length > 0 && <Card>
-        {goal.remaining_steps.map((step) => <View key={step.id} style={styles.stack}>
-          <Copy><BoardLinks text={step.text} target={step.deliverable
-            ? { scope, repositoryKey: repo.repository_key, deliverable: step.deliverable } : goalFiles} /></Copy>
-          {step.phase && <Copy tone="muted">{step.phase}</Copy>}
-        </View>)}
-      </Card>}
-    </View>
-    <View style={styles.stack}>
-      <Copy heading="section">Deliverables · {goal.deliverables.length}</Copy>
-      {goal.deliverables.length === 0 && <Copy tone="muted">No deliverables attached.</Copy>}
-      {goal.deliverables.filter((item) => item.repository_key === repo.repository_key).map((item) => <Card key={item.deliverable}>
-        <Copy heading="item"><BoardLinks text={item.title} target={itemFileTarget(item, scope)} /></Copy>
-        <Button label="Open deliverable ›" press={() => openItem(item.deliverable)} />
-        <View style={styles.row}>
-          <Chip>{statusLabel(item)}</Chip>
-          {item.derived.open_question_count > 0 && <Copy tone="muted">
-            {item.derived.open_question_count} {item.derived.open_question_count === 1 ? "open question" : "open questions"}
-          </Copy>}
-          {item.pr && <Copy tone="muted">PR #{item.pr.number}{item.pr.ci ? ` · CI ${item.pr.ci}` : ""}</Copy>}
-        </View>
-      </Card>)}
+    <View style={columns} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
+      <View style={column}>
+        <Copy heading="section">Steps</Copy>
+        {!progress.total && <Copy tone="muted">No steps recorded.</Copy>}
+        {progress.groups.map(({ state, steps }) => {
+          const label = `${state} · ${steps.length}`;
+          const rows = steps.map(({ step, item }) => <View key={step.id} style={{ ...styles.stack, padding: 8,
+            borderBottomWidth: 1, borderColor: colors.border, backgroundColor: step.id === focusStep ? colors.surface2 : undefined }}>
+            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+              <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                <Copy tone={state === "Done" ? "success" : state === "Needs you" ? "warning" : "muted"}>
+                  {state === "Done" ? "✓" : state === "Not started" ? "○" : "•"}
+                </Copy>
+              </View>
+              <View style={{ ...styles.stack, flex: 1 }}>
+                <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>
+                {step.phase && <Copy tone="muted">{step.phase}</Copy>}
+                {item && <View style={styles.row}><Button quiet label={boardLinkLabels(item.title)}
+                  accessibilityLabel={`Open deliverable ${boardLinkLabels(item.title)}`} press={() => openItem(item.deliverable)} /></View>}
+              </View>
+            </View>
+          </View>);
+          return state === "Done" || state === "Not started"
+            ? <Disclosure key={state} label={label} initiallyExpanded={steps.some(({ step }) => step.id === focusStep)}>{rows}</Disclosure>
+            : <View key={state} style={styles.stack}>
+              <Copy heading="item" tone={state === "Needs you" ? "warning" : state === "Blocked" ? "danger" : "normal"}>{label}</Copy>
+              {rows}
+            </View>;
+        })}
+      </View>
+      <View style={column}>
+        <Copy heading="section">Deliverables · {items.length}</Copy>
+        {!items.length && <Copy tone="muted">No deliverables attached.</Copy>}
+        {items.length > 0 && <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: "hidden" }}>
+          {[...items].sort((a, b) => Number(asks.some(({ item }) => item === b)) - Number(asks.some(({ item }) => item === a))
+            || Number(a.status === "done") - Number(b.status === "done"))
+            .map((item) => <GoalDeliverableRow key={item.deliverable} item={item} now={now} projectOwner={repo.project_owner}
+              press={() => openItem(item.deliverable)} />)}
+        </View>}
+      </View>
     </View>
   </>;
 }

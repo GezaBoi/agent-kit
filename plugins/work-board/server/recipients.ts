@@ -81,6 +81,16 @@ function agentResolver(paseo: Daemon, cli: BoardCli, repositoryKey: string) {
 
 type ResolveAgent = ReturnType<typeof agentResolver>;
 
+export async function resolveDiscussionRecipient(
+  paseo: Daemon, cli: BoardCli, location: Location, item: BoardItem, recipient: Pick<Route, "agentId" | "workspaceId">,
+) {
+  const { agent, route } = await agentResolver(paseo, cli, item.repository_key)(recipient.agentId, location.projectId);
+  if (agent.archivedAt || route.workspaceId !== recipient.workspaceId || !isOrchestratorRole(agent.labels.role)) {
+    throw new Error("The discussion recipient is no longer an active Orchestrator in this project.");
+  }
+  return route;
+}
+
 export async function resolveGoalLead(paseo: Daemon, cli: BoardCli, repositoryKey: string, goal: BoardGoal) {
   const owners = new Map<string, Set<string>>();
   for (const item of goal.deliverables) {

@@ -7,8 +7,9 @@ import { useState, type ReactNode } from "react";
 import { View } from "react-native";
 import { repositoryKey } from "../shared/board";
 import { BoardActions } from "./actions";
-import { errorText, useBoardList } from "./data";
+import { errorText, useBoardList, useGoalList } from "./data";
 import { GoalScreen } from "./goal-screen";
+import { goalScreenId } from "./scope";
 import { BoardAppearance, Button, Copy, Page, styles } from "./ui";
 import { useAgentBoardScope } from "./use-agent-board-scope";
 import { DeliverableView, Overview, ProjectView } from "./views";
@@ -97,7 +98,7 @@ export function AgentBoardPanel(props: PluginAgentPanelProps) {
   return <Surface {...props}>
     <View style={styles.section}>
       {resolution.data?.kind === "deliverable" ? <ScopedBoard key={params.agentId} host={host}
-        workspaceId={workspaceId} deliverable={resolution.data.deliverable}
+        workspaceId={workspaceId} openScreen={props.openScreen} deliverable={resolution.data.deliverable}
         highlight={resolution.data.worker ? params.agentId : undefined} />
         : resolution.isError ? <Refresh refresh={() => { void resolution.refetch(); }}
           loading={resolution.isFetching} error={resolution.error} />
@@ -117,17 +118,22 @@ function ProjectGoalsPanel({ workspaceId, layout, ...props }: PluginAgentPanelPr
   </View>;
 }
 
-function ScopedBoard({ host, workspaceId, deliverable, highlight }: {
-  host: SurfaceProps["host"]; workspaceId: string; deliverable: string; highlight?: string;
+function ScopedBoard({ host, workspaceId, deliverable, highlight, openScreen }: {
+  host: SurfaceProps["host"]; workspaceId: string; deliverable: string; highlight?: string; openScreen: SurfaceProps["openScreen"];
 }) {
   const scope = { kind: "workspace", workspaceId } as const;
   const board = useBoardList(host.id, scope, deliverable);
   const repo = board.data?.repositories[0];
   const item = repo?.items.find((row) => row.deliverable === deliverable);
+  const goals = useGoalList({ scope, repositoryKey: repo?.repository_key }, host.id, Boolean(item));
+  const goal = goals.data?.repositories.find(({ repository_key }) => repository_key === repo?.repository_key)?.goals
+    .find(({ deliverables }) => deliverables.some((row) => row.deliverable === deliverable && row.repository_key === repo?.repository_key));
   const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
-    {repo ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt} highlight={highlight} />
+    {repo ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt} highlight={highlight} goal={goal}
+      openGoal={goal && ((stepId) => openScreen({ screenId: goalScreenId,
+        params: { workspaceId, repositoryKey: repo.repository_key, goalId: goal.id, ...(stepId ? { stepId } : {}) } }))} />
       : <Copy tone="muted">{repo.items.length ? `No board entry for ${deliverable}. ` : ""}{empty}</Copy>
       : board.isPending ? <Copy tone="muted">Loading scoped board…</Copy> : <Copy tone="muted">{empty}</Copy>}
   </>;

@@ -5,15 +5,16 @@ import subprocess
 import sys
 from uuid import uuid4
 
-from . import agent_liveness, board_store as store, machine, notifications
+from . import agent_liveness, board_outside, board_store as store, machine, notifications
 
 
 def candidate(item, question):
     wait = item.get('owner_wait') or {}
     reference = wait.get('question_id')
     if (item['status'] != 'done' and reference and reference != question['id']
-            and unanswered(question) and question.get('with_owner_at')
-            and any(row['id'] == reference and unanswered(row) for row in item['questions'])):
+            and unanswered(question) and question.get('with_owner_at') and not board_outside.active(question)
+            and any(row['id'] == reference and unanswered(row) and not board_outside.active(row)
+                    for row in item['questions'])):
         return reference
     return None
 
@@ -63,7 +64,7 @@ def project(item, question, timestamp):
     return result
 
 
-def reconcile(item, timestamp, timeout, activity=None, *, begin=True):
+def reconcile(item, timestamp, timeout, activity=None, *, begin=True, confirmed_question=None):
     """Update an item under the Board transaction, reserving nothing until the worker."""
     changed = False
     pending = False
@@ -78,6 +79,11 @@ def reconcile(item, timestamp, timeout, activity=None, *, begin=True):
                 changed = True
             continue
         if store.scheduled_projection(timestamp, question)['scheduled']:
+            continue
+        if question['id'] == confirmed_question:
+            question['agent_check'] = {**make_check(item, reference, timestamp, timeout, 'confirmed'),
+                                       'note': 'Handed back after the outside answer'}
+            changed = True
             continue
         check = current(item, question)
         if check is None:

@@ -7,7 +7,7 @@ import re
 import subprocess
 from time import monotonic
 
-from . import board_store as store
+from . import board_outside, board_store as store
 
 REPO_PATH = r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+'
 PR_URL = re.compile(r'https://github\.com/(' + REPO_PATH + r')/pull/([1-9][0-9]{0,11})(?![\w-])', re.I)
@@ -109,7 +109,7 @@ def wait_findings(item, timestamp, prs):
                        message='Done deliverable has a scheduled wait or unanswered question. Verify where it belongs.',
                        **fields)
     for identifier, question in questions.items():
-        if (question['answer'] is None and question.get('resolution') is None
+        if (question['answer'] is None and question.get('resolution') is None and not board_outside.active(question)
                 and timestamp - datetime.fromisoformat(store.active_since(question, 'asked_at')) > 3*store.DAY):
             routed = store.question_state(question) == 'with_owner'
             follow_up = ('Follow up with the owner.' if routed
@@ -142,6 +142,11 @@ def wait_findings(item, timestamp, prs):
                        fixes=review_wait)
 
 
+def owner_action_terms(text):
+    text = re.sub(r'^(?:(?:can|could|will|would) you|please)\s+', '', text.strip().casefold())
+    return tuple(re.findall(r'\w+', text))
+
+
 def goal_findings(goal, items, owner):
     steps = store.project_steps(goal['steps'], items)
     if store.goal_done_at(goal, items, steps):
@@ -168,14 +173,23 @@ def goal_findings(goal, items, owner):
                    fixes=fixes)
 
     remaining = [step for step in steps if step['completed_at'] is None]
-    if not parked and not remaining and not any(item['status'] in store.RUNNING for item in items):
+    routed = [(item['deliverable'], question) for item in active for question in item['questions']
+              if store.question_state(question) == 'with_owner']
+    if not parked and not remaining and not routed and not any(
+            item['status'] in store.RUNNING or board_outside.pending(item) for item in active):
         yield dict(code='goal_without_work', message='Open goal has no remaining steps or running deliverables.',
                    fixes=[f'agent-kit board goal step add {identifier} "<next step>"'])
 
     if any(item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold() for item in active):
         return
+    tracked = {(deliverable, owner_action_terms(text)) for deliverable, question in routed
+               for text in (question.get('headline', ''), question['text']) if text}
     for step in remaining:
-        if re.match(owner_action, step['text'], re.I):
+        if match := re.match(owner_action, step['text'], re.I):
+            terms = owner_action_terms(step['text'][match.end():])
+            if terms and any(action == terms and step.get('deliverable') in (None, deliverable)
+                             for deliverable, action in tracked):
+                continue
             fixes = [f'agent-kit board waiting {item["deliverable"]} --reason "<owner to-do>"' for item in active]
             yield dict(code='owner_todo_without_wait', step_id=step['id'], confidence='low',
                        message='Possible owner to-do (low confidence). Verify before recording an owner wait.',

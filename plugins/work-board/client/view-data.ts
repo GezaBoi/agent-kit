@@ -1,4 +1,5 @@
-import type { BoardItem } from "../shared/board";
+import { linkedOwnerRequest, type BoardItem } from "../shared/board";
+import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 
 type Question = BoardItem["questions"][number];
 const waitingWarningMs = 2 * 60 * 60_000;
@@ -22,16 +23,51 @@ export function questionState(question: Question, now: number, followedUp = fals
 }
 
 export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state, derived, agent_check }) =>
-    state === "with_owner" && !derived?.scheduled && agent_check?.state !== "checking");
+  return item.questions.filter(({ state, derived, agent_check, outside_wait }) =>
+    state === "with_owner" && !outside_wait && !derived?.scheduled && agent_check?.state !== "checking");
 }
 
 export function visibleOwnerWait(item: BoardItem) {
   return item.derived.owner_wait_suppressed || item.owner_wait?.derived?.scheduled ? null : item.owner_wait;
 }
 
+function decisionOpen(question: Question) {
+  return !question.answer && !question.resolution && !question.derived?.scheduled
+    && !question.outside_wait && question.agent_check?.state !== "checking";
+}
+
+export function activeDeliverableWait(item: BoardItem) {
+  const wait = visibleOwnerWait(item);
+  const linked = wait?.question_id ?? wait?.derived?.linked_question_id;
+  return linked && !item.questions.some((question) => question.id === linked && decisionOpen(question)) ? null : wait;
+}
+
+export function ownerRequests(item: BoardItem) {
+  const requests: { question: Question | null; text: string; since: string }[] = [];
+  if (item.status === "done") return requests;
+  for (const question of ownerQuestions(item)) {
+    requests.push({ question, text: question.text, since: ownerQuestionSince(question) });
+  }
+  const wait = activeDeliverableWait(item);
+  if (!wait || item.claim || !item.derived.waiting_on_you) return requests;
+  const linked = wait.question_id ?? wait.derived?.linked_question_id;
+  if (linked && requests.some(({ question }) => question?.id === linked)) return requests;
+  if (wait.question_id && !linkedOwnerRequest(item, wait.question_id)) return requests;
+  const question = linked ? item.questions.find(({ id }) => id === linked) ?? null : null;
+  requests.push({ question, text: question?.text ?? wait.reason, since: activeSince(wait.since, wait.derived?.activation_at) });
+  return requests;
+}
+
 export function hasCurrentWork(item: BoardItem) {
   return !item.derived.scheduled_only;
+}
+
+export function currentAgentWork(agent: { id: string; labels: Readonly<Record<string, string>> }, items: BoardItem[]) {
+  const active = items.filter(({ status }) => status !== "done");
+  const claimed = active.filter(({ claim }) => claim?.by === agent.id);
+  if (claimed.length === 1) return claimed[0];
+  const linked = active.filter(({ deliverable }) => deliverable === agent.labels.deliverable);
+  return linked.length === 1 ? linked[0] : undefined;
 }
 
 export function activeSince(since: string, activation?: string) {
@@ -68,15 +104,17 @@ export function laterRows(item: BoardItem) {
   const rows = [];
   for (const question of item.questions) {
     const schedule = question.derived;
-    if (question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
-      rows.push({ key: questionKey(item, question.id), text: question.text,
+    if (!question.outside_wait && question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
+      rows.push({ key: questionKey(item, question.id), ...questionCopy(question, "Review the scheduled question"),
         at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
     }
   }
   const wait = item.owner_wait;
   const schedule = wait?.derived;
-  if (wait && schedule?.scheduled && schedule.activation_at && schedule.activation_input && !schedule.linked_question_id) {
-    rows.push({ key: questionKey(item, "wait/standalone"), text: wait.reason,
+  if (wait && !wait.question_id && schedule?.scheduled && schedule.activation_at
+    && schedule.activation_input && !schedule.linked_question_id) {
+    rows.push({ key: questionKey(item, "wait/standalone"), ...ownerRequestCopy(wait.reason, "Review the scheduled request"),
+      parts: [],
       at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
   }
   return rows;
