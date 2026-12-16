@@ -16,7 +16,7 @@ ROOT=Path(__file__).resolve().parents[1]
 TAG='v'+(ROOT/'VERSION').read_text().strip()
 sys.path.insert(0,str(ROOT))
 import generate
-from sync import state_path
+from sync import identity, state_path
 
 def run(*args, cwd=None, env=None, ok=True, input=None):
     p=subprocess.run([str(a) for a in args],cwd=cwd,env=env,text=True,input=input,capture_output=True)
@@ -192,9 +192,8 @@ class KitTests(unittest.TestCase):
                 self.assertIn('Additional project rules.', instructions.read_text())
                 self.assertNotIn('Upgrade fixture rule.', (repo/skill_name).read_text())
                 self.assertFalse(guide.exists())
-                common = Path(run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir',
-                                  cwd=tree).stdout.strip())
-                receipt = state_path(common, tree)
+                canonical_tree, common = identity(tree)
+                receipt = state_path(common, canonical_tree)
                 self.assertEqual(json.loads(receipt.read_text())['removed_guide'], guide_digest)
                 self.cli(*args)
                 self.assertEqual(json.loads(receipt.read_text())['removed_guide'], guide_digest)
