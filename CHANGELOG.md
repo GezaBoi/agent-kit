@@ -1,6 +1,7 @@
 # Unreleased
 
 - Keep global Work Board Queue cards actionable when linked worktrees are registered as separate Paseo projects. Route through the unique project rooted at the main Git checkout and verify recipients against that repository across its worktrees.
+- Submit Work Board answers with Cmd+Enter (macOS) or Ctrl+Enter (Windows/Linux), matching the primary action. Plain Enter still inserts a newline, and the shortcut is ignored while an input method is composing.
 
 # 0.9.13
 
