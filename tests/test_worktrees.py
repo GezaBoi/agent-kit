@@ -316,8 +316,22 @@ else: raise SystemExit(0)
         result = self.cli(tree, '--archive', '--json', ok=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('primary shared project overlay is missing', result.stderr)
+        failure = json.loads(result.stdout)
+        self.assertIn('primary shared project overlay is missing', failure['error'])
+        self.assertEqual(failure['worktrees'], [])
+        self.assertEqual(failure['warnings'], [])
         self.assertFalse(self.calls.exists())
         self.assertTrue(tree.is_dir())
+
+    def test_json_inventory_reports_missing_repository(self):
+        missing = self.base/'missing-checkout'
+        result = self.cli(missing, '--json', ok=False)
+        self.assertEqual(result.returncode, 2)
+        failure = json.loads(result.stdout)
+        self.assertIn('checkout is missing', failure['error'])
+        self.assertIn(str(missing), failure['error'])
+        self.assertEqual(failure['worktrees'], [])
+        self.assertEqual(failure['warnings'], [])
 
     def test_auto_blocks_nested_paseo_workspace_without_exact_owner(self):
         tree = self.worktree('nested-workspace')

@@ -2,6 +2,7 @@
 """Pinned, offline agent-kit sync with machine-local repository visibility."""
 from argparse import SUPPRESS
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import io
@@ -24,8 +25,8 @@ if __name__ == '__main__':
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
 from tools.cli import ArgumentParser
-from tools.machine import config_dir, heavy_mode, private_overlay_path
-from tools.registry_paths import registered_root
+from tools.machine import config_dir, heavy_mode, private_overlay_path, registry_path
+from tools.registry_paths import checkout_identity, registered_root, transient_checkout
 
 ROOT = Path(__file__).resolve().parent
 SETUP_MARKER = 'setup-completed'
@@ -36,7 +37,7 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'gate', 'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
+CURRENT_COMMANDS = {'gate', 'sync', 'registry', 'doctor', 'worktrees', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
                     '_impeccable-hook', '_impeccable-skill'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
@@ -59,22 +60,26 @@ def hashes(path):
     return {str(p.relative_to(path)): digest(p.read_bytes()) for p in sorted(path.rglob('*')) if p.is_file() and '.git' not in p.relative_to(path).parts and '__pycache__' not in p.parts and p.relative_to(path) != Path('MANIFEST.json')}
 
 def load_registry():
-    path = locations()[0]/'repos.toml'
+    path = registry_path()
     return tomllib.loads(path.read_text()).get('repos', {}) if path.exists() else {}
 
 def save_registry(repos):
-    path = locations()[0]/'repos.toml'; path.parent.mkdir(parents=True, exist_ok=True)
-    text = '# Machine-local repository choices. No credentials or remote URLs.\n'
+    atomic(registry_path(), registry_text(repos))
+
+
+def registry_text(repos):
+    text = '# Machine-local repository choices. No credentials or remote URLs.\n[repos]\n'
     for key, item in sorted(repos.items()):
         text += '\n[repos.' + json.dumps(key) + ']\n'
         for k,v in sorted(item.items()): text += k + ' = ' + json.dumps(v) + '\n'
-    atomic(path, text)
+    return text
 
 def atomic(path, text, *, replace_file=None):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.agent-kit-', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w') as f: f.write(text)
+        with os.fdopen(fd, 'wb' if isinstance(text, bytes) else 'w') as f:
+            f.write(text)
         if replace_file is None:
             os.replace(name, path)
         else:
@@ -84,9 +89,59 @@ def atomic(path, text, *, replace_file=None):
 
 @contextlib.contextmanager
 def registry_lock():
-    path = locations()[0]/'registry.lock'; path.parent.mkdir(parents=True, exist_ok=True)
+    path = registry_path().with_name('registry.lock'); path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a') as f:
         fcntl.flock(f, fcntl.LOCK_EX); yield
+
+
+def prune_registry(apply):
+    with registry_lock() if apply else contextlib.nullcontext():
+        path = registry_path()
+        original = path.read_bytes() if path.exists() else b''
+        document = tomllib.loads(original.decode())
+        registry = document.get('repos', {})
+        missing = {key: entry for key, entry in sorted(registry.items())
+                   if stale_registration(key, entry)}
+        backup = None
+        if apply and missing:
+            remaining = {key: entry for key, entry in registry.items() if key not in missing}
+            try:
+                replacement = registry_text(remaining)
+                equivalent = tomllib.loads(replacement) == {**document, 'repos': remaining}
+            except (TypeError, ValueError):
+                equivalent = False
+            if not equivalent:
+                raise ValueError('Registry contains additional TOML data. Review the prune preview and reconcile the stale entries manually.')
+            timestamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+            backup = path.with_name(f'{path.name}.{timestamp}.bak')
+            atomic(backup, original)
+            atomic(path, replacement)
+    print(json.dumps({'applied': apply, 'missing': missing, 'backup': str(backup) if backup else None}, indent=2))
+
+
+def checkout_missing(path):
+    # Permission and I/O errors must stop pruning instead of looking like deletion.
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def stale_registration(key, entry):
+    # A missing recorded checkout may be an old linked worktree. A surviving
+    # common directory can still hold an active pin for other worktrees.
+    return bool(entry.get('repo') and checkout_missing(Path(entry['repo']))
+                and checkout_missing(Path(key)))
+
+
+def registration_checkout(repo, common):
+    if not transient_checkout(repo):
+        return repo
+    main = common.parent
+    if not transient_checkout(main) and checkout_identity(main) == (main, common):
+        return main
+    raise ValueError(f'Cannot register a temporary or Paseo worktree: {repo}. Run agent-kit sync from a durable main checkout.')
 
 def snapshot(source, version):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', version): raise ValueError('version must be a tag name')
@@ -234,6 +289,27 @@ def hook_run(meta, hook, args):
         sync(Path.cwd(), materialize=True)
     return 0
 
+
+def hooks_warning(repo, common):
+    configured = git(repo, 'config', '--get', 'core.hooksPath', check=False)
+    if not configured:
+        return None
+    path = repo / configured
+    if path == common/'agent-kit-hooks' and (metadata := common/'agent-kit-hook.json').is_file():
+        # Inspect the project hooks behind the kit dispatcher as well.
+        hook = path/'post-checkout'
+        if not hook.is_file() or not os.access(hook, os.X_OK):
+            return f'Git hook dispatcher {hook} is missing or disabled. Run agent-kit sync to repair the hook setup.'
+        try:
+            path = repo / json.loads(metadata.read_text())['previous']
+        except (OSError, ValueError, KeyError, TypeError):
+            return f'Cannot read the Git hooks chain at {metadata}. Run agent-kit doctor and reconcile the hook setup.'
+        if path == common/'hooks':
+            return None  # The dispatcher chains the default directory without an explicit override.
+    if path.is_dir() and any((path/name).is_file() and os.access(path/name, os.X_OK) for name in HOOKS):
+        return None
+    return f'Git hooks directory {path} is missing or has no executable hooks. Run the project hook setup and check core.hooksPath.'
+
 def existing_worktrees(repo):
     records = git(repo,'worktree','list','--porcelain','-z').split('\0\0')
     for record in records:
@@ -313,6 +389,8 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
 
 def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False, *, first_overlay=None):
     repo, common = identity(path)
+    if not materialize:
+        repo = registration_checkout(repo, common)
     with registry_lock():
         registry = load_registry(); key = str(common); entry = registry.get(key,{})
         mode = mode or entry.get('mode')
@@ -337,13 +415,16 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         if materialize:
             registered_repo = None
         elif mode == 'private':
-            registered_repo = str(registered_root(common, entry.get('repo', repo), fallback=repo))
+            root = registered_root(common, entry.get('repo', repo), fallback=repo)
+            registered_repo = str(repo if transient_checkout(root) else root)
         else:
             # Shared overlays belong to the checkout where the manual sync ran.
             registered_repo = str(repo)
         write_sync(repo, common, mode, kit, manifest, registry, prepared,
                    register=not materialize, keep_overlay=keep_overlay or (materialize and overlay_path.exists()),
                    registered_repo=registered_repo)
+    if warning := hooks_warning(repo, common):
+        print(f'warning: {warning}', file=sys.stderr)
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
     if mode == 'private' and not materialize:
         print('Private installation is a one-time human/orchestrator step: it installs local Git hooks. New worktrees are materialized automatically; agents need no follow-up sync.')
@@ -361,11 +442,27 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
 
 
 def doctor_report(path):
-    repo,common = identity(path); entry = load_registry().get(str(common))
+    registry = load_registry()
+    resolved = Path(path).resolve()
+    if checkout_missing(resolved):
+        for entry in registry.values():
+            if entry.get('repo') and Path(entry['repo']).resolve() == resolved:
+                return {'repo': str(resolved), 'ok': False, 'errors': [missing_checkout_error(resolved)],
+                        'warnings': [], 'heavy': heavy_mode()}
+    repo,common = identity(path); entry = registry.get(str(common))
     errors=[]
+    warnings=[]
+    if warning := hooks_warning(repo, common):
+        warnings.append(warning)
     if not entry: errors.append('not registered; run sync --mode shared|private')
     else:
         state = state_path(common,repo); mode=entry['mode']
+        if entry.get('repo'):
+            registered = Path(entry['repo'])
+            if checkout_missing(registered):
+                errors.append(missing_checkout_error(registered))
+            elif mode == 'shared' and not (registered/'agent-kit.toml').is_file():
+                errors.append(f'Registered checkout {registered} lacks agent-kit.toml. Run agent-kit sync from the main checkout.')
         materialized = state.exists()
         if not materialized and mode != 'shared': errors.append('worktree not materialized; run sync')
         else:
@@ -425,7 +522,11 @@ def doctor_report(path):
     except (OSError,ValueError) as e:
         heavy = {'mode':'invalid','source':str(config_dir()/'machine.toml'),'path':None}
         errors.append('heavy configuration: '+str(e))
-    return {'repo':str(repo),'ok':not errors,'errors':errors,'heavy':heavy}
+    return {'repo':str(repo),'ok':not errors,'errors':errors,'warnings':warnings,'heavy':heavy}
+
+
+def missing_checkout_error(path):
+    return f'Registered checkout {path} is missing. Run agent-kit registry prune to preview removal, or sync from the main checkout.'
 
 def doctor(path):
     report = doctor_report(path)
@@ -452,6 +553,7 @@ def json_output(args):
 
 def run_tool(kit, command, args):
     script = kit / 'tools' / command
+    os.environ.pop('AGENT_KIT_LAUNCHED_BY_RUNNER', None)
     os.execv(sys.executable, [sys.executable, str(script), *args])
 
 
@@ -461,6 +563,10 @@ def command_parser():
     s.add_argument('--release-guard', nargs=4, help=SUPPRESS)
     s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
     sub.add_parser('status')
+    r = sub.add_parser('registry', help='maintain the machine-local repository registry')
+    prune = r.add_subparsers(dest='operation', required=True).add_parser(
+        'prune', help='list entries with a missing checkout and common Git directory')
+    prune.add_argument('--apply', action='store_true', help='back up the registry and remove listed entries')
     sub.add_parser('gate', help='run or inspect a declared project gate')
     sub.add_parser('release',help='plan or publish an approved release; release --help for options')
     sub.add_parser('merge-train',help='enable, disable, or inspect the merge-train gate')
@@ -492,14 +598,6 @@ def command_parser():
 def launch(args):
     """Select the kit for a call through the stable link in this worktree."""
     command = args[0] if args else None
-    if command == 'doctor' and len(args) == 2 and not args[1].startswith('-'):
-        try:
-            target, common = identity(args[1])
-        except subprocess.CalledProcessError:
-            return main(args)
-        if load_registry().get(str(common), {}).get('mode') == 'shared' and not state_path(common, target).exists():
-            # The vendored doctor may predate stateless shared-worktree checks.
-            return main(args)
     if command not in CURRENT_COMMANDS and command not in (None, '-h', '--help'):
         try:
             repo, common = identity(Path.cwd())
@@ -558,7 +656,7 @@ def main(argv=None):
     if (from_runner and args[:1] not in (['_hook'], ['link']) and not json_output(args)
             and '--help' not in args and '-h' not in args):
         config = config_dir()
-        if not any(os.path.lexists(config/name) for name in (SETUP_MARKER, 'repos.toml')):
+        if not os.path.lexists(config/SETUP_MARKER) and not os.path.lexists(registry_path()):
             print('First time? Run `agent-kit setup`.', file=sys.stderr)
     if args[:1] == ['usage']:
         from tools.usage import main as usage_main
@@ -618,6 +716,7 @@ def main(argv=None):
             return guarded_sync(a.repo, a.source, a.version, *a.release_guard)
         sync(a.repo,a.mode,a.version,a.source,a.overlay)
     elif a.action=='doctor': return doctor(a.repo)
+    elif a.action=='registry': prune_registry(a.apply)
     elif a.action=='link':
         from tools.command_link import apply_link, check_link, plan_link
         plan = plan_link(ROOT / 'agent-kit', a.bin_dir)

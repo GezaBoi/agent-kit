@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from urllib.parse import unquote
+from durable_fixtures import durable_fixture
 
 ROOT=Path(__file__).resolve().parents[1]
 TAG='v'+(ROOT/'VERSION').read_text().strip()
@@ -34,7 +35,7 @@ class KitTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): cls.release.cleanup()
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='agent-kit-test-'); self.addCleanup(self.temp.cleanup)
+        self.temp=durable_fixture('agent-kit-test-'); self.addCleanup(self.temp.cleanup)
         self.base=Path(self.temp.name); self.origin=self.base/'origin'; self.origin.mkdir()
         run('git','init','-b','main',cwd=self.origin)
         (self.origin/'AGENTS.md').write_text('Project rules stay here.\n')
@@ -48,6 +49,116 @@ class KitTests(unittest.TestCase):
         return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)
     def sync(self,mode,repo=None):
         return self.cli('sync',repo or self.repo,'--mode',mode,'--version',TAG,'--source',self.source)
+
+    def test_temporary_linked_sync_registers_main_checkout(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            linked = Path(scratch)/'linked'
+            run('git', 'worktree', 'add', '-b', 'linked', linked, cwd=self.repo)
+            self.sync('shared', linked)
+            registry = json.loads(self.cli('status').stdout)
+            self.assertEqual(registry[str(self.repo.resolve()/'.git')]['repo'], str(self.repo.resolve()))
+            self.assertTrue((self.repo/'agent-kit.toml').exists())
+            self.assertFalse((linked/'agent-kit.toml').exists())
+
+    def test_paseo_linked_sync_registers_main_checkout(self):
+        linked = self.base/'.paseo/worktrees/example-project/linked'
+        linked.parent.mkdir(parents=True)
+        run('git', 'worktree', 'add', '-b', 'linked', linked, cwd=self.repo)
+        self.sync('shared', linked)
+        registry = json.loads(self.cli('status').stdout)
+        self.assertEqual(registry[str(self.repo.resolve()/'.git')]['repo'], str(self.repo.resolve()))
+
+    def test_temporary_main_checkout_is_refused_before_registry_write(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            run('git', 'init', scratch)
+            result = self.cli('sync', scratch, '--mode', 'shared', ok=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('durable main checkout', result.stderr)
+            self.assertFalse((self.base/'config/repos.toml').exists())
+
+    def test_registry_prune_previews_and_backs_up_original(self):
+        self.sync('shared')
+        registry = self.base/'config/repos.toml'
+        with registry.open('a') as stream:
+            stream.write(f'\n[repos."/missing/.git"]\nmode = "shared"\nrepo = {json.dumps(str(self.base/"missing"))}\n')
+        original = registry.read_bytes()
+        preview = json.loads(self.cli('registry', 'prune').stdout)
+        self.assertEqual(list(preview['missing']), ['/missing/.git'])
+        self.assertIsNone(preview['backup'])
+        self.assertEqual(registry.read_bytes(), original)
+        report = json.loads(self.cli('doctor', self.base/'missing', ok=False).stdout)
+        self.assertIn('agent-kit registry prune', report['errors'][0])
+        applied = json.loads(self.cli('registry', 'prune', '--apply').stdout)
+        self.assertEqual(Path(applied['backup']).read_bytes(), original)
+        self.assertNotIn('/missing/.git', self.cli('status').stdout)
+        self.assertIsNone(json.loads(self.cli('registry', 'prune', '--apply').stdout)['backup'])
+
+    def test_test_registry_guard_blocks_config_override(self):
+        guard = self.base/'registry-guard'
+        registry = self.base/'config/repos.toml'
+        guard.write_text(str(registry.resolve()))
+        self.env['AGENT_KIT_TEST_REGISTRY_GUARD'] = str(guard)
+        result = self.cli('status', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('attempted to access the machine registry', result.stderr)
+        self.assertTrue(guard.with_suffix('.violation').exists())
+        self.assertFalse(registry.exists())
+
+    def test_prune_preserves_live_private_checkout_with_legacy_entry(self):
+        self.sync('private')
+        registry = self.base/'config/repos.toml'
+        original = registry.read_text().replace(json.dumps(str(self.repo.resolve()))+'\n',
+                                                json.dumps(str(self.base/'removed-linked-checkout'))+'\n')
+        registry.write_text(original)
+        report = json.loads(self.cli('registry', 'prune', '--apply').stdout)
+        self.assertEqual(report['missing'], {})
+        self.assertEqual(registry.read_text(), original)
+
+    def test_prune_preserves_bare_common_dir_with_surviving_linked_checkout(self):
+        registry = self.base/'config/repos.toml'
+        registry.parent.mkdir()
+        common = self.base/'bare.git'
+        run('git', 'clone', '--bare', self.repo, common)
+        linked = self.base/'surviving-worktree'
+        run('git', 'worktree', 'add', '-b', 'surviving', linked, cwd=common)
+        original = (f'[repos.{json.dumps(str(common))}]\nmode = "private"\n'
+                    f'repo = {json.dumps(str(self.base/"removed-linked-checkout"))}\n')
+        registry.write_text(original)
+        report = json.loads(self.cli('registry', 'prune', '--apply').stdout)
+        self.assertEqual(report['missing'], {})
+        self.assertEqual(registry.read_text(), original)
+
+    def test_prune_refuses_to_change_retained_toml_extensions(self):
+        self.sync('shared')
+        registry = self.base/'config/repos.toml'
+        with registry.open('a') as stream:
+            stream.write('extension = { enabled = true }\n'
+                         f'\n[repos."/missing/.git"]\nrepo = {json.dumps(str(self.base/"missing"))}\n')
+        original = registry.read_bytes()
+        result = self.cli('registry', 'prune', '--apply', ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('additional TOML data', result.stderr)
+        self.assertEqual(registry.read_bytes(), original)
+
+    def test_doctor_checks_registered_shared_overlay_and_configured_hooks(self):
+        self.sync('shared')
+        run('git', 'config', 'core.hooksPath', '.husky/_', cwd=self.repo)
+        hooks = self.repo/'.husky/_'
+        for state in ('missing', 'empty', 'non-executable', 'executable'):
+            with self.subTest(state=state):
+                if state == 'empty':
+                    hooks.mkdir(parents=True)
+                elif state == 'non-executable':
+                    (hooks/'pre-push').touch(mode=0o600)
+                elif state == 'executable':
+                    (hooks/'pre-push').chmod(0o700)
+                report = json.loads(self.cli('doctor', self.repo).stdout)
+                self.assertEqual(bool(report['warnings']), state != 'executable')
+                if report['warnings']:
+                    self.assertIn('hook setup', report['warnings'][0])
+        (self.repo/'agent-kit.toml').unlink()
+        report = json.loads(self.cli('doctor', self.repo, ok=False).stdout)
+        self.assertTrue(any('sync from the main checkout' in error for error in report['errors']))
 
     def test_generated_rules_and_adapters_use_the_stable_command(self):
         config = ROOT/'core/templates/agent-kit.toml'
@@ -367,7 +478,9 @@ class KitTests(unittest.TestCase):
         self.assertFalse((common/'agent-kit-hooks/fsmonitor-watchman').exists())
         self.cli('doctor',self.repo)
         (common/'agent-kit-hooks/post-checkout').unlink()
-        self.assertNotEqual(self.cli('doctor',self.repo,ok=False).returncode,0)
+        result = self.cli('doctor', self.repo, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('dispatcher', json.loads(result.stdout)['warnings'][0])
     def test_private_preserves_edited_owned_override(self):
         self.sync('private')
         local=self.repo/'AGENTS.override.md'; text=local.read_text()+'\nOwner edit\n'; local.write_text(text)
