@@ -136,7 +136,8 @@ class FrictionTests(unittest.TestCase):
     def test_lifecycle_watch_recurrence_and_oneoff_expiry(self):
         store=self.store()
         item,_=store.add({'id':'system','what':'queue','kind':'systemic'})
-        with self.assertRaises(ValueError): store.set_state('system','solved',evidence='test')
+        with self.assertRaisesRegex(ValueError, 'allowed from open: fix-agreed'):
+            store.set_state('system','solved',evidence='test')
         store.set_state('system','fix-agreed',evidence='Owner approved repair',owner='lead')
         store.set_state('system','solved',evidence='Verified fix')
         self.clock += timedelta(days=13)

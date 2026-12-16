@@ -593,6 +593,25 @@ class KitTests(unittest.TestCase):
         data['safety_prelude']=''
         bad=run(ROOT/'tools/checkpoint','write',path,input=json.dumps(data),ok=False)
         self.assertEqual(bad.returncode,2); self.assertEqual(json.loads(path.read_text())['safety_prelude'],'full text')
+
+    def test_checkpoint_read_append_and_partial_update(self):
+        cli = ROOT/'tools/checkpoint'
+        data = json.loads(run(cli, 'schema').stdout)
+        for key in ('safety_prelude', 'objective', 'repository', 'branch', 'head', 'authority'):
+            data[key] = 'full text'
+        path = self.base/'checkpoint.json'
+        run(cli, 'write', path, input=json.dumps(data))
+        self.assertEqual(json.loads(run(cli, 'read', path).stdout), data)
+        run(cli, 'append', path, 'findings', '{"id":"finding-1"}')
+        run(cli, 'update', path, input='{"head":"new head","remaining":["Verify"]}')
+        expected = {**data, 'head': 'new head', 'remaining': ['Verify'], 'findings': [{'id': 'finding-1'}]}
+        self.assertEqual(json.loads(run(cli, 'read', path).stdout), expected)
+        for arguments, payload in ((('append', path, 'head', '"invalid"'), None),
+                                   (('update', path), '{"safety_prelude":""}'),
+                                   (('update', path), '{"unknown":"typo"}')):
+            result = run(cli, *arguments, input=payload, ok=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(path.read_text()), expected)
     def test_heavy_direct_and_configured_scheduler(self):
         env={**self.env}; env.pop('HEAVY_SCHEDULER',None)
         result=run(ROOT/'tools/heavy','unit-test','--',sys.executable,'-c','import sys;print("direct");sys.exit(7)',env=env,ok=False)

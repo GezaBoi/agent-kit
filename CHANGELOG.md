@@ -1,6 +1,16 @@
 # Unreleased
 
 - Define the Work Board file and CLI JSON contract in one schema, with generated plugin types and structured owner and answer attribution on reads.
+- Accept positional Work Board text before or after options, standardize text flags with aliases, and clarify asker attribution.
+- Show the changed action, wait, question, or goal step in Work Board confirmations.
+- Add compact Work Board list, ask, and stale reports with `--brief`, and omit empty stale JSON results.
+- Keep parked goals out of active and stale goal reports.
+- Require a recorded owner dependency before lint flags a parked goal, and suppress duplicate owner to-do suggestions for existing questions.
+- Discard empty implicit goal shells after reattaching their last deliverable.
+- Explain how to create a missing Work Board deliverable.
+- List allowed targets for an invalid friction state transition.
+- Share schema-defined records across Work Board list and show, including deliverables nested in goal list results.
+- Read validated checkpoints, append to list fields, and update selected fields atomically.
 
 # 0.9.15
 

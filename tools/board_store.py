@@ -743,7 +743,13 @@ def goal_id(item):
     return identifier if isinstance(identifier, str) and identifier else None
 
 
-def goal_groups(data, *, synthesize=True):
+def empty_implicit_goal(goal):
+    return (goal['implicit'] and set(goal) <= {
+        'id', 'title', 'implicit', 'created_at', 'updated_at', 'steps', 'closure', 'prior_closures', 'parked', 'about'
+    } and not any(goal.get(field) for field in ('steps', 'closure', 'prior_closures', 'parked', 'about')))
+
+
+def goal_groups(data, *, synthesize=True, include_empty=False):
     """Group implicit goals by exact title inside a single repository."""
     goals = data['goals'].copy()
     items = {}
@@ -761,7 +767,9 @@ def goal_groups(data, *, synthesize=True):
         members, deliverables = groups.setdefault(key, ([], []))
         members.append(goal)
         deliverables.extend(items.get(goal['id'], []))
-    return sorted(groups.values(), key=lambda group: group[0][0]['id'])
+    return sorted((group for group in groups.values()
+                   if include_empty or group[1] or not all(map(empty_implicit_goal, group[0]))),
+                  key=lambda group: group[0][0]['id'])
 
 
 def combined_goal(members, items=()):
@@ -849,7 +857,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     outside_only = (bool(open_items) and len(outside_slugs) == len(open_items)
                     and all(step.get('deliverable') in outside_slugs for step in remaining))
     blocked = any(item['status'] == 'blocked' or item['blockers'] for item in open_items)
-    status = ('done' if done_at else 'active' if live else 'waiting_on_owner' if owner_waiting
+    status = ('done' if done_at else 'idle' if goal['parked'] else 'active' if live else 'waiting_on_owner' if owner_waiting
               else 'scheduled' if scheduled else 'blocked' if blocked else 'idle')
     activation = None
     if status == 'scheduled':
@@ -873,8 +881,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
 
 
 def stale_goal(goal, timestamp, threshold):
-    if (goal['status'] == 'done' or goal['scheduled_only'] or goal.get('outside_only')
-            or (goal['implicit'] and goal['parked'] and not goal['deliverables'])):
+    if goal['status'] == 'done' or goal['parked'] or goal['scheduled_only'] or goal.get('outside_only'):
         return None
     days = (timestamp - datetime.fromisoformat(goal['updated_at'])).days
     reasons = []

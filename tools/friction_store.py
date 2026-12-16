@@ -259,15 +259,19 @@ class Store:
             return copy.deepcopy(item)
 
     def set_state(self, identifier, state, evidence='', owner=None):
-        if state not in STATES: raise ValueError('invalid state')
-        if state in ('fix-agreed','solved'): text(evidence,'authorization/verification evidence',True)
+        if state not in STATES:
+            raise ValueError('invalid state; expected one of: '+', '.join(STATES))
         if owner is not None: text(owner,'owner',True)
         with self.transaction() as (stream,items):
             if identifier not in items: raise ValueError('unknown friction id: '+identifier)
             item=items[identifier]
-            if state == item['state']: return copy.deepcopy(item)
             allowed={'open':('fix-agreed',),'fix-agreed':('open','solved'),'solved':('open',),'archived':('open',)}
-            if state not in allowed[item['state']]: raise ValueError('invalid lifecycle transition; archival requires completed watch/expiry')
+            current = item['state']
+            if state != current and state not in allowed[current]:
+                raise ValueError(f"invalid lifecycle transition to {state}; allowed from {current}: "
+                                 f"{', '.join(allowed[current])}. Archival requires completed watch/expiry.")
+            if state in ('fix-agreed','solved'): text(evidence,'authorization/verification evidence',True)
+            if state == current: return copy.deepcopy(item)
             item['state']=state
             if owner: item['owner']=owner
             item['solved_at']=iso(self.clock()) if state=='solved' else None

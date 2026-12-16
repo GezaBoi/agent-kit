@@ -37,6 +37,7 @@ Use `friction amend <id> --occurrence <occ> --lost-minutes N` to correct an epis
 
 Lifecycle: open → fix-agreed → solved → archived. `set-state` requires explicit
 nonempty authorization evidence for fix-agreed and verification evidence for solved.
+Invalid state transitions report the allowed targets for the current state.
 It cannot grant or verify authority itself. Solved starts a 14-day watch; an add to
 solved/archived reopens the same item. A late historical episode predating the
 verified fix adds provenance/counts without reopening that fixed item. A completed watch auto-archives. A one-off

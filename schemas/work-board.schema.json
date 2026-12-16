@@ -1772,6 +1772,7 @@
       ]
     },
     "ListResult": {
+      "description": "Deliverable collection. Each record has the same BoardItem shape as ShowResult and BoardGoal.deliverables.",
       "type": "object",
       "properties": {
         "items": {
@@ -1800,6 +1801,7 @@
       ]
     },
     "GoalListResult": {
+      "description": "Goal collection. Each record has the same BoardGoal shape as GoalResult.",
       "type": "object",
       "properties": {
         "goals": {
@@ -1825,6 +1827,7 @@
       ]
     },
     "ShowResult": {
+      "description": "One BoardItem, with the same shape as each record in ListResult.",
       "type": "object",
       "properties": {
         "item": {
@@ -1878,6 +1881,10 @@
       "properties": {
         "goal": {
           "$ref": "#/$defs/BoardGoal"
+        },
+        "step": {
+          "description": "The changed step on a step mutation, including the removed step on removal.",
+          "$ref": "#/$defs/GoalStep"
         }
       },
       "propertyNames": {
@@ -2264,10 +2271,6 @@
       "propertyNames": {
         "$ref": "#/$defs/NonSecretName"
       },
-      "required": [
-        "goals",
-        "findings"
-      ],
       "allOf": [
         {
           "$ref": "#/$defs/Repository"
@@ -2300,8 +2303,6 @@
         "$ref": "#/$defs/NonSecretName"
       },
       "required": [
-        "goals",
-        "findings",
         "lint_command"
       ],
       "allOf": [
