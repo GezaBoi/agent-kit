@@ -1,6 +1,11 @@
 # Unreleased
 
 - Define the Work Board file and CLI JSON contract in one schema, with generated plugin types and structured owner and answer attribution on reads.
+- Load universal project rules and one assigned role skill in Claude Code and Codex. Existing shared and private projects get role routing on sync.
+- Keep kit release sync results and shared-mode adoption reminders in the release operator's summary without waking project agents.
+- Use explicit Lead reports for blockers, owner questions, scope changes, and completion. Keep routine progress on Work Board and use fleet-watch for stalls and errors.
+- Keep a linked worktree out of cleanup reports until a UTC date or a Work Board question is answered or closed with `agent-kit worktrees keep-until`.
+- Hide verified kit-generated and vendored changes from worktree cleanup reviews while retaining archive safety checks.
 - Keep internal runner environment markers out of commands executed by `run-quiet`.
 - Isolate the Python suite from the machine registry and fail the suite on attempted access.
 - Preview stale entries with `agent-kit registry prune` and back up the registry before applying removals.

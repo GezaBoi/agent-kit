@@ -70,24 +70,25 @@ class SpecTests(__import__('unittest').TestCase):
         config = self.repo/'agent-kit.toml'
         config.write_text((ROOT/'core/templates/agent-kit.toml').read_text())
         before = generate.outputs(self.repo, ROOT, config)
-        for role in ('lead', 'implementer', 'reviewer'):
-            text = before[f'.claude/skills/agent-kit-{role}/SKILL.md']
-            self.assertNotIn("Spec tool", text)
-            if role == 'lead':
-                self.assertIn('scenario', text.lower())
-                self.assertIn('Patch', text)
-            else:
-                self.assertNotIn('scenario IDs', text)
-                self.assertNotIn('missing scenario', text)
+        roles = ('lead', 'implementer', 'reviewer', 'risk-reviewer')
         config.write_text(config.read_text()+'\n[spec]\ntool="openspec"\n')
         after = generate.outputs(self.repo, ROOT, config)
-        for role in ('lead', 'implementer', 'reviewer'):
-            text = after[f'.claude/skills/agent-kit-{role}/SKILL.md']
-            self.assertIn('openspec' if role != 'reviewer' else 'Spec scenarios', text)
-            if role in ('implementer', 'reviewer'):
-                self.assertIn('For Change and Project work with named scenarios:', text)
-                self.assertIn('Patch work is exempt from scenario-ID requirements.', text)
-        self.assertIn('Given/When/Then', after['AGENTS.md'])
+        for tool in generate.SKILL_DIRS:
+            for role in roles:
+                with self.subTest(tool=tool, role=role):
+                    skill = generate.skill_path(tool, role)
+                    self.assertNotIn('Spec tool', before[skill])
+                    self.assertIn('openspec' if role in ('lead', 'implementer') else 'Spec scenarios', after[skill])
+                    if role == 'lead':
+                        self.assertIn('scenario', before[skill].lower())
+                        self.assertIn('Patch', before[skill])
+                        self.assertIn('Given/When/Then', after[skill])
+                    else:
+                        self.assertNotIn('scenario IDs', before[skill])
+                        self.assertNotIn('missing scenario', before[skill])
+                        self.assertIn('For Change and Project work with named scenarios:', after[skill])
+                        self.assertIn('Patch work is exempt from scenario-ID requirements.', after[skill])
+        self.assertNotIn('Given/When/Then', after['AGENTS.md'])
 
     def test_mixed_markers_fences_and_malformed_rows(self):
         folder = self.repo/'openspec/changes/mixed'

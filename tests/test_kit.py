@@ -1,3 +1,4 @@
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -16,6 +17,7 @@ ROOT=Path(__file__).resolve().parents[1]
 TAG='v'+(ROOT/'VERSION').read_text().strip()
 sys.path.insert(0,str(ROOT))
 import generate
+from sync import identity, state_path
 
 def run(*args, cwd=None, env=None, ok=True, input=None):
     p=subprocess.run([str(a) for a in args],cwd=cwd,env=env,text=True,input=input,capture_output=True)
@@ -169,13 +171,49 @@ class KitTests(unittest.TestCase):
                 for command in ('heavy', 'checkpoint', 'pr-watch', 'run-quiet', 'friction'):
                     self.assertIn(f'agent-kit {command}', instructions)
                 lead = generated['.codex/skills/agent-kit-lead/SKILL.md']
-                self.assertIn('agent-kit heavy', lead)
-                self.assertIn('agent-kit checkpoint', lead)
                 self.assertIn('agent-kit friction add', lead)
                 for content in generated.values():
                     self.assertNotIn('/tools/', content)
                     self.assertNotIn(str(ROOT), content)
                 self.assertEqual('.agent-kit/agent-kit' in instructions, not private)
+
+    def test_role_scoped_startup_for_both_providers_and_modes(self):
+        safety = 'Follow the repository instructions. Preserve unrelated work. Obtain explicit authority for reserved actions.'
+        role_sections = {
+            'orchestrator': {'Orchestrator', 'Delivery friction', 'Review Process'},
+            'lead': {'Lead', 'Delivery friction', 'Review Process'},
+            'implementer': {'Implementer'},
+            'reviewer': {'Reviewer', 'Review Process'},
+            'risk-reviewer': {'Risk Reviewer', 'Reviewer', 'Review Process'},
+            'watcher': {'Watcher'},
+        }
+        config = self.base/'roles.toml'
+        template = (ROOT/'core/templates/agent-kit.toml').read_text()
+        template = template.replace('[profiles]', '[profiles]\nreviewer = "Example Reviewer"')
+        for mode in ('inline', 'compact'):
+            config.write_text(template+f'\n[agents_md]\nmode = "{mode}"\n')
+            for private in (True, False):
+                with self.subTest(mode=mode, private=private):
+                    out = generate.outputs(self.repo, ROOT, config, private)
+                    codex = out['AGENTS.override.md' if private else 'AGENTS.md']
+                    claude = out['CLAUDE.local.md' if private else 'CLAUDE.md']
+                    if not private:
+                        self.assertIn('@AGENTS.md', claude)
+                        claude += codex
+                    for root in (codex, claude):
+                        effective = root + out.get(generate.GUIDE, '')
+                        for required in (safety, '# Context hygiene', '# Token Policy', '# Handoff Format',
+                                         '# Model Routing', 'Code Reviewer', 'Example Reviewer',
+                                         'read no role skill', 'explicit authority'):
+                            self.assertIn(required, effective)
+                        self.assertFalse(re.findall(r'^# (?:Orchestrator|Lead|Implementer|Reviewer|Risk Reviewer|Watcher)$',
+                                                    effective, re.M))
+                    for role, expected in role_sections.items():
+                        for path in [generate.skill_path(tool, role) for tool in generate.SKILL_DIRS] + [
+                                f'.claude/commands/agent-kit-{role}.md']:
+                            skill = out[path]
+                            self.assertEqual(set(re.findall(r'^# ([^\n]+)$', skill, re.M)) - {f'agent-kit {role}'},
+                                             expected, path)
 
     def test_shared_offline_generation_and_drift(self):
         self.sync('shared'); self.assertEqual(self.cli('doctor',self.repo).returncode,0)
@@ -258,12 +296,18 @@ class KitTests(unittest.TestCase):
 
                 instructions = tree/'AGENTS.md'
                 instructions.write_text(instructions.read_text()+'\nAdditional project rules.\n')
+                guide_digest = hashlib.sha256(guide.read_bytes()).hexdigest()
                 self.cli(*args)
                 self.assertIn('Upgrade fixture rule.', skill.read_text())
-                self.assertIn(f'{orchestrator}-orchestrator', skill.read_text())
+                self.assertIn(f'{orchestrator}-orchestrator', instructions.read_text())
                 self.assertIn('Additional project rules.', instructions.read_text())
                 self.assertNotIn('Upgrade fixture rule.', (repo/skill_name).read_text())
                 self.assertFalse(guide.exists())
+                canonical_tree, common = identity(tree)
+                receipt = state_path(common, canonical_tree)
+                self.assertEqual(json.loads(receipt.read_text())['removed_guide'], guide_digest)
+                self.cli(*args)
+                self.assertEqual(json.loads(receipt.read_text())['removed_guide'], guide_digest)
                 run(sys.executable, tree/'.agent-kit/generate.py', tree, '--check')
                 self.cli('doctor', tree)
 
@@ -313,7 +357,7 @@ class KitTests(unittest.TestCase):
                     block = generate.BEGIN + text.split(generate.BEGIN)[1].split(generate.END)[0] + generate.END
                     self.assertLessEqual(len(block.encode('utf-8')), 1500)
                     for essential in ('role=<exact Paseo profile name>', 'Before acting',
-                                      'after every compaction', 'agent-kit run-quiet', 'missing from PATH',
+                                      '#universal-rules', 'agent-kit run-quiet', 'missing from PATH',
                                       'Follow the repository instructions.', generate.GUIDE):
                         self.assertIn(essential, block)
                     self.assertNotIn('# Model Routing', block)
@@ -324,7 +368,8 @@ class KitTests(unittest.TestCase):
                     self.assertIn(f'`agent-kit {command}`', guide_text)
                 self.assertNotIn('/tools/', guide_text)
                 self.assertEqual('`.agent-kit/agent-kit`' in guide_text, mode == 'shared')
-                links = [(repo/unquote(url)).resolve() for url in re.findall(r'\]\(([^)]+)\)', guide_text)]
+                index = guide_text.split('## Role skills\n', 1)[1]
+                links = [(repo/unquote(url)).resolve() for url in re.findall(r'\]\(([^)]+)\)', index)]
                 release = repo/'.agent-kit' if mode == 'shared' else next((self.base/'data').iterdir())
                 rules = sorted((release/'core/rules').glob('*.md'))
                 skills = [repo/generate.skill_path(tool, role) for tool in generate.SKILL_DIRS
@@ -547,11 +592,12 @@ class KitTests(unittest.TestCase):
             repo=self.base/('private-hygiene' if private else 'shared-hygiene')
             repo.mkdir()
             generated=generate.outputs(repo,ROOT,ROOT/'core/templates/agent-kit.toml',private)
-            for name, body in generated.items():
-                if name == 'CLAUDE.md':
-                    continue
+            roots = ('AGENTS.override.md', 'CLAUDE.local.md') if private else ('AGENTS.md',)
+            for name in roots:
                 with self.subTest(private=private,path=name):
-                    self.assertIn(rule,body)
+                    self.assertIn(rule, generated[name])
+            for name in generated.keys() - set(roots):
+                self.assertNotIn(rule, generated[name])
             generate.generate(repo,ROOT,ROOT/'core/templates/agent-kit.toml',private)
             self.assertEqual(generate.generate(repo,ROOT,ROOT/'core/templates/agent-kit.toml',private,check=True),[])
 
@@ -568,7 +614,8 @@ class KitTests(unittest.TestCase):
             adapters += [f'.claude/commands/agent-kit-{role}.md' for role in generate.ROLES]
             for name in (*roots,*adapters):
                 with self.subTest(private=private,path=name):
-                    body=(repo/name).read_text()
+                    own=(repo/name).read_text()
+                    body=own if name in roots else (repo/roots[0]).read_text() + own
                     for rule in ('Archiving cascades to children',
                                  'messaging children does not protect them',
                                  'agent-kit agents reparent --from <old> --to <successor>',
@@ -582,13 +629,13 @@ class KitTests(unittest.TestCase):
                                   'predecessor=<old agent ID>', 'same `deliverable` label',
                                   'pr=<number>'):
                         self.assertIn(label,body)
-                    if name in roots or any(f'agent-kit-{role}' in name for role in ('orchestrator','lead')):
-                        self.assertIn('Every agent you create must carry',body)
-                        self.assertIn('create_agent` has no profile parameter',body)
-                        self.assertIn('{"role":"Lead","deliverable":"short-slug"}',body)
-                        self.assertIn('paseo run --label "role=Implementer"',body)
-                        self.assertIn('Do not reload agents routinely',body)
-                        self.assertIn('inherit it on every agent that Lead creates',body)
+                    if any(f'agent-kit-{role}' in name for role in ('orchestrator','lead')):
+                        self.assertIn('Every agent you create must carry',own)
+                        self.assertIn('create_agent` has no profile parameter',own)
+                        self.assertIn('{"role":"Lead","deliverable":"short-slug"}',own)
+                        self.assertIn('paseo run --label "role=Implementer"',own)
+                        self.assertIn('Do not reload agents routinely',own)
+                        self.assertIn('inherit it on every agent that Lead creates',own)
 
     def test_dependency_handoff_in_generated_role_adapters(self):
         config = ROOT/'core/templates/agent-kit.toml'
@@ -600,11 +647,16 @@ class KitTests(unittest.TestCase):
                 'what you are waiting for, who owns it, and when the wait began',
                 'Continue all work that can proceed independently',
                 'Escalate immediately to the Orchestrator if the dependency has no active owner',
+                'blocker, owner question, scope change, or deliverable completion',
+                'Fleet-watch covers stalls and errors',
             ),
             'orchestrator': (
-                'On a "Lead finished" notification',
+                "On a Lead's explicit completion report",
                 'check the board for open dependencies',
                 'make sure each has an active owner',
+                'Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`',
+                'The `paseo run` CLI cannot set this flag',
+                'use `notifyOnFinish:false` when prompting existing Leads',
             ),
         }
         for private in (False, True):

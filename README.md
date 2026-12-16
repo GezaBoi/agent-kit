@@ -176,9 +176,11 @@ then runs `doctor` in each existing worktree. It resolves each repository to
 Git's primary worktree (the first record from `git worktree list --porcelain -z`),
 even when an older registry entry points at a linked checkout. Private sync
 continues to materialize every existing worktree under the registry lock,
-including excluded files, and release runs doctor in each. Shared repositories
-are reported as “adopt via your own flow”; release never syncs or writes them,
-even when an approved or resumed plan contains them. Update shared copies
+including excluded files, and release runs doctor in each. The release operator's
+summary contains the private sync results and the shared adoption reminders.
+It sends no routine Paseo prompts. Shared repositories are reported as “adopt
+via your own flow” even when an approved or resumed plan contains them.
+Update shared copies
 through the project's normal review workflow. Release reports a private
 repository with dirty managed files as skipped and stops before touching later
 repositories. Other project files can have ongoing edits.
@@ -245,9 +247,17 @@ owning project decides which generated files to commit and how to review the
 diff. Reconcile existing files and the registry explicitly before changing mode
 to preserve tracked files and private rules.
 
+Every generated entrypoint supplies the universal rules and the project's safety
+and operating constraints. At startup, agents use their assigned role from the
+launch brief or their own Paseo role label to read one generated role skill.
+Claude Code uses `.claude/skills` and Codex uses `.agents/skills` or its compatibility
+copy under `.codex/skills`. Sessions without an assigned role use the universal
+rules. The next sync to a release with role routing updates existing managed
+blocks and skills in the project's current sync mode.
+
 Set `[agents_md]` / `mode = "compact"` in the overlay to keep the generated
 instruction block within 1,500 UTF-8 bytes, including its markers. The block links
-to `.agent-kit-guide.md`, which lists the generated role skills and the full rules
+to `.agent-kit-guide.md`, which contains the universal rules and lists the generated role skills and full rules
 already vendored under `.agent-kit/core/rules/`. Commit the guide in shared mode.
 Set `guide_header` in the same table to put project text, such as lifecycle
 or ownership lines, at the top of the guide, right after its generated marker.
@@ -997,6 +1007,16 @@ When a repository-wide classification fails with `--json`, stdout contains an ob
 `error` message and empty `worktrees` and `warnings` arrays. The command exits
 with a nonzero status. An individual worktree failure appears on its row so
 callers can still inspect the other worktrees.
+
+Use a keep-until marker to keep a linked worktree out of cleanup reports. Dates
+expire at the start of the named day in UTC. A Board question marker expires
+when the question is answered or closed.
+
+```sh
+agent-kit worktrees keep-until /path/to/worktree 2027-01-15
+agent-kit worktrees keep-until /path/to/worktree example-deliverable/q-1
+agent-kit worktrees keep-until /path/to/worktree --clear
+```
 
 ```toml
 [worktree_cleanup]

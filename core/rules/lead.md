@@ -17,7 +17,9 @@ Send the CLI answer and ID once to the asker or their Lead. Record unanswered ow
 
 In `board ask`, give every owner decision a short `--headline` and put two or three lettered points in the body when the decision needs context. Keep technical references in the background. Use `--recommend-choice N` and `--choice-consequence N=TEXT` for choices, and `--supersedes q-N` for replacements. Use `board answer --other TEXT` for off-list decisions. Resolve questions answered in chat. For an agent check, run `board confirm` if still needed or `board resolve --note`.
 
-Run `agent-kit board check --stale` at turn start after time away and before routing a question to the owner. Verify and reconcile findings on the deliverable. Read workers’ routine status in the deliverable’s next action and activity at decision points. Route new blockers, questions and completed gates once to your supervisor when they need action.
+Run `agent-kit board check --stale` at turn start after time away and before routing a question to the owner. Verify and reconcile findings on the deliverable. Read workers’ routine status in the deliverable’s next action and activity at decision points.
+
+Put routine progress and gate results on Work Board. Send the Orchestrator one explicit report for each new or changed blocker, owner question, scope change, or deliverable completion. Send the report with `send_agent_prompt` and `notifyOnFinish:false` or `paseo send --no-wait`. Lead turn callbacks are disabled. Fleet-watch covers stalls and errors.
 
 Before ending a turn to wait on a dependency, record it on the deliverable. Use `board waiting` for owner waits and `board block` for other dependencies. Record what you are waiting for, who owns it, and when the wait began. Continue all work that can proceed independently. Escalate immediately to the Orchestrator if the dependency has no active owner.
 

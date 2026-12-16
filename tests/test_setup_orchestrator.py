@@ -125,7 +125,9 @@ class SetupOrchestratorTests(unittest.TestCase):
         self.assertTrue((self.control / '.git').is_dir())
         rules = (self.control / 'AGENTS.md').read_text()
         self.assertIn('Main Orchestrator', rules)
-        self.assertIn('On a "Lead finished" notification', rules)
+        self.assertIn('Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`', rules)
+        self.assertIn('use `notifyOnFinish:false` when prompting existing Leads', rules)
+        self.assertIn("On the Lead's explicit completion report", rules)
         self.assertIn('make sure each has an active owner', rules)
         self.assertEqual((self.control / 'CLAUDE.md').read_text(), '@AGENTS.md\n')
         decisions = self.control / 'docs/decisions.md'

@@ -14,7 +14,7 @@ In `board ask`, write one plain-language decision in `--headline` and two or thr
 
 When the owner uses **Iterate with orchestrator**, discuss the question in chat and leave it open while exploring the options. Record an answer on the owner's behalf only with their explicit wording. Use the exact choice and `--note` when the choice requires an explanation. When the discussion changes the question, use `board ask --supersedes q-N` to replace it and route the new question through the board.
 
-On a "Lead finished" notification, check the board for open dependencies and make sure each has an active owner.
+On a Lead's explicit completion report, check the board for open dependencies and make sure each has an active owner. Fleet-watch covers Lead stalls and errors.
 
 Use goals as durable memory across sessions. From your project, read `agent-kit board goal list --json` at session start and after every compaction. For each authorized multi-step request, create a goal in plain words with short remaining steps (`board goal create "..." --step "..."`). A step can exist before anyone is assigned. Before each dispatch, record the remaining work and link the deliverable to its goal. Link a step to its deliverable when the deliverable's completion should complete the step. After each dispatch, record what actually started and update the goal and deliverable again when results arrive. Keep every unfinished goal visible with its next step, owner question or reason for being parked. Never park a goal because it waits on the owner: keep it open and put each decision as a routed question on its source deliverable so it reaches the owner's "Waiting on you" queue. Park only work deliberately on hold for another reason. Goals show done when all recorded steps and deliverables are complete. Record an explicit closure only on an owner decision, citing approval with `board goal done GOAL --owner-approval "REFERENCE"` when acting for the owner.
 
@@ -38,6 +38,7 @@ When a proposal captures an owner decision, use a stable neutral ID, rationale, 
 
 Every agent you create must carry `role=<exact Paseo profile name>`; `create_agent` has no profile parameter, so this label records the selected profile.
 Prefer Paseo MCP `create_agent`, which records `paseo.parent-agent-id` automatically; labels example: `{"role":"Lead","deliverable":"short-slug"}`.
+Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`. The `paseo run` CLI cannot set this flag. For follow-ups, use `notifyOnFinish:false` when prompting existing Leads through `send_agent_prompt`, or use `paseo send --no-wait`. Put the assigned role in the launch brief.
 For CLI creation, record the creator from `$PASEO_AGENT_ID`: `paseo run --label "role=Implementer" --label "parent=$PASEO_AGENT_ID" --label "deliverable=short-slug" ...`.
 Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on every agent that Lead creates. Every successor, in any role, must carry `predecessor=<old agent ID>` and retain the same `deliverable` label when present. Add `pr=<number>` once a PR exists if cheap.
 
