@@ -47,10 +47,12 @@ class PrSizeTests(unittest.TestCase):
         self.assertNotIn('## PR size',before['AGENTS.md'])
         config.write_text(config.read_text()+'\n[pr_size]\n')
         after=generate.outputs(self.repo,ROOT,config)
-        for role in ('lead','implementer','reviewer','risk-reviewer'):
-            skill=f'.claude/skills/agent-kit-{role}/SKILL.md'
-            self.assertNotIn('## PR size',before[skill])
-            self.assertIn('## PR size',after[skill])
+        for tool in generate.SKILL_DIRS:
+            for role in ('lead', 'implementer', 'reviewer', 'risk-reviewer'):
+                with self.subTest(tool=tool, role=role):
+                    skill = generate.skill_path(tool, role)
+                    self.assertNotIn('## PR size', before[skill])
+                    self.assertIn('## PR size', after[skill])
         self.assertNotIn('## PR size',after['AGENTS.md'])
 
     def test_pr_refs_and_base_priority(self):
