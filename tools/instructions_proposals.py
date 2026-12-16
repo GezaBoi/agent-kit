@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from difflib import unified_diff
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -19,12 +20,16 @@ import unicodedata
 from urllib.parse import unquote
 
 from generate import BEGIN, END, GUIDE, GUIDE_HEADER, section
+from tools import instructions_check as checks
+from tools import instructions_relocation as relocation
 from . import board, board_question_check, board_store as store
 from .instructions_layout import (
     CONFIG_NAME as CONFIG,
     Settings,
     finite_json_number,
     git_output,
+    is_adapter,
+    relocated_ceilings,
     validate_decision_records,
     validate_settings,
 )
@@ -227,8 +232,9 @@ def has_decision_link(doc, register_path, identifier):
     return False
 
 
-def validate_edits(edits, source, paths, checker):
+def validate_edits(edits, source, paths, checker, file_moves=None, guide_anchors=None, directory_moves=None):
     rules, decisions, archive = map(PurePosixPath, paths)
+    file_moves = file_moves or {}
     docs = []
     register_edit = None
     for edit in edits:
@@ -236,7 +242,16 @@ def validate_edits(edits, source, paths, checker):
         if kit_owned(edit.path):
             raise ValueError(f'kit-owned path: {edit.path}')
         validate_managed(edit, source)
-        if edit.path == CONFIG and source == 'migration' and edit.before is None and edit.after is not None:
+        if edit.path == CONFIG and source == 'migration' and edit.after is not None:
+            if edit.before is not None:
+                before, after = (asdict(Settings(**tomllib.loads(text))) for text in (edit.before, edit.after))
+                before.pop('rules_path')
+                after.pop('rules_path')
+                before['legacy_ceiling_bytes'] = relocated_ceilings(before['legacy_ceiling_bytes'], file_moves)
+                if before != after:
+                    raise ValueError('migration can only change rules_path and move exact legacy ceiling entries')
+            continue
+        if edit.path in file_moves:
             continue
         if path == decisions:
             register_edit = edit
@@ -245,7 +260,11 @@ def validate_edits(edits, source, paths, checker):
         elif path.name in ('AGENTS.md', 'CLAUDE.md') or (path.suffix.casefold() == '.md' and path.is_relative_to(rules)):
             docs.append(edit)
         elif edit.path != checker:
-            raise ValueError(f'path is outside the instruction proposal layout: {edit.path}')
+            if not ((file_moves or guide_anchors) and edit.before is not None
+                    and edit.after == relocation.rewrite_links(edit.before, edit.path, edit.path,
+                                                               file_moves, guide_anchors=guide_anchors,
+                                                               directory_moves=directory_moves)):
+                raise ValueError(f'path is outside the instruction proposal layout: {edit.path}')
     if checker is not None:
         path = PurePosixPath(checker)
         script = path.parts[0] in ('tools', 'scripts') and path.suffix in ('.py', '.sh', '.js', '.ts')
@@ -254,6 +273,50 @@ def validate_edits(edits, source, paths, checker):
             raise ValueError('checker placement requires an edit to a script or workflow file')
     if register_edit:
         validate_decisions(register_edit, docs)
+
+
+def validate_file_moves(file_moves, old_rules_path, source, rules_path, edits, guide_anchors, directory_moves):
+    if not file_moves:
+        return
+    if source != 'migration' or not isinstance(file_moves, dict) or not old_rules_path:
+        raise ValueError('file moves require an instruction migration')
+    path_parts(old_rules_path)
+    if kit_owned(old_rules_path):
+        raise ValueError('cannot move kit-owned files')
+    by_path = {edit.path: edit for edit in edits}
+    used = set()
+    for old, new in file_moves.items():
+        path_parts(old)
+        path_parts(new)
+        original, revised = by_path.get(old), by_path.get(new)
+        if (old in used or new in used or old == new
+                or not PurePosixPath(old).is_relative_to(old_rules_path)
+                or not PurePosixPath(new).is_relative_to(rules_path)
+                or PurePosixPath(old).suffix.casefold() != '.md'
+                or PurePosixPath(new).suffix.casefold() != '.md'
+                or not original or original.before is None or original.after is not None
+                or not revised or revised.before is not None or revised.after is None):
+            raise ValueError(f'expected paired source removal and destination addition for {old} → {new}')
+        if revised.after != relocation.rewrite_links(original.before, old, new, file_moves,
+                                                     guide_anchors=guide_anchors, directory_moves=directory_moves):
+            raise ValueError(f'only link rewrites may accompany a rule sheet move: {old}')
+        used.update((old, new))
+
+
+def validate_guide_anchors(guide_anchors, source, edits):
+    if not guide_anchors:
+        return
+    guides = {edit.path: edit for edit in edits if edit.path in ('AGENTS.md', 'CLAUDE.md')}
+    after = guides.get('AGENTS.md')
+    if source != 'migration' or not after or not after.after:
+        raise ValueError('guide anchor rewrites require a migration of the shared guide')
+    after_anchors = checks.anchors(after.after)
+    for guide, aliases in guide_anchors.items():
+        before = guides.get(guide)
+        if (not before or not before.before or guide == 'CLAUDE.md' and not is_adapter(before.after or '')
+                or not aliases.keys() <= checks.anchors(before.before)
+                or not set(aliases.values()) <= after_anchors):
+            raise ValueError(f'guide anchor rewrites require matching anchors for {guide}')
 
 
 def project_text(text):
@@ -293,14 +356,24 @@ def patch_lines(text):
     return [line + '\n' for line in lines] + ([final] if final else [])
 
 
-def render_diff(edits):
+def render_diff(edits, file_moves=None):
     """Render a review patch while preserving line terminators and file existence."""
     output = []
+    file_moves = file_moves or {}
+    by_path = {edit.path: edit for edit in edits}
+    destinations = set(file_moves.values())
     for edit in edits:
+        if edit.path in destinations:
+            continue
+        after = edit.after
         old_name = '/dev/null' if edit.before is None else f'a/{edit.path}'
-        new_name = '/dev/null' if edit.after is None else f'b/{edit.path}'
-        lines = list(unified_diff(patch_lines(edit.before), patch_lines(edit.after), old_name, new_name))
-        if not lines:
+        new_name = '/dev/null' if after is None else f'b/{edit.path}'
+        if new := file_moves.get(edit.path):
+            new_name = f'b/{new}'
+            output.append(f'diff --git {old_name} {new_name}\nrename from {edit.path}\nrename to {new}\n')
+            after = by_path[new].after
+        lines = list(unified_diff(patch_lines(edit.before), patch_lines(after), old_name, new_name))
+        if not lines and edit.path not in file_moves:
             lines = [f'--- {old_name}\n', f'+++ {new_name}\n']
         for line in lines:
             output.append(line if line.endswith('\n') else line + '\n\\ No newline at end of file\n')
@@ -393,6 +466,21 @@ def snapshot_hash(root, path):
         raise StaleProposal(f'{path} cannot be read safely: {exc}') from exc
 
 
+def revalidate_relocation(root, payload, edits):
+    moves = payload['file_moves']
+    if not payload.get('relocation_inventory'):
+        raise StaleProposal('the proposal has no reviewed inbound path inventory')
+    try:
+        relocation.verify_move_destinations(root, moves)
+        inventory, residual = relocation.audit_relocation(root, edits, moves, payload['emptied_directories'])
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise StaleProposal(str(exc)) from exc
+    if residual:
+        raise StaleProposal('\n'.join(residual))
+    if inventory != payload['relocation_inventory']:
+        raise StaleProposal('inbound paths changed since preview')
+
+
 def preflight(root, payload, edits, *, recovering=False):
     config_hash = snapshot_hash(root, CONFIG)
     config_edit = next((edit for edit in edits if edit.path == CONFIG), None)
@@ -405,14 +493,26 @@ def preflight(root, payload, edits, *, recovering=False):
         raise ValueError('cannot verify tracked repository boundaries') from exc
     gitlinks = [path_key(os.fsdecode(record.partition(b'\t')[2]))
                 for record in index.split(b'\0') if record.startswith(b'160000 ')]
+    moves = payload.get('file_moves', {})
+    emptied = payload.get('emptied_directories', [])
+    if emptied and not set(emptied) <= set(relocation.emptied_directories(
+        root, moves, payload['old_rules_path'], recovering=recovering
+    )):
+        raise StaleProposal('the directories emptied by relocation changed since capture')
+    originals = {edit.path: text_hash(edit.before) for edit in edits if edit.path in moves}
+    intermediate = {new: originals[old] for old, new in moves.items()}
     for edit in edits:
         key = path_key(edit.path)
         if any(key == link or key.startswith(link + '/') for link in gitlinks):
             raise ValueError(f'path crosses a Git submodule: {edit.path}')
         current = snapshot_hash(root, edit.path)
-        if current == text_hash(edit.before) or (recovering and current == text_hash(edit.after)):
+        if current == text_hash(edit.before) or (recovering and (
+            current == text_hash(edit.after) or (edit.path in intermediate and current == intermediate[edit.path])
+        )):
             continue
         raise StaleProposal(f'{edit.path} changed since capture')
+    if moves:
+        revalidate_relocation(root, payload, edits)
 
 
 def summary(proposal):
@@ -423,7 +523,9 @@ def summary(proposal):
             | {key: proposal[key] for key in ('reissued_from', 'abandonment') if key in proposal})
 
 
-def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(), checker=None, reissue=False):
+def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(), checker=None, reissue=False,
+           file_moves=None, old_rules_path=None, guide_anchors=None, emptied_directories=(),
+           relocation_inventory=None, migration_notes=()):
     """Store a complete, worktree-bound edit batch without asking or applying it."""
     if (source not in SOURCES or not isinstance(source_ref, str) or not source_ref.strip()
             or len(source_ref) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in source_ref)):
@@ -446,11 +548,24 @@ def submit(root, *, deliverable, source, source_ref, edits, by=None, archive=(),
         paths = layout(root, proposed_config)
         edits += archive_edits(edits, archive, paths[2], source, source_ref)
         edits = decode_edits([asdict(edit) for edit in edits])
-        validate_edits(edits, source, paths, checker)
+        file_moves = file_moves or {}
+        validate_guide_anchors(guide_anchors, source, edits)
+        directory_moves = relocation.directory_targets(emptied_directories, file_moves, old_rules_path, paths[0])
+        validate_file_moves(file_moves, old_rules_path, source, paths[0], edits, guide_anchors, directory_moves)
+        if relocation.emptied_directories(root, file_moves, old_rules_path) != list(emptied_directories):
+            raise StaleProposal('the directories emptied by relocation changed since preview')
+        validate_edits(edits, source, paths, checker, file_moves, guide_anchors, directory_moves)
         payload = {'scope': scope_for(root, repo), 'deliverable': deliverable, 'source': source,
                    'source_ref': source_ref, 'config_hash': text_hash(config), 'checker': checker,
                    'edits': [asdict(edit) | {'before_hash': text_hash(edit.before),
                                             'after_hash': text_hash(edit.after)} for edit in edits]}
+        if file_moves:
+            payload.update(file_moves=file_moves, old_rules_path=old_rules_path,
+                           emptied_directories=list(emptied_directories), relocation_inventory=relocation_inventory)
+        if guide_anchors:
+            payload['guide_anchors'] = guide_anchors
+        if migration_notes:
+            payload['migration_notes'] = list(migration_notes)
         preflight(root, payload, edits)
         batch_digest = digest(json_bytes(payload))
         identifier = question_id(batch_digest)
@@ -482,7 +597,9 @@ def review(proposal, edits):
     if 'issued_owner' in proposal:
         owner = json.dumps(proposal['issued_owner'], ensure_ascii=False) if proposal['issued_owner'] else 'unconfigured'
         question += f'\nConfigured owner at issuance: {owner}.'
-    patch = render_diff(edits)
+    if payload.get('migration_notes'):
+        question += '\n\n' + '\n'.join(payload['migration_notes'])
+    patch = render_diff(edits, payload.get('file_moves'))
     if patch and len(patch) <= 2000:
         question += '\n\n' + patch
     return question
@@ -618,13 +735,48 @@ def write_edit(root, edit):
         os.fsync(parent)
 
 
+def write_relocation(root, old, new):
+    # Create the destination with the original permissions and keep the source
+    # until the rewritten destination is safely in place.
+    with target_parent(root, old.path) as (source, old_name):
+        with target_parent(root, new.path, create=True) as (destination, new_name):
+            current, _ = read_at(destination, new_name)
+            if current is None:
+                if read_at(source, old_name)[0] != old.before:
+                    raise StaleProposal(f'{old.path} changed during relocation')
+                os.link(old_name, new_name, src_dir_fd=source, dst_dir_fd=destination, follow_symlinks=False)
+                os.fsync(destination)
+    write_edit(root, Edit(new.path, old.before, new.after))
+    write_edit(root, old)
+
+
+def finish_relocations(root, payload):
+    if 'emptied_directories' in payload:
+        directories = {PurePosixPath(path) for path in payload['emptied_directories']}
+    else:
+        base = PurePosixPath(payload['old_rules_path'])
+        directories = {parent for old in payload['file_moves'] for parent in PurePosixPath(old).parents
+                       if parent.is_relative_to(base)}
+    for directory in sorted(directories, key=lambda path: (-len(path.parts), path.as_posix())):
+        with target_parent(root, directory.as_posix()) as (parent, name):
+            if parent is not None:
+                with suppress(FileNotFoundError):
+                    try:
+                        os.rmdir(name, dir_fd=parent)
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                            raise
+                    else:
+                        os.fsync(parent)
+
+
 def proposal_apply(root, identifier):
     root, common, repo = store.context(Path(root))
     directory = store.board_directory()
     # Persist the journal before the first write. The second transaction holds
     # the same project lock over all revalidation and filesystem writes.
     for apply in (False, True):
-        declined = False
+        error = None
         with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
             proposal = lookup(data, identifier)
             payload = proposal['payload']
@@ -645,22 +797,43 @@ def proposal_apply(root, identifier):
                 choice = owner_choice(question, proposal, configured_owner(root, common))
             if choice == 'No' and status == 'asked':
                 finish(data, proposal, item, question, 'declined')
-                declined = True
+                error = ValueError('instruction proposal was declined')
             elif choice != 'Yes':
                 raise ValueError('application requires Yes from the configured owner or explicit owner record')
             else:
-                preflight(root, payload, edits, recovering=status == 'applying')
-                if apply:
+                try:
+                    preflight(root, payload, edits, recovering=status == 'applying')
+                except StaleProposal as exc:
+                    if not payload.get('file_moves'):
+                        raise
+                    # Preserve a journal if an interrupted application may
+                    # already have changed the checkout.
+                    if status == 'applying' and any(snapshot_hash(root, edit.path) != text_hash(edit.before)
+                                                   for edit in edits):
+                        raise
+                    finish(data, proposal, item, question, 'invalidated', note_suffix='before relocation. New preview required.')
+                    error = StaleProposal(f'{exc}\nRun a new preview before requesting approval.')
+                if error is None and apply:
+                    moves = payload.get('file_moves', {})
+                    if moves:
+                        by_path = {edit.path: edit for edit in edits}
+                        for old, new in moves.items():
+                            write_relocation(root, by_path[old], by_path[new])
+                    moved_paths = moves.keys() | set(moves.values())
                     for edit in edits:
-                        write_edit(root, edit)
+                        if edit.path not in moved_paths:
+                            write_edit(root, edit)
                     for edit in edits:
                         if read_text(root, edit.path) != edit.after:
                             raise StaleProposal(f'{edit.path} changed during application')
+                    if moves:
+                        finish_relocations(root, payload)
                     finish(data, proposal, item, question, 'applied')
                     return summary(proposal)
-                proposal.update(status='applying', journal_answer=question['answer'])
-        if declined:
-            raise ValueError('instruction proposal was declined')
+                if error is None and status == 'asked':
+                    proposal.update(status='applying', journal_answer=question['answer'])
+        if error is not None:
+            raise error
 
 
 def check_abandoned(root, scope, repo):
@@ -784,7 +957,7 @@ def run_command(args):
             if args.proposal_command == 'proposal-show':
                 proposal = lookup(data, args.id)
                 require_scope(proposal['payload'], scope_for(root, repo))
-                sys.stdout.write(review(proposal, []) + '\n\n' + render_diff(exact_edits(proposal['payload'])))
+                sys.stdout.write(review(proposal, []) + '\n\n' + render_diff(exact_edits(proposal['payload']), proposal['payload'].get('file_moves')))
                 return 0
             result = [summary(lookup(data, key)) for key in data.get(QUEUE, {})]
         print(json.dumps(result, ensure_ascii=False))

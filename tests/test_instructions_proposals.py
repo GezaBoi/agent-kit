@@ -453,6 +453,135 @@ esac
         self.proposal('proposal-apply', identifier)
         self.assertTrue((self.root/'handbook/start.md').is_file())
 
+    def test_migration_relocation_moves_tracked_sheets_only_after_owner_yes(self):
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/nested/build.md) |\n')
+        (self.root/'CLAUDE.md').write_text('@AGENTS.md\n\n## Setup\n\nRead the hook settings.\n')
+        sheet = self.root/'docs/topics/nested/build.md'
+        sheet.parent.mkdir(parents=True)
+        sheet.write_text('# Build\n')
+        config = self.root/'.agent-kit-instructions.toml'
+        config.write_text('rules_path = "docs/rules"\n\n[legacy_ceiling_bytes]\n"docs/topics/nested/build.md" = 15000\n')
+        (self.root/'README.md').write_text('[Build](docs/topics/nested/build.md#build) and [Setup](CLAUDE.md#setup).\n'
+                                          '[Topics](docs/topics/) and [Nested](docs/topics/nested/).\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review', '--rename', 'nested/build.md=compile.md',
+                                       '--migrate-claude'))
+        self.assertIn('proposal', plan, plan['notes'])
+        identifier = plan['proposal']['id']
+        self.assertTrue(sheet.is_file())
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+        self.next()
+        self.assertIn('docs/topics/nested/build.md', self.proposal('proposal-show', identifier))
+        self.proposal('proposal-apply', identifier, ok=False)
+        self.assertTrue(sheet.is_file())
+        self.reply(identifier)
+        self.proposal('proposal-apply', identifier)
+        self.assertFalse((self.root/'docs/topics').exists())
+        self.assertEqual((self.root/'docs/rules/nested/compile.md').read_text(), '# Build\n')
+        self.assertIn('docs/rules/nested/compile.md#build', (self.root/'README.md').read_text())
+        self.assertIn('[Setup](AGENTS.md#setup)', (self.root/'README.md').read_text())
+        self.assertIn('[Topics](docs/rules/) and [Nested](docs/rules/nested/)', (self.root/'README.md').read_text())
+        self.assertIn('"docs/rules/nested/compile.md" = 15000', config.read_text())
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+        self.proposal('proposal-apply', identifier)
+
+    def test_interrupted_relocation_resumes_from_the_original_destination_text(self):
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/build.md) |\n')
+        sheet = self.root/'docs/topics/build.md'
+        sheet.parent.mkdir(parents=True)
+        sheet.write_text('# Build\n\n[Setup](../setup.md#setup).\n')
+        (self.root/'docs/setup.md').write_text('# Setup\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review', '--rename', 'build.md=advanced/build.md'))
+        identifier = plan['proposal']['id']
+        self.next()
+        answer = self.reply(identifier)['question']['answer']
+        self.change_state(lambda data: data['instruction_proposals'][identifier].update(
+            status='applying', journal_answer=answer))
+        target = self.root/'docs/rules/advanced/build.md'
+        target.parent.mkdir(parents=True)
+        os.link(sheet, target)
+        self.proposal('proposal-apply', identifier)
+        self.assertFalse(sheet.exists())
+        self.assertEqual(target.read_text(), '# Build\n\n[Setup](../../setup.md#setup).\n')
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+
+    def test_relocation_preserves_index_changes_made_after_approval(self):
+        source = self.root/'docs/topics/build.md'
+        source.parent.mkdir(parents=True)
+        source.write_text('# Build\n')
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/build.md) |\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review'))
+        identifier = plan['proposal']['id']
+        self.next()
+        self.reply(identifier)
+        staged = self.command('git', 'hash-object', '-w', '--stdin', input='# Newer staged revision\n').strip()
+        self.git('update-index', '--add', '--cacheinfo', f'100644,{staged},docs/rules/build.md')
+        before = self.git('ls-files', '--stage')
+        self.proposal('proposal-apply', identifier)
+        self.assertEqual(self.git('ls-files', '--stage'), before)
+        self.assertEqual(self.git('show', ':docs/rules/build.md'), '# Newer staged revision\n')
+        self.assertEqual((self.root/'docs/rules/build.md').read_text(), '# Build\n')
+
+    def approved_relocation(self, *, journaled=False):
+        source = self.root/'docs/topics/build.md'
+        source.parent.mkdir(parents=True)
+        source.write_text('# Build\n')
+        (self.root/'AGENTS.md').write_text('## Task guides\n\n| Task | Guide |\n| --- | --- |\n'
+                                         '| Build | [Build](docs/topics/build.md) |\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Topic guides')
+        plan = json.loads(self.command(SOURCE/'agent-kit', 'instructions', 'plan', '--json', '--submit',
+                                       '--deliverable', 'review'))
+        identifier = plan['proposal']['id']
+        self.next()
+        answer = self.reply(identifier)['question']['answer']
+        if journaled:
+            self.change_state(lambda data: data['instruction_proposals'][identifier].update(
+                status='applying', journal_answer=answer))
+        return identifier
+
+    def assert_relocation_invalidated_without_writes(self, identifier, message):
+        def working_files():
+            return {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*')
+                    if path.is_file() and ('.git' not in path.relative_to(self.root).parts
+                                           or path == self.root/'.git/index')}
+
+        before = working_files()
+        error = self.proposal('proposal-apply', identifier, ok=False)
+        self.assertRegex(error, message)
+        self.assertIn('new preview', error)
+        self.assertEqual(working_files(), before)
+        self.assertFalse((self.root/'docs/rules').exists())
+        self.assertEqual(json.loads(self.board_file().read_text())['instruction_proposals'][identifier]['status'],
+                         'invalidated')
+
+    def test_relocation_rechecks_ignored_destinations_after_approval(self):
+        identifier = self.approved_relocation()
+        (self.root/'.gitignore').write_text('/docs/rules/\n')
+        self.assert_relocation_invalidated_without_writes(identifier, r'ignored.*docs/rules/build\.md')
+
+    def test_relocation_rejects_inbound_paths_added_after_approval(self):
+        identifier = self.approved_relocation()
+        (self.root/'README.md').write_text('[Build](docs/topics/build.md)\n')
+        self.git('add', 'README.md')
+        self.assert_relocation_invalidated_without_writes(identifier, r'README\.md:1')
+
+    def test_relocation_revalidates_inbound_paths_before_the_first_journaled_write(self):
+        identifier = self.approved_relocation(journaled=True)
+        (self.root/'README.md').write_text('[Open [build guide]](docs/topics/build.md)\n')
+        self.assert_relocation_invalidated_without_writes(identifier, r'README\.md:1')
+
 
 if __name__ == '__main__':
     unittest.main()

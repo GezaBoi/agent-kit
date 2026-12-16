@@ -41,6 +41,7 @@ class DuplicateDecisionID(ValueError):
 @dataclass(frozen=True)
 class Settings:
     rules_path: str = 'docs/rules'
+    keep_existing_rules_path: bool = False
     root_budget_bytes: int = 8192
     warning_percent: int = 95
     decisions_path: str = 'docs/decisions/instructions.json'
@@ -51,10 +52,10 @@ class Settings:
     legacy_ceiling_bytes: dict[str, int] = field(default_factory=dict)
 
 
-def git_output(root, *args):
+def git_output(root, *args, data=None):
     env = {key: value for key, value in os.environ.items() if key not in GIT_CONTEXT}
     env['GIT_OPTIONAL_LOCKS'] = '0'
-    return subprocess.run(['git', '-C', str(root), *args], env=env, capture_output=True, check=True).stdout
+    return subprocess.run(['git', '-C', str(root), *args], env=env, input=data, capture_output=True, check=True).stdout
 
 
 def worktree_root(directory):
@@ -97,7 +98,10 @@ def load_settings(root, required=True):
     if not path.is_file():
         raise ValueError(f'expected a regular file: {CONFIG_NAME}')
     with path.open('rb') as stream:
-        values = tomllib.load(stream)
+        return parse_settings(root, tomllib.load(stream))
+
+
+def parse_settings(root, values):
     unknown = values.keys() - Settings.__dataclass_fields__.keys()
     if unknown:
         raise ValueError(f'{CONFIG_NAME} has unknown settings: {", ".join(sorted(unknown))}')
@@ -105,6 +109,8 @@ def load_settings(root, required=True):
 
 
 def validate_settings(root, settings):
+    if type(settings.keep_existing_rules_path) is not bool:
+        raise ValueError('keep_existing_rules_path must be a boolean')
     for field in ('rules_path', 'decisions_path', 'archive_path'):
         value = getattr(settings, field)
         if not isinstance(value, str) or not value.strip():
@@ -180,6 +186,8 @@ def decision_records(root, settings):
 
 def config_text(settings):
     values = asdict(settings)
+    if not values['keep_existing_rules_path']:
+        values.pop('keep_existing_rules_path')
     ceilings = values.pop('legacy_ceiling_bytes')
     text = ''.join(f'{key} = {json.dumps(value, ensure_ascii=False)}\n' for key, value in values.items())
     if ceilings:
@@ -187,6 +195,13 @@ def config_text(settings):
             f'{json.dumps(name, ensure_ascii=False)} = {ceiling}\n'
             for name, ceiling in sorted(ceilings.items()))
     return text
+
+
+def relocated_ceilings(ceilings, moves):
+    relocated = {moves.get(path, path): limit for path, limit in ceilings.items()}
+    if len(relocated) != len(ceilings):
+        raise ValueError('a moved sheet would overwrite an existing legacy byte ceiling')
+    return relocated
 
 
 def root_text(project_overview=None, rules_path=Settings.rules_path):

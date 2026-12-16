@@ -9,6 +9,8 @@
 - Scheduled worktree cleanup applies repository modes and archives eligible worktrees with recovery refs. Archive verifies the actual origin default branch, published commits, workspace identity, agents, terminals, and processes. Review previews include affected agents, and explicit archive can evacuate ignored data with a manifest.
 - Paseo agent archive recognizes closed descendants and can proceed when all descendants are closed.
 - Use the stable agent-kit link for managed Impeccable hooks and discover Python from a portable entry point. Document macOS and Linux prerequisites and add an isolated setup smoke matrix.
+- Preview moving routed topic sheets into `docs/rules`, with optional renames or an explicit option to retain their directory. Preserve byte ceilings and rebase supported Markdown links, images, and guide anchors. Block moves on Git-ignored destinations, unresolved path names in Git-visible text, or inbound paths that change after review. Approved moves leave the Git index untouched.
+- Exclude shared managed blocks and private root overrides verified against their local sync receipts from project instruction checks. Check tracked, unverified, and modified overrides as project text.
 
 # 0.9.14
 
