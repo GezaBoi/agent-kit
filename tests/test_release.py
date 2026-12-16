@@ -26,7 +26,8 @@ SECRET = 'fixture-credential-never-echo'
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='agent-kit-release-test-')
+        # This fixture enrolls repositories as ordinary durable checkouts.
+        temp = tempfile.TemporaryDirectory(prefix='agent-kit-release-test-', dir=Path.home())
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         self.source = self.base/'source'

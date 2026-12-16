@@ -917,14 +917,20 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
 
     def test_error_isolation_and_detached_reachability(self):
         good = self.worktree('good'); bad = self.worktree('bad')
-        (bad/'.git').write_text('gitdir: /missing/janitor-test-git\n')
+        gitfile = bad/'.git'
+        original = gitfile.read_bytes()
+        gitfile.write_text('gitdir: /missing/janitor-test-git\n')
         detached = self.worktree('detached', detached=True); self.commit(detached)
-        result=self.cli(self.repo,'--json',ok=False)
-        self.assertEqual(result.returncode,0)
-        v={Path(r['path']).name:r for r in json.loads(result.stdout)['worktrees']}
-        self.assertEqual(v['good']['verdict'], 'auto')
-        self.assertEqual(v['bad']['verdict'], 'error')
-        self.assertNotEqual(v['detached']['verdict'], 'auto')
+        failure = self.cli(self.repo, '--json', ok=False)
+        self.assertEqual(failure.returncode, 2)
+        payload = json.loads(failure.stdout)
+        self.assertIn(str(bad), payload['error'])
+        self.assertEqual(payload['worktrees'], [])
+        gitfile.write_bytes(original)
+        report = json.loads(self.cli(self.repo, '--json').stdout)
+        rows = {Path(row['path']).name: row for row in report['worktrees']}
+        self.assertEqual(rows[good.name]['verdict'], 'auto')
+        self.assertNotEqual(rows[detached.name]['verdict'], 'auto')
 
     def test_dry_run_and_cap_with_no_force(self):
         for n in range(3): self.worktree(f'clean{n}')
