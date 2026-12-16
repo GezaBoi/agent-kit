@@ -94,9 +94,16 @@ class InstructionsProposalsTest(unittest.TestCase):
             self.assertIn(fragment, question['text'])
         self.assertIn('+Updated', self.proposal('proposal-show', first))
         self.assertIn('owner', self.proposal('proposal-apply', first, ok=False))
-        self.reply(first)
+        projected = self.reply(first)['question']['answer']
+        self.assertIn('by_identity', projected)
         self.assertEqual((self.root/'AGENTS.md').read_text(), 'Original\n')
         self.proposal('proposal-apply', first)
+        saved = json.loads(self.board_file().read_text())
+        journal = saved['instruction_proposals'][first]['journal_answer']
+        stored = saved['items']['review']['questions'][0]['answer']
+        self.assertEqual(journal, stored)
+        self.assertNotIn('by_identity', journal)
+        self.assertNotEqual(journal, projected)
         self.assertEqual((self.root/'AGENTS.md').read_text(), 'Updated\n')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
 
