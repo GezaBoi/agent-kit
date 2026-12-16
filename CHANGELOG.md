@@ -6,6 +6,8 @@
 - Show outside waits in Work Board and the CLI, queue local check-ins for their assigned agents, and send configurable quiet-hours digests for aging unanswered questions.
 - Add `agent-kit release prepare TAG --branch BRANCH` to merge approved branches into a local candidate and run the complete combined gate. Keep a bounded private log and report failing unittest names. Run the gate on committed inputs so local overlays stay out of the test tree.
 - Add `agent-kit release abort TAG` to back up an unpublished recovery record, restore the authorized release edits, and return local main to live origin/main before a release commit exists.
+- Scheduled worktree cleanup applies repository modes and archives eligible worktrees with recovery refs. Archive verifies the actual origin default branch, published commits, workspace identity, agents, terminals, and processes. Review previews include affected agents, and explicit archive can evacuate ignored data with a manifest.
+- Paseo agent archive recognizes closed descendants and can proceed when all descendants are closed.
 
 # 0.9.14
 

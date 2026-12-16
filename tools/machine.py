@@ -74,6 +74,16 @@ def disposable(data):
     return janitor_paths(data, 'disposable')
 
 
+def worktree_cleanup_mode(data):
+    policy = data.get('worktree_cleanup', {})
+    if not isinstance(policy, dict) or set(policy) - {'mode'}:
+        raise ValueError('worktree_cleanup must be a table containing only mode')
+    mode = policy.get('mode', 'auto')
+    if mode not in ('auto', 'report-only', 'off'):
+        raise ValueError('worktree_cleanup.mode must be auto, report-only or off')
+    return mode
+
+
 def janitor_paths(data, key):
     value = data.get(key, [])
     if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip()
@@ -89,7 +99,7 @@ def private_overlay_path(common):
     return config_dir()/'overlays'/(hashlib.sha256(str(common).encode()).hexdigest()[:24]+'.toml')
 
 
-def project_overlay_path(root, common, *, entry=None):
+def project_overlay_path(root, common, *, entry=None, primary_only=False):
     """Resolve the same overlay for reading and for project-level updates."""
     config = root/'agent-kit.toml'
     if entry is None:
@@ -99,6 +109,9 @@ def project_overlay_path(root, common, *, entry=None):
         config = private_overlay_path(common)
         if not config.exists():
             raise ValueError('private project overlay is missing; run agent-kit sync')
+    elif primary_only:
+        if entry and (entry.get('mode') != 'shared' or not config.is_file()):
+            raise ValueError('primary shared project overlay is missing or its registry entry is invalid')
     elif not config.exists():
         # A linked checkout may have no overlay of its own. Prefer the registry's
         # shared checkout, then the canonical checkout for an ordinary repository.
@@ -108,8 +121,8 @@ def project_overlay_path(root, common, *, entry=None):
     return config
 
 
-def _project_overlay_for(root, common):
-    config = project_overlay_path(root, common)
+def _project_overlay_for(root, common, *, primary_only=False):
+    config = project_overlay_path(root, common, primary_only=primary_only)
     return tomllib.loads(config.read_text()) if config.exists() else {}
 
 
@@ -124,7 +137,7 @@ def impeccable_policy(overlay):
     return value
 
 
-def project_context(cwd=None, *, git_executable='git', overlay=None):
+def project_context(cwd=None, *, git_executable='git', overlay=None, check_evidence=True, primary_only=False):
     """Common Git directory is identity; overlay project is a display name, never a key."""
     import subprocess
     cwd = Path(cwd or Path.cwd()).resolve()
@@ -136,16 +149,17 @@ def project_context(cwd=None, *, git_executable='git', overlay=None):
         return result.stdout.strip() if result.returncode == 0 else None
     common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
     root = git('rev-parse', '--show-toplevel')
-    if not common or not root:
+    if not common or (not root and git('rev-parse', '--is-bare-repository') != 'true'):
         return {'id': 'directory:'+str(cwd), 'name': cwd.name, 'max': default, 'overlay': {}}
     common = str(Path(common).resolve())
-    root = Path(root)
-    data = _project_overlay_for(root, common) if overlay is None else overlay
+    root = Path(root or common)
+    data = _project_overlay_for(root, common, primary_only=primary_only) if overlay is None else overlay
+    worktree_cleanup_mode(data)
     for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
     if 'auto_evacuate' in data and type(data['auto_evacuate']) is not bool:
         raise ValueError('auto_evacuate must be a boolean')
-    if 'evidence_dir' in data:
+    if check_evidence and 'evidence_dir' in data:
         evidence_directory(data, root)
     impeccable_policy(data)
     pr_size(data)

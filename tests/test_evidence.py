@@ -120,12 +120,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue((destination/'logs/link').is_symlink())
         self.assertIn(' 5 "logs/run.txt"', (destination/'MANIFEST.sha256').read_text())
 
-    def direct(self, tree, data):
+    def direct(self, tree, data, **options):
         import argparse
         from tools import worktrees as w
         return ev.evacuate(self.repo, w.linked_row(self.repo, tree),
             argparse.Namespace(dry_run=False, audit_log=self.audit, reason='test'), data,
-            base='origin/main',kit=set(),prs=[],extra=[],cwds=None)
+            base='origin/main',kit=set(),prs=[],extra=[],cwds=None, **options)
 
     def test_copy_and_failure(self):
         data = self.overlay()
@@ -156,17 +156,61 @@ class EvidenceTests(unittest.TestCase):
         self.agent('active',tree,status='running')
         self.assertIn('blocked',self.cli('evacuate',tree,ok=False).stderr)
 
-    def test_janitor_gating_cap(self):
-        tree = self.worktree('auto')
-        self.logs(tree)
+    def test_archive_evacuates_unknown_ignored_data_with_manifest(self):
         self.overlay()
-        self.assertNotIn('action',self.rows()['auto'])
-        self.overlay(auto_evacuate=True)
-        row=self.rows()['auto']
-        self.assertIn('would evacuate 1 files',row['action'])
-        result=self.cli(self.repo,'--archive','--max-evacuate-bytes','1','--json',ok=False)
-        self.assertIn('byte cap exceeded',result.stdout)
+        tree = self.worktree('evacuate-and-archive')
+        self.logs(tree)
+        (tree/'.venv').mkdir()
+        (tree/'.venv/module').write_text('regenerable')
+        args = ('archive', tree, '--abandoned', '--reason', 'retain evidence',
+                '--evacuate', '--audit-log', self.audit, '--json')
+        row, = json.loads(self.cli(*args, '--dry-run').stdout)['worktrees']
+        self.assertEqual(row['action'], 'would-archive')
+        self.assertEqual(row['evacuated_files'], 1)
         self.assertTrue((tree/'logs/run.txt').exists())
+        self.assertFalse(self.audit.exists())
+        self.assertFalse((self.base/'evidence').exists())
+
+        row, = json.loads(self.cli(*args).stdout)['worktrees']
+        destination = Path(row['evidence'])
+        self.assertFalse(tree.exists())
+        self.assertEqual((destination/'logs/run.txt').read_text(), 'proof')
+        self.assertIn('logs/run.txt', (destination/'MANIFEST.sha256').read_text())
+        self.assertFalse((destination/'.venv').exists())
+
+    def test_evacuation_refuses_changed_archive_identity_before_moving(self):
+        from tools import worktrees as w
+        tree = self.worktree('changed-identity')
+        self.logs(tree)
+        data = self.overlay()
+        with patch.dict(os.environ, self.env):
+            row = w.linked_row(self.repo, tree)
+            with self.assertRaisesRegex(ValueError, 'changed before evacuation'):
+                self.direct(tree, data, expected=(row['HEAD'], 'previous-branch', None))
+        self.assertTrue((tree/'logs/run.txt').exists())
+        self.assertFalse((self.base/'evidence').exists())
+
+    def test_auto_only_never_evacuates_review_candidates(self):
+        self.overlay(auto_evacuate=True)
+        tree = self.worktree('ignored-evidence')
+        self.logs(tree)
+        row = self.rows('--archive', '--auto-only', '--audit-log', self.audit)[tree.name]
+        self.assertEqual(row['verdict'], 'review')
+        self.assertNotIn('action', row)
+        self.assertTrue((tree/'logs/run.txt').exists())
+        self.assertFalse((self.base/'evidence').exists())
+        self.assertFalse(self.audit.exists())
+
+    def test_legacy_auto_evacuate_setting_never_moves_ignored_data(self):
+        tree = self.worktree('review-data')
+        self.logs(tree)
+        self.overlay(auto_evacuate=True)
+        for flags in ((), ('--auto-only',)):
+            row = self.rows('--archive', '--audit-log', self.audit, *flags)[tree.name]
+            self.assertEqual(row['verdict'], 'review')
+            self.assertNotIn('action', row)
+            self.assertTrue((tree/'logs/run.txt').exists())
+            self.assertFalse(self.audit.exists())
 
     def test_secret_basenames_and_overlay(self):
         tree = self.worktree('nested')
@@ -229,7 +273,7 @@ class EvidenceTests(unittest.TestCase):
         remaining=w.ignored_paths(tree,['logs/'],set(),[],preserve=['logs/.venv/**'])
         self.assertTrue(any('.venv' in name for name in remaining[0]))
 
-    def test_blocked_dry_run_reports_sizes_and_auto_archive(self):
+    def test_blocked_dry_run_reports_sizes_and_explicit_archive(self):
         self.overlay(auto_evacuate=True)
         tree=self.worktree('blocked-plan')
         self.logs(tree)
@@ -240,7 +284,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('would evacuate 2 files',result.stdout)
         self.assertTrue((tree/'logs/.env.production').exists())
         (tree/'logs/.env.production').unlink()
-        result=self.cli(self.repo,'--archive','--json')
+        result=self.cli('archive',tree,'--abandoned','--reason','retain evidence','--evacuate','--json',
+                        '--audit-log', self.audit)
         row=json.loads(result.stdout)['worktrees'][0]
         self.assertEqual(row['action'],'archived')
         self.assertFalse(tree.exists())

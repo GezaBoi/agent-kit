@@ -440,9 +440,10 @@ agents are excluded. Reparent changes only unarchived direct children via Paseo
 argv and rereads records to verify each update; any failure exits nonzero.
 The successor must be outside the old parent's descendant tree to avoid cycles;
 move a successor created under the predecessor to its intended parent first.
-Archiving cascades to children and may kill running processes. Archive refuses
-while unarchived descendants remain and prints the reparent command. Explicit
-`--force-cascade` prints the affected descendants before archiving anyway.
+Archiving cascades to children and may kill running processes. Archive can
+proceed when every unarchived descendant is closed. If a descendant has any
+other or unknown status, archive refuses and prints the reparent command.
+`--force-cascade` lists the affected descendants before proceeding.
 Messaging children does not protect them. Record errors fail closed; these
 checks are a snapshot, so avoid concurrent child creation during succession.
 
@@ -935,55 +936,87 @@ to link it yourself. `/o <deliverable>` starts with that item.
 ## Worktree cleanup
 
 ```sh
-agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main]
+agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main] [--auto-only]
 ```
 
-Classification is read-only by default. `auto` requires a clean tracked/untracked
-state, only disposable ignored paths, HEAD reachable from a surviving ref, no
-running/initializing agent or orchestrator, and at least
-24 quiet hours (latest agent activity or HEAD commit time). A merged/closed PR
-qualifies. A no-PR branch needs seven quiet days and a HEAD contained in a
-remote-tracking ref or already integrated into the base by ancestry or patch
-equivalence. An open PR never qualifies.
-Non-auto worktrees quiet for three days enter `review`; newer ones stay `keep`.
-Tune these thresholds with `--auto-hours`, `--no-pr-days`, and `--review-days`;
-`--limit` controls the archive cap (1–20).
-A broken worktree gets `error` and does not stop its neighbors. GitHub PR metadata
-is bounded and cached per repository for each scan; unavailable GitHub emits a
-warning and falls back to Git merge evidence. When the bounded PR list is truncated,
-matched evidence remains usable; unmatched branches use that fallback.
-PR evidence must match both branch
-and HEAD ancestry, which handles squash merges without accepting reused branches.
-An open PR on the same branch also blocks cleanup when the local HEAD is ahead
-or diverged. Hidden index entries (assume-unchanged/skip-worktree) block cleanup.
-A live process with its working directory inside the worktree blocks both auto
-archive and explicit abandonment. The janitor excludes its own PID, uses
-`lsof` with a timeout, and blocks cleanup if the lookup fails. It refreshes
-the process check immediately before cleanup. The scan skips blocking
-filesystem lookups on remote mounts. A worktree on or containing an excluded
-mount stays blocked with `cannot verify processes`.
-Children in the same workspace add no parent blocker. Children in other workspaces
-block while running/initializing or unarchived and active within the last 24 hours;
-older idle/closed children do not block. Activity inside the workspace still updates
-its quiet time, and orchestrators always block.
+Inventory is read-only. Add `--auto-only` to see which worktrees pass automatic
+archive checks. The repository overlay selects the scheduled cleanup mode.
+
+```toml
+[worktree_cleanup]
+mode = "auto"
+```
+
+- `auto` is the default and permits automatic archive of eligible worktrees.
+- `report-only` keeps classification and reporting active while leaving the
+  checkout, its workspace, and agents in place.
+- `off` skips worktree scanning and cleanup for the repository.
+
+JSON reports the selected `cleanup_mode`. Explicit abandonment and evacuation
+remain available in every mode.
 
 ```sh
-agent-kit worktrees /path/to/repo --archive --dry-run
-agent-kit worktrees /path/to/repo --archive
+agent-kit worktrees /path/to/repo --auto-only --json
+agent-kit worktrees /path/to/repo --archive --dry-run --json
 agent-kit worktrees archive /path/to/worktree --abandoned --reason "superseded by PR 42"
 ```
 
-`--archive` rechecks every `auto` candidate immediately before acting, with a
-default cap of 20 per run. Paseo-owned worktrees use `paseo workspace archive`;
-others use `git worktree remove` without force, then prune. Paseo archives agents
-and removes the owned directory, including ignored files. The Git branch stays.
-The nightly runner initially uses report-only mode; deployment is a separate step.
+Automatic archive requires a named linked worktree, a clean Git index and
+working tree, and ignored files limited to built-in regenerable tooling and
+generated agent-kit files. The explicit-archive disposal overrides remain
+available for manual review. Locked worktrees, the primary
+checkout, the origin default branch checkout, detached HEADs, and open PRs stay
+out. Hidden index entries (assume-unchanged or skip-worktree) block cleanup.
+Tracked submodules require explicit review because they can hold independent
+Git data.
+A live origin lookup establishes the default branch and published branch refs
+without fetching or updating local refs. HEAD must be in the default branch by
+ancestry, or published to an origin branch and matched commit by commit against
+the default branch using both Git cherry and whitespace-sensitive patch IDs.
+A fresh origin tip that is unavailable locally needs manual review. A merged PR
+alone is insufficient evidence.
 
-For weekly `review` items, the project orchestrator commits/pushes/opens a PR for
-valuable work, confirms abandoned work with the command above, and asks the owner
-only when it cannot judge. Explicit abandonment refuses blockers and unknown
-ignored data. Each non-disposable ignored path requires a matching explicit
-`--discard '<glob>'`; discarded ignored data is not included in the snapshot.
+An open Paseo terminal blocks by workspace ID or working directory. Running or
+initializing agents, orchestrators, and agents with uncertain state or a
+conflicting workspace and cwd also block cleanup. Idle or closed agents in the
+workspace can be included in archive. Previews list persisted and user-visible
+agents. Paseo manages its own ephemeral internal helpers.
+An unarchived child outside the workspace blocks automatic archive, since Paseo
+can detach or archive it when archiving its parent.
+Unknown process, agent, terminal, or workspace state blocks automatic cleanup.
+`lsof` checks for a process cwd in the worktree and scans shortlisted worktrees
+for open files. These checks cover processes visible to the local cleanup user.
+Worktrees on remote filesystems or containing a mountpoint stay blocked.
+
+Non-auto worktrees quiet for three days enter `review`. Newer ones stay `keep`.
+PR-bearing worktrees need 24 quiet hours. Those without a PR need seven days.
+Tune these thresholds with `--auto-hours`, `--no-pr-days`, and `--review-days`.
+JSON includes `lock_reason` and a disposable count that omits synced files.
+Add `--disposable-details` to see the full disposable inventory.
+
+`--archive` applies the automatic criteria with or without `--auto-only`. It
+attempts up to 20 archives per run. On every scheduled run, including the first
+after an upgrade, the runner writes and prints the exact worktree and agent
+preview before archive actions. Automation should repeat
+`--expect-worktree JSON` with each preview row's `path`, `head`, `branch`,
+`workspace`, and optional `agent_ids` from `archive_agents`. A changed identity
+or agent list blocks that attempt. `--only-worktree PATH` remains available for
+filtering by path. Automatic cleanup rechecks the facts after creating
+`refs/agent-kit/auto/<branch>-<UTC timestamp>`. Restore the recorded HEAD with
+`git worktree add --detach /safe/new/path <recovery-ref>`. The Git branch stays.
+
+Paseo-owned worktrees use workspace archive. Unmanaged worktrees use non-forced
+Git worktree removal. If Paseo leaves the directory in place, the result records
+a partial failure with the recovery ref. Automatic cleanup leaves ambiguous data
+for review and skips broad worktree pruning.
+
+The project orchestrator reviews new or changed findings from the scheduled
+runner, commits/pushes/opens a PR for valuable work, and confirms abandoned work
+with the command above. It asks the owner when it cannot judge. Explicit abandonment refuses blockers and unknown
+ignored data. Use `--evacuate` to retain ignored data in the configured
+`evidence_dir` with a SHA-256 manifest, or `--discard '<glob>'` for explicitly
+approved deletion. Both can be used together. Evacuation saves data outside
+the Git snapshot, and the snapshot excludes discarded ignored data.
 Dirty/untracked files are saved using a temporary Git index to a snapshot commit
 on `refs/agent-kit/abandoned/<branch-or-detached>-<UTC timestamp>`, without moving
 HEAD or the branch. Detached HEADs receive a recovery ref too. The command prints
@@ -993,9 +1026,24 @@ until recovery is understood. No `git stash` is used.
 
 The append-only audit at `~/.local/state/agent-kit/janitor/archive.jsonl` records
 time, repository, path, branch, HEAD, decision/reason and `$PASEO_AGENT_ID`.
+Automatic archive records also retain the workspace ID, affected agent IDs,
+and the Git recovery command.
 
 Use `disposable = ["qa-artifacts/**"]` to opt into regenerating ignored paths.
-Defaults cover common build and dependency caches. Use
+The ignored defaults match these directory or file names at any depth.
+
+- Dependencies and tool state include `.venv`, `venv`, `node_modules`,
+  `__pycache__`, `site-packages`, `__pypackages__`, `uv-cache`, `.uv-cache`,
+  `.gradle`, `.swiftpm`, `.tox`, `.nox`, and `.dart_tool`.
+- Caches include `.cache`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
+  `.turbo`, `.vite`, `.parcel-cache`, `.sass-cache`, and `.zig-cache`.
+- Build and coverage outputs include `.next`, `.nuxt`, `.svelte-kit`, `.build`,
+  `DerivedData`, `dist`, `build`, `target`, `coverage`, `htmlcov`, `.coverage`,
+  `*.tsbuildinfo`, and `.DS_Store`.
+
+The root `.husky/_` generated launcher directory is also disposable. Use
+`--no-default-discard` on explicit archive or evacuation to handle all those
+paths as ignored data. Project-specific `disposable` policy still applies. Use
 `preserve = ["apple/build/**"]` to treat ignored release evidence as data even
 inside a default build directory or a path covered by `disposable` or a kit
 exclusion. Use `disposable_if_identical = [".env.local"]` to compare an ignored
@@ -1150,15 +1198,11 @@ hash-verified before source deletion. Secret-like paths (`.env`, `.env.*`,
 `never_evacuate` matches refuse the whole evacuation and remain blocking.
 Agents, processes, locks and uncertain discovery also block evacuation.
 
-With `auto_evacuate = true` and `evidence_dir`, janitor `--archive` first
-evacuates candidates whose only remaining reason is ignored data, reclassifies,
-and archives only `auto` candidates. `--max-evacuate-bytes` defaults to 50 GB
-(decimal) per run. Report-only and `--dry-run` print planned files and GB without
-moving files. Evacuations and byte counts go to the existing janitor JSONL audit.
+Use `worktrees archive --abandoned --evacuate` to archive a reviewed worktree
+and retain its ignored data in one command. Existing `auto_evacuate` settings
+are accepted for compatibility. Evacuation now requires an explicit command.
 
-Regenerable components also include `uv-cache`, `.uv-cache`, `site-packages`,
-and `__pypackages__` anywhere in an ignored path (as with `.venv` and `venv`).
-`preserve` still wins. Never write caches or virtualenvs into the evidence
+Never write caches or virtualenvs into the evidence
 directory; leave `UV_CACHE_DIR` at its shared default. Evacuation leaves disposable
 ignored trees in the worktree for archive deletion and records them under
 `# discarded: reproducible environment` in the manifest, with byte sizes and the
