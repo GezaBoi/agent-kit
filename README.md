@@ -830,8 +830,10 @@ When all remaining work is waiting outside, `derived.outside_only` is true
 and the stale sweep skips the deliverable.
 
 Record the reply with `board outside-answer DELIVERABLE q-N --text "REPLY"`.
-Omit `q-N` for a standalone wait. Add `--handoff` to return the decision to
-the owner. If a standalone owner wait already exists, the handoff creates an
+Omit `q-N` for a standalone wait. You can also put the reply after the
+deliverable or question ID. For a standalone reply that looks like a question ID,
+use `--text`. Add `--handoff` to return the decision to the owner.
+If a standalone owner wait already exists, the handoff creates an
 independent owner question. Every reply keeps its person, text, recorder and time in
 `outside_answers` as `person`, `text`, `by`, and `at`. The `answer` field
 continues to record the owner decision.

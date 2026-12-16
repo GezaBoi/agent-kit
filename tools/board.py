@@ -1026,8 +1026,10 @@ def parser():
     withdraw.add_argument('question_id', type=slug)
     main_text(withdraw, '--reason')
     outside_reply = mutation('outside-answer', outside_answer)
-    outside_reply.add_argument('question_id', nargs='?', metavar='QUESTION_ID')
-    main_text(outside_reply, '--text', fallback='question_id')
+    outside_reply.add_argument('question_id', nargs='?', metavar='QUESTION_ID',
+                               help='omit for a standalone wait')
+    main_text(outside_reply, '--text', fallback='question_id',
+              help_text='reply text, required for a standalone reply that looks like a question ID')
     outside_reply.add_argument('--handoff', action='store_true', help='send the question or wait back to the owner')
     confirm = mutation('confirm', confirm_question)
     confirm.add_argument('question_id', type=slug, metavar='QUESTION_ID')
@@ -1713,6 +1715,9 @@ def parse_cli(argv):
         try:
             if fallback and (candidate := getattr(args, fallback)) is not None:
                 if positional is None and named is None:
+                    if fallback == 'question_id' and store.SLUG.fullmatch(candidate):
+                        command.error('reply text is missing. Supply text after the question ID, '
+                                      'or use --text for a standalone reply.')
                     positional = convert(candidate)
                     setattr(args, fallback, None)
                 else:

@@ -913,6 +913,18 @@ esac
         self.assertEqual(result['waiting_on_others'], [])
         self.assertEqual(result['outside_answers'][0]['text'], 'Room two is reserved')
 
+    def test_outside_answer_requires_explicit_text_for_an_ambiguous_reply(self):
+        self.board('add', 'Venue review')
+        item = self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d',
+                          '--reason', 'Find a room')['item']
+        for value in ('q-1', 'access'):
+            with self.subTest(value=value):
+                self.assertIn('--text', self.rejected('outside-answer', 'work', value))
+                self.assertEqual(self.board('show', 'work')['item'], item)
+        result = self.board('outside-answer', 'work', '--text', 'access')['item']
+        self.assertEqual(result['waiting_on_others'], [])
+        self.assertEqual(result['outside_answers'][-1]['text'], 'access')
+
     def test_guarded_done_cannot_hide_active_outside_wait_and_withdrawal_clears_projection(self):
         self.board('add', 'Venue review')
         self.board('waiting', 'work', '--reason', 'Approve signage')
