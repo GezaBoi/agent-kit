@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from tools import board_store, impeccable, machine_setup
+from tools import board_store, command_link, impeccable, machine_setup
 from tools.impeccable_files import CLAUDE_AGENTS, CODEX_FILES, SKILL_FILES
 from tools.setup_agent import BuiltinSteps, SetupStop, Step
 
@@ -136,21 +136,23 @@ def verified_runtime(downloads, target):
     return {**cli, impeccable.ENGINE: engine}
 
 
-def runner(root, *, replace=False):
-    # Use absolute, local executables for the trusted definition. The child
-    # always sees the registry used by setup, including private project overlays.
-    config = shlex.quote(str(root.parent))
-    return f'AGENT_KIT_CONFIG_HOME={config} ' + ('exec ' if replace else '') + shlex.join([
-        str(Path(sys.executable).resolve(strict=True)), '-EB', str(Path(__file__).resolve().parents[1] / 'sync.py'),
-    ])
+def runner(root, launcher, background):
+    # Use the approved Python entry point independently of the hook's project and shell.
+    environment = {
+        'AGENT_KIT_CONFIG_HOME': str(root.parent),
+        **background,
+    }
+    assignments = ' '.join(f'{name}={shlex.quote(value)}' for name, value in environment.items())
+    return f'{assignments} exec {shlex.quote(str(launcher))}'
 
 
-def hooks_for(provider, root, git):
+def hooks_for(provider, command, git):
     state = shlex.quote(str(board_store.board_directory().parents[1]))
-    command = f'XDG_STATE_HOME={state} {runner(root)} _impeccable-hook {provider} {shlex.quote(git)}'
+    command = f'XDG_STATE_HOME={state} {command} _impeccable-hook {provider} {shlex.quote(git)}'
     if provider == 'codex':
         codex_home = shlex.quote(str(machine_setup.locations()[0]['codex'].parent))
         command = f'CODEX_HOME={codex_home} {command}'
+    command = shlex.join(['/bin/sh', '-c', command])
     edit = 'Edit|Write' if provider == 'claude' else 'Edit|Write|apply_patch'
     return {
         'PostToolUse': [{'matcher': edit, 'hooks': [{'type': 'command', 'command': command, 'timeout': 5}]}],
@@ -158,12 +160,12 @@ def hooks_for(provider, root, git):
     }
 
 
-def hook_settings(before, provider, root, git, *, installed=False):
+def hook_settings(before, provider, command, git, *, installed=False):
     settings = machine_setup.json_object(before.data, 'provider hook settings')
     hooks = settings.setdefault('hooks', {})
     if not isinstance(hooks, dict):
         raise SetupStop('Repair the provider’s hooks settings before applying Impeccable.')
-    for event, managed in hooks_for(provider, root, git).items():
+    for event, managed in hooks_for(provider, command, git).items():
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list) or not all(isinstance(group, dict) for group in groups):
             raise SetupStop('Repair the provider’s hook event entries before applying Impeccable.')
@@ -177,7 +179,7 @@ def hook_settings(before, provider, root, git, *, installed=False):
     return machine_setup.Snapshot(machine_setup.json_bytes(settings), 0o600 if before.mode is None else before.mode)
 
 
-def skill_payload(archive, provider, directory, root):
+def skill_payload(archive, provider, directory, runner_command):
     prefix = '.claude' if provider == 'claude' else '.agents'
     prefix += '/skills/impeccable/'
     names = [name for name in archive.namelist() if name.startswith(prefix)
@@ -201,7 +203,7 @@ def skill_payload(archive, provider, directory, root):
             content = content.replace(f'{prefix}{LAUNCHER}'.encode(),
                                       shlex.quote(str(directory / LAUNCHER)).encode())
         elif name == LAUNCHER:
-            command = f'{runner(root, replace=True)} _impeccable-skill {provider} "$@"'
+            command = f'{runner_command} _impeccable-skill {provider} "$@"'
             content = f'#!/bin/sh\n{command}\n'.encode()
         yield skill_key(provider, name), machine_setup.Snapshot(content, 0o700 if name == LAUNCHER else 0o600)
     if provider == 'claude':
@@ -240,13 +242,22 @@ def plan(session):
     git_path = shutil.which('git')
     if not git_path:
         raise SetupStop('Git is unavailable for the managed Impeccable hooks. Restore it and replan.')
-    git = str(Path(git_path).resolve(strict=True))
+    if not Path(git_path).is_absolute():
+        raise SetupStop('Select Git from an absolute PATH directory before setting up Impeccable.')
+    git = git_path
+    try:
+        launcher = command_link.installed_launcher(Path(__file__).resolve().parents[1] / 'agent-kit')
+        background = command_link.background_environment()
+        command = runner(root, launcher, background)
+    except ValueError as error:
+        raise SetupStop(str(error)) from None
     downloads = sources(target)
     review = {
         'skill_release': VERSION, 'engine_version': ENGINE_VERSION, 'sources': downloads,
         'private_install': str(root), 'private_home': str(root / 'home'), 'node': node, 'git': git,
+        'command_link': str(launcher), 'python': background['AGENT_KIT_PYTHON'],
         'providers': {provider: {'skill': str(directory), 'hooks': str(targets[f'impeccable-{provider}-hooks']),
-                                 'events': list(hooks_for(provider, root, git))}
+                                 'events': list(hooks_for(provider, command, git))}
                       for provider, directory in directories.items()},
         'hook_scope': 'User hooks require an effective design.impeccable = true and the project owner’s Yes in Work Board.',
         'detector_fallback': 'Run agent-kit impeccable detect on changed UI files before finishing.',
@@ -288,7 +299,7 @@ def plan(session):
     hook_before = {name: machine_setup.snapshot(targets[name]) for name in hook_names}
     for provider, directory in directories.items():
         check_skill_dir(directory, skill_files(provider))
-    hook_after = {name: hook_settings(hook_before[name], provider, root, git, installed=receipt.data is not None)
+    hook_after = {name: hook_settings(hook_before[name], provider, command, git, installed=receipt.data is not None)
                   for name, provider in hook_names.items()}
     if receipt.data is not None:
         saved = machine_setup.json_object(receipt.data, 'Impeccable install receipt')
@@ -302,7 +313,7 @@ def plan(session):
     if any(snapshot.data is not None for snapshot in managed.values()):
         raise SetupStop('An earlier Impeccable setup has files without a receipt. Review its guarded rollback first.')
     fingerprint = {
-        'runner': runner(root),
+        'runner': command,
         'before': {name: snapshot.fingerprint() for name, snapshot in {**managed, **hook_before}.items()},
         'hooks': {name: snapshot.fingerprint() for name, snapshot in hook_after.items()},
         'targets': {name: str(targets[name]) for name in (*managed, *hook_before, RECEIPT)},
@@ -326,7 +337,7 @@ def plan(session):
             runtime = verified_runtime(downloads, target)
             with zipfile.ZipFile(io.BytesIO(download(downloads['skill']))) as archive:
                 payload = dict(entry for provider, directory in directories.items()
-                               for entry in skill_payload(archive, provider, directory, root))
+                               for entry in skill_payload(archive, provider, directory, command))
             payload.update({name: machine_setup.Snapshot(runtime[file], 0o700 if file == impeccable.ENGINE else 0o600)
                             for name, file in runtime_names.items()})
         except SetupStop:

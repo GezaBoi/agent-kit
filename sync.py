@@ -36,7 +36,8 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train'}
+CURRENT_COMMANDS = {'sync', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
+                    '_impeccable-hook', '_impeccable-skill'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
 def git(repo, *args, check=True, executable='git'):
@@ -190,7 +191,7 @@ def check_hooks(repo, common):
     destination = common/'agent-kit-hooks'
     if destination.exists() and not (common/'agent-kit-hook.json').exists(): raise ValueError('unmanaged hook dispatcher directory')
 
-def install_hooks(repo, common, kit):
+def install_hooks(repo, common, kit, python):
     check_hooks(repo, common)
     destination = common/'agent-kit-hooks'
     current = git(repo,'config','--local','--get','core.hooksPath',check=False)
@@ -214,7 +215,7 @@ def install_hooks(repo, common, kit):
         if hook != 'post-checkout' and not (prior.is_file() and os.access(prior,os.X_OK)):
             (destination/hook).unlink(missing_ok=True)
             continue
-        script = '#!/bin/sh\nexec ' + shlex.join([sys.executable,str(kit/'sync.py'),'_hook',str(meta),hook]) + ' "$@"\n'
+        script = '#!/bin/sh\nexec ' + shlex.join([python, '-EsB', str(kit/'sync.py'), '_hook', str(meta), hook]) + ' "$@"\n'
         atomic(destination/hook,script); (destination/hook).chmod(0o755)
     git(repo,'config','--local','core.hooksPath',str(destination))
 
@@ -277,7 +278,11 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
                 old_state = {'outputs': {name: digest(value.encode()) for name, value in previous.items()}}
     validate_write(repo,out,mode == 'private',old_state,fresh_shared=fresh_shared)
     remove_guide = obsolete_guide(repo,out,mode == 'private',old_state,fresh_shared=fresh_shared)
-    if mode == 'private': check_hooks(repo,common)
+    if mode == 'private':
+        check_hooks(repo, common)
+        if register:
+            from tools.command_link import background_python
+            python = background_python()
     if mode == 'shared':
         if replace_vendor is not None:
             replace_vendor(kit, vendor)
@@ -303,7 +308,7 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
         root = registered_repo or str(repo)
         registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':root}
         save_registry(registry)
-        if mode == 'private': install_hooks(repo,common,kit)
+        if mode == 'private': install_hooks(repo, common, kit, python)
 
 
 def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False, *, first_overlay=None):
@@ -330,14 +335,15 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
             kit, manifest = snapshot(source,version)
         prepared = prepare_sync(repo, common, mode, kit, config, first_overlay=first_overlay)
         if materialize:
-            registered_repo = entry.get('repo')
+            registered_repo = None
         elif mode == 'private':
             registered_repo = str(registered_root(common, entry.get('repo', repo), fallback=repo))
         else:
             # Shared overlays belong to the checkout where the manual sync ran.
             registered_repo = str(repo)
         write_sync(repo, common, mode, kit, manifest, registry, prepared,
-                   keep_overlay=keep_overlay, registered_repo=registered_repo)
+                   register=not materialize, keep_overlay=keep_overlay or (materialize and overlay_path.exists()),
+                   registered_repo=registered_repo)
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
     if mode == 'private' and not materialize:
         print('Private installation is a one-time human/orchestrator step: it installs local Git hooks. New worktrees are materialized automatically; agents need no follow-up sync.')

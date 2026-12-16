@@ -156,9 +156,9 @@ paseo plugin reload work-board
 paseo plugin ls work-board
 ```
 
-The daemon needs to be able to read and execute the `agent-kit` launcher. If the clone
-is outside the daemon’s `PATH`, set `[work_board].agent_kit` in the daemon user’s
-`machine.toml` to the absolute path of the launcher inside the clone. See the
+The daemon needs to be able to read and execute the `agent-kit` launcher. If the installed
+link is outside the daemon’s `PATH`, set `[work_board].agent_kit` in the daemon
+user’s `machine.toml` to the absolute path of the link. See the
 [configuration and delivery settings](../README.md#work-board).
 
 Create the user-level skill links. The loop preserves any entries already in your
@@ -227,7 +227,6 @@ them and asks the person responsible for the machine to approve the plan before 
 it. It then checks the project and reports its findings. Continue in the chat with the
 [first conversation](#meet-your-orchestrator).
 
-
 ### Choose the repository cleanup mode
 
 Scheduled worktree cleanup defaults to `auto` for enrolled repositories when the
@@ -243,3 +242,41 @@ Set the project overlay to `report-only` for reports without automatic archive,
 or `off` to skip cleanup entirely. Preview the current results with
 `agent-kit worktrees /path/to/repo --archive --dry-run --json`. Explicit cleanup
 remains available in every mode. See the [worktree cleanup guide](../README.md#worktree-cleanup).
+
+## Fresh-install smoke test
+
+Run this from a checkout containing the smoke script. Set `KIT_SOURCE` to the
+public repository URL. The script clones the source into a fresh user home for
+each of Claude-only, Codex-only, and mixed setup. Git, Python 3.11+, Node.js,
+npm, the npm distribution of Paseo 0.21.3 or later, and both provider CLIs must be on PATH for the full
+matrix. Use `--preset claude`, `--preset codex`, or `--preset mixed` to run a
+single row.
+
+```sh
+python3 tests/smoke_install.py --source "$KIT_SOURCE"
+```
+
+The smoke test follows the manual install above, initializes project
+instructions with `agent-kit instructions init`, runs private sync and doctor
+in the primary and linked worktrees, and writes and reads a goal-linked item
+through the Work Board CLI and the plugin's workspace RPC. It installs the
+plugin in a separate foreground Paseo daemon using a private Unix socket with the relay
+disabled. Each case cleans up its own daemon and files. Provider discovery and
+configuration run without sign-in, model calls, or the Paseo desktop UI.
+The script uses the source's release tag by default. To test an unpublished
+commit, pass an absolute path to a local clone or Git bundle as `--source`
+and a reachable `--ref`. The test tags that commit inside its disposable clone.
+
+For Linux, run the same matrix in a disposable Debian container. This example
+installs the prerequisites inside the container.
+
+```sh
+docker run --rm --init -e KIT_SOURCE \
+  --mount "type=bind,source=$PWD,target=/suite,readonly" \
+  node:22-bookworm /bin/sh -ec '
+    apt-get update -qq
+    apt-get install -y -qq python3
+    npm install --global @getpaseo/cli@0.21.3 @openai/codex@0.177.4 @anthropic-ai/claude-code@2.1.347
+    python3 /suite/tests/smoke_install.py --source "$KIT_SOURCE"
+  '
+```

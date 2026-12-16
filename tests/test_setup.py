@@ -261,8 +261,9 @@ class SetupTests(unittest.TestCase):
                 for file in step['review'].get('files', []):
                     self.assertTrue(Path(file.pop('destination')).is_relative_to(self.home))
             if step['id'] == 'impeccable-install':
-                step['review'].pop('node', None)
-                for key in ('private_install', 'private_home'):
+                for key in ('node', 'git', 'python'):
+                    step['review'].pop(key, None)
+                for key in ('private_install', 'private_home', 'command_link'):
                     if key in step['review']:
                         self.assertTrue(Path(step['review'].pop(key)).is_relative_to(self.home))
                 for row in step['review'].get('providers', {}).values():
@@ -559,6 +560,14 @@ else:
                         DO_NOT_TRACK='0', IMPECCABLE_NO_TELEMETRY='0',
                         IMPECCABLE_NO_UPDATE_CHECK='0', TEST_IMPECCABLE_UNRELATED='keep')
         interview = self.impeccable_interview(providers)
+        self.assertEqual(self.impeccable_fixture_plan(interview)['impeccable-install']['state'], 'blocked')
+        subprocess.run([ROOT / 'agent-kit', 'link', '--apply'], env=self.env, check=True, capture_output=True)
+        python = node.with_name('python3')
+        old_python = python.with_name('python-old')
+        for path in (old_python, python.with_name('python-new')):
+            path.symlink_to(sys.executable)
+        python.symlink_to(old_python.name)
+        self.env.pop('AGENT_KIT_PYTHON')
         claude_hooks = self.claude / 'settings.json'
         codex_hooks = Path(self.env['CODEX_HOME']) / 'hooks.json'
         codex_config = codex_hooks.with_name('config.toml')
@@ -597,6 +606,9 @@ else:
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertEqual((root / 'home').stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.impeccable_fixture_plan(interview)['impeccable-install']['state'], 'complete')
+        python.unlink()
+        python.symlink_to('python-new')
+        old_python.unlink()
         self.assertEqual(codex_config.read_text(), 'approval_policy = "on-request"\n')
         self.assertEqual(other_skill.read_text(), 'Existing skill.\n')
         cli = self.cli('impeccable', 'detect', '--json', 'fixture.css')
@@ -607,6 +619,13 @@ else:
         self.cli('impeccable', 'detect', '--json', 'fixture.css', status=2)
         node.unlink()
         node.symlink_to(approved_node.name)
+
+        # Existing definitions keep working when the approved link is repaired
+        # after a checkout move, including a provider with a minimal PATH.
+        command_link = self.home / '.local/bin/agent-kit'
+        command_link.unlink()
+        command_link.symlink_to(self.source / 'agent-kit')
+        provider_env = {**self.env, 'PATH': os.defpath, 'AGENT_KIT_PYTHON': '/missing/python3'}
 
         common = self.git(self.project, 'rev-parse', '--absolute-git-dir')
         private_overlay = self.config / 'overlays' / (hashlib.sha256(common.encode()).hexdigest()[:24] + '.toml')
@@ -622,7 +641,7 @@ else:
             self.assertTrue(definitions['custom'])
             self.assertEqual(definitions['hooks']['Stop'][0], json.loads(original)['hooks']['Stop'][0])
             launcher = skill_dirs[provider] / 'scripts/impeccable'
-            skill_run = subprocess.run([launcher, 'context'], env=self.env, cwd=self.project,
+            skill_run = subprocess.run([launcher, 'context'], env=provider_env, cwd=self.project,
                                        text=True, capture_output=True, check=True, timeout=10)
             self.assertEqual(json.loads(skill_run.stdout)['skill'], str(skill_dirs[provider]))
             self.assertEqual(json.loads(skill_run.stdout)['provider'], 'claude-code' if provider == 'claude' else 'codex')
@@ -634,6 +653,9 @@ else:
                 if tool:
                     self.assertIn(tool, group['matcher'])
                 command = group['hooks'][0]['command']
+                self.assertIn(str(self.home / '.local/bin/agent-kit'), command)
+                self.assertNotIn(str(ROOT), command)
+                self.assertNotIn(str(old_python), command)
                 payload = {'hook_event_name': event, 'cwd': str(self.project),
                            'session_id': 'example', 'stop_hook_active': False}
                 if provider == 'claude' and tool:
@@ -643,7 +665,7 @@ else:
                         '*** Begin Patch\n*** Update File: fixture.css\n@@\n+body{}\n*** End Patch\n'})
 
                 def invoke(data, **overrides):
-                    return subprocess.run(['/bin/sh', '-c', command], input=data, env={**self.env, **overrides},
+                    return subprocess.run(['/bin/sh', '-c', command], input=data, env={**provider_env, **overrides},
                                           cwd=self.project, text=True, capture_output=True,
                                           check=True, timeout=10)
 
@@ -730,6 +752,10 @@ else:
     @unittest.skipUnless(os.environ.get('AGENT_KIT_TEST_IMPECCABLE_DOWNLOAD') == '1'
                          or os.environ.get('AGENT_KIT_TEST_IMPECCABLE_ARCHIVES'), 'requires pinned release archives')
     def test_impeccable_pinned_rehearsal(self):
+        if os.environ.get('AGENT_KIT_TEST_IMPECCABLE_ARCHIVES'):
+            subprocess.run([ROOT / 'agent-kit', 'link', '--apply'], env=self.env, check=True, capture_output=True)
+        else:
+            self.cli('link', '--apply')
         node = shutil.which('node')
         self.assertIsNotNone(node)
         (self.base / 'bin/node').symlink_to(node)
@@ -957,7 +983,7 @@ def steps(session):
         self.assertTrue((self.config / 'setup-completed').is_file())
         after = machine.read_text()
         self.assertIn(before.split('send')[1], after)
-        self.assertEqual(tomllib.loads(after)['work_board']['agent_kit'], str(self.source / 'agent-kit'))
+        self.assertEqual(tomllib.loads(after)['work_board']['agent_kit'], str(self.home / '.local/bin/agent-kit'))
         self.assertFalse(tomllib.loads(after)['work_board']['send'])
         self.assertEqual(stat.S_IMODE(machine.stat().st_mode), 0o640)
         self.assertEqual(self.git(self.project, 'status', '--porcelain'), '')

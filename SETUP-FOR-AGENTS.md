@@ -66,7 +66,7 @@ private, and be the workspace of the current session. If it does not exist,
 ask the owner before creating it. For example:
 
 ```sh
-mkdir -m 700 /Users/me/.local/share/agent-kit/control
+mkdir -m 700 "$HOME/.local/share/agent-kit/control"
 ```
 
 Then explain the scaffold plan and request approval for its step.
@@ -105,7 +105,7 @@ fields are valid. `extensions` is optional:
   "owner_name": "Project Owner",
   "providers": ["codex"],
   "projects": [
-    {"path": "/Users/me/project-a"}
+    {"path": "/path/to/project-a"}
   ]
 }
 ```
@@ -117,7 +117,7 @@ owner-approved optional extension configuration can look like this:
 ```json
 {
   "orchestrator": {
-    "control_dir": "/Users/me/.local/share/agent-kit/control",
+    "control_dir": "/path/to/agent-kit/control",
     "provider": "codex/example-model"
   },
   "efficiency": {
@@ -191,14 +191,21 @@ Before an owner approves an efficiency operation, disclose its actual scope:
   to the verified active Main Orchestrator. Schedule removal is a separate
   action in Paseo. Explain the recipient and schedule shown in the plan.
 
-Each selected efficiency operation has its own preview and approval. Leave
+Apply `command-link` before installing the quota LaunchAgent or weekly schedule. Each selected efficiency operation has its own preview and approval. Leave
 unselected operations disabled. Do not describe the separate uninstall or
 schedule removal as a general rollback facility.
 
 ### Impeccable hooks and removal
 
-The managed launchers use the absolute path of the approved durable checkout.
-Keep that checkout at the same location while the extension is installed.
+Apply `command-link` before `impeccable-install`. The user hooks and skill
+launchers call the approved `~/.local/bin/agent-kit` link. Setup records the
+entry point for Python without following its symlinks, so provider shells can
+use it with a minimal environment. Put a stable `python3` on an absolute PATH
+directory, or set `AGENT_KIT_PYTHON` to a stable absolute path before setup. If you
+move the checkout, verify where the link points and recreate it from the new
+checkout using the link setup step. Existing hooks that call Python or
+`sync.py` directly can be replaced using the installation's guarded rollback
+followed by a newly approved `impeccable-install`.
 The managed hooks check the effective agent-kit overlay for the Git worktree,
 including its registered private overlay. Automatic checks require both
 `[design]` with `impeccable = true` and the project owner's matching **Yes**

@@ -1,22 +1,27 @@
 #!/bin/sh
 found='no usable python3'
-for candidate in "${AGENT_KIT_PYTHON:-}" "$(command -v python3)" /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+for candidate in "${AGENT_KIT_PYTHON:-}" "$(command -v python3)"; do
     [ -f "$candidate" ] && [ -x "$candidate" ] || continue
     case "$candidate" in */*) ;; *) candidate=./$candidate ;; esac
-    if version=$("$candidate" -c 'import sys; print("{}.{} at {}".format(*sys.version_info[:2], sys.executable)); sys.exit(sys.version_info < (3, 11))' 2>/dev/null); then
+    if version=$("$candidate" -IB -c 'import sys; print("{}.{} at {}".format(*sys.version_info[:2], sys.executable)); sys.exit(sys.version_info < (3, 11))' 2>/dev/null); then
+        runtime_flag=
+        case "${1:-}" in
+            _impeccable-hook|_impeccable-skill) runtime_flag=-EsB ;;
+        esac
         if [ -L "$0" ]; then
-            AGENT_KIT_LAUNCHED_BY_RUNNER=1 exec "$candidate" -c '
+            AGENT_KIT_LAUNCHED_BY_RUNNER=1 exec "$candidate" -IB -c '
 import os
 from pathlib import Path
 import sys
 
 script = Path(sys.argv[1]).resolve().with_name("sync.py")
-os.execv(sys.executable, [sys.executable, str(script), "_launch", *sys.argv[2:]])
-' "$0" "$@"
+flags = [sys.argv[2]] if sys.argv[2] else []
+os.execv(sys.executable, [sys.executable, *flags, str(script), "_launch", *sys.argv[3:]])
+' "$0" "$runtime_flag" "$@"
         fi
-        AGENT_KIT_LAUNCHED_BY_RUNNER=1 exec "$candidate" "$(dirname "$0")/sync.py" "$@"
+        AGENT_KIT_LAUNCHED_BY_RUNNER=1 exec "$candidate" ${runtime_flag:+"$runtime_flag"} "$(dirname "$0")/sync.py" "$@"
     fi
     if [ "$found" = 'no usable python3' ] && [ -n "$version" ]; then found=$version; fi
 done
-printf '%s\n' "agent-kit needs Python 3.11+ (found $found); set AGENT_KIT_PYTHON or put Homebrew python3 on PATH" >&2
+printf '%s\n' "agent-kit needs Python 3.11+ (found $found); set AGENT_KIT_PYTHON or put Python 3.11+ on PATH" >&2
 exit 2
