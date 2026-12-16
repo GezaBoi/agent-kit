@@ -1,5 +1,6 @@
 """Release acceptance scenarios through real CLI commands and isolated Git repositories."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -150,11 +152,12 @@ class ReleaseTests(unittest.TestCase):
     def seen(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
-    def scheduler(self, body, *, project_max=0):
+    def scheduler(self, body, *, project_max=0, machine_max=None):
         scheduler = self.fake/'scheduler'
-        self.config.mkdir()
+        self.config.mkdir(exist_ok=True)
+        default = project_max if machine_max is None else machine_max
         (self.config/'machine.toml').write_text(
-            f'heavy_scheduler = {json.dumps(str(scheduler))}\n[heavy]\nproject_max = {project_max}\n')
+            f'heavy_scheduler = {json.dumps(str(scheduler))}\n[heavy]\nproject_max = {default}\n')
         self.script(scheduler,
                     '[ "$1" = "--project" ] && [ "$2" = "$PWD/.git" ] && '
                     f'[ "$5" = "--project-max" ] && [ "$6" = "{project_max}" ] && '
@@ -330,6 +333,842 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn('timed out', run.stdout + run.stderr)
         self.assertEqual(self.seen(), ['scheduler'])
 
+    def test_failed_gate_reports_failed_tests_and_keeps_a_private_bounded_log(self):
+        (self.source/'tests'/'test_noise.py').write_text(
+            'import unittest\n'
+            'class Noise(unittest.TestCase):\n'
+            '    def test_red(self):\n'
+            '        print("output-prefix" + "x" * (1024 * 1024))\n'
+            f'        self.fail({SECRET!r})\n')
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        result = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn('test_noise.Noise.test_red', result.stderr)
+        logs = list(self.data.glob('release-gates/**/*.log'))
+        self.assertEqual(len(logs), 1)
+        log, = logs
+        self.assertIn(str(log), result.stderr)
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        self.assertLess(log.stat().st_size, 1024 * 1024)
+        output = log.read_text()
+        self.assertIn(SECRET, output)
+        self.assertNotIn('output-prefix', output)
+
+    def test_release_gate_uses_tracked_inputs_despite_an_untracked_overlay(self):
+        self.scheduler('shift 8\nexec "$@"\n')
+        (self.source/'tests'/'test_isolated.py').write_text(
+            'from pathlib import Path\n'
+            'assert not Path("agent-kit.toml").exists()\n'
+            'assert not Path("__pycache__/owner-data").exists()\n')
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        (self.source/'agent-kit.toml').write_text('invalid-local-overlay\n')
+        (self.source/'__pycache__').mkdir(exist_ok=True)
+        local_file = self.source/'__pycache__'/'owner-data'
+        local_file.touch()
+        result = self.release('--branch', 'candidate', '--apply', '--yes')
+        self.assertIn('untracked agent-kit.toml', result.stdout)
+        self.assertEqual(self.seen(), ['scheduler', 'gate'])
+        self.assertEqual((self.source/'agent-kit.toml').read_text(), 'invalid-local-overlay\n')
+        self.assertTrue(local_file.exists())
+
+    def test_abort_restores_live_main_and_backs_up_the_unpublished_journal(self):
+        candidate = self.branch('candidate')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        pending = self.source/'.git'/f'agent-kit-release-{TAG}.json'
+        journal = pending.read_bytes()
+        self.git('add', 'CHANGELOG.md')
+        index = self.source/'.git'/'index'
+        upstream = self.base/'upstream'
+        self.git('clone', self.origin, upstream)
+        (upstream/'upstream.txt').touch()
+        self.commit('advance live main', cwd=upstream)
+        self.git('push', 'origin', 'main', cwd=upstream)
+        live = self.git('rev-parse', 'HEAD', cwd=upstream).stdout.strip()
+        self.git('branch', 'local-mirror', self.initial)
+        self.git('config', 'remote.origin.fetch', '+refs/heads/main:refs/heads/local-mirror')
+        index.chmod(0o664)
+        result = self.cli('release', 'abort', TAG)
+        self.assertEqual(stat.S_IMODE(index.stat().st_mode), 0o664)
+        self.assertIn(live, result.stdout)
+        backup, = list(pending.parent.glob(f'agent-kit-release-{TAG}.aborted-*.json'))
+        self.assertEqual(backup.read_bytes(), journal)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), live)
+        self.assertEqual(self.git('rev-parse', 'local-mirror').stdout.strip(), self.initial)
+        self.assertEqual(self.git('rev-parse', 'candidate').stdout.strip(), candidate)
+        self.assertIn(candidate, self.git('for-each-ref', '--format=%(objectname)',
+                                         f'refs/agent-kit/aborted/{TAG}').stdout)
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+        self.assertEqual((self.source/'VERSION').read_bytes(), b'0.9.2\n')
+        self.assertEqual((self.source/'CHANGELOG.md').read_bytes(), self.changelog)
+
+    def test_abort_refuses_a_release_commit_even_if_the_push_failed(self):
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        self.script(self.origin/'hooks/pre-receive', 'exit 1\n')
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        head = self.git('rev-parse', 'HEAD').stdout.strip()
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('release commit', result.stderr)
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), head)
+        self.assertTrue((self.source/'.git'/f'agent-kit-release-{TAG}.json').is_file())
+
+    def test_abort_preserves_unexpected_edits(self):
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        (self.source/'VERSION').write_text('0.9.99\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('approved release bytes', result.stderr)
+        self.assertEqual((self.source/'VERSION').read_text(), '0.9.99\n')
+
+    def test_abort_keeps_an_ignored_file_in_the_way_of_live_main(self):
+        (self.source/'artifact').write_text('tracked\n')
+        self.commit('live tracks an artifact')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        self.git('rm', 'artifact')
+        self.commit('remove artifact from candidate')
+        candidate = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        (self.source/'.git'/'info'/'exclude').write_text('artifact\n')
+        (self.source/'artifact').write_text('owner data\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('blocks safe restoration', result.stderr)
+        self.assertEqual((self.source/'artifact').read_text(), 'owner data\n')
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), candidate)
+        self.assertTrue((self.source/'.git'/f'agent-kit-release-{TAG}.json').is_file())
+
+    def abort_race_fixture(self):
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+
+    def wrap_git(self, body):
+        script = self.base/'git-wrapper.py'
+        real_git = shutil.which('git')
+        script.write_text('import os, subprocess, sys\nfrom pathlib import Path\n'
+                          f'real_git = {real_git!r}\n' + body +
+                          '\nos.execv(real_git, [real_git, *sys.argv[1:]])\n')
+        self.script(self.fake/'git', f'exec {shlex.join((sys.executable, str(script)))} "$@"\n')
+
+    def inject_python(self, body):
+        (self.fake/'sitecustomize.py').write_text('import os\nfrom pathlib import Path\n' + body)
+        self.env['PYTHONPATH'] = str(self.fake)
+        self.addCleanup(self.env.pop, 'PYTHONPATH', None)
+
+    def test_abort_preserves_an_editor_save_during_displacement(self):
+        (self.source/'z.txt').write_text('live\n')
+        self.commit('add tracked file')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        (self.source/'z.txt').write_text('candidate\n')
+        self.commit('edit tracked file')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.inject_python('rename = os.rename\n'
+                           'def save_before_move(src, dst, *args, **kwargs):\n'
+                           '    if src == "z.txt" and ".agent-kit-abort-" in str(dst):\n'
+                           '        Path("z.txt").write_text("owner-only\\n")\n'
+                           '    return rename(src, dst, *args, **kwargs)\n'
+                           'os.rename = save_before_move\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn("an unexpected version of 'z.txt' is preserved", result.stderr)
+        self.assertEqual((self.source/'z.txt').read_text(), 'owner-only\n')
+        self.assertEqual(self.git('rev-parse', 'main').stdout, self.git('rev-parse', 'candidate').stdout)
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+        backups = [file.read_text() for spool in (self.source/'.git').glob('.agent-kit-abort-*')
+                   for file in spool.glob('old-*')]
+        self.assertIn('owner-only\n', backups)
+
+    def test_abort_retains_writes_to_an_open_displaced_original(self):
+        (self.source/'z.txt').write_text('live\n')
+        self.commit('add tracked file')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        (self.source/'z.txt').write_text('candidate\n')
+        self.commit('edit tracked file')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.inject_python('original = open("z.txt", "r+")\n'
+                           'replace = os.replace\n'
+                           'def save_to_original(src, dst, *args, **kwargs):\n'
+                           f'    if Path(dst).name == "agent-kit-release-{TAG}.json":\n'
+                           '        if \'\"completed\": true\' in Path(src).read_text():\n'
+                           '            original.write("owner-only\\n")\n'
+                           '            original.truncate()\n'
+                           '            original.flush()\n'
+                           '    return replace(src, dst, *args, **kwargs)\n'
+                           'os.replace = save_to_original\n')
+        result = self.cli('release', 'abort', TAG)
+        spool, = (self.source/'.git').glob('.agent-kit-abort-*')
+        self.assertIn(str(spool), result.stdout)
+        changes = json.loads((spool/'paths.json').read_text())
+        saved, = [spool/f'old-{change["slot"]}' for change in changes if change['name'] == 'z.txt']
+        self.assertEqual(saved.read_text(), 'owner-only\n')
+        self.assertEqual((self.source/'z.txt').read_text(), 'live\n')
+
+    def test_abort_retries_a_failed_final_index_install(self):
+        self.abort_race_fixture()
+        index = self.source/'.git'/'index'
+        self.inject_python('replace = os.replace\n'
+                           'def fail_index_install(src, dst, *args, **kwargs):\n'
+                           f'    if Path(dst) == Path({str(index)!r}) and Path(src).name == "index.lock":\n'
+                           '        raise OSError(5, "injected install failure")\n'
+                           '    return replace(src, dst, *args, **kwargs)\n'
+                           'os.replace = fail_index_install\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('could not finish the abort transaction', result.stderr)
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.initial)
+        self.assertTrue(index.with_name('index.lock').exists())
+        self.env.pop('PYTHONPATH')
+        self.cli('release', 'abort', TAG)
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+        self.assertFalse(index.with_name('index.lock').exists())
+
+    def test_abort_recovers_an_interrupted_private_checkout(self):
+        self.abort_race_fixture()
+        directory = self.source/'.git'
+        pending = directory/f'agent-kit-release-{TAG}.json'
+        state = json.loads(pending.read_text())
+        stage = directory/'agent-kit-abort-interrupted'
+        shadow = stage/'target'/'git'
+        shadow.mkdir(parents=True)
+        (shadow/'index.lock').touch()
+        (stage/'pending-index').touch()
+        os.link(stage/'pending-index', directory/'index.lock')
+        state['abort'] = {'source': state['plan']['candidate'], 'target': self.initial,
+                          'git_dir': str(directory), 'stage': stage.name}
+        pending.write_text(json.dumps(state))
+        with (stage/'lease').open('w') as active_writer:
+            fcntl.flock(active_writer, fcntl.LOCK_EX)
+            result = self.cli('release', 'abort', TAG, code=2)
+            self.assertIn('the private abort checkout is still running', result.stderr)
+            self.assertTrue((directory/'index.lock').exists())
+        self.git('remote', 'set-url', 'origin', self.base/'unavailable-origin.git')
+        self.cli('release', 'abort', TAG, code=2)
+        self.assertFalse((directory/'index.lock').exists())
+        self.assertFalse(stage.exists())
+        self.git('remote', 'set-url', 'origin', self.origin)
+        self.cli('release', 'abort', TAG)
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+
+    def test_abort_restores_paths_that_changed_between_files_and_directories(self):
+        (self.source/'file-path').write_text('live file\n')
+        (self.source/'directory-path').mkdir()
+        (self.source/'directory-path'/'nested.txt').write_text('live nested file\n')
+        self.commit('add paths with different types')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        (self.source/'file-path').unlink()
+        (self.source/'file-path'/'intermediate').mkdir(parents=True)
+        (self.source/'file-path'/'intermediate'/'nested.txt').write_text('candidate nested file\n')
+        shutil.rmtree(self.source/'directory-path')
+        (self.source/'directory-path').write_text('candidate file\n')
+        self.commit('swap path types')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.cli('release', 'abort', TAG)
+        self.assertEqual((self.source/'file-path').read_text(), 'live file\n')
+        self.assertEqual((self.source/'directory-path'/'nested.txt').read_text(), 'live nested file\n')
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+
+    def test_abort_restores_the_exact_spelling_of_case_only_renames(self):
+        (self.source/'lower.txt').write_text('live\n')
+        (self.source/'other.txt').write_text('same\n')
+        self.commit('add lowercase paths')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        for before, after in (('lower.txt', 'Lower.txt'), ('other.txt', 'Other.txt')):
+            self.git('mv', before, 'intermediate.txt')
+            self.git('mv', 'intermediate.txt', after)
+        (self.source/'Lower.txt').write_text('candidate\n')
+        self.commit('rename with and without a content change')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.cli('release', 'abort', TAG)
+        self.assertEqual({name for name in os.listdir(self.source) if name.lower() in ('lower.txt', 'other.txt')},
+                         {'lower.txt', 'other.txt'})
+        self.assertEqual((self.source/'lower.txt').read_text(), 'live\n')
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+
+    def test_abort_detects_an_ignored_file_in_a_directory_it_must_replace(self):
+        destination = self.source/'obstruction'
+        destination.write_text('live file\n')
+        self.commit('add live file')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        destination.unlink()
+        destination.mkdir()
+        (destination/'page').write_text('candidate child\n')
+        self.commit('change file to directory')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        (self.source/'.git'/'info'/'exclude').write_text('local.cache\n')
+        (destination/'local.cache').write_text('private data\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('obstruction/local.cache blocks safe restoration', result.stderr)
+        self.assertEqual((destination/'page').read_text(), 'candidate child\n')
+        self.assertEqual((destination/'local.cache').read_text(), 'private data\n')
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+        (destination/'local.cache').unlink()
+        self.inject_python('rmdir = os.rmdir\n'
+                           'def add_obstruction(path, *args, **kwargs):\n'
+                           '    if path == "obstruction":\n'
+                           '        Path("obstruction/local.cache").write_text("late private data\\n")\n'
+                           '    return rmdir(path, *args, **kwargs)\n'
+                           'os.rmdir = add_obstruction\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn("'obstruction' blocks safe restoration", result.stderr)
+        self.assertEqual((destination/'local.cache').read_text(), 'late private data\n')
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+        spool, = (self.source/'.git').glob('.agent-kit-abort-*')
+        manifest = json.loads((spool/'paths.json').read_text())
+        saved, = [spool/f'old-{change["slot"]}' for change in manifest if change['name'] == 'obstruction/page']
+        self.assertEqual(saved.read_text(), 'candidate child\n')
+
+    def test_abort_detects_an_ignored_file_in_a_case_aliased_directory(self):
+        (self.source/'folder').mkdir()
+        (self.source/'folder'/'page').write_text('live content\n')
+        if not (self.source/'Folder').exists():
+            self.skipTest('the fixture filesystem distinguishes directory case')
+        self.commit('add lowercase directory')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        self.git('mv', 'folder', 'intermediate-folder')
+        self.git('mv', 'intermediate-folder', 'Folder')
+        self.commit('change directory case')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        (self.source/'.git'/'info'/'exclude').write_text('local.cache\n')
+        (self.source/'Folder'/'local.cache').write_text('private data\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('Folder/local.cache blocks safe restoration', result.stderr)
+        self.assertEqual((self.source/'Folder'/'page').read_text(), 'live content\n')
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+
+    def test_abort_restores_a_tracked_unicode_name(self):
+        path = self.source/unicodedata.normalize('NFD', 'café.txt')
+        path.write_text('live\n')
+        self.git('config', 'core.precomposeUnicode', 'true')
+        self.commit('add Unicode path')
+        self.git('push', 'origin', 'main')
+        self.git('checkout', '-b', 'candidate')
+        path.write_text('candidate\n')
+        self.commit('change Unicode path')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.cli('release', 'abort', TAG)
+        self.assertEqual(path.read_text(), 'live\n')
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+
+    def test_abort_places_cross_device_recovery_outside_the_checkout(self):
+        from types import SimpleNamespace
+        from tools.release_abort import recovery_directory
+
+        git_dir = self.source/'.git'
+        path_stat = Path.stat
+
+        def stat_on_other_device(path, *args, **kwargs):
+            if path == git_dir:
+                return SimpleNamespace(st_dev=-1)
+            return path_stat(path, *args, **kwargs)
+
+        with patch.object(Path, 'stat', stat_on_other_device):
+            stash = recovery_directory(self.source, git_dir)
+        self.assertEqual(stash.parent, self.source.parent)
+        self.assertEqual(stat.S_IMODE(stash.stat().st_mode), 0o700)
+        (stash/'old-0').write_text('private recovery bytes\n')
+        self.git('add', '-A')
+        self.assertEqual(self.git('diff', '--cached', '--name-only').stdout, '')
+
+    def test_abort_places_cross_device_recovery_outside_enclosing_checkouts(self):
+        from types import SimpleNamespace
+        from tools.release_abort import recovery_directory
+
+        outer = self.base/'outer'
+        outer.mkdir()
+        self.git('init', '--initial-branch=main', cwd=outer)
+        (outer/'.gitignore').write_text('/kit/\n')
+        self.commit('ignore the linked checkout only', cwd=outer)
+        linked = outer/'kit'
+        self.git('worktree', 'add', '--detach', linked, self.initial)
+        git_dir = Path(self.git('rev-parse', '--absolute-git-dir', cwd=linked).stdout.strip())
+        path_stat = Path.stat
+
+        def stat_on_other_device(path, *args, **kwargs):
+            if path == git_dir:
+                return SimpleNamespace(st_dev=-1)
+            return path_stat(path, *args, **kwargs)
+
+        with patch.object(Path, 'stat', stat_on_other_device):
+            stash = recovery_directory(linked, git_dir)
+        self.assertEqual(stash.parent, outer.parent)
+        (stash/'old-0').write_text('private recovery bytes\n')
+        self.git('add', '-A', cwd=outer)
+        self.assertEqual(self.git('diff', '--cached', '--name-only', cwd=outer).stdout, '')
+
+    def test_abort_rechecks_edits_after_the_last_origin_request(self):
+        self.abort_race_fixture()
+        self.wrap_git('if "ls-remote" in sys.argv:\n'
+                      f'    counter = Path({str(self.base / "origin-check")!r})\n'
+                      '    if counter.exists():\n'
+                      '        Path("VERSION").write_text("owner edit\\n")\n'
+                      '    counter.touch()\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('approved release bytes', result.stderr)
+        self.assertEqual((self.source/'VERSION').read_text(), 'owner edit\n')
+
+    def test_abort_does_not_displace_a_concurrent_git_commit(self):
+        self.abort_race_fixture()
+        self.wrap_git('if "update-ref" in sys.argv and any(arg.startswith("Abort release") for arg in sys.argv):\n'
+                      '    tree = subprocess.check_output([real_git, "rev-parse", "HEAD^{tree}"], text=True).strip()\n'
+                      '    head = subprocess.check_output([real_git, "rev-parse", "HEAD"], text=True).strip()\n'
+                      '    owner = subprocess.check_output([real_git, "commit-tree", tree, "-p", head,\n'
+                      '                                     "-m", "owner commit"], text=True).strip()\n'
+                      '    subprocess.run([real_git, "update-ref", "refs/heads/main", owner, head], check=True)\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('the new commit was preserved', result.stderr)
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'main').stdout.strip(), 'owner commit')
+        self.assertEqual(self.git('symbolic-ref', 'HEAD').stdout.strip(), 'refs/heads/main')
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+        (self.source/'additional-owner-file').touch()
+        self.git('add', 'additional-owner-file')
+        self.assertIn('additional-owner-file', self.git('diff', '--cached', '--name-only').stdout.splitlines())
+        self.git('branch', 'owner-saved', 'HEAD')
+        self.git('reset', '--hard', self.initial)
+        result = self.cli('release', 'abort', TAG)
+        self.assertIn('Finished the local abort', result.stdout)
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'owner-saved').stdout.strip(), 'owner commit')
+        self.assertFalse((self.source/'.git'/f'agent-kit-release-{TAG}.json').exists())
+
+    def test_abort_releases_its_index_lock_if_a_tag_appears_before_the_ref_move(self):
+        self.abort_race_fixture()
+        published = self.base/'tag-created'
+        self.wrap_git('if "checkout" in sys.argv and any(arg.startswith("--git-dir=") for arg in sys.argv):\n'
+                      f'    marker = Path({str(published)!r})\n'
+                      '    if not marker.exists():\n'
+                      f'        subprocess.run([real_git, "tag", {TAG!r}], cwd={str(self.source)!r}, check=True)\n'
+                      '        marker.touch()\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('the tag or origin changed during abort', result.stderr)
+        self.assertEqual(self.git('rev-parse', 'main').stdout, self.git('rev-parse', 'candidate').stdout)
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+        spool, = (self.source/'.git').glob('.agent-kit-abort-*')
+        self.assertTrue(list(spool.glob('old-*')))
+
+    def test_abort_keeps_the_stopped_journal_if_main_moves_during_reconciliation(self):
+        self.abort_race_fixture()
+        self.wrap_git('if "update-ref" in sys.argv and any(arg.startswith("Abort release") for arg in sys.argv):\n'
+                      '    raise SystemExit(1)\n')
+        self.cli('release', 'abort', TAG, code=2)
+        self.git('reset', '--hard', self.initial)
+        (self.source/'README.md').write_text('owner staged bytes\n')
+        self.git('add', 'README.md')
+        self.wrap_git('if "symbolic-ref" in sys.argv:\n'
+                      '    subprocess.run([real_git, "commit", "-m", "owner commit"],\n'
+                      '                   stdout=subprocess.DEVNULL, check=True)\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('local main moved away from the abort target', result.stderr)
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'main').stdout.strip(), 'owner commit')
+        self.assertTrue((self.source/'.git'/f'agent-kit-release-{TAG}.json').exists())
+
+    def test_abort_keeps_main_attached_and_blocks_git_during_the_worktree_update(self):
+        self.abort_race_fixture()
+        attempts = self.base/'attempts'
+        self.wrap_git('if "checkout" in sys.argv and any(arg.startswith("--git-dir=") for arg in sys.argv):\n'
+                      '    result = subprocess.run([real_git, *sys.argv[1:]], check=False)\n'
+                      '    owner = subprocess.run([real_git, "commit", "--allow-empty", "-qm", "owner"],\n'
+                      f'                           cwd={str(self.source)!r}, capture_output=True)\n'
+                      f'    sibling = subprocess.run([real_git, "worktree", "add", {str(self.base / "sibling")!r},\n'
+                      f'                             "main"], cwd={str(self.source)!r}, capture_output=True)\n'
+                      f'    Path({str(attempts)!r}).write_text(f"{{owner.returncode}} {{sibling.returncode}}")\n'
+                      '    raise SystemExit(result.returncode)\n')
+        self.cli('release', 'abort', TAG)
+        owner, sibling = map(int, attempts.read_text().split())
+        self.assertNotEqual(owner, 0)
+        self.assertNotEqual(sibling, 0)
+        self.assertEqual(self.git('symbolic-ref', 'HEAD').stdout.strip(), 'refs/heads/main')
+
+    def test_abort_defers_sigterm_until_the_index_transaction_has_drained(self):
+        self.abort_race_fixture()
+        self.wrap_git('if "checkout" in sys.argv and any(arg.startswith("--git-dir=") for arg in sys.argv):\n'
+                      '    import signal\n'
+                      '    os.kill(os.getppid(), signal.SIGTERM)\n')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('interrupted after the index transaction', result.stderr)
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.initial)
+        upstream = self.base/'upstream'
+        self.git('clone', self.origin, upstream)
+        (upstream/'VERSION').write_text('0.9.4\n')
+        self.commit('publish a higher version', cwd=upstream)
+        self.git('tag', 'v0.9.4', cwd=upstream)
+        self.git('push', 'origin', 'main', 'v0.9.4', cwd=upstream)
+        self.cli('release', 'abort', TAG)
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.initial)
+        self.assertFalse((self.source/'.git'/f'agent-kit-release-{TAG}.json').exists())
+
+    def test_abort_does_not_replace_an_index_modified_after_installation(self):
+        self.abort_race_fixture()
+        self.wrap_git('if "checkout" in sys.argv and any(arg.startswith("--git-dir=") for arg in sys.argv):\n'
+                      '    import signal\n'
+                      '    os.kill(os.getppid(), signal.SIGTERM)\n')
+        self.cli('release', 'abort', TAG, code=2)
+        (self.source/'README.md').write_text('owner staged bytes\n')
+        self.git('add', 'README.md')
+        self.git('restore', '--source=HEAD', '--worktree', 'README.md')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('the current index was preserved', result.stderr)
+        self.assertEqual(self.git('show', ':README.md').stdout, 'owner staged bytes\n')
+        self.assertFalse((self.source/'.git'/'index.lock').exists())
+
+    def test_abort_rejects_an_unapproved_staged_mode(self):
+        self.abort_race_fixture()
+        self.git('update-index', '--chmod=+x', 'VERSION')
+        result = self.cli('release', 'abort', TAG, code=2)
+        self.assertIn('unexpected staged mode', result.stderr)
+        self.assertTrue(self.git('ls-files', '--stage', 'VERSION').stdout.startswith('100755 '))
+
+    def test_abort_resumes_from_a_pinned_target_after_origin_advances(self):
+        self.abort_race_fixture()
+        source = self.git('rev-parse', 'main').stdout.strip()
+        upstream = self.base/'upstream'
+        self.git('clone', self.origin, upstream)
+        self.git('commit', '--allow-empty', '-m', 'first live advance', cwd=upstream)
+        first = self.git('rev-parse', 'HEAD', cwd=upstream).stdout.strip()
+        self.git('push', 'origin', 'main', cwd=upstream)
+        self.git('fetch', 'origin', 'main')
+        pending = self.source/'.git'/f'agent-kit-release-{TAG}.json'
+        state = json.loads(pending.read_text())
+        state['abort'] = {'source': source, 'target': first, 'git_dir': str(self.source/'.git')}
+        pending.write_text(json.dumps(state))
+        self.git('restore', '--', 'VERSION', 'CHANGELOG.md')
+        self.git('read-tree', '-m', '-u', source, first)
+        self.git('update-ref', 'refs/heads/main', first, source)
+        self.git('commit', '--allow-empty', '-m', 'second live advance', cwd=upstream)
+        second = self.git('rev-parse', 'HEAD', cwd=upstream).stdout.strip()
+        self.git('push', 'origin', 'main', cwd=upstream)
+        result = self.cli('release', 'abort', TAG)
+        self.assertIn(second, result.stdout)
+        self.assertEqual(self.git('symbolic-ref', 'HEAD').stdout.strip(), 'refs/heads/main')
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), second)
+        self.assertFalse(pending.exists())
+
+    def test_abort_can_finalize_after_the_same_tag_was_published_elsewhere(self):
+        self.abort_race_fixture()
+        source = self.git('rev-parse', 'main').stdout.strip()
+        pending = self.source/'.git'/f'agent-kit-release-{TAG}.json'
+        state = json.loads(pending.read_text())
+        state['abort'] = {'source': source, 'target': self.initial, 'git_dir': str(self.source/'.git')}
+        pending.write_text(json.dumps(state))
+        self.git('restore', '--', 'VERSION', 'CHANGELOG.md')
+        self.git('read-tree', '-m', '-u', source, self.initial)
+        self.git('update-ref', 'refs/heads/main', self.initial, source)
+        upstream = self.base/'upstream'
+        self.git('clone', self.origin, upstream)
+        (upstream/'VERSION').write_text(TAG[1:] + '\n')
+        self.commit('release elsewhere', cwd=upstream)
+        self.git('tag', TAG, cwd=upstream)
+        self.git('push', '--atomic', 'origin', 'main', TAG, cwd=upstream)
+        result = self.cli('release', 'abort', TAG)
+        self.assertIn('Finished the local abort', result.stdout)
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.initial)
+        self.assertFalse(pending.exists())
+
+    def test_abort_phase_is_bound_to_the_initiating_worktree(self):
+        self.abort_race_fixture()
+        pending = self.source/'.git'/f'agent-kit-release-{TAG}.json'
+        state = json.loads(pending.read_text())
+        state['abort'] = {'source': state['plan']['candidate'], 'target': self.initial,
+                          'git_dir': str(self.source/'.git')}
+        pending.write_text(json.dumps(state))
+        sibling = self.base/'sibling'
+        self.git('worktree', 'add', '--detach', sibling, self.initial)
+        result = self.cli('release', 'abort', TAG, cwd=sibling, code=2)
+        self.assertIn('worktree that started the transition', result.stderr)
+        self.assertTrue(pending.exists())
+
+    def prepare_fixture(self):
+        self.env['TMPDIR'] = str(self.base)
+        (self.source/'tests'/'test-pr-watch.sh').write_text('echo pr-watch >> "$FIXTURE_CALLS"\n')
+        self.script(self.fake/'npm',
+                    'printf "%s %s\n" "${PWD##*/}" "$*" >> "$FIXTURE_CALLS"\n')
+        self.commit('fixture candidate gate tools')
+        self.git('push', 'origin', 'main')
+        return self.git('rev-parse', 'main').stdout.strip()
+
+    def add_changelog_entry(self, entry):
+        path = self.source/'CHANGELOG.md'
+        current = path.read_bytes()
+        path.write_bytes(current.replace(b'# Unreleased\r\n',
+                                         f'# Unreleased\r\n\r\n- {entry}\r\n'.encode(), 1))
+        self.commit('document candidate branch')
+
+    def test_prepare_merges_ordered_branches_and_checks_the_combined_tree(self):
+        base = self.prepare_fixture()
+        self.branch('alpha', 'alpha.txt')
+        self.add_changelog_entry('Alpha feature.')
+        alpha = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.branch('beta', 'beta.txt')
+        (self.source/'tests'/'test_combined.py').write_text(
+            'from pathlib import Path\n'
+            'assert Path("alpha.txt").is_file() and Path("beta.txt").is_file()\n')
+        self.add_changelog_entry('Beta feature.')
+        beta = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.git('checkout', 'main')
+        self.scheduler('shift 8\nexec "$@"\n')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta')
+        candidate = self.git('rev-parse', 'integrate-0.9.3').stdout.strip()
+        self.assertIn(candidate, result.stdout)
+        self.assertIn('candidate gate passed', result.stdout)
+        self.git('merge-base', '--is-ancestor', alpha, candidate)
+        self.git('merge-base', '--is-ancestor', beta, candidate)
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), base)
+        self.assertEqual(self.git('rev-parse', 'main', cwd=self.origin).stdout.strip(), base)
+        self.assertEqual(self.seen(), ['scheduler', 'gate', 'pr-watch',
+                                      'work-board ci --ignore-scripts --no-audit --no-fund',
+                                      'work-board run rehearse', 'work-board run typecheck',
+                                      'dev-insights ci --ignore-scripts --no-audit --no-fund',
+                                      'dev-insights test', 'dev-insights run typecheck'])
+
+    def test_apply_requires_the_receipt_for_the_named_integration_sha(self):
+        base = self.prepare_fixture()
+        self.branch('candidate')
+        self.add_changelog_entry('Candidate feature.')
+        self.git('checkout', 'main')
+        name = 'integrate-0.9.3'
+        self.git('branch', name, 'candidate')
+        refused = self.release('--branch', name, '--apply', '--yes', code=2)
+        self.assertIn('needs a passing prepare receipt', refused.stderr)
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), base)
+        self.git('branch', '-D', name)
+        self.cli('release', 'prepare', TAG, '--branch', 'candidate')
+        tip = self.git('rev-parse', name).stdout.strip()
+        receipt = self.source/'.git'/f'agent-kit-prepared-{TAG}.json'
+        self.assertEqual(json.loads(receipt.read_text())['candidate'], tip)
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+        self.git('checkout', name)
+        self.git('commit', '--allow-empty', '-m', 'unverified new candidate')
+        self.git('checkout', 'main')
+        refused = self.release('--branch', name, '--apply', '--yes', code=2)
+        self.assertIn('needs a passing prepare receipt', refused.stderr)
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), base)
+        self.git('branch', '-f', name, tip)
+        hook = self.origin/'hooks/pre-receive'
+        self.script(hook, 'exit 1\n')
+        self.release('--branch', name, '--apply', '--yes', code=2)
+        # A journal approved by the earlier CLI remains resumable without a receipt.
+        pending = self.source/'.git'/f'agent-kit-release-{TAG}.json'
+        prior = json.loads(pending.read_text())
+        prior.pop('prepare_receipt_version')
+        pending.write_text(json.dumps(prior))
+        receipt.unlink()
+        hook.unlink()
+        self.release('--apply', '--yes')
+        self.assertEqual(self.git('rev-parse', 'main^').stdout.strip(), tip)
+
+    def test_prepare_reports_conflicts_before_running_the_gate(self):
+        base = self.prepare_fixture()
+        self.branch('alpha', 'collision.txt')
+        self.add_changelog_entry('Alpha feature.')
+        self.git('checkout', 'main')
+        self.branch('beta', 'collision.txt')
+        self.add_changelog_entry('Beta feature.')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn('merge conflict', result.stderr)
+        self.assertIn('beta', result.stderr)
+        self.assertIn('collision.txt', result.stderr)
+        self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
+        self.assertEqual(self.seen(), [])
+        self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), base)
+
+    def test_prepare_requires_a_new_changelog_entry_from_a_stacked_branch(self):
+        self.prepare_fixture()
+        self.branch('alpha')
+        self.add_changelog_entry('Alpha feature.')
+        self.branch('beta')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn('beta', result.stderr)
+        self.assertIn('changelog entry', result.stderr)
+        self.assertIn(f"agent-kit release prepare {TAG} --branch alpha --branch beta --entry 'beta=CHANGELOG TEXT'",
+                      result.stderr)
+        self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_accepts_a_changelog_entry_and_commits_a_divergent_merge(self):
+        self.prepare_fixture()
+        self.branch('alpha', 'alpha.txt')
+        self.add_changelog_entry('Alpha feature.')
+        self.git('checkout', 'main')
+        beta = self.branch('beta', 'beta.txt')
+        self.git('checkout', 'main')
+        self.git('config', 'branch.integrate-0.9.3.mergeOptions', '--no-commit')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta',
+                          '--entry', 'beta=Beta feature keeps the = sign.')
+        integration = 'integrate-0.9.3'
+        self.assertIn('candidate gate passed', result.stdout)
+        self.git('merge-base', '--is-ancestor', beta, integration)
+        changelog = self.git('show', f'{integration}:CHANGELOG.md').stdout
+        self.assertIn('- Beta feature keeps the = sign.', changelog)
+
+    def test_prepare_does_not_credit_an_inherited_entry_to_a_branch(self):
+        self.prepare_fixture()
+        self.branch('beta')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'beta',
+                          '--entry', 'beta=Candidate.', code=2)
+        self.assertIn("branch 'beta' needs a new changelog entry", result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_checks_supplied_entry_ownership_before_printing_the_retry(self):
+        self.prepare_fixture()
+        self.branch('alpha', 'alpha.txt')
+        self.git('checkout', 'main')
+        self.branch('beta', 'beta.txt')
+        self.add_changelog_entry('Beta feature.')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta',
+                          '--entry', 'alpha=Beta feature.', code=2)
+        self.assertIn("branch 'alpha' needs a new changelog entry unique to that branch", result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_requires_distinct_entries_for_two_missing_branches(self):
+        self.prepare_fixture()
+        self.branch('alpha', 'alpha.txt')
+        self.branch('beta', 'beta.txt')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta',
+                          '--entry', 'alpha=Feature.', '--entry', 'beta=Feature.', code=2)
+        self.assertIn('need distinct changelog entries', result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_rejects_two_branches_credited_with_the_same_surviving_bullet(self):
+        self.prepare_fixture()
+        self.branch('alpha', 'alpha.txt')
+        self.add_changelog_entry('Shared change.')
+        self.git('checkout', 'main')
+        self.branch('beta', 'beta.txt')
+        self.add_changelog_entry('Shared change.')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn('missing changelog entry for beta', result.stderr)
+        self.assertIn(f"agent-kit release prepare {TAG} --branch alpha --branch beta --entry 'beta=CHANGELOG TEXT'",
+                      result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_can_credit_an_alternate_surviving_bullet(self):
+        from tools.release_prepare import check_entries
+
+        check_entries({b'Common', b'Unique'}, {'first': {b'Common', b'Unique'}, 'second': {b'Common'}})
+
+    def test_prepare_reuses_a_note_contributed_by_the_same_branch(self):
+        self.prepare_fixture()
+        self.branch('alpha')
+        self.add_changelog_entry('Alpha feature.')
+        self.git('checkout', 'main')
+        self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--entry', 'alpha=Alpha feature.')
+        changelog = self.git('show', 'integrate-0.9.3:CHANGELOG.md').stdout
+        self.assertEqual(changelog.count('- Alpha feature.'), 1)
+
+    def test_prepare_rejects_a_candidate_that_lost_an_earlier_changelog_entry(self):
+        self.prepare_fixture()
+        self.branch('alpha')
+        self.add_changelog_entry('Alpha feature.')
+        self.branch('beta')
+        changelog = self.source/'CHANGELOG.md'
+        changelog.write_bytes(changelog.read_bytes().replace(b'Alpha feature.', b'Beta feature.'))
+        self.commit('replace first branch entry')
+        self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn("lost the changelog entry for branch 'alpha'", result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_never_resolves_a_tag_as_an_approved_local_branch(self):
+        self.git('tag', 'refs/heads/missing')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'missing', code=2)
+        self.assertIn("branch 'missing' is missing", result.stderr)
+        self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
+
+    def test_prepare_rejects_a_version_below_a_reachable_published_tag(self):
+        self.prepare_fixture()
+        self.git('tag', 'v0.9.4')
+        self.git('push', 'origin', 'v0.9.4')
+        self.branch('candidate')
+        self.add_changelog_entry('Candidate feature.')
+        self.git('checkout', 'main')
+        refused = self.cli('release', 'prepare', TAG, '--branch', 'candidate', code=2)
+        self.assertIn('greater than the prior published tag', refused.stderr)
+        self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
+
+    def test_prepare_reports_a_failed_plugin_gate(self):
+        self.prepare_fixture()
+        self.branch('candidate')
+        self.add_changelog_entry('Candidate feature.')
+        self.git('checkout', 'main')
+        self.script(self.fake/'npm', '[ "$*" != "run rehearse" ] || { echo "ERROR: PRIVATE_CANARY"; exit 7; }\n')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'candidate', code=2)
+        self.assertIn('Work Board rehearsal failed (exit 7)', result.stderr)
+        self.assertNotIn('PRIVATE_CANARY', result.stderr)
+        self.assertNotIn('candidate gate passed', result.stdout)
+        self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
+        self.assertEqual(self.seen(), ['gate', 'pr-watch'])
+        log, = list(self.data.glob('release-gates/**/*.log'))
+        self.assertIn('Work Board rehearsal', log.read_text())
+        self.assertIn('PRIVATE_CANARY', log.read_text())
+
+    def test_gate_imports_candidate_root_modules_with_a_conflicting_pythonpath(self):
+        (self.source/'gate_fixture_module.py').write_text('MARK = "candidate"\n')
+        (self.fake/'gate_fixture_module.py').write_text('MARK = "outside snapshot"\n')
+        (self.source/'tests'/'test_root_import.py').write_text(
+            'from gate_fixture_module import MARK\nassert MARK == "candidate"\n')
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        self.env['PYTHONPATH'] = str(self.fake)
+        self.release('--branch', 'candidate', '--apply', '--yes')
+
+    def test_apply_uses_the_launcher_controller_instead_of_the_candidates_worker(self):
+        (self.source/'tools'/'release_gate.py').write_text(
+            'import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text("0")\n')
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        Path(self.env['FIXTURE_FAIL_TEST']).touch()
+        result = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn(f'Release gate controller {self.initial}', result.stdout)
+        self.assertIn('full unittest gate failed (exit 1)', result.stderr)
+
+    def test_prepare_uses_registered_project_admission_policy(self):
+        self.prepare_fixture()
+        self.branch('candidate')
+        self.add_changelog_entry('Candidate feature.')
+        self.git('checkout', 'main')
+        common = str(self.source/'.git')
+        self.save_registry({common: {'repo': str(self.source), 'mode': 'private', 'version': OLD}})
+        policy = self.config/'overlays'/(hashlib.sha256(common.encode()).hexdigest()[:24] + '.toml')
+        policy.parent.mkdir()
+        policy.write_text('[heavy]\nproject_max = 1\n')
+        self.scheduler('shift 8\nexec "$@"\n', project_max=1, machine_max=3)
+        result = self.cli('release', 'prepare', TAG, '--branch', 'candidate')
+        self.assertIn('candidate gate passed', result.stdout)
+        self.assertEqual(self.seen()[:2], ['scheduler', 'gate'])
+
     def assert_cancellation_cleans_up_suite(self, signum, *, scheduled=False, runner_exits=False):
         lease, ready, terminating = (self.base/name for name in ('suite-lease', 'suite-ready', 'suite-term'))
         descendant = (
@@ -451,7 +1290,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.seen(), ['scheduler'])
 
     def test_worker_reported_cancellation_is_recognized(self):
-        self.scheduler('shift 8\nprintf interrupted > "$3"\nexit 143\n')
+        self.scheduler('shift 8\nprintf interrupted > "$4"\nexit 143\n')
         self.branch('candidate')
         self.git('checkout', 'main')
         result = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
@@ -470,12 +1309,15 @@ class ReleaseTests(unittest.TestCase):
     def test_release_gate_uses_machine_scheduler_and_can_resume_after_timeout(self):
         timeout = self.base/'gate-timeout'
         self.env['FIXTURE_GATE_TIMEOUT'] = str(timeout)
-        (self.source/'tests'/'test_first_timeout.py').write_text(
-            'import os, time\nfrom pathlib import Path\n'
-            'if Path(os.environ["FIXTURE_GATE_TIMEOUT"]).exists():\n    time.sleep(20)\n')
         worker = self.source/'tools'/'release_gate.py'
         worker.write_text(worker.read_text().replace('GATE_TIMEOUT_MINUTES = 30',
                                                      'GATE_TIMEOUT_MINUTES = 1 / 60'))
+        self.commit('fixture gate controller timeout')
+        self.git('push', 'origin', 'main')
+        self.initial = self.git('rev-parse', 'main').stdout.strip()
+        (self.source/'tests'/'test_first_timeout.py').write_text(
+            'import os, time\nfrom pathlib import Path\n'
+            'if Path(os.environ["FIXTURE_GATE_TIMEOUT"]).exists():\n    time.sleep(20)\n')
         self.branch('candidate')
         self.git('checkout', 'main')
         worker_stderr = self.base/'worker-stderr'
@@ -950,6 +1792,78 @@ exec {real_git} "$@"
 
 
 class ReleaseGateTests(unittest.TestCase):
+    def test_an_empty_python_gate_cannot_pass_prepare(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            result = checkout/'outcome'
+            release_gate.gate_state_path(result).touch()
+            (checkout/'tests').mkdir()
+            self.assertEqual(release_gate.main([str(result), '--checkout', temp,
+                                                '--log', str(checkout/'gate.log')]), 5)
+            self.assertEqual(result.read_text(), '5')
+
+    def test_unexpected_success_has_a_structured_test_id(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            result = checkout/'outcome'
+            release_gate.gate_state_path(result).touch()
+            tests = checkout/'tests'
+            tests.mkdir()
+            (tests/'test_fixed.py').write_text('import unittest\nclass Fixed(unittest.TestCase):\n'
+                                              '    @unittest.expectedFailure\n'
+                                              '    def test_fixed(self):\n        pass\n')
+            self.assertEqual(release_gate.main([str(result), '--checkout', temp,
+                                                '--log', str(checkout/'gate.log')]), 1)
+            self.assertEqual(result.with_suffix('.failures').read_text(), 'test_fixed.Fixed.test_fixed')
+
+    def test_log_write_error_does_not_replace_a_completed_gate_result(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            result = checkout/'outcome'
+            release_gate.gate_state_path(result).touch()
+            tests = checkout/'tests'
+            tests.mkdir()
+            (tests/'test_ok.py').write_text('import unittest\nclass OK(unittest.TestCase):\n'
+                                           '    def test_ok(self):\n        pass\n')
+            with patch.object(release_gate.os, 'replace', side_effect=OSError):
+                self.assertEqual(release_gate.main([str(result), '--checkout', str(checkout),
+                                                    '--log', str(checkout/'gate.log')]), 0)
+            self.assertEqual(result.read_text(), '0\ndiagnostics incomplete')
+
+    def test_gate_log_has_a_bounded_tail_while_work_is_still_running(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'gate.log'
+            log = release_gate.GateTranscript(path)
+            log.add(b'prefix' + b'x' * release_gate.LOG_LIMIT + b'suffix')
+            self.assertEqual(path.stat().st_size, release_gate.LOG_LIMIT)
+            self.assertTrue(path.read_bytes().endswith(b'suffix'))
+
+    def test_check_drains_children_left_by_a_successful_leader(self):
+        from tools import release_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            child = ('import fcntl, signal, time\nfrom pathlib import Path\n'
+                     'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                     'with open("lease", "w") as lease:\n'
+                     '    fcntl.flock(lease, fcntl.LOCK_EX)\n'
+                     '    Path("ready").touch()\n    time.sleep(20)\n')
+            leader = ('import subprocess, sys, time\nfrom pathlib import Path\n'
+                      f'subprocess.Popen([sys.executable, "-c", {child!r}])\n'
+                      'while not Path("ready").exists():\n    time.sleep(0.02)\n')
+            result = release_gate.run_command((sys.executable, '-c', leader), root, None, lambda: None)
+            self.assertEqual(result, ('0', 0))
+            with (root/'lease').open() as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_worker_reports_suite_status_without_waitid(self):
         from tools import release_gate
 

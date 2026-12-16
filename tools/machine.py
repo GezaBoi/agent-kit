@@ -124,7 +124,7 @@ def impeccable_policy(overlay):
     return value
 
 
-def project_context(cwd=None, *, git_executable='git'):
+def project_context(cwd=None, *, git_executable='git', overlay=None):
     """Common Git directory is identity; overlay project is a display name, never a key."""
     import subprocess
     cwd = Path(cwd or Path.cwd()).resolve()
@@ -140,7 +140,7 @@ def project_context(cwd=None, *, git_executable='git'):
         return {'id': 'directory:'+str(cwd), 'name': cwd.name, 'max': default, 'overlay': {}}
     common = str(Path(common).resolve())
     root = Path(root)
-    data = _project_overlay_for(root, common)
+    data = _project_overlay_for(root, common) if overlay is None else overlay
     for key in ('disposable', 'preserve', 'disposable_if_identical', 'never_evacuate'):
         janitor_paths(data, key)
     if 'auto_evacuate' in data and type(data['auto_evacuate']) is not bool:

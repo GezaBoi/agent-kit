@@ -4,6 +4,8 @@
 - Project independent owner waits and record optional question blockers. Reserve global question IDs, asker and recipient identity, and origin host in the Board 1.0 data contract.
 - Add question notes, reasoned withdrawals, duplicate warnings, and atomic bundled answers.
 - Show outside waits in Work Board and the CLI, queue local check-ins for their assigned agents, and send configurable quiet-hours digests for aging unanswered questions.
+- Add `agent-kit release prepare TAG --branch BRANCH` to merge approved branches into a local candidate and run the complete combined gate. Keep a bounded private log and report failing unittest names. Run the gate on committed inputs so local overlays stay out of the test tree.
+- Add `agent-kit release abort TAG` to back up an unpublished recovery record, restore the authorized release edits, and return local main to live origin/main before a release commit exists.
 
 # 0.9.14
 
