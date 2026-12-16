@@ -2,6 +2,7 @@
 
 - Define the Work Board file and CLI JSON contract in one schema, with generated plugin types and structured owner and answer attribution on reads.
 - Accept positional Work Board text before or after options, standardize text flags with aliases, and clarify asker attribution.
+- Trim surrounding whitespace in Work Board question references and require explicit text for ambiguous standalone outside replies.
 - Show the changed action, wait, question, or goal step in Work Board confirmations.
 - Add compact Work Board list, ask, and stale reports with `--brief`, and omit empty stale JSON results.
 - Keep parked goals out of active and stale goal reports.

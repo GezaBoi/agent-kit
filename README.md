@@ -788,7 +788,9 @@ continues to reflect the explicit `board waiting` record and existing checkpoint
 behavior.
 
 For the Board 1.0 contract, each question keeps its local `id` (`q-N`) and adds a
-globally unique `global_id`. `asker_identity` records the originating agent and
+globally unique `global_id`. Use the exact lowercase local ID or custom ID in
+CLI question references. Surrounding whitespace is ignored.
+`asker_identity` records the originating agent and
 `recipient_identity` records the intended recipient. The asker has `kind: "agent"`
 and an `id`. The recipient has `kind: "owner"` or `kind: "outside"` and a `name`.
 `origin_host` is an opaque

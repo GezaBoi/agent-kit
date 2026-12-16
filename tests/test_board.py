@@ -917,13 +917,71 @@ esac
         self.board('add', 'Venue review')
         item = self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d',
                           '--reason', 'Find a room')['item']
-        for value in ('q-1', 'access', ' q-1 ', '\taccess\n'):
+        for value in ('q-1', 'access', ' q-1 ', '\taccess\n', ' Q-1 ', 'q_1'):
             with self.subTest(value=value):
                 self.assertIn('--text', self.rejected('outside-answer', 'work', value))
                 self.assertEqual(self.board('show', 'work')['item'], item)
         result = self.board('outside-answer', 'work', '--text', 'access')['item']
         self.assertEqual(result['waiting_on_others'], [])
         self.assertEqual(result['outside_answers'][-1]['text'], 'access')
+
+    def test_question_references_normalize_whitespace_and_match_exact_ids(self):
+        self.board('add', 'Venue review')
+        self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d',
+                   '--reason', 'Find a room')
+        for identifier, question in (('q-1', 'Confirm entrance'), ('q_1', 'Confirm room')):
+            self.board('ask', 'work', question, '--id', identifier,
+                       '--waiting-on', 'Venue', '--check-in', '3d')
+        self.board('ask', 'work', 'Approve signage', '--id', 'q-01')
+        self.board('ask', 'work', 'Approve access', '--id', 'access')
+
+        state = self.state_file()
+        before = state.read_bytes()
+        commands = (
+            ('answer', '{id}', '--text', 'Approved'),
+            ('answer', 'access', '--text', 'Approved', '--also', '{id}'),
+            ('outside-answer', '{id}', '--text', 'Confirmed'),
+            ('resolve', '{id}', '--note', 'Handled'),
+            ('withdraw', '{id}', '--reason', 'Closed'),
+            ('with-owner', '{id}'),
+            ('seen', '{id}'),
+            ('discuss', '{id}'),
+            ('confirm', '{id}'),
+            ('question-note', '{id}', '--note', 'Context'),
+            ('waiting', '--question', '{id}', '--reason', 'Review'),
+            ('defer', '--question', '{id}', '--not-before', '2099-01-01'),
+            ('ask', 'Follow up', '--follow-up', '{id}'),
+            ('ask', 'Replace', '--supersedes', '{id}'),
+        )
+        for identifier, error in ((' Q-1 ', 'lowercase slug'), ('q:1', 'lowercase slug'),
+                                  ('q-001', 'unknown question ID')):
+            for verb, *arguments in commands:
+                with self.subTest(verb=verb, arguments=arguments, identifier=identifier):
+                    result = self.rejected(verb, 'work', *(arg.format(id=identifier) for arg in arguments))
+                    self.assertIn(error, result)
+                    self.assertEqual(state.read_bytes(), before)
+
+        outside = self.board('outside-answer', 'work', ' \tq_1 ', 'Room confirmed')
+        self.assertEqual(outside['question']['id'], 'q_1')
+        remaining_waits = [None, 'q-1']
+        self.assertEqual([wait.get('question_id') for wait in outside['item']['waiting_on_others']], remaining_waits)
+        steps = (
+            ('with-owner', (' q-01 ',), 'q-01'),
+            ('waiting', ('--question', ' q-01 ', '--reason', 'Review'), 'q-01'),
+            ('answer', (' q-01 ', '--text', 'Approved', '--also', ' access '), 'q-01'),
+            ('resolve', (' q-01 ', '--note', 'Handled'), 'q-01'),
+            ('ask', ('Follow up', '--follow-up', ' access ', '--id', 'revision'), 'revision'),
+            ('ask', ('Replace', '--supersedes', ' revision ', '--id', 'replacement'), 'replacement'),
+            ('withdraw', (' replacement ', '--reason', 'Closed'), 'replacement'),
+        )
+        for verb, arguments, expected in steps:
+            with self.subTest(verb=verb, arguments=arguments):
+                result = self.board(verb, 'work', *arguments)
+                if verb == 'waiting':
+                    self.assertEqual(result['item']['owner_wait']['question_id'], expected)
+                else:
+                    self.assertEqual(result['question']['id'], expected)
+                self.assertEqual([wait.get('question_id') for wait in result['item']['waiting_on_others']], remaining_waits)
 
     def test_guarded_done_cannot_hide_active_outside_wait_and_withdrawal_clears_projection(self):
         self.board('add', 'Venue review')

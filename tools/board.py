@@ -122,6 +122,14 @@ def slug(value):
     return value
 
 
+def question_reference(value, *, optional=False):
+    reference = value.strip()
+    if optional:
+        # A mistyped uppercase ID can still be mistaken for a standalone reply.
+        return reference if store.SLUG.fullmatch(reference.lower()) else None
+    return slug(reference)
+
+
 def agent_id(value):
     value = value.removeprefix('paseo:')
     return value if store.AGENT_ID.fullmatch(value) else None
@@ -900,14 +908,15 @@ def parser():
     schedule_help = 'activate on YYYY-MM-DD or YYYY-MM-DDTHH:MM in the board owner time zone'
     wait.add_argument('--not-before', help=schedule_help)
     reference = wait.add_mutually_exclusive_group()
-    reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
+    reference.add_argument('--question', type=question_reference, metavar='QUESTION_ID',
+                           help='link an unanswered question on this item')
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
     wait.add_argument('--design-url', type=design_review_url, help='loopback or kit-registered tailnet URL for an owner design review')
     wait.add_argument('--design-workspace', type=workspace_id, help='Paseo workspace ID containing the mockup')
     finish = mutation('done', done)
     later = mutation('defer', defer)
     defer_target = later.add_mutually_exclusive_group(required=True)
-    defer_target.add_argument('--question', type=slug, metavar='QUESTION_ID')
+    defer_target.add_argument('--question', type=question_reference, metavar='QUESTION_ID')
     defer_target.add_argument('--if-owner-wait-since', help='defer this standalone owner wait')
     later.add_argument('--not-before', required=True, help=schedule_help)
     finish.add_argument('--if-owner-wait-since', help='fail if this standalone owner wait changed')
@@ -975,7 +984,7 @@ def parser():
 
     question = mutation('ask', ask, implicit_text=True, brief=True)
     main_text(question, '--text', fallback='deliverable')
-    question.add_argument('--id', type=slug)
+    question.add_argument('--id', type=question_reference)
     question.add_argument('--preview-port', type=preview.port_number,
                           help='share an HTTP preview and include its links in the question')
     question.add_argument('--preview-helper-port', type=preview.port_number,
@@ -996,19 +1005,19 @@ def parser():
                           metavar='N', help='require an explanation for the Nth --choice (repeatable)')
     question.add_argument('--free-text', action='store_true')
     replacement = question.add_mutually_exclusive_group()
-    replacement.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
+    replacement.add_argument('--follow-up', type=question_reference, metavar='QUESTION_ID',
                              help='ask a new question and close this answered question')
-    replacement.add_argument('--supersedes', type=slug, metavar='QUESTION_ID',
+    replacement.add_argument('--supersedes', type=question_reference, metavar='QUESTION_ID',
                              help='replace this question and keep it in history')
     for verb in ('seen', 'with-owner'):
-        mutation(verb, triage_question).add_argument('question_id', type=slug, metavar='QUESTION_ID')
+        mutation(verb, triage_question).add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     discuss = mutation('discuss', discuss_question)
-    discuss.add_argument('question_id', type=slug, metavar='QUESTION_ID')
+    discuss.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
     reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
     reply.set_defaults(_answer_parser=reply)
-    reply.add_argument('question_id', type=slug)
-    reply.add_argument('--also', type=slug, action='append', default=[], metavar='QUESTION_ID',
+    reply.add_argument('question_id', type=question_reference)
+    reply.add_argument('--also', type=question_reference, action='append', default=[], metavar='QUESTION_ID',
                        help='record the same answer on another question in this deliverable (repeatable)')
     reply.add_argument('--by', type=nonempty)
     reply.add_argument('--note', type=nonempty, help='explanation for the chosen answer')
@@ -1017,13 +1026,13 @@ def parser():
     answer_text.add_argument('--other', dest='other_text', type=nonempty, metavar='TEXT',
                              help='record an answer outside the choices')
     close = mutation('resolve', resolve)
-    close.add_argument('question_id', type=slug)
+    close.add_argument('question_id', type=question_reference)
     main_text(close, '--note', help_text='record how the answer was handled')
     note = mutation('question-note', question_note)
-    note.add_argument('question_id', type=slug)
+    note.add_argument('question_id', type=question_reference)
     main_text(note, '--note')
     withdraw = mutation('withdraw', withdraw_question)
-    withdraw.add_argument('question_id', type=slug)
+    withdraw.add_argument('question_id', type=question_reference)
     main_text(withdraw, '--reason')
     outside_reply = mutation('outside-answer', outside_answer)
     outside_reply.add_argument('question_id', nargs='?', metavar='QUESTION_ID',
@@ -1032,7 +1041,7 @@ def parser():
               help_text='reply text, required for a standalone reply that looks like a question ID')
     outside_reply.add_argument('--handoff', action='store_true', help='send the question or wait back to the owner')
     confirm = mutation('confirm', confirm_question)
-    confirm.add_argument('question_id', type=slug, metavar='QUESTION_ID')
+    confirm.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     for action in (close, confirm):
         action.add_argument('--if-check', type=slug, help='require the check generation from an agent prompt')
     take = mutation('claim', claim)
@@ -1715,13 +1724,14 @@ def parse_cli(argv):
         try:
             if fallback and (candidate := getattr(args, fallback)) is not None:
                 if positional is None and named is None:
-                    positional = convert(candidate)
-                    if fallback == 'question_id' and store.SLUG.fullmatch(positional):
+                    if fallback == 'question_id' and question_reference(candidate, optional=True) is not None:
                         command.error('reply text is missing. Supply text after the question ID, '
                                       'or use --text for a standalone reply.')
+                    positional = convert(candidate)
                     setattr(args, fallback, None)
                 else:
-                    setattr(args, fallback, slug(candidate))
+                    validate = question_reference if fallback == 'question_id' else slug
+                    setattr(args, fallback, validate(candidate))
         except argparse.ArgumentTypeError as exc:
             command.error(str(exc))
         if positional is not None and named is not None:
