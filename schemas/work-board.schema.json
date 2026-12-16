@@ -1,0 +1,2826 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GezaBoi/agent-kit/schemas/work-board.schema.json",
+  "title": "Work Board contract",
+  "description": "Contract version 1. The root validates a board file. Named result definitions validate CLI JSON.",
+  "$ref": "#/$defs/StoredBoard",
+  "$defs": {
+    "NonSecretName": {
+      "type": "string",
+      "not": {
+        "pattern": "^(?:password|passphrase|secret|credentials?|token|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|authorization)$"
+      }
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "Slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,99}$"
+    },
+    "RepositoryKey": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "GlobalId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Opaque globally unique identifier. New IDs are UUIDs or ULIDs assigned independently of local slugs and paths."
+    },
+    "Origin": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "host",
+        "repository"
+      ]
+    },
+    "ProjectRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "PersonIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "person"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "AgentIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "agent"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "on_behalf_of": {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "OwnerIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "owner"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "name"
+      ]
+    },
+    "RoleIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "role"
+          ]
+        },
+        "role": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "role"
+      ]
+    },
+    "LegacyIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "legacy"
+          ]
+        },
+        "raw": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "raw"
+      ]
+    },
+    "IdentityRef": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentIdentity"
+        },
+        {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        {
+          "$ref": "#/$defs/OwnerIdentity"
+        },
+        {
+          "$ref": "#/$defs/RoleIdentity"
+        },
+        {
+          "$ref": "#/$defs/LegacyIdentity"
+        }
+      ]
+    },
+    "LegacyQuestionAgent": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "agent"
+          ]
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "QuestionIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        {
+          "$ref": "#/$defs/LegacyQuestionAgent"
+        }
+      ]
+    },
+    "Lease": {
+      "type": "object",
+      "properties": {
+        "holder": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "acquired_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "holder",
+        "acquired_at",
+        "expires_at"
+      ]
+    },
+    "BoardClaim": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "lease": {
+          "$ref": "#/$defs/Lease"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "by",
+        "note",
+        "since"
+      ]
+    },
+    "Activity": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "at",
+        "agent",
+        "text"
+      ]
+    },
+    "Lifecycle": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "stage": {
+          "enum": [
+            "building",
+            "in_review",
+            "approved",
+            "in_release"
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "at",
+        "agent",
+        "text",
+        "stage"
+      ]
+    },
+    "ScheduleProjection": {
+      "type": "object",
+      "properties": {
+        "scheduled": {
+          "type": "boolean"
+        },
+        "activation_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "activation_input": {
+          "type": "string"
+        },
+        "linked_question_id": {
+          "$ref": "#/$defs/Slug"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "scheduled"
+      ]
+    },
+    "CheckIn": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "unconfirmed",
+            "no_agent"
+          ]
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "at",
+        "status"
+      ]
+    },
+    "OutsideWait": {
+      "type": "object",
+      "properties": {
+        "_attempt": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/OutsideWaitFields"
+        }
+      ]
+    },
+    "OutsideWaitEntry": {
+      "type": "object",
+      "properties": {
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        },
+        "question_id": {
+          "$ref": "#/$defs/Slug"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "deliverable"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/OutsideWaitFields"
+        }
+      ]
+    },
+    "OutsideAnswer": {
+      "type": "object",
+      "properties": {
+        "person": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "by_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "person",
+        "text",
+        "by",
+        "at"
+      ]
+    },
+    "BoardAnswer": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "other": {
+          "const": true
+        },
+        "note": {
+          "type": "string"
+        },
+        "by_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "text",
+        "by",
+        "at"
+      ]
+    },
+    "StoredPreview": {
+      "type": "object",
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "port"
+      ]
+    },
+    "ProjectedPreview": {
+      "type": "object",
+      "properties": {
+        "local_url": {
+          "type": "string"
+        },
+        "tailnet_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "view_only": {
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "live_editing": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "helper_port": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "local_url",
+        "tailnet_url"
+      ]
+    },
+    "QuestionCheck": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "checking",
+            "confirmed",
+            "unconfirmed",
+            "no_agent"
+          ]
+        },
+        "reference": {
+          "$ref": "#/$defs/Slug"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "note": {
+          "type": "string"
+        },
+        "_attempted_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "state",
+        "reference",
+        "since",
+        "deadline"
+      ]
+    },
+    "ChoiceDetail": {
+      "type": "object",
+      "properties": {
+        "recommended": {
+          "type": "boolean"
+        },
+        "consequence": {
+          "type": "string"
+        },
+        "requires_note": {
+          "type": "boolean"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      }
+    },
+    "QuestionNote": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "text",
+        "by",
+        "at"
+      ]
+    },
+    "Withdrawal": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "reason",
+        "by",
+        "at"
+      ]
+    },
+    "Resolution": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "superseded_by": {
+          "$ref": "#/$defs/Slug"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "note",
+        "at"
+      ]
+    },
+    "StoredQuestion": {
+      "type": "object",
+      "properties": {
+        "preview": {
+          "$ref": "#/$defs/StoredPreview"
+        },
+        "_digest_for": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/QuestionFields"
+        }
+      ]
+    },
+    "BoardQuestion": {
+      "type": "object",
+      "properties": {
+        "preview": {
+          "$ref": "#/$defs/ProjectedPreview"
+        },
+        "derived": {
+          "$ref": "#/$defs/ScheduleProjection"
+        },
+        "state": {
+          "enum": [
+            "open",
+            "seen",
+            "with_owner",
+            "answered",
+            "resolved"
+          ]
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/QuestionFields"
+        }
+      ]
+    },
+    "OwnerWait": {
+      "type": "object",
+      "properties": {
+        "design_preview_check": {
+          "type": "object",
+          "properties": {},
+          "propertyNames": {
+            "$ref": "#/$defs/NonSecretName"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/WaitFields"
+        }
+      ]
+    },
+    "ProjectedOwnerWait": {
+      "type": "object",
+      "properties": {
+        "derived": {
+          "$ref": "#/$defs/ScheduleProjection"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/WaitFields"
+        }
+      ]
+    },
+    "OwnerWaitEntry": {
+      "type": "object",
+      "properties": {
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        },
+        "for": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "question_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "recipient_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "deliverable",
+        "for",
+        "reason",
+        "since"
+      ]
+    },
+    "Blocker": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "text",
+        "severity",
+        "since"
+      ]
+    },
+    "ChecklistEntry": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "kind": {
+          "enum": [
+            "acceptance",
+            "slice",
+            "finding"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "open",
+            "done",
+            "flagged"
+          ]
+        },
+        "assignee": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "completed_by": {
+          "type": "string"
+        },
+        "flagged_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "id",
+        "kind",
+        "text",
+        "status",
+        "assignee"
+      ]
+    },
+    "PullRequest": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        },
+        "ci": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "number",
+        "url",
+        "ci",
+        "review"
+      ]
+    },
+    "Job": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "label",
+        "kind",
+        "status"
+      ]
+    },
+    "DeliveryRecipient": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "primary",
+            "notice"
+          ]
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "accepted",
+            "unconfirmed",
+            "not_sent"
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "agentId",
+        "workspaceId",
+        "title",
+        "status"
+      ]
+    },
+    "DeliveryReceipt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "kind": {
+          "enum": [
+            "answer",
+            "claim",
+            "resume",
+            "discuss"
+          ]
+        },
+        "question_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slug"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recipients": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveryRecipient"
+          }
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "id",
+        "kind",
+        "question_id",
+        "recipients"
+      ]
+    },
+    "DesignRef": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "$ref": "#/$defs/Slug"
+        },
+        "artboards": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "source": {
+          "enum": [
+            "detected",
+            "linked"
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "slug",
+        "artboards",
+        "source"
+      ]
+    },
+    "ItemProjection": {
+      "type": "object",
+      "properties": {
+        "stale": {
+          "type": "boolean"
+        },
+        "overdue": {
+          "type": "boolean"
+        },
+        "waiting_on_you": {
+          "type": "boolean"
+        },
+        "attention_suppressed": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "recently_done": {
+          "type": "boolean"
+        },
+        "open_question_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scheduled": {
+          "type": "boolean"
+        },
+        "scheduled_only": {
+          "type": "boolean"
+        },
+        "owner_wait_suppressed": {
+          "type": "boolean"
+        },
+        "outside_only": {
+          "type": "boolean"
+        },
+        "scheduled_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "stale",
+        "overdue",
+        "waiting_on_you",
+        "attention_suppressed",
+        "active",
+        "recently_done",
+        "open_question_count"
+      ]
+    },
+    "StoredItem": {
+      "type": "object",
+      "properties": {
+        "owner_wait": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerWait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredQuestion"
+          }
+        },
+        "delivery_receipts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveryReceipt"
+          }
+        },
+        "_goal_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "_next_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "_status_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "_explicit_goal": {
+          "type": "boolean"
+        },
+        "_lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "owner_wait",
+        "questions"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/ItemFields"
+        }
+      ]
+    },
+    "BoardItem": {
+      "type": "object",
+      "properties": {
+        "owner_wait": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectedOwnerWait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardQuestion"
+          }
+        },
+        "delivery_receipts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveryReceipt"
+          }
+        },
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "project": {
+          "type": "string"
+        },
+        "derived": {
+          "$ref": "#/$defs/ItemProjection"
+        },
+        "owner_waits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnerWaitEntry"
+          }
+        },
+        "waiting_on_others": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OutsideWaitEntry"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "owner_wait",
+        "questions",
+        "delivery_receipts",
+        "repository_key",
+        "project",
+        "derived"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/ItemFields"
+        }
+      ]
+    },
+    "GoalStep": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "text": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "id",
+        "text",
+        "created_at",
+        "completed_at"
+      ]
+    },
+    "GoalClosure": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "owner",
+            "orchestrator"
+          ]
+        },
+        "approved_by": {
+          "type": "string"
+        },
+        "approval": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "at",
+        "by",
+        "role",
+        "approved_by",
+        "approval"
+      ]
+    },
+    "GoalParking": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "reason",
+        "at"
+      ]
+    },
+    "StoredGoal": {
+      "type": "object",
+      "properties": {},
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/GoalFields"
+        }
+      ]
+    },
+    "BoardGoal": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "active",
+            "waiting_on_owner",
+            "scheduled",
+            "blocked",
+            "idle",
+            "done",
+            "paused"
+          ]
+        },
+        "done_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remaining_steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GoalStep"
+          }
+        },
+        "deliverables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardItem"
+          }
+        },
+        "owner_waits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnerWaitEntry"
+          }
+        },
+        "wait_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Slug"
+          }
+        },
+        "scheduled_only": {
+          "type": "boolean"
+        },
+        "outside_only": {
+          "type": "boolean"
+        },
+        "activation_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "idle_hours": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "running_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "in_progress",
+                "in_review"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "live_running_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "in_progress",
+                "in_review"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "status",
+        "done_at",
+        "remaining_steps",
+        "deliverables",
+        "owner_waits",
+        "wait_since"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/GoalFields"
+        }
+      ]
+    },
+    "Repository": {
+      "type": "object",
+      "properties": {
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "project": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "project_owner": {
+          "type": "string"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repository_key",
+        "project",
+        "cwd",
+        "project_owner"
+      ]
+    },
+    "StoredBoardV1": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "repository": {
+          "$ref": "#/$defs/Repository"
+        },
+        "items": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Slug"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/StoredItem"
+          }
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "version",
+        "repository",
+        "items"
+      ]
+    },
+    "StoredBoardV2": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "repository": {
+          "$ref": "#/$defs/Repository"
+        },
+        "items": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Slug"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/StoredItem"
+          }
+        },
+        "goals": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Slug"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/StoredGoal"
+          }
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "version",
+        "repository",
+        "items",
+        "goals"
+      ]
+    },
+    "StoredBoard": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoredBoardV1"
+        },
+        {
+          "$ref": "#/$defs/StoredBoardV2"
+        }
+      ]
+    },
+    "ListResult": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardItem"
+          }
+        },
+        "workspace_root": {
+          "type": "string"
+        },
+        "viewer": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "items"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/Repository"
+        }
+      ]
+    },
+    "GoalListResult": {
+      "type": "object",
+      "properties": {
+        "goals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardGoal"
+          }
+        },
+        "workspace_root": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "goals"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/Repository"
+        }
+      ]
+    },
+    "ShowResult": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/BoardItem"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "item"
+      ]
+    },
+    "ItemResult": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/BoardItem"
+        },
+        "question": {
+          "$ref": "#/$defs/BoardQuestion"
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardQuestion"
+          }
+        },
+        "receipt_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "preview": {
+          "$ref": "#/$defs/ProjectedPreview"
+        },
+        "previous_claim": {
+          "$ref": "#/$defs/BoardClaim"
+        },
+        "resume_note": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "item"
+      ]
+    },
+    "GoalResult": {
+      "type": "object",
+      "properties": {
+        "goal": {
+          "$ref": "#/$defs/BoardGoal"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "goal"
+      ]
+    },
+    "AllListResult": {
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ListResult"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repositories"
+      ]
+    },
+    "AllGoalListResult": {
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GoalListResult"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repositories"
+      ]
+    },
+    "AttentionCount": {
+      "type": "object",
+      "properties": {
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "next_activation": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repository_key",
+        "count"
+      ]
+    },
+    "AttentionResult": {
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AttentionCount"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repositories"
+      ]
+    },
+    "IdentityResult": {
+      "type": "object",
+      "properties": {
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repository_key"
+      ]
+    },
+    "ReminderResult": {
+      "type": "object",
+      "properties": {
+        "check_ins_queued": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "digests_queued": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "boolean"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "check_ins_queued",
+        "digests_queued",
+        "pending"
+      ]
+    },
+    "ReminderWakeResult": {
+      "type": "object",
+      "properties": {
+        "worker_requested": {
+          "const": true
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "worker_requested"
+      ]
+    },
+    "LintFinding": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "fixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        },
+        "goal_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slug"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "confidence": {
+          "type": "string"
+        },
+        "question_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "not_before": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "asked_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr_repository": {
+          "type": "string"
+        },
+        "pr_state": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "code",
+        "message",
+        "fixes"
+      ]
+    },
+    "LintResult": {
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LintFinding"
+          }
+        },
+        "unavailable_pr_checks": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "findings",
+        "unavailable_pr_checks"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/Repository"
+        }
+      ]
+    },
+    "AllLintResult": {
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LintResult"
+          }
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repositories"
+      ]
+    },
+    "StaleFinding": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        },
+        "goal_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slug"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agent": {
+          "type": "string"
+        },
+        "supervisor": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "suggested_command": {
+          "type": "string"
+        },
+        "suggested_action": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "next": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "integration_ref": {
+          "type": "string"
+        },
+        "integration_commit": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "tag_commit": {
+          "type": "string"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "last_activity_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remaining_step_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Slug"
+          }
+        },
+        "open_deliverables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Slug"
+          }
+        },
+        "deliverables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Slug"
+          }
+        },
+        "idle_hours": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "polling_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sampled_calls": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "StaleRepository": {
+      "type": "object",
+      "properties": {
+        "goals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardGoal"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StaleFinding"
+          }
+        },
+        "workspace_root": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "goals",
+        "findings"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/Repository"
+        }
+      ]
+    },
+    "StaleResult": {
+      "type": "object",
+      "properties": {
+        "goals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardGoal"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StaleFinding"
+          }
+        },
+        "lint_command": {
+          "type": "string"
+        },
+        "workspace_root": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "goals",
+        "findings",
+        "lint_command"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/Repository"
+        }
+      ]
+    },
+    "AllStaleResult": {
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StaleRepository"
+          }
+        },
+        "lint_command": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "repositories",
+        "lint_command"
+      ]
+    },
+    "QuestionFields": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "text": {
+          "type": "string"
+        },
+        "choices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "free_text_allowed": {
+          "type": "boolean"
+        },
+        "asked_by": {
+          "type": "string"
+        },
+        "asked_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoardAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "not_before": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "not_before_input": {
+          "type": "string"
+        },
+        "headline": {
+          "type": "string"
+        },
+        "choice_details": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChoiceDetail"
+          }
+        },
+        "asker_identity": {
+          "$ref": "#/$defs/QuestionIdentity"
+        },
+        "recipient_identity": {
+          "$ref": "#/$defs/QuestionIdentity"
+        },
+        "origin_host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocks": {
+          "type": "string"
+        },
+        "outside_wait": {
+          "$ref": "#/$defs/OutsideWait"
+        },
+        "outside_answers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OutsideAnswer"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuestionNote"
+          }
+        },
+        "withdrawal": {
+          "$ref": "#/$defs/Withdrawal"
+        },
+        "seen_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "with_owner_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "discussion_started_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "follow_up_to": {
+          "$ref": "#/$defs/Slug"
+        },
+        "supersedes": {
+          "$ref": "#/$defs/Slug"
+        },
+        "resolution": {
+          "$ref": "#/$defs/Resolution"
+        },
+        "agent_check": {
+          "$ref": "#/$defs/QuestionCheck"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "id",
+        "text",
+        "choices",
+        "free_text_allowed",
+        "asked_by",
+        "asked_at",
+        "answer"
+      ]
+    },
+    "ItemFields": {
+      "type": "object",
+      "properties": {
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        },
+        "title": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "planned",
+            "in_progress",
+            "in_review",
+            "waiting_on_owner",
+            "blocked",
+            "done"
+          ]
+        },
+        "done_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Blocker"
+          }
+        },
+        "checklist": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChecklistEntry"
+          }
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Job"
+          }
+        },
+        "claim": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoardClaim"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "design": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesignRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "activity": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Activity"
+          }
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "about": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "pattern": "^[^\\n\\r\\u000b\\u000c\\u001c-\\u001e\\u0085\\u2028\\u2029]+$"
+          },
+          "maxItems": 4
+        },
+        "outside_wait": {
+          "$ref": "#/$defs/OutsideWait"
+        },
+        "outside_answers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OutsideAnswer"
+          }
+        },
+        "owner_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "deliverable",
+        "title",
+        "goal",
+        "worktree",
+        "branch",
+        "owner",
+        "role",
+        "next",
+        "status",
+        "done_at",
+        "blockers",
+        "checklist",
+        "pr",
+        "jobs",
+        "claim",
+        "design",
+        "created_at",
+        "updated_at",
+        "activity"
+      ]
+    },
+    "GoalFields": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "title": {
+          "type": "string"
+        },
+        "implicit": {
+          "type": "boolean"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GoalStep"
+          }
+        },
+        "closure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GoalClosure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_closures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GoalClosure"
+          }
+        },
+        "parked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GoalParking"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "about": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "pattern": "^[^\\n\\r\\u000b\\u000c\\u001c-\\u001e\\u0085\\u2028\\u2029]+$"
+          },
+          "maxItems": 4
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "id",
+        "title",
+        "implicit",
+        "created_at",
+        "updated_at",
+        "steps",
+        "closure",
+        "prior_closures",
+        "parked"
+      ]
+    },
+    "WaitFields": {
+      "type": "object",
+      "properties": {
+        "for": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "not_before": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "not_before_input": {
+          "type": "string"
+        },
+        "question_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "design_url": {
+          "type": "string"
+        },
+        "design_workspace": {
+          "type": "string"
+        },
+        "design_preview_status": {
+          "type": "string"
+        },
+        "recipient_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "for",
+        "reason",
+        "since"
+      ]
+    },
+    "OutsideWaitFields": {
+      "type": "object",
+      "properties": {
+        "person": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "since": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "next_check_in_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/ProjectRef"
+        },
+        "last_check_in": {
+          "$ref": "#/$defs/CheckIn"
+        },
+        "recipient_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "person",
+        "reason",
+        "since",
+        "interval_seconds",
+        "next_check_in_at"
+      ]
+    }
+  }
+}
