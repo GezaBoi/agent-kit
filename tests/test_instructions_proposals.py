@@ -1,5 +1,6 @@
 """Approval queue tests through the proposal and board CLIs."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -72,6 +73,15 @@ class InstructionsProposalsTest(unittest.TestCase):
         state = json.loads(path.read_text())
         change(state)
         path.write_text(json.dumps(state))
+
+    @staticmethod
+    def journal_application(data, identifier):
+        proposal = data['instruction_proposals'][identifier]
+        item = data['items'][proposal['payload']['deliverable']]
+        question, = (row for row in item['questions'] if row['id'] == identifier)
+        # Recovery compares the original stored answer, including attribution.
+        proposal.update(status='applying', journal_answer=deepcopy(question['answer']))
+        return question
 
     def test_capture_then_ask_then_apply_exact_edits(self):
         first = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'), source='friction', ref='event-7')
@@ -260,10 +270,9 @@ esac
         identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'),
                                   ('docs/rules/new.md', None, 'Routed\n'))
         self.next()
-        answer = self.reply(identifier)['question']['answer']
+        self.reply(identifier)
         # Reproduce the durable state after the first atomic write and a process exit.
-        self.change_state(lambda data: data['instruction_proposals'][identifier].update(
-            status='applying', journal_answer=answer))
+        self.change_state(lambda data: self.journal_application(data, identifier))
         (self.root/'agent-kit.toml').write_text('[orchestrator]\nowner = "Replacement Owner"\n')
         root_file = self.root/'AGENTS.md'
         root_file.write_text('Updated\n')
@@ -275,11 +284,11 @@ esac
     def test_recovery_rejects_a_replaced_board_answer(self):
         identifier = self.capture(('AGENTS.md', 'Original\n', 'Updated\n'))
         self.next()
-        answer = self.reply(identifier)['question']['answer']
+        self.reply(identifier)
 
         def replace_answer(data):
-            data['instruction_proposals'][identifier].update(status='applying', journal_answer=answer)
-            data['items']['review']['questions'][0]['answer']['by'] = 'PROJECT OWNER'
+            question = self.journal_application(data, identifier)
+            question['answer']['by'] = 'PROJECT OWNER'
 
         self.change_state(replace_answer)
         error = self.proposal('proposal-apply', identifier, ok=False)
@@ -360,9 +369,8 @@ esac
         self.git('worktree', 'add', '-qb', 'other', str(linked))
         queued = self.capture(('AGENTS.md', 'Original\n', 'Linked update\n'), cwd=linked)
         self.next(cwd=linked)
-        answer = self.reply(queued)['question']['answer']
-        self.change_state(lambda data: data['instruction_proposals'][queued].update(
-            status='applying', journal_answer=answer))
+        self.reply(queued)
+        self.change_state(lambda data: self.journal_application(data, queued))
         self.git('worktree', 'remove', str(linked))
         error = self.proposal('proposal-discard', queued, '--abandoned',
                               '--reason', 'Checkout removed', '--by', 'lead', ok=False)
@@ -501,9 +509,8 @@ esac
                                        '--deliverable', 'review', '--rename', 'build.md=advanced/build.md'))
         identifier = plan['proposal']['id']
         self.next()
-        answer = self.reply(identifier)['question']['answer']
-        self.change_state(lambda data: data['instruction_proposals'][identifier].update(
-            status='applying', journal_answer=answer))
+        self.reply(identifier)
+        self.change_state(lambda data: self.journal_application(data, identifier))
         target = self.root/'docs/rules/advanced/build.md'
         target.parent.mkdir(parents=True)
         os.link(sheet, target)
@@ -545,10 +552,9 @@ esac
                                        '--deliverable', 'review'))
         identifier = plan['proposal']['id']
         self.next()
-        answer = self.reply(identifier)['question']['answer']
+        self.reply(identifier)
         if journaled:
-            self.change_state(lambda data: data['instruction_proposals'][identifier].update(
-                status='applying', journal_answer=answer))
+            self.change_state(lambda data: self.journal_application(data, identifier))
         return identifier
 
     def assert_relocation_invalidated_without_writes(self, identifier, message):
