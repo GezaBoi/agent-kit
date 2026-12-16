@@ -184,7 +184,7 @@ def deliver(identifier,report,*,terminal=True,probe_window=None):
                     if row.get('caller'):
                         environment['PASEO_AGENT_ID'] = row['caller']
                     command = ['paseo', 'send', recipient, outgoing[:4000], '--no-wait']
-                    if row['kind'] == 'pr-watch-event':
+                    if row['kind'] in ('gate', 'pr-watch-event'):
                         command.extend(['--behavior', 'queue'])
                     sent=subprocess.run(command,capture_output=True,text=True,timeout=30,env=environment)
                     success=sent.returncode==0
@@ -227,7 +227,17 @@ def deliver(identifier,report,*,terminal=True,probe_window=None):
 def status(probe=True):
     result={'pending':[],'orphaned':[]}
     for path in sorted(root().glob('*.json')):
-        try: row=normalize(json.loads(path.read_text()))
+        try:
+            row = json.loads(path.read_text())
+            if not isinstance(row, dict) or not isinstance(row.get('state'), str):
+                raise ValueError('invalid notification record')
+            if any(row.get(key) is not None and not isinstance(row[key], str) for key in ('id', 'target', 'fallback')):
+                raise ValueError('invalid notification route')
+            created = row.get('created_at', 0)
+            if type(created) not in (int, float) or not 0 <= created <= sys.float_info.max:
+                raise ValueError('invalid notification timestamp')
+            row = normalize(row)
+            row['id'] = row.get('id') or path.stem
         except (OSError,ValueError):
             result['orphaned'].append({'id':path.stem,'reason':'unreadable notification record'}); continue
         if row['state'] in ('accepted','dismissed'): continue
@@ -235,11 +245,17 @@ def status(probe=True):
         orphaned=row['state'] in ('orphaned','sending')
         if row['state']=='sending': observed['reason']='send attempt interrupted/ongoing; outcome uncertain; no automatic retry'
         if row['state']=='pending':
-            try: os.kill(row['worker_pid'],0)
-            except (OSError,TypeError): orphaned=True; observed['reason']='notification worker no longer exists'
+            pid = row.get('worker_pid')
+            try:
+                if type(pid) is not int or pid <= 0:
+                    raise ValueError('invalid worker PID')
+                os.kill(pid, 0)
+            except (OSError, ValueError, OverflowError):
+                orphaned = True
+                observed['reason'] = 'notification worker no longer exists'
             if probe:
                 try:
-                    if not reachable(inspect(row['target'])) and not reachable(inspect(row.get('fallback'))):
+                    if not reachable(inspect(row.get('target'))) and not reachable(inspect(row.get('fallback'))):
                         orphaned=True; observed['reason']='target and submit-time fallback inactive/unavailable'
                 except ProbeError: pass  # A failed status probe is not evidence of an orphan.
         result['orphaned' if orphaned else 'pending'].append(observed)

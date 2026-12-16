@@ -5,6 +5,14 @@ from pathlib import Path
 import tomllib
 
 
+HEAVY_CLASSES = ('xcode', 'browser-e2e', 'container', 'next-build', 'unit-test', 'install', 'batch')
+
+
+def scheduler_invocation(scheduler, args, project):
+    return [scheduler, '--project', project['id'], '--project-name', project['name'],
+            '--project-max', str(project['max']), *args]
+
+
 def config_dir():
     override = os.environ.get('AGENT_KIT_CONFIG_HOME')
     if override:
@@ -67,6 +75,34 @@ def project_max(data):
     if type(value) is not int or value < 0:
         raise ValueError('heavy.project_max must be a nonnegative integer (0 = unlimited)')
     return value
+
+
+def gate_steps(data):
+    if 'gate' not in data:
+        return []
+    gate = data['gate']
+    if not isinstance(gate, dict) or set(gate) != {'steps'}:
+        raise ValueError('gate must contain a steps array')
+    steps = gate['steps']
+    if not isinstance(steps, list) or not steps:
+        raise ValueError('gate.steps must contain at least one step')
+    names = set()
+    for step in steps:
+        required = {'name', 'class', 'argv'}
+        if not isinstance(step, dict) or set(step) - {'share_result'} != required:
+            raise ValueError('each gate step needs name, class and argv')
+        if type(step.get('share_result', False)) is not bool:
+            raise ValueError('gate step share_result must be a boolean')
+        name, command = step['name'], step['argv']
+        if not isinstance(name, str) or not name.strip() or any(not c.isprintable() for c in name) or name in names:
+            raise ValueError('gate step names must be printable, nonempty and unique')
+        names.add(name)
+        if step['class'] not in HEAVY_CLASSES:
+            raise ValueError('gate step class must be one of '+', '.join(HEAVY_CLASSES))
+        if (not isinstance(command, list) or not command or
+                any(not isinstance(arg, str) or '\x00' in arg for arg in command) or not command[0].strip()):
+            raise ValueError('gate step argv must be a nonempty array of command arguments')
+    return steps
 
 
 def disposable(data):

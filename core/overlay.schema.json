@@ -31,6 +31,28 @@
     ]
   },
   "properties": {
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["steps"],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "class", "argv"],
+            "properties": {
+              "name": {"type": "string", "pattern": "\\S"},
+              "class": {"enum": ["xcode", "browser-e2e", "container", "next-build", "unit-test", "install", "batch"]},
+              "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+              "share_result": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
     "agents_md": {
       "type": "object",
       "additionalProperties": false,

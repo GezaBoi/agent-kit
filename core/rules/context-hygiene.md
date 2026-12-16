@@ -2,6 +2,7 @@
 
 - Never write ad-hoc scripts that import the repository's own source modules (e.g. tsx/ts-node/python one-offs importing app code). Use the repository's declared entry points (package.json scripts, repo CLIs, Makefile/justfile targets) and shell tools. If a needed entry point is missing, report it instead of improvising.
 - Before starting headed/UI work that needs the screen, check `agent-kit heavy status` holds.
+- Class slots are authoritative. Submit tests, typechecks and lint as `unit-test`, builds as `next-build`, and dependency installs as `install`. Reserve `batch` for multi-hour sweeps. Use `heavy status --ticket ID` when a wait needs diagnosis.
 - Before queueing a heavy job, check that the step's inputs exist and its arguments parse (files, bundles, result paths), so a queued slot isn't wasted on an instant failure.
 - Run tests/builds quiet and failures-only: pytest `-q --tb=short` (`-x` while iterating), Vitest summary/dot reporter, Jest `--silent`, Playwright `--reporter=line`, and xcodebuild through a failure filter that preserves its exit status. Prefer the overlay's repository quiet/agent mode.
 - Run long or verbose commands with `agent-kit run-quiet [--tail N] [--log PATH] [--label NAME] -- <command> [args...]`: retain full output in a file, show only status and a bounded failure tail. Read more only on failure with grep or ranged reads.
