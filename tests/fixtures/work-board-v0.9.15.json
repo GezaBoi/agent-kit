@@ -1,0 +1,108 @@
+{
+  "version": 2,
+  "items": {
+    "work": {
+      "deliverable": "work",
+      "title": "Example task",
+      "goal": "Example task",
+      "owner": "main-orchestrator",
+      "role": null,
+      "worktree": "/example-project",
+      "branch": "main",
+      "status": "planned",
+      "next": "Start work",
+      "done_at": null,
+      "owner_wait": null,
+      "blockers": [],
+      "checklist": [],
+      "pr": null,
+      "jobs": [],
+      "questions": [
+        {
+          "id": "q-1",
+          "text": "Approve?",
+          "asked_by": "example-agent",
+          "asked_at": "2026-12-16T16:54:03.974928Z",
+          "answer": {
+            "text": "Yes",
+            "by": "Example owner",
+            "at": "2026-12-16T16:54:04.235843Z"
+          },
+          "choices": [
+            "Yes"
+          ],
+          "free_text_allowed": false,
+          "global_id": "00000000-0000-4000-8000-000000000001",
+          "asker_identity": {
+            "kind": "agent",
+            "id": "example-agent"
+          },
+          "recipient_identity": {
+            "kind": "owner",
+            "name": "Owner"
+          },
+          "origin_host": "00000000-0000-4000-8000-000000000002"
+        }
+      ],
+      "claim": {
+        "by": "example-agent",
+        "note": "",
+        "since": "2026-12-16T16:54:04.519743Z"
+      },
+      "design": null,
+      "created_at": "2026-12-16T16:54:03.710614Z",
+      "activity": [
+        {
+          "at": "2026-12-16T16:54:04.519743Z",
+          "agent": "example-agent",
+          "text": "Claimed by example-agent"
+        },
+        {
+          "at": "2026-12-16T16:54:04.235843Z",
+          "agent": "Example owner",
+          "text": "Answered q-1"
+        },
+        {
+          "at": "2026-12-16T16:54:03.974928Z",
+          "agent": "example-agent",
+          "text": "Asked q-1: Approve?"
+        },
+        {
+          "at": "2026-12-16T16:54:03.710614Z",
+          "agent": null,
+          "text": "Added deliverable"
+        }
+      ],
+      "_explicit_goal": false,
+      "_next_at": null,
+      "updated_at": "2026-12-16T16:54:04.519743Z",
+      "_goal_id": "example"
+    }
+  },
+  "goals": {
+    "example": {
+      "id": "example",
+      "title": "Example objective",
+      "implicit": false,
+      "created_at": "2026-12-16T16:54:03.334074Z",
+      "updated_at": "2026-12-16T16:54:04.519743Z",
+      "steps": [
+        {
+          "id": "step-2f91164313254d679110842d396ca226",
+          "text": "First step",
+          "created_at": "2026-12-16T16:54:03.334074Z",
+          "completed_at": null
+        }
+      ],
+      "closure": null,
+      "prior_closures": [],
+      "parked": null
+    }
+  },
+  "repository": {
+    "repository_key": "0000000000000000000000000000000000000000000000000000000000000000",
+    "project": "example-project",
+    "cwd": "/example-project",
+    "project_owner": "Owner"
+  }
+}

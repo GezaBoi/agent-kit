@@ -2,6 +2,8 @@
 
 The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful `agent-kit board --json` responses. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
 
+Regenerate the plugin contract with `python3 tools/generate_board_schema.py`. CI checks the committed output and validates real CLI responses from isolated boards. Python runtime behavior uses its existing file and command checks.
+
 ## Compatibility
 
 This is contract version 1. The board file’s existing `version` selects its disk format. Both formats 1 and 2 are represented. The optional `schema_version` is reserved for explicit contract identification and defaults conceptually to 1 when absent. Make compatible changes additive. Add new fields as optional and keep their meanings stable. Readers tolerate unfamiliar non-secret fields. Writers preserve them when rewriting surviving records. An incompatible contract change requires a new major version.

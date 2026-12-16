@@ -10,12 +10,16 @@ import { filePreviewResult } from "../shared/file-preview";
 import { readFilePreview } from "./file-preview";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
-  boardAttentionCount, boardItem, boardRepository, goalRepository, repositoryKey, slug,
+  boardItem, boardRepository, goalRepository, repositoryKey, slug,
   type boardActionRpc, type boardDiscussionRpc, type boardPreviewRpc, type boardQueueActionRpc,
 } from "../shared/board";
 
+import {
+  allGoalListResultSchema, allListResultSchema, attentionResultSchema, itemResultSchema, showResultSchema,
+} from "../shared/board.generated";
+
 const exec = promisify(execFile);
-const itemResult = z.object({ item: boardItem });
+const itemResult = itemResultSchema.extend({ item: boardItem });
 const plannedResult = itemResult.extend({ receipt_id: slug });
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
 type CheckoutIdentity = {
@@ -315,7 +319,7 @@ export class BoardCli {
 
   async listAll(deliverable?: string, queue = false) {
     const args = ["list", "--all", ...deliverableFilter(deliverable)];
-    const schema = z.object({ repositories: z.array(boardRepository) });
+    const schema = allListResultSchema.extend({ repositories: z.array(boardRepository) });
     const failure = "Could not read the work board.";
     if (queue) {
       try {
@@ -329,7 +333,7 @@ export class BoardCli {
 
   attentionCounts() {
     return this.run(homedir(), ["list", "--all", "--attention-counts"],
-      z.object({ repositories: z.array(boardAttentionCount) }), "Could not read Work Board attention counts.");
+      attentionResultSchema, "Could not read Work Board attention counts.");
   }
 
   list(cwd: string, deliverable?: string) {
@@ -342,12 +346,12 @@ export class BoardCli {
   }
 
   goalsAll() {
-    return this.run(homedir(), ["goal", "list", "--all"], z.object({ repositories: z.array(goalRepository) }),
+    return this.run(homedir(), ["goal", "list", "--all"], allGoalListResultSchema.extend({ repositories: z.array(goalRepository) }),
       "Could not read work board goals.");
   }
 
   show(cwd: string, deliverable: string) {
-    return this.run(cwd, ["show", deliverable], itemResult, "Could not read this deliverable.");
+    return this.run(cwd, ["show", deliverable], showResultSchema.extend({ item: boardItem }), "Could not read this deliverable.");
   }
 
   async filePreview(cwd: string, input: { repositoryKey: string; path: string; compatibleImages?: boolean }) {

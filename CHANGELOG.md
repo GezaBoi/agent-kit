@@ -1,3 +1,7 @@
+# Unreleased
+
+- Define the Work Board file and CLI JSON contract in one schema, with generated plugin types and structured owner and answer attribution on reads.
+
 # 0.9.15
 
 - Add a Work Board button that opens the project orchestrator chat without sending a message.

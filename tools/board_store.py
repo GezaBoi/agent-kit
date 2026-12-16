@@ -245,6 +245,18 @@ def question_identity(question, owner, global_id, host):
     question.setdefault('origin_host', host)
 
 
+def owner_identity(value):
+    if value in ('main-orchestrator', 'project-orchestrator'):
+        return {'kind': 'role', 'role': value}
+    try:
+        canonical = str(UUID(value))
+    except ValueError:
+        canonical = None
+    if canonical == value.lower():
+        return {'kind': 'agent', 'id': value}
+    return {'kind': 'legacy', 'raw': value}
+
+
 def read_board(directory, key):
     if directory.exists():
         ensure_private(directory.lstat(), 0o700, stat.S_ISDIR)
@@ -321,7 +333,7 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
         data = migrate(deepcopy(before)) if before is not None else {
             'version': 2, 'items': {}, 'goals': {}, 'repository': repository}
         if not preserve_repository:
-            data['repository'] = repository
+            data['repository'].update(repository)
         yield data
         if before == data:
             return
@@ -451,7 +463,7 @@ def refresh_design(item, repository):
     slug = existing['slug'] if existing and existing['source'] == 'linked' else None
     found = design_at(Path(item['worktree']), item['deliverable'], repository['repository_key'], slug)
     if found:
-        item['design'] = found
+        item['design'] = {**existing, **found} if existing and existing['slug'] == found['slug'] else found
 
 
 def refresh_local_designs(directory, repository, root, common, items, matches):
@@ -639,6 +651,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     from .preview import link_lines, migrate_question_preview, project_question_preview, project_review_url
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
     item.setdefault('delivery_receipts', [])
+    if isinstance(item.get('owner'), str) and 'owner_identity' not in item:
+        item['owner_identity'] = owner_identity(item['owner'])
     for question in item['questions']:
         global_id = question.get('global_id')
         if global_id is None:
@@ -646,6 +660,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
                    question.get('asked_by'), question.get('asked_at')]
             global_id = str(uuid5(NAMESPACE_URL, 'agent-kit:work-board:' + json.dumps(key)))
         question_identity(question, repository['project_owner'], global_id, None)
+        if (answer := question.get('answer')) and isinstance(answer.get('by'), str):
+            answer.setdefault('by_identity', {'kind': 'legacy', 'raw': answer['by']})
         migrate_question_preview(question)
         question.pop('_digest_for', None)
         question['state'] = question_state(question)

@@ -49,13 +49,22 @@ export function OutsideAnswers({ answers, target }: { answers?: OutsideAnswer[];
   </View>);
 }
 
+function identityLabel(identity: Question["asker_identity"]): string | undefined {
+  if (!identity) return undefined;
+  if ("name" in identity && identity.name) return identity.name;
+  if ("id" in identity && identity.id) return identity.id;
+  if (identity.kind === "role") return identity.role;
+  if (identity.kind === "legacy") return identity.raw;
+  return undefined;
+}
+
 export function QuestionDetails({ question, target }: { question: Question; target: FileTarget }) {
   const [expanded, setExpanded] = useState(false);
   const fields = [
     ["Question", question.id],
     ["Global ID", question.global_id],
-    ["Asked by", question.asker_identity?.name || question.asker_identity?.id || question.asked_by],
-    ["Recipient", question.recipient_identity?.name || question.recipient_identity?.id],
+    ["Asked by", identityLabel(question.asker_identity) || question.asked_by],
+    ["Recipient", identityLabel(question.recipient_identity)],
     ["Origin host", question.origin_host],
   ];
   return <QueueDisclosure label="Question details" expanded={expanded} press={() => setExpanded(!expanded)}>

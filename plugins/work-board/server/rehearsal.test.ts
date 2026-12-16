@@ -62,6 +62,20 @@ test("the plugin can read an older board CLI's question history without routing 
   assert.equal(boardQuestion.parse({ ...answered, resolution: { note: "Applied", at } }).state, "resolved");
 });
 
+test("Work Board retains a structured answer attribution", () => {
+  const at = "2026-01-01T00:00:00Z";
+  const by_identity = {
+    kind: "agent", id: "example-agent", host: "example-host",
+    on_behalf_of: { kind: "person", id: "example-person" },
+  };
+  const question = boardQuestion.parse({
+    id: "q-old", text: "Approve?", choices: [], free_text_allowed: true,
+    asked_by: "example-agent", asked_at: at,
+    answer: { text: "Yes", by: "Example owner", at, by_identity },
+  });
+  assert.deepEqual(question.answer?.by_identity, by_identity);
+});
+
 test("the workspace command opens project goals and /board reveals the scoped agent panel", async () => {
   const opened: PluginOpenScreenInput[] = [];
   type Layout = ReturnType<PluginClientContext["workspaceLayout"]>;
