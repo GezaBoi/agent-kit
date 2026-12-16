@@ -76,6 +76,17 @@ test("Work Board retains a structured answer attribution", () => {
   assert.deepEqual(question.answer?.by_identity, by_identity);
 });
 
+test("the legacy question identity fallback only permits a missing agent ID", () => {
+  const legacy = {
+    id: "q-old", text: "Approve?", choices: [], free_text_allowed: true,
+    asked_by: "example-agent", asked_at: "2026-01-01T00:00:00Z", answer: null,
+  };
+  assert.equal(boardQuestion.safeParse({ ...legacy, asker_identity: { kind: "agent", id: null } }).success, true);
+  assert.equal(boardQuestion.safeParse({
+    ...legacy, asker_identity: { kind: "agent", id: "example-agent", on_behalf_of: 42 },
+  }).success, false);
+});
+
 test("the workspace command opens project goals and /board reveals the scoped agent panel", async () => {
   const opened: PluginOpenScreenInput[] = [];
   type Layout = ReturnType<PluginClientContext["workspaceLayout"]>;

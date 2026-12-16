@@ -215,17 +215,16 @@
           ]
         },
         "id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": "null"
         },
         "name": {
           "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "on_behalf_of": {
+          "$ref": "#/$defs/PersonIdentity"
         }
       },
       "propertyNames": {
@@ -941,7 +940,9 @@
       "type": "object",
       "properties": {
         "id": {
-          "$ref": "#/$defs/Slug"
+          "type": "string",
+          "minLength": 1,
+          "description": "Opaque local checklist ID. Legacy automatically named checks may include Unicode digits."
         },
         "kind": {
           "enum": [
@@ -2144,7 +2145,14 @@
           "type": "string"
         },
         "suggested_command": {
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "suggested_action": {
           "type": "string"

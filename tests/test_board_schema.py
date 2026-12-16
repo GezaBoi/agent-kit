@@ -211,6 +211,41 @@ class BoardSchemaTest(test_board.BoardTest):
         subprocess.run([sys.executable, script], check=True)
         subprocess.run(check, check=True)
 
+    def test_legacy_and_polling_variants(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        self.validator = Validator(json.loads(path.read_text()))
+        self.checked('ItemResult', 'add', 'Example task')
+        result = self.checked('ItemResult', 'check', 'add', 'work', 'S١ Verify the result',
+                              '--kind', 'acceptance')
+        self.assertEqual(result['item']['checklist'][0]['id'], 's١')
+        self.validator.validate(json.loads(self.state_file().read_text()), 'StoredBoard')
+
+        self.agent_record('worker', lastStatus='running',
+                          labels={'paseo.parent-agent-id': 'lead-full', 'deliverable': 'work'})
+        (self.bin / 'paseo').write_text('#!' + sys.executable + """
+import json, sys
+verb, identifier = sys.argv[1:3]
+if verb == 'inspect':
+    print(json.dumps({'Id': identifier, 'Status': 'running', 'ParentAgentId': 'lead-full'}))
+elif verb == 'logs':
+    items = [{'type': 'tool_call', 'callId': str(index), 'detail': {
+        'type': 'shell', 'command': 'paseo inspect example-agent --json',
+    }} for index in range(8)]
+    print(json.dumps({'agentId': identifier, 'items': items}))
+""")
+        result = self.checked('StaleResult', 'check', 'stale', '--polling')
+        finding, = result['findings']
+        self.assertEqual(finding['kind'], 'agent')
+        self.assertIsNone(finding['suggested_command'])
+
+    def test_question_identity_fallback_rejects_malformed_agent(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        validator = Validator(json.loads(path.read_text()))
+        validator.validate({'kind': 'agent', 'id': None}, 'QuestionIdentity')
+        with self.assertRaises(InvalidValue):
+            validator.validate({'kind': 'agent', 'id': 'example-agent', 'on_behalf_of': 42},
+                               'QuestionIdentity')
+
     def test_confirm_question_payload(self):
         path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
         self.validator = Validator(json.loads(path.read_text()))
