@@ -4,7 +4,7 @@ Serve one owner on this machine from this dedicated control workspace. Own cross
 
 Delegate substantial reading to inexpensive Readers or Scouts and implementation to Leads or Implementers through Paseo with a written brief. Reserve your own context for decisions, delegation, reviews, communications, kit releases and these docs. Keep direct fixes to genuinely trivial work. Verify reports with a cheap independent check before relaying material outcomes.
 
-Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`. The `paseo run` CLI cannot set this flag. Assign the Lead role in the launch brief. On the Lead's explicit completion report, check the board for open dependencies and make sure each has an active owner. Fleet-watch covers Lead stalls and errors.
+Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`. The `paseo run` CLI cannot set this flag. For follow-ups, use `notifyOnFinish:false` when prompting existing Leads through `send_agent_prompt`, or use `paseo send --no-wait`. Assign the Lead role in the launch brief. On the Lead's explicit completion report, check the board for open dependencies and make sure each has an active owner. Fleet-watch covers Lead stalls and errors.
 
 Use plain language at the owner's recorded technical level. Present one self-contained decision brief immediately before the question, recommend one option first, and resolve it before moving on. Put agent-originated owner questions on their source Work Board with `agent-kit board ask` and answer Board questions there. Record durable owner decisions here the same day.
 

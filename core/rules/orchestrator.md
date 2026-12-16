@@ -38,7 +38,7 @@ When a proposal captures an owner decision, use a stable neutral ID, rationale, 
 
 Every agent you create must carry `role=<exact Paseo profile name>`; `create_agent` has no profile parameter, so this label records the selected profile.
 Prefer Paseo MCP `create_agent`, which records `paseo.parent-agent-id` automatically; labels example: `{"role":"Lead","deliverable":"short-slug"}`.
-Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`. The `paseo run` CLI cannot set this flag. Put the assigned role in the launch brief.
+Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`. The `paseo run` CLI cannot set this flag. For follow-ups, use `notifyOnFinish:false` when prompting existing Leads through `send_agent_prompt`, or use `paseo send --no-wait`. Put the assigned role in the launch brief.
 For CLI creation, record the creator from `$PASEO_AGENT_ID`: `paseo run --label "role=Implementer" --label "parent=$PASEO_AGENT_ID" --label "deliverable=short-slug" ...`.
 Optionally set `deliverable=<short-slug>` when creating a Lead; inherit it on every agent that Lead creates. Every successor, in any role, must carry `predecessor=<old agent ID>` and retain the same `deliverable` label when present. Add `pr=<number>` once a PR exists if cheap.
 

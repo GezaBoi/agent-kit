@@ -544,6 +544,7 @@ class KitTests(unittest.TestCase):
                 'make sure each has an active owner',
                 'Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`',
                 'The `paseo run` CLI cannot set this flag',
+                'use `notifyOnFinish:false` when prompting existing Leads',
             ),
         }
         for private in (False, True):

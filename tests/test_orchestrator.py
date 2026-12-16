@@ -128,6 +128,14 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn('after each dispatch', instructions.lower())
             self.assertIn('board check --stale', instructions)
 
+    def test_quiet_lead_follow_up_in_launch_contracts(self):
+        technical = self.run_kit().stdout
+        operator = self.run_kit(repo=self.fresh_project()).stdout
+        machine = (ROOT/'core/rules/machine/main-orchestrator.md').read_text()
+        for instructions in (technical, operator, machine):
+            self.assertIn('use `notifyOnFinish:false` when prompting existing Leads', instructions)
+            self.assertIn('`paseo send --no-wait`', instructions)
+
     def test_kit_problem_routing_matches_the_audience(self):
         technical = self.run_kit().stdout
         self.assertIn('Kit, tooling and process problems go to the Main Orchestrator '
