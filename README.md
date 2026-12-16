@@ -1139,15 +1139,21 @@ project-orchestrator confirmation.
   re-queries current state once without sending a notification or posting a
   review request. A snapshot of a superseded head exits with a nonzero status.
 
-  Both workflows observe all checks by default. `--required-only` selects
+  Add `--head FULL_SHA --idle-workflow NAME` for a one-shot repository-wide
+  workflow idle watch. See [PR watch notifications](docs/notifications.md#heavy-and-pr-watch-outbox).
+
+  Regular watches observe all checks by default. `--required-only` selects
   protected-branch requirements. Empty checks wait until `--no-checks-grace`
   (default 10m) before reporting `no checks`. Failures notify promptly unless
   `--no-fail-fast` is set. The watcher follows newer replacements proven to
   match the cancelled workflow's head, source branch, repository and event.
-  It suppresses cancellations and skips from optional review-event workflows
-  only when GitHub confirms the required Actions checks on the same head,
-  including a passing `pull_request` workflow. Detached events retain
-  replacement tracking and its confirmation state across worker restarts.
+  Optional review-event cancellations and skips can coexist with passing CI
+  when GitHub confirms the required Actions checks on the same head, including
+  a passing `push` or `pull_request` workflow. Reports list cancelled checks
+  separately from failed checks. An unresolved cancellation yields
+  `cancelled` when the remaining checks finish without failure. Detached
+  events retain replacement tracking and its confirmation state across worker
+  restarts.
   Background logs live under `$XDG_STATE_HOME/pr-watch` (fallback
   `~/.local/state/pr-watch`), overridable with `PR_WATCH_LOG_DIR`.
 * `agent-kit heavy CLASS [--background --notify AGENT_ID] -- COMMAND ...`:

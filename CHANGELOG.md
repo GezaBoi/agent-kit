@@ -9,6 +9,8 @@
 - Warn in doctor and kit-managed worktree setup when configured Git hooks are missing or none are executable.
 - Send aging-question digests after three days by default and honor explicitly configured intervals.
 - Update Dev Insights' locked `ws` and `terser` dependencies to address npm advisories.
+- Add a one-shot exact-head PR watch for idle GitHub Actions workflows across all repository branches.
+- Report cancelled checks separately from failed checks and recognize passing required push workflows when verifying optional review cancellations.
 
 # 0.9.15
 

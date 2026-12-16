@@ -45,6 +45,9 @@ def parser():
     p.add_argument("--required-only", action="store_true", help="watch only branch-protection required checks (repos with protection only)")
     p.add_argument("--no-checks-grace", type=duration, default=600, help="how long an empty check list counts as still pending (default 10m)")
     p.add_argument("--head")
+    p.add_argument("--idle-workflow", action="append", default=[], metavar="NAME",
+                   help="with --head FULL_SHA, watch for no queued or in-progress runs of this GitHub Actions "
+                        "workflow across all branches (repeat for multiple names)")
     p.add_argument("--timeout", type=duration, default=3 * 3600)
     p.add_argument("--review-wait", type=duration, default=30 * 60)
     p.add_argument("--interval", type=int, default=60)
@@ -146,7 +149,7 @@ def optional_review_checks(repo, pr, head, linked, latest, required_cmd):
             return []
         matching = {(row.get('link'), row.get('bucket')) for row, _ in linked}
         verified = {}
-        pr_passed = False
+        integration_passed = False
         for check in required:
             run_id = actions_run_id(repo, check)
             if not run_id or (check.get('link'), check['bucket']) not in matching:
@@ -158,8 +161,8 @@ def optional_review_checks(repo, pr, head, linked, latest, required_cmd):
             if (run['id'] != run_id or run['head_sha'] != head or run['status'] != 'completed'
                     or run['conclusion'] not in conclusions or not run_matches_pr(run, pr)):
                 return []
-            pr_passed |= run['event'] == 'pull_request' and check['bucket'] == 'pass'
-        if pr_passed:
+            integration_passed |= run['event'] in ('pull_request', 'push') and check['bucket'] == 'pass'
+        if integration_passed:
             return optional
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         # Without the required projection and exact-head run proof, keep every check.
@@ -215,6 +218,8 @@ def follow_replacement_checks(repo, pr, head, checks, superseded, completed, req
             progress('checks', head, f'cancelled run {run_id} superseded by {replacement_id}')
 
     active = [check for check, run_id in linked if run_id not in superseded]
+    active.extend({**check, 'bucket': 'optional_cancel'} for check in optional
+                  if check.get('bucket') == 'cancel' or check.get('state') == 'CANCELLED')
     confirm = []
     completed_now = {}
     for run_id in sorted(set(superseded.values()) - superseded.keys() - optional_runs):
@@ -267,7 +272,7 @@ def check_snapshot(opts, head, cmd, superseded, completed):
             if run_id and check.get('bucket') in ('fail', 'cancel'):
                 check = {**check, 'bucket': 'pending'}
             known.append(check)
-        if not any(check.get('bucket') in ('fail', 'cancel') for check in known):
+        if not any(check.get('bucket') == 'fail' for check in known):
             raise
         progress('checks', head, 'Actions run verification unavailable: ' + poll_error(exc))
         return known, []
@@ -343,7 +348,7 @@ def failure_excerpt(log):
 
 
 def make_report(repo, pr, head, status, failures, review=None, *, expired=None,
-                review_error=None, skip_review=False, pending=()):
+                review_error=None, skip_review=False, pending=(), cancelled=()):
     lines = [f"PR watch: {repo}#{pr}", f"Head: {head}"]
     if expired is not None:
         lines.extend(["Overall: review timeout", f"CI: {status}"])
@@ -351,6 +356,8 @@ def make_report(repo, pr, head, status, failures, review=None, *, expired=None,
         lines.append(f"Overall: {status}")
     for check in failures:
         lines.append(f"Failing check: {check.get('name', 'unknown')} — {check.get('link', '')}")
+    for check in cancelled:
+        lines.append(f"Cancelled check: {check.get('name', 'unknown')} — {check.get('link', '')}")
     if pending:
         lines.append('Remaining checks were not awaited: '+', '.join(c.get('name', 'unknown') for c in pending))
     if skip_review:
@@ -414,11 +421,14 @@ def detached(opts, caller):
     if not policy.valid_sha(head):
         raise ValueError('detached watch requires a full head SHA')
     route = notifications.route_for(opts.notify, opts.notify_fallback)
-    identifier = events.subscription_id(os.environ.get('GH_HOST') or 'github.com', opts.repo, opts.pr, head, route[0])
+    identifier = events.subscription_id(os.environ.get('GH_HOST') or 'github.com', opts.repo, opts.pr,
+                                        head, route[0], opts.idle_workflow)
     settings = {'required_only': opts.required_only, 'no_fail_fast': opts.no_fail_fast,
                 'no_post': opts.no_post, 'interval': max(60, opts.interval), 'timeout': opts.timeout,
                 'review_wait': opts.review_wait, 'no_checks_grace': opts.no_checks_grace,
                 'notify_fallback': notifications.agent_id(opts.notify_fallback), 'caller': caller}
+    if opts.idle_workflow:
+        settings['idle_workflow'] = opts.idle_workflow
     with events.record(identifier) as (path, previous), events.lease(identifier) as lease:
         if lease is None:
             if not previous:
@@ -436,6 +446,8 @@ def detached(opts, caller):
                    'log': str(logfile), 'settings': settings}
             row.setdefault('events', [])
             row.setdefault('snapshot', {})
+            if opts.idle_workflow and previous and previous['state'] == 'finished':
+                row['snapshot'] = {}
             notifications.save(path, row)
     print(f'Watch: {identifier}\nHead: {head}\nPID: {pid}\nLog: {logfile}\n'
           f'Recovery: agent-kit pr-watch --recover {identifier}')
@@ -457,6 +469,12 @@ def main():
         return 0
     if not opts.repo or not re.fullmatch(r"[^/]+/[^/]+", opts.repo) or not opts.pr or opts.pr < 1:
         cli.error("--repo must be OWNER/REPO and --pr must be positive")
+    if opts.idle_workflow:
+        if not policy.valid_sha(opts.head):
+            cli.error("--idle-workflow requires --head FULL_SHA")
+        if any(not name.strip() for name in opts.idle_workflow):
+            cli.error("--idle-workflow requires a nonempty workflow name")
+        opts.idle_workflow = sorted(set(opts.idle_workflow))
     if opts._watch:
         return watch_events(opts, opts._watch)
     if opts.snapshot:
@@ -543,9 +561,26 @@ def checks_command(opts):
 
 def confirmed_checks(opts, head, cmd, superseded, completed):
     checks, confirm = check_snapshot(opts, head, cmd, superseded, completed)
-    if confirm and all(check.get('bucket') in ('pass', 'skipping') for check in checks):
+    if confirm and all(check.get('bucket') in ('pass', 'skipping', 'optional_cancel') for check in checks):
         checks, confirm = check_snapshot(opts, head, cmd, superseded, completed)
     return checks + confirm
+
+
+def check_outcome(checks, no_fail_fast, no_checks_ready):
+    waiting = [row for row in checks if row.get('bucket') == 'pending']
+    failed = [row for row in checks if row.get('bucket') == 'fail']
+    cancelled = [row for row in checks if row.get('bucket') in ('cancel', 'optional_cancel')]
+    if failed and (not no_fail_fast or not waiting):
+        status = 'fail'
+    elif waiting:
+        status = 'pending'
+    elif any(row.get('bucket') == 'cancel' for row in cancelled):
+        status = 'cancelled'
+    elif checks:
+        status = 'pass'
+    else:
+        status = 'no checks' if no_checks_ready else 'pending'
+    return status, waiting, failed, cancelled
 
 
 def review_arrivals(opts, head):
@@ -567,6 +602,125 @@ def thread_state(opts, head):
 OBSERVATION_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 
 
+def actions_pages(endpoint, field):
+    pages = json_cmd(['gh', 'api', endpoint, '--paginate', '--slurp'])
+    records = {}
+    if not isinstance(pages, list) or not pages:
+        raise ValueError(f'incomplete Actions {field} list')
+    for page in pages:
+        rows = page[field]
+        if not isinstance(rows, list) or type(page['total_count']) is not int:
+            raise ValueError(f'invalid Actions {field} list')
+        for row in rows:
+            identifier = row['id']
+            if type(identifier) is not int or identifier < 1 or identifier in records:
+                raise ValueError(f'invalid or duplicate ID in Actions {field} list')
+            records[identifier] = row
+    if any(page['total_count'] != len(records) for page in pages):
+        raise ValueError(f'incomplete Actions {field} list')
+    return records, len(pages) > 1
+
+
+def busy_workflows(repo, names):
+    base = f'repos/{repo}/actions/workflows'
+    workflows, _ = actions_pages(f'{base}?per_page=100', 'workflows')
+    if any(not isinstance(row['name'], str) for row in workflows.values()):
+        raise ValueError('invalid Actions workflow name')
+    selected = [(identifier, row['name']) for identifier, row in workflows.items() if row['name'] in names]
+    unknown = set(names) - {name for _, name in selected}
+    if unknown:
+        raise ValueError('Workflow name not found: ' + ', '.join(sorted(unknown)))
+
+    def sweep(workflows):
+        busy = set()
+        paginated = False
+        for identifier, name in workflows:
+            path = f'{base}/{identifier}/runs?per_page=100&exclude_pull_requests=true'
+            runs, multiple_pages = actions_pages(path, 'workflow_runs')
+            paginated |= multiple_pages
+            states = {row['status'] for row in runs.values()}
+            if states - {'queued', 'in_progress', 'completed', 'requested', 'waiting', 'pending'}:
+                raise ValueError('unknown Actions workflow run status')
+            if states & {'queued', 'in_progress'}:
+                busy.add(name)
+        return busy, paginated
+
+    busy, paginated = sweep(selected)
+    if not busy and (len(selected) > 1 or paginated):
+        # Revisit the earliest workflow last before accepting a multi-request idle result.
+        busy, _ = sweep(reversed(selected))
+    return sorted(busy)
+
+
+def poll_idle_workflows(opts, head):
+    def read_head():
+        try:
+            current, state = get_pr(opts.repo, opts.pr)
+        except OBSERVATION_ERRORS as exc:
+            return None, poll_error(exc)
+        if state != 'OPEN':
+            return 'PR is ' + state.lower() + '.', None
+        if current != head:
+            return 'Superseded head. Current head: ' + current, None
+        return None, None
+
+    status = {'names': opts.idle_workflow, 'state': 'unknown'}
+    terminal, head_error = read_head()
+    errors = {}
+    if not terminal and not head_error:
+        busy = None
+        try:
+            busy = busy_workflows(opts.repo, opts.idle_workflow)
+        except OBSERVATION_ERRORS as exc:
+            errors['idle workflows'] = str(exc) if type(exc) is ValueError else poll_error(exc)
+        terminal, head_error = read_head()
+        if busy is not None and not (terminal or head_error):
+            status.update(state='busy' if busy else 'idle', busy=busy)
+    if head_error:
+        errors['head'] = head_error
+    update = {'idle_workflows': status, 'errors': errors}
+    if terminal:
+        update['watch'] = terminal
+    return update
+
+
+def watch_idle_workflows(opts, head, identifier, previous=None):
+    detached = previous is not None
+    if detached and previous.get('watch'):
+        events.finish(identifier)
+        return 0
+    deadline = time.monotonic() + opts.timeout
+    interval = max(60, opts.interval)
+    while True:
+        update = poll_idle_workflows(opts, head)
+        if opts.snapshot:
+            print(json.dumps({'repo': opts.repo, 'pr': opts.pr, 'head': head, **update}, sort_keys=True))
+            return int(bool(update['errors'] or 'watch' in update))
+        names = ', '.join(opts.idle_workflow)
+        state = update['idle_workflows']['state']
+        remaining = deadline - time.monotonic()
+        if state == 'idle':
+            update['watch'] = f'Workflows idle across all branches: {names}'
+        elif remaining <= 0 and 'watch' not in update:
+            detail = '\n'.join(f'{name}: {error}' for name, error in update['errors'].items())
+            if state == 'busy':
+                detail = 'Still busy: ' + ', '.join(update['idle_workflows']['busy'])
+            update['watch'] = f'Workflow idle watch timed out: {names}\n{detail}'
+        if detached:
+            events.publish(identifier, update)
+        if 'watch' in update:
+            report = f"PR watch: {opts.repo}#{opts.pr}\nHead: {head}\n{update['watch']}"
+            if detached:
+                events.finish(identifier)
+            elif opts.dry_run:
+                print(report)
+            else:
+                notifications.deliver(identifier, report)
+            return 0
+        progress('idle workflows', head, state)
+        time.sleep(min(interval, remaining))
+
+
 def carryover_report(carried, status):
     return (f'Codex review: {status} from {carried["carried_from"]}\n'
             'Original review provenance: ' + json.dumps(carried['original_review_provenance'], sort_keys=True))
@@ -585,6 +739,8 @@ def watch_events(opts, identifier=None):
         head = opts.head or get_pr(opts.repo, opts.pr)[0]
     if not policy.valid_sha(head):
         raise ValueError('snapshot requires a full head SHA')
+    if opts.idle_workflow:
+        return watch_idle_workflows(opts, head, identifier, previous if identifier else None)
     notes = []
     config = review_config() if identifier else {}
     root = review_root(config, notes) if identifier else None
@@ -628,16 +784,9 @@ def watch_events(opts, identifier=None):
             if checks is not None:
                 superseded_runs, completed_runs = superseded, completed
                 update['check_tracking'] = {'superseded': superseded, 'completed': completed}
-                waiting = [row for row in checks if row.get('bucket') == 'pending']
-                failed = [row for row in checks if row.get('bucket') in ('fail', 'cancel')]
-                if failed and (not opts.no_fail_fast or not waiting):
-                    ci = 'fail'
-                elif checks and not waiting:
-                    ci = 'pass'
-                elif not checks and (not identifier or now - started >= opts.no_checks_grace):
-                    ci = 'no checks'
-                else:
-                    ci = 'pending'
+                ci, waiting, failed, cancelled = check_outcome(
+                    checks, opts.no_fail_fast, not identifier or now - started >= opts.no_checks_grace)
+                update['cancelled_checks'] = [row['name'] for row in cancelled]
                 if ci == 'pending':
                     if review_deadline is not None and previous_ci != 'pending':
                         ci_deadline = min(now + opts.timeout, lifetime)
@@ -647,7 +796,8 @@ def watch_events(opts, identifier=None):
                 update['ci'] = ci
                 if identifier and ci != 'pending' and ci != previous_ci:
                     ci_report = (f'CI: {ci.upper()}\n' +
-                                 make_report(opts.repo, opts.pr, head, ci, failed, pending=waiting if failed else ()))
+                                 make_report(opts.repo, opts.pr, head, ci, failed,
+                                             pending=waiting if failed else (), cancelled=cancelled))
                 previous_ci = ci
                 if ci not in ('pending', 'timeout') and review_deadline is None:
                     review_deadline = min(now + opts.review_wait, lifetime)
@@ -731,6 +881,8 @@ def watch_events(opts, identifier=None):
 
 
 def watch(opts,identifier):
+    if opts.idle_workflow:
+        return watch_idle_workflows(opts, opts.head, identifier)
     config = review_config()
     notes = []; carried = None
     root = review_root(config, notes)
@@ -739,7 +891,7 @@ def watch(opts,identifier):
     head = opts.head
     started = time.monotonic()
     deadline = started + opts.timeout
-    status, failures, pending = "timeout", [], []
+    status, failures, pending, cancelled = "timeout", [], [], []
     failed_polls = 0
     superseded_runs = {}
     completed_runs = {}
@@ -757,19 +909,14 @@ def watch(opts,identifier):
                 progress('checks', head, 'superseded')
                 status = 'superseded head'
                 break
-            pending = [c for c in checks if c.get("bucket") == "pending"]
-            failures = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
+            outcome, pending, failures, cancelled = check_outcome(
+                checks, opts.no_fail_fast, time.monotonic() - started >= opts.no_checks_grace)
             passed = sum(c.get('bucket') in ('pass', 'skipping') for c in checks)
-            progress('checks', head, f'pending={len(pending)} fail={len(failures)} pass={passed}')
+            progress('checks', head, f'pending={len(pending)} fail={len(failures)} '
+                                     f'pass={passed} cancelled={len(cancelled)}')
             failed_polls = 0
-            if failures and not opts.no_fail_fast:
-                status = 'fail'
-                break
-            if checks and not pending:
-                status = 'fail' if failures else 'pass'
-                break
-            if not checks and time.monotonic() - started >= opts.no_checks_grace:
-                status = 'no checks'
+            if outcome != 'pending':
+                status = outcome
                 break
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             failed_polls += 1
@@ -835,7 +982,7 @@ def watch(opts,identifier):
             time.sleep(min(interval, remaining))
     report = make_report(opts.repo, opts.pr, head or "unknown", status, failures, review,
                          expired=expired, review_error=review_error, skip_review=status == 'fail',
-                         pending=pending if status == 'fail' else ())
+                         pending=pending if status == 'fail' else (), cancelled=cancelled)
     if carried:
         report += '\nCodex review: review carried from '+carried['carried_from']
         report += '\nOriginal review provenance: '+json.dumps(carried['original_review_provenance'], sort_keys=True)

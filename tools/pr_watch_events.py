@@ -13,8 +13,11 @@ def record(identifier):
     return notifications.record(identifier, notifications.root() / 'pr-watch')
 
 
-def subscription_id(host, repo, pr, head, target):
-    key = json.dumps([host.lower(), repo.lower(), pr, head, target])
+def subscription_id(host, repo, pr, head, target, idle_workflows=()):
+    settings = [host.lower(), repo.lower(), pr, head, target]
+    if idle_workflows:
+        settings.append(sorted(set(idle_workflows)))
+    key = json.dumps(settings)
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
