@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listProjectOrchestrators, startOwnerWalkthrough } from "../client/orchestrators";
+import { listProjectOrchestrators, openOwnerOrchestrator, startOwnerWalkthrough } from "../client/orchestrators";
 
 type Directory = Parameters<typeof listProjectOrchestrators>[0];
 type Entry = Awaited<ReturnType<Directory["list"]>>["entries"][number];
@@ -50,6 +50,19 @@ test("several live orchestrators remain available for the owner to choose, inclu
   assert.deepEqual(candidates.map(({ agentId }) => agentId), ["first", "second", "third"]);
 });
 
+test("orchestrator discovery stays provider-neutral for Claude and Codex candidates", async () => {
+  const claude = entry("claude-orchestrator") as Entry & { agent: Entry["agent"] & { provider: "claude" } };
+  claude.agent.title = "Claude Orchestrator";
+  claude.agent.provider = "claude";
+  const codex = entry("codex-orchestrator", "Main Orchestrator") as Entry & { agent: Entry["agent"] & { provider: "codex" } };
+  codex.agent.title = "Codex Orchestrator";
+  codex.agent.provider = "codex";
+  assert.deepEqual(await listProjectOrchestrators(directory(claude, codex), projectId), [
+    { agentId: "claude-orchestrator", title: "Claude Orchestrator" },
+    { agentId: "codex-orchestrator", title: "Codex Orchestrator" },
+  ]);
+});
+
 test("archived orchestrators are excluded", async () => {
   const archived = entry("archived");
   archived.agent.archivedAt = "2026-12-13T10:00:00Z";
@@ -80,6 +93,55 @@ test("the explicitly chosen agent receives exactly /o with queue behavior before
   });
   assert.deepEqual(result, { kind: "opened" });
   assert.deepEqual(calls, [["/o", { activeTurnBehavior: "queue" }], ["open"]]);
+});
+
+test("opening the sole orchestrator revalidates and opens without sending", async () => {
+  const calls: string[] = [];
+  const result = await openOwnerOrchestrator({
+    ...walkthroughOptions(),
+    explicitlyChosen: false,
+    refreshOrchestrators: async () => [{ agentId: "second" }],
+    openAgent: () => { calls.push("open"); },
+  });
+  assert.deepEqual(result, { kind: "opened" });
+  assert.deepEqual(calls, ["open"]);
+});
+
+test("a chosen orchestrator is opened without sending and a stale choice returns current chooser state", async () => {
+  const calls: string[] = [];
+  assert.deepEqual(await openOwnerOrchestrator({
+    ...walkthroughOptions(),
+    openAgent: () => { calls.push("open"); },
+  }), { kind: "opened" });
+  assert.deepEqual(calls, ["open"]);
+
+  assert.deepEqual(await openOwnerOrchestrator({
+    ...walkthroughOptions(),
+    refreshOrchestrators: async () => [{ agentId: "first" }, { agentId: "third" }],
+    openAgent: () => assert.fail("Stale choice must not open"),
+  }), { kind: "changed", multiple: true });
+});
+
+test("go-to revalidation rejects a stale project mapping before opening", async () => {
+  let opened = false;
+  await assert.rejects(openOwnerOrchestrator({
+    ...walkthroughOptions(),
+    refreshProject: async () => ({ repositories: [{ repository_key: "repository", projectId: "replacement-project" }] }),
+    openAgent: () => { opened = true; },
+  }), /repository mapping changed/);
+  assert.equal(opened, false);
+});
+
+test("a failed navigation is reported without sending", async () => {
+  let opened = false;
+  const result = await openOwnerOrchestrator({
+    ...walkthroughOptions(),
+    refreshOrchestrators: async () => [{ agentId: "second" }],
+    explicitlyChosen: false,
+    openAgent: () => { opened = true; throw new Error("Navigation failed"); },
+  });
+  assert.deepEqual(result, { kind: "navigation-failed" });
+  assert.equal(opened, true);
 });
 
 test("no prompt is sent if the project mapping changes or becomes ambiguous", async () => {

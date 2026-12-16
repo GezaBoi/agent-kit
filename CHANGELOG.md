@@ -1,5 +1,6 @@
 # Unreleased
 
+- Add a Work Board button that opens the project orchestrator chat without sending a message.
 - Project independent owner waits and record optional question blockers. Reserve global question IDs, asker and recipient identity, and origin host in the Board 1.0 data contract.
 - Add question notes, reasoned withdrawals, duplicate warnings, and atomic bundled answers.
 - Show outside waits in Work Board and the CLI, queue local check-ins for their assigned agents, and send configurable quiet-hours digests for aging unanswered questions.
