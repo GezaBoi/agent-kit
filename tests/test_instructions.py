@@ -1,9 +1,9 @@
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import tomllib
 import unittest
+from durable_fixtures import durable_fixture
 
 
 KIT = Path(__file__).resolve().parents[1]
@@ -12,7 +12,7 @@ CONFIG = '.agent-kit-instructions.toml'
 
 class InstructionsFixture:
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='agent-kit-instructions-test-', dir=Path.home())
+        temporary = durable_fixture('agent-kit-instructions-test-')
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.repo = self.base / 'worktree'

@@ -7,9 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
-from contextlib import redirect_stdout, redirect_stderr
-from io import StringIO
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -326,19 +323,13 @@ else: raise SystemExit(0)
         self.assertFalse(self.calls.exists())
         self.assertTrue(tree.is_dir())
 
-    def test_json_inventory_reports_per_worktree_classifier_failure(self):
-        from tools import worktrees
-
-        self.worktree('broken-classification')
-        stdout, stderr = StringIO(), StringIO()
-        with (patch.dict(os.environ, self.env),
-              patch.object(worktrees, 'classify', side_effect=ValueError('cannot inspect tracked files')),
-              redirect_stdout(stdout), redirect_stderr(stderr)):
-            status = worktrees.main([str(self.repo), '--json'])
-        self.assertEqual(status, 2)
-        failure = json.loads(stdout.getvalue())
-        self.assertIn('broken-classification', failure['error'])
-        self.assertIn('cannot inspect tracked files', failure['error'])
+    def test_json_inventory_reports_missing_repository(self):
+        missing = self.base/'missing-checkout'
+        result = self.cli(missing, '--json', ok=False)
+        self.assertEqual(result.returncode, 2)
+        failure = json.loads(result.stdout)
+        self.assertIn('checkout is missing', failure['error'])
+        self.assertIn(str(missing), failure['error'])
         self.assertEqual(failure['worktrees'], [])
         self.assertEqual(failure['warnings'], [])
 
@@ -917,20 +908,14 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
 
     def test_error_isolation_and_detached_reachability(self):
         good = self.worktree('good'); bad = self.worktree('bad')
-        gitfile = bad/'.git'
-        original = gitfile.read_bytes()
-        gitfile.write_text('gitdir: /missing/janitor-test-git\n')
+        (bad/'.git').write_text('gitdir: /missing/janitor-test-git\n')
         detached = self.worktree('detached', detached=True); self.commit(detached)
-        failure = self.cli(self.repo, '--json', ok=False)
-        self.assertEqual(failure.returncode, 2)
-        payload = json.loads(failure.stdout)
-        self.assertIn(str(bad), payload['error'])
-        self.assertEqual(payload['worktrees'], [])
-        gitfile.write_bytes(original)
-        report = json.loads(self.cli(self.repo, '--json').stdout)
-        rows = {Path(row['path']).name: row for row in report['worktrees']}
-        self.assertEqual(rows[good.name]['verdict'], 'auto')
-        self.assertNotEqual(rows[detached.name]['verdict'], 'auto')
+        result=self.cli(self.repo,'--json',ok=False)
+        self.assertEqual(result.returncode,0)
+        v={Path(r['path']).name:r for r in json.loads(result.stdout)['worktrees']}
+        self.assertEqual(v['good']['verdict'], 'auto')
+        self.assertEqual(v['bad']['verdict'], 'error')
+        self.assertNotEqual(v['detached']['verdict'], 'auto')
 
     def test_dry_run_and_cap_with_no_force(self):
         for n in range(3): self.worktree(f'clean{n}')

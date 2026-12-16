@@ -18,6 +18,8 @@ import unicodedata
 import unittest
 from unittest.mock import patch
 
+from durable_fixtures import durable_fixture
+
 ROOT = Path(__file__).resolve().parents[1]
 OLD = 'v0.9.2'
 TAG = 'v0.9.3'
@@ -27,7 +29,7 @@ SECRET = 'fixture-credential-never-echo'
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         # This fixture enrolls repositories as ordinary durable checkouts.
-        temp = tempfile.TemporaryDirectory(prefix='agent-kit-release-test-', dir=Path.home())
+        temp = durable_fixture('agent-kit-release-test-')
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         self.source = self.base/'source'

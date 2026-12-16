@@ -12,6 +12,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from durable_fixtures import durable_fixture
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -153,7 +154,7 @@ class SetupTests(unittest.TestCase):
                 'commit', '--allow-empty', '-m', 'Fixture')
 
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix='agent-kit-setup-test-', dir=Path.home())
+        scratch = durable_fixture('agent-kit-setup-test-')
         self.addCleanup(scratch.cleanup)
         self.base = Path(scratch.name).resolve()
         self.home = self.base / 'home'

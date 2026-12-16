@@ -4,7 +4,7 @@
 - Isolate the Python suite from the machine registry and fail the suite on attempted access.
 - Preview stale entries with `agent-kit registry prune` and back up the registry before applying removals.
 - Register the durable main checkout when syncing from a temporary or Paseo-managed worktree, and report missing checkouts or shared overlays in doctor.
-- Return structured JSON and a nonzero exit status when worktree classification fails.
+- Return structured JSON and a nonzero exit status when a repository cannot be classified.
 - Warn in doctor and kit-managed worktree setup when configured Git hooks are missing or none are executable.
 - Send aging-question digests after three days by default and honor explicitly configured intervals.
 - Update Dev Insights' locked `ws` and `terser` dependencies to address npm advisories.

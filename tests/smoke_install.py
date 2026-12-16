@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from durable_fixtures import durable_fixture
+
 MATRIX = (('claude',), ('codex',), ('claude', 'codex'))
 
 
@@ -222,7 +224,7 @@ def main():
     for providers in matrix:
         # Keep the Unix socket path below the platform's length limit.
         with (tempfile.TemporaryDirectory(prefix='kit-', dir='/tmp') as scratch,
-              tempfile.TemporaryDirectory(prefix='agent-kit-smoke-', dir=Path.home()) as fixture):
+              durable_fixture('agent-kit-smoke-') as fixture):
             run_case(Path(scratch).resolve(), Path(fixture)/'fixture project', args.source, args.ref, providers, tools)
 
 

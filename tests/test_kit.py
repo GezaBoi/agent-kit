@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from urllib.parse import unquote
+from durable_fixtures import durable_fixture
 
 ROOT=Path(__file__).resolve().parents[1]
 TAG='v'+(ROOT/'VERSION').read_text().strip()
@@ -34,7 +35,7 @@ class KitTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): cls.release.cleanup()
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='agent-kit-test-', dir=Path.home()); self.addCleanup(self.temp.cleanup)
+        self.temp=durable_fixture('agent-kit-test-'); self.addCleanup(self.temp.cleanup)
         self.base=Path(self.temp.name); self.origin=self.base/'origin'; self.origin.mkdir()
         run('git','init','-b','main',cwd=self.origin)
         (self.origin/'AGENTS.md').write_text('Project rules stay here.\n')

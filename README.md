@@ -978,9 +978,10 @@ agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main] [--aut
 
 Inventory is read-only. Add `--auto-only` to see which worktrees pass automatic
 archive checks. The repository overlay selects the scheduled cleanup mode.
-When classification fails with `--json`, stdout contains an object with an
+When a repository-wide classification fails with `--json`, stdout contains an object with an
 `error` message and empty `worktrees` and `warnings` arrays. The command exits
-with a nonzero status.
+with a nonzero status. An individual worktree failure appears on its row so
+callers can still inspect the other worktrees.
 
 ```toml
 [worktree_cleanup]
