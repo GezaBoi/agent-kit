@@ -10,6 +10,7 @@ import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenIn
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
+import { submitOnModifiedEnter } from "../client/web-keyboard";
 import { boardFileRpc } from "../shared/file-preview";
 import { collectPages } from "../shared/pages";
 import {
@@ -2243,4 +2244,28 @@ test("the shared CLI gate bounds running work and backlog, including after a fai
   }
   assert.equal((await settled).filter(({ status }) => status === "fulfilled").length, 35);
   assert.equal(peak, 4);
+});
+
+
+test("answer shortcuts submit once and preserve plain Enter", () => {
+  const cases = [
+    { name: "Cmd+Enter", key: { metaKey: true }, sends: 1, prevents: 1 },
+    { name: "Ctrl+Enter", key: { ctrlKey: true }, sends: 1, prevents: 1 },
+    { name: "plain Enter", key: {}, sends: 0, prevents: 0 },
+    { name: "disabled", key: { metaKey: true }, disabled: true, sends: 0, prevents: 0 },
+    { name: "key repeat", key: { metaKey: true, repeat: true }, sends: 0, prevents: 1 },
+    { name: "composition", key: { ctrlKey: true, isComposing: true }, sends: 0, prevents: 0 },
+    { name: "IME key code", key: { metaKey: true, keyCode: 229, isComposing: false }, sends: 0, prevents: 0 },
+  ];
+
+  for (const { name, key, disabled, sends, prevents } of cases) {
+    let submitted = 0;
+    let prevented = 0;
+    submitOnModifiedEnter({
+      nativeEvent: { key: "Enter", ...key },
+      preventDefault: () => { prevented++; },
+    }, disabled ? undefined : () => { submitted++; });
+    assert.equal(submitted, sends, name);
+    assert.equal(prevented, prevents, name);
+  }
 });

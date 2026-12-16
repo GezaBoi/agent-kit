@@ -6,13 +6,14 @@ import type { LiveSubmissionBlock } from "./live-question-directory";
 import { liveResponse, type LiveAnswer, type LiveCard } from "./live-questions";
 import type { QueueProject } from "./queue-data";
 import { QueueCardHeader, type QueuePager } from "./queue-layout";
-import { Button, Card, Copy, Input, styles } from "./ui";
+import { Button, Card, Copy, Input, styles, SubmitHint } from "./ui";
 
 type Props = {
   card: LiveCard;
   project: QueueProject;
   pager: QueuePager;
   busy: boolean;
+  compact: boolean;
   status?: "waiting" | "unconfirmed";
   submissionBlock?: LiveSubmissionBlock;
   answer: (draft: readonly LiveAnswer[]) => void;
@@ -20,14 +21,18 @@ type Props = {
   skip: () => void;
 };
 
-export function LiveQuestionCard({ card, project, pager, busy, status, submissionBlock, answer, openChat, skip }: Props) {
+export function LiveQuestionCard({ card, project, pager, busy, compact, status, submissionBlock, answer, openChat, skip }: Props) {
   const form = card.form;
   const target = { agentId: card.agentId, requestId: card.requestId };
   const [draft, setDraft] = useState<{ signature: string; answers: readonly LiveAnswer[] }>();
   const answers = draft?.signature === form?.signature && draft
     ? draft.answers : form?.fields.map(() => ({ choices: [], text: "" })) ?? [];
   const disabled = busy || !!status || !!submissionBlock;
-  const valid = liveResponse(card, answers) !== null;
+  const canSend = !disabled && liveResponse(card, answers) !== null;
+
+  function send() {
+    if (canSend) answer(answers);
+  }
 
   function change(index: number, entry: LiveAnswer) {
     if (!form || disabled) return;
@@ -59,7 +64,7 @@ export function LiveQuestionCard({ card, project, pager, busy, status, submissio
         })}
         {field.freeText && <Input label={`Answer for ${boardLinkLabels(field.header)}`}
           placeholder={field.options.length ? "Write another answer" : "Your answer"} value={fieldAnswer.text}
-          disabled={disabled} change={(text) => change(index, { text, choices: field.multiSelect ? fieldAnswer.choices : [] })} />}
+          disabled={disabled} submit={canSend ? send : undefined} change={(text) => change(index, { text, choices: field.multiSelect ? fieldAnswer.choices : [] })} />}
         {field.multiSelect && fieldAnswer.text.includes(",") &&
           <Copy tone="warning">Enter one custom answer without commas, or open chat.</Copy>}
       </View>;
@@ -76,7 +81,8 @@ export function LiveQuestionCard({ card, project, pager, busy, status, submissio
       </Copy>
     </View>}
     <View style={styles.row}>
-      {form && <Button label="Submit answers" primary disabled={disabled || !valid} press={() => answer(answers)} />}
+      {form && <Button label="Submit answers" primary disabled={!canSend} press={send} />}
+      {form?.fields.some((field) => field.freeText) && <SubmitHint compact={compact} />}
       {openChat && <Button label="Open chat" quiet disabled={busy} press={openChat} />}
       <Button label="Skip" quiet disabled={busy} press={skip} />
     </View>

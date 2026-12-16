@@ -25,7 +25,7 @@ import {
 } from "./queue-layout";
 import { globalQueueScope, useQueueSource } from "./queue-source";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
-import { age, Button, Card, Copy, Input, styles } from "./ui";
+import { age, Button, Card, Copy, Input, styles, SubmitHint } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
 
@@ -262,13 +262,13 @@ function QueueContent({ host, layout, theme, openScreen, navigation }: PluginScr
           projectForCard={attention.projectForCard} selected={card.key} disabled={pending} select={select} />}>
           {card.kind === "merge-approval" ? <ApproveMergeCard key={`${card.key}/${card.approval.revision}/${card.approval.approver}`}
             card={card} project={activeProject} pager={pager} busy={pending} approve={() => approve(card)} skip={() => skip(card.key)} />
-            : card.kind === "live" ? <LiveQuestionCard key={card.key} card={card} project={activeProject} pager={pager} busy={pending}
+            : card.kind === "live" ? <LiveQuestionCard key={card.key} card={card} project={activeProject} pager={pager} busy={pending} compact={compact}
               status={directory.submissionStatus(card)}
               submissionBlock={card.form ? directory.submissionBlock(card) : undefined}
               answer={(answers) => answerLive(card, answers)}
               skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />
               : <CurrentCard key={card.key} card={card} project={activeProject} pager={pager} goal={currentGoal}
-                hostId={host.id} desktop={layout.platform === "web"} navigation={navigation}
+                hostId={host.id} desktop={layout.platform === "web"} compact={compact} navigation={navigation}
                 busy={pending} readOnly={!online} act={act} skip={() => skip(card.key)} answering={() => setLastAnswerKey(card.key)} />}
         </QueueBody> : <QueueEmpty connection={connection}
           label={skippedCount ? "You’ve reached the end of Queue" : projection.checking.some(({ repo }) => projectMatches(repo.repository_key))
@@ -325,13 +325,14 @@ function AskingAgent({ agentId, fallbackRole, title, since }: {
   return <Copy tone="muted">{title || name || role || fallbackRole || "Board agent"} · {age(since)}</Copy>;
 }
 
-function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, busy, readOnly, act, skip, answering }: {
+function CurrentCard({ card, project, pager, goal, hostId, desktop, compact, navigation, busy, readOnly, act, skip, answering }: {
   card: QueueCard;
   project: QueueProject;
   pager: QueuePager;
   goal?: { title: string; goalId: string; repositoryKey: string };
   hostId: string;
   desktop: boolean;
+  compact: boolean;
   navigation: PluginScreenProps["navigation"];
   busy: boolean;
   readOnly: boolean;
@@ -370,6 +371,7 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
   });
   const locked = busy || readOnly;
   const accept = !!(actionTarget && question && recipients) && !locked && !scheduling;
+  const canSend = accept && !!draft.trim();
   const scope = useActionScope(queueActionScope, { active: desktop && accept && !inputFocused });
   const agentId = question?.asked_by ?? item.owner;
   const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
@@ -391,6 +393,10 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
       return delivery.mutateAsync({ ...actionTarget, kind: "answer", questionId: question.id,
         text, other, confirmedRecipients: recipients });
     });
+  }
+
+  function sendDraft() {
+    answer(draft, question?.choices.length ? true : undefined);
   }
 
   function saveLater() {
@@ -453,10 +459,10 @@ function CurrentCard({ card, project, pager, goal, hostId, desktop, navigation, 
         selected={writingOther} disabled={!accept} press={() => setWritingOther(!writingOther)} />}
       {question.free_text_allowed && (writingOther || !question.choices.length) && <View style={styles.stack}>
         <Input label={writingOther ? "Other answer" : "Your answer"} value={draft}
-          change={setDraft} focus={setInputFocused} disabled={!accept} />
+          change={setDraft} focus={setInputFocused} disabled={!accept} submit={canSend ? sendDraft : undefined} />
         <View style={styles.row}>
-          <Button label="Send answer" primary disabled={!accept || !draft.trim()}
-            press={() => answer(draft, question.choices.length ? true : undefined)} />
+          <Button label="Send answer" primary disabled={!canSend} press={sendDraft} />
+          <SubmitHint compact={compact} />
         </View>
       </View>}
     </>}

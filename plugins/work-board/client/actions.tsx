@@ -3,12 +3,12 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
 import { boardKey, errorText, goalKey, recipientName, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
-import { age, Button, Card, Chip, Copy, Input, styles, useColors } from "./ui";
+import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 
 export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> | null>(null);
@@ -48,6 +48,7 @@ export function useDelivery(preview: ReturnType<typeof usePreview>, overviewQues
   const { host } = useBoardActions();
   const call = useRpc(boardActionRpc);
   const cache = useQueryClient();
+  const busy = useRef(false);
   const mutation = useMutation({
     mutationKey: overviewQuestionKey ? [...overviewAnswerMutationKey(host.id), overviewQuestionKey] : undefined,
     mutationFn: async (action: Action) => {
@@ -67,7 +68,19 @@ export function useDelivery(preview: ReturnType<typeof usePreview>, overviewQues
       refreshBoardLists(cache, host.id);
     },
   });
-  return mutation;
+  async function submit(action: Action, onSuccess?: () => void) {
+    if (busy.current || mutation.isPending) return;
+    busy.current = true;
+    try {
+      await mutation.mutateAsync(action, { onSuccess });
+    } catch {
+      // The mutation exposes the error to the card.
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  return { ...mutation, submit };
 }
 
 export function DeliveryStatus({ item, questionId, showAccepted = true }: {
@@ -136,7 +149,15 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const answer = custom || !question.choices.length ? draft.trim()
     : choice === null ? "" : question.choices[choice] ?? "";
   const confirmedRecipients = confirmation(preview);
-  const disabled = mutation.isPending || !confirmedRecipients;
+  const disabled = mutation.isPending || !confirmedRecipients || !answer || answer.length > 4000 || answer.includes("\0");
+  const showInput = question.free_text_allowed && (custom || !question.choices.length);
+
+  function send() {
+    if (disabled || !input || !confirmedRecipients) return;
+    void mutation.submit({
+      ...input, text: answer, other: custom && question.choices.length ? true : undefined, confirmedRecipients,
+    });
+  }
   const askMeta = overview ? `${item.project} · ${item.title} · ` : "";
   const state = questionState(question, now, followedUp);
   const files = itemFileTarget(item, target?.scope);
@@ -166,17 +187,12 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
             {question.free_text_allowed && <Button label="Other…" radio selected={custom}
               press={() => setCustom(true)} disabled={mutation.isPending} />}
           </View>}
-          {question.free_text_allowed && (custom || !question.choices.length) &&
-            <Input label="Your answer" value={draft} change={setDraft} disabled={mutation.isPending} />}
+          {showInput && <Input label="Your answer" value={draft} change={setDraft} disabled={mutation.isPending}
+            submit={disabled ? undefined : send} />}
           <Recipients preview={preview} />
           <View style={styles.row}>
-            <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary
-              disabled={disabled || !answer || answer.length > 4000 || answer.includes("\0")}
-              press={() => {
-                if (input && confirmedRecipients) mutation.mutate({
-                  ...input, text: answer, other: custom && question.choices.length ? true : undefined, confirmedRecipients,
-                });
-              }} />
+            <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary disabled={disabled} press={send} />
+            {showInput && <SubmitHint />}
           </View>
         </> : <Copy tone="muted">Open the work board from the intended workspace’s Command Center to answer.</Copy>}
       </>}
@@ -230,8 +246,9 @@ export function ClaimControl({ item, target, canClaim }: {
 
   function confirm() {
     if (!input || !confirmedRecipients || disabled) return;
-    mutation.mutate({ ...input, confirmedRecipients, note: note.trim() || undefined }, {
-      onSuccess: () => { setMode(null); setNote(""); },
+    void mutation.submit({ ...input, confirmedRecipients, note: note.trim() || undefined }, () => {
+      setMode(null);
+      setNote("");
     });
   }
 
@@ -241,12 +258,14 @@ export function ClaimControl({ item, target, canClaim }: {
       {item.claim.note ? <Copy tone="muted"><BoardLinks text={item.claim.note} target={itemFileTarget(item, target?.scope)} /></Copy> : null}
     </>}
     {input ? <View style={styles.stack}>
-      <Input label="Add a short note (optional)" value={note} change={setNote} disabled={mutation.isPending} />
+      <Input label="Add a short note (optional)" value={note} change={setNote} disabled={mutation.isPending}
+        submit={disabled ? undefined : confirm} />
       <Recipients preview={preview} />
       <View style={styles.row}>
         <Button label="Cancel" disabled={mutation.isPending} press={() => { setMode(null); setNote(""); }} />
         <Button label={mutation.isPending ? "Sending…" : kind === "claim" ? "Confirm — I’m on it" : "Confirm resume"}
           primary disabled={disabled} press={confirm} />
+        <SubmitHint action="confirm" />
       </View>
     </View> : target && (item.claim || canClaim) && <View style={styles.row}>
       <Button label={item.claim ? "Done, resume" : "I’ll take this"} press={() => setMode(kind)} />
