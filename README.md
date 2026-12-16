@@ -71,7 +71,16 @@ fetch, commit, push, merge, deploy or invoke project gates.
 
 The machine-local registry is `~/.config/agent-kit/repos.toml`, keyed by the
 absolute common Git directory (so all worktrees share one choice). Mode, tag,
-installed release location and last materialized repository are recorded there.
+installed release location and the registered checkout are recorded there.
+A sync or enrollment started in a temporary directory or Paseo-managed worktree
+uses the durable main checkout. If Git cannot verify that checkout, run setup
+or sync from a durable main checkout directly.
+
+Run `agent-kit registry prune` to preview entries whose checkouts are gone.
+`agent-kit registry prune --apply` writes a timestamped backup alongside
+`repos.toml` before removing the listed entries. Doctor points to prune for a
+missing registered checkout and to sync from the main checkout when its shared
+overlay is missing.
 `XDG_CONFIG_HOME/agent-kit` and `XDG_DATA_HOME/agent-kit` are respected
 (defaults: `~/.config/agent-kit` and `~/.local/share/agent-kit`).
 `AGENT_KIT_CONFIG_HOME` and `AGENT_KIT_DATA_HOME` take precedence and name the
@@ -294,6 +303,9 @@ Only existing hooks plus `post-checkout` receive dispatchers: inventing an absen
 `push-to-checkout` or fsmonitor hook would change Git behavior. New releases refresh
 the dispatcher without losing its original hook chain. A registry lock serializes
 concurrent worktree materialization. Plain `git worktree add` is covered.
+Doctor and kit-managed worktree setup warn when a configured hooks directory
+is missing or contains no executable Git hooks. Run your project's hook setup
+and check `core.hooksPath` to restore them.
 
 A Paseo `workspace.create`/session lifecycle plugin was considered. It would need
 an installed/trusted TypeScript plugin and daemon configuration, miss worktrees
@@ -835,7 +847,7 @@ The digest follows the assigned agent’s verified local orchestrator ancestry.
 With no verified recipient, a question remains eligible for a later digest.
 
 Set `[work_board].question_reminder_days` in `machine.toml` to change the
-seven-day threshold. A value of `0` disables the digest. The
+three-day threshold. A value of `0` disables the digest. The
 `question_reminder_quiet_hours` setting defaults to `["20:00", "08:00"]` in
 the project owner’s time zone. Use two local `HH:MM` times or an empty array
 for all-day delivery. Quiet hours apply to digests. Outside check-ins follow
@@ -965,6 +977,9 @@ agent-kit worktrees /path/to/repo [--sizes] [--json] [--base origin/main] [--aut
 
 Inventory is read-only. Add `--auto-only` to see which worktrees pass automatic
 archive checks. The repository overlay selects the scheduled cleanup mode.
+When classification fails with `--json`, stdout contains an object with an
+`error` message and empty `worktrees` and `warnings` arrays. The command exits
+with a nonzero status.
 
 ```toml
 [worktree_cleanup]

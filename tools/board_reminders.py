@@ -22,7 +22,7 @@ WORKER_INTERVAL = 60
 
 def settings():
     config = store.work_board_settings()
-    days = config.get('question_reminder_days', 7)
+    days = config.get('question_reminder_days', 3)
     if type(days) is not int or not 0 <= days <= 36500:
         raise ValueError('work_board.question_reminder_days must be a nonnegative day count')
     hours = config.get('question_reminder_quiet_hours', ['20:00', '08:00'])

@@ -20,6 +20,16 @@ def config_dir():
     return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'agent-kit'
 
 
+def registry_path():
+    path = config_dir()/'repos.toml'
+    if guard := os.environ.get('AGENT_KIT_TEST_REGISTRY_GUARD'):
+        guard = Path(guard)
+        if str(path.resolve()) in guard.read_text().splitlines():
+            guard.with_suffix('.violation').touch()
+            raise AssertionError('Test attempted to access the machine registry')
+    return path
+
+
 def heavy_mode():
     """An explicit environment setting wins, including empty to disable scheduling."""
     if 'HEAVY_SCHEDULER' in os.environ:
@@ -139,7 +149,7 @@ def project_overlay_path(root, common, *, entry=None, primary_only=False):
     """Resolve the same overlay for reading and for project-level updates."""
     config = root/'agent-kit.toml'
     if entry is None:
-        registry = config_dir()/'repos.toml'
+        registry = registry_path()
         entry = tomllib.loads(registry.read_text()).get('repos', {}).get(str(common), {}) if registry.exists() else {}
     if entry.get('mode') == 'private':
         config = private_overlay_path(common)
@@ -212,7 +222,7 @@ def project_context(cwd=None, *, git_executable='git', overlay=None, check_evide
 def registered_project(name):
     """Match labels from locally registered overlays; never infer numeric PRs as projects."""
     import hashlib
-    registry=config_dir()/'repos.toml'
+    registry=registry_path()
     entries=tomllib.loads(registry.read_text()).get('repos',{}) if registry.exists() else {}
     for common,entry in entries.items():
         if entry.get('mode')=='private':

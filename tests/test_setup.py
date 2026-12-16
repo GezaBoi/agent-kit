@@ -153,7 +153,7 @@ class SetupTests(unittest.TestCase):
                 'commit', '--allow-empty', '-m', 'Fixture')
 
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
+        scratch = tempfile.TemporaryDirectory(prefix='agent-kit-setup-test-', dir=Path.home())
         self.addCleanup(scratch.cleanup)
         self.base = Path(scratch.name).resolve()
         self.home = self.base / 'home'

@@ -53,11 +53,10 @@ class CommandFailure(RuntimeError):
         self.stdout = result.stdout
 
 
-def run_case(root, source, ref, providers, tools):
+def run_case(root, project, source, ref, providers, tools):
     home = root / 'home'
     bin_dir = root / 'bin'
     checkout = home / 'installed kit'
-    project = home / 'fixture project'
     for folder in (home, bin_dir, project):
         folder.mkdir(mode=0o700, parents=True)
     for name in ('git', 'paseo', 'node', 'npm', 'python3', *providers):
@@ -222,8 +221,9 @@ def main():
         tools[name] = Path(path).absolute()
     for providers in matrix:
         # Keep the Unix socket path below the platform's length limit.
-        with tempfile.TemporaryDirectory(prefix='kit-', dir='/tmp') as scratch:
-            run_case(Path(scratch).resolve(), args.source, args.ref, providers, tools)
+        with (tempfile.TemporaryDirectory(prefix='kit-', dir='/tmp') as scratch,
+              tempfile.TemporaryDirectory(prefix='agent-kit-smoke-', dir=Path.home()) as fixture):
+            run_case(Path(scratch).resolve(), Path(fixture)/'fixture project', args.source, args.ref, providers, tools)
 
 
 if __name__ == '__main__':

@@ -9,6 +9,7 @@ if sys.version_info < (3, 11):
                 except OSError: continue
     sys.stderr.write(f'agent-kit needs Python 3.11+ (found {sys.version_info.major}.{sys.version_info.minor} at {sys.executable}); set AGENT_KIT_PYTHON or put Python 3.11+ on PATH\n'); sys.exit(2)
 os.environ.pop('AGENT_KIT_PY_REEXEC', None)
+os.environ.pop('AGENT_KIT_LAUNCHED_BY_RUNNER', None)
 import argparse
 from collections import deque
 from pathlib import Path

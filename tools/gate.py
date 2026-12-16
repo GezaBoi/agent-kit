@@ -15,7 +15,7 @@ import tomllib
 import uuid
 
 from . import notifications
-from .machine import config_dir, gate_steps, heavy_mode, project_context, project_overlay
+from .machine import gate_steps, heavy_mode, project_context, project_overlay, registry_path
 from .machine import scheduler_invocation
 from .registry_paths import checkout_identity
 
@@ -38,7 +38,7 @@ def project_checkout(name):
         except (OSError, ValueError):
             # A different project's broken overlay cannot prevent name lookup.
             pass
-    registry = config_dir()/'repos.toml'
+    registry = registry_path()
     entries = tomllib.loads(registry.read_text()).get('repos', {}) if registry.exists() else {}
     matches = set()
     for common, entry in entries.items():

@@ -12,7 +12,7 @@ CONFIG = '.agent-kit-instructions.toml'
 
 class InstructionsFixture:
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(prefix='agent-kit-instructions-test-', dir=Path.home())
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.repo = self.base / 'worktree'

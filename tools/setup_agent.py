@@ -706,8 +706,8 @@ class BuiltinSteps:
         return True
 
     def registry_entry(self, common):
-        config, _ = self.runner.locations()
-        machine_setup.snapshot(config.absolute() / 'repos.toml')
+        from .machine import registry_path
+        machine_setup.snapshot(registry_path().absolute())
         registry = self.runner.load_registry()
         if not isinstance(registry, dict):
             raise SetupStop('Repair the repos table in the local repository registry before continuing.')
@@ -719,6 +719,7 @@ class BuiltinSteps:
     def register(self, index):
         summary = 'Register this Git project and install its private agent instructions and hooks.'
         repo, common = self.project_target(index)
+        repo = self.runner.registration_checkout(repo, common)
         target = {'project': index, 'path': str(repo)}
         entry = self.registry_entry(common)
         if entry is not None:
