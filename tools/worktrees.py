@@ -15,7 +15,8 @@ import subprocess
 import sys
 import tempfile
 
-from generate import BEGIN, END, GUIDE, is_generated_guide
+from generate import BEGIN, END, GUIDE, is_generated_guide, section
+from . import board_store
 from .machine import disposable, janitor_paths, project_context, worktree_cleanup_mode
 from .worktree_merge import OBJECT_ID, archive_blocker, origin_snapshot
 
@@ -31,6 +32,12 @@ PR_TARGET_LIMIT = 50
 TIMEOUT = 30
 ARCHIVE_IDENTITY = ('path', 'head', 'branch', 'workspace')
 PARENT_AGENT_ID = 'paseo.parent-agent-id'
+KEEP_UNTIL = 'agent-kit-keep-until.json'
+ROLES = '(?:orchestrator|lead|implementer|reviewer|risk-reviewer|watcher)'
+KIT_ADAPTER = re.compile(r'\.(?:claude|codex|agents)/skills/agent-kit-'+ROLES+r'/SKILL\.md|'
+                         r'\.claude/commands/agent-kit-'+ROLES+r'\.md')
+PRIVATE_OUTPUTS = {'AGENTS.override.md', 'CLAUDE.local.md', GUIDE}
+SHARED_OUTPUTS = {'AGENTS.md', 'CLAUDE.md', GUIDE}
 
 
 class PullRequests(list):
@@ -94,41 +101,153 @@ def kit_paths(common):
     marker = '# agent-kit local instruction files'
     if marker not in lines:
         return set()
-    roles = '(?:orchestrator|lead|implementer|reviewer|risk-reviewer|watcher)'
-    known = re.compile(r'(?:AGENTS\.override\.md|CLAUDE\.local\.md|'+re.escape(GUIDE)+r'|'
-                       r'\.(?:claude|codex|agents)/skills/agent-kit-'+roles+r'/SKILL\.md|'
-                       r'\.claude/commands/agent-kit-'+roles+r'\.md)')
     return {line.lstrip('/') for line in lines[lines.index(marker)+1:]
-            if known.fullmatch(line.lstrip('/'))}
+            if line.lstrip('/') in PRIVATE_OUTPUTS or KIT_ADAPTER.fullmatch(line.lstrip('/'))}
 
 
-def verified_kit_paths(path, kit):
-    if not kit:
-        return set()
-    from sync import state_path
-    common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
+def regular_bytes(path, limit=1024*1024):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError('expected a small regular file')
+        data = stream.read(limit+1)
+        if len(data) > limit:
+            raise ValueError('file exceeds size limit')
+        return data
+
+
+def keep_marker(path):
+    git_dir = git(path, 'rev-parse', '--absolute-git-dir').stdout.removesuffix('\n')
+    return Path(git_dir)/KEEP_UNTIL
+
+
+def keep_active(path, marker):
+    if not isinstance(marker, dict) or len(marker) != 1:
+        raise ValueError('invalid hold')
+    if 'date' in marker:
+        date = marker['date']
+        if not isinstance(date, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', date):
+            raise ValueError('expected a keep-until date in YYYY-MM-DD format')
+        return dt.datetime.now(dt.timezone.utc).date() < dt.date.fromisoformat(date)
+    reference = marker.get('question')
+    identifiers = reference.split('/') if isinstance(reference, str) else []
+    if len(identifiers) != 2 or not all(board_store.SLUG.fullmatch(part) for part in identifiers):
+        raise ValueError('expected a Board reference in DELIVERABLE/QUESTION format')
+    deliverable, question_id = identifiers
+    _, common = board_store.identity(path)
+    board = board_store.read_board(board_store.board_directory(), board_store.repository_key(common))
+    item = board['items'].get(deliverable) if board else None
+    if not isinstance(item, dict):
+        raise ValueError('Board deliverable not found in this repository')
+    questions = item.get('questions')
+    if not isinstance(questions, list) or not all(isinstance(q, dict) for q in questions):
+        raise ValueError('invalid Board questions')
+    matches = [q for q in questions if q.get('id') == question_id]
+    if len(matches) != 1 or 'answer' not in matches[0]:
+        raise ValueError('Board question not found or invalid')
+    question = matches[0]
+    answer, resolution = question['answer'], question.get('resolution')
+    for event in (answer, resolution):
+        if event is not None:
+            if not isinstance(event, dict):
+                raise ValueError('invalid Board question state')
+            timestamp(event.get('at'))
+    return answer is None and resolution is None
+
+
+def held(path):
     try:
-        state = json.loads(state_path(common, path).read_text())
-        recorded = state.get('outputs', {})
-        if not isinstance(recorded, dict):
-            return set()
-    except (OSError, ValueError, AttributeError):
+        try:
+            data = regular_bytes(keep_marker(path), 4096)
+        except FileNotFoundError:
+            return False
+        return keep_active(path, json.loads(data))
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+        raise ValueError('cannot evaluate worktree keep-until marker') from exc
+
+
+def keep_until(argv):
+    p = argparse.ArgumentParser(prog='agent-kit worktrees keep-until', allow_abbrev=False)
+    p.add_argument('path', type=Path, help='linked worktree root')
+    p.add_argument('until', nargs='?', metavar='DATE|DELIVERABLE/QUESTION',
+                   help='UTC date (YYYY-MM-DD) or an open question on this repository’s Board')
+    p.add_argument('--clear', action='store_true', help='remove the hold')
+    args = p.parse_args(argv)
+    if args.clear == (args.until is not None):
+        p.error('supply a date or Board question, or use --clear')
+    path = args.path.resolve()
+    try:
+        linked_row(path, path)
+        target = keep_marker(path)
+        if args.clear:
+            target.unlink(missing_ok=True)
+        else:
+            marker = {'question' if '/' in args.until else 'date': args.until}
+            if not keep_active(path, marker):
+                raise ValueError('keep-until date has passed or Board question is closed')
+            with tempfile.NamedTemporaryFile(mode='w', dir=target.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    stream.write(json.dumps(marker)+'\n')
+                    stream.close()
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+        p.error(str(exc))
+    return 0
+
+
+def sync_state(path):
+    from sync import state_path
+    common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.removesuffix('\n')).resolve()
+    try:
+        state = json.loads(regular_bytes(state_path(common, path)))
+        if isinstance(state, dict) and isinstance(state.get('outputs'), dict):
+            return state
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def instruction_outside(data):
+    if data.count(BEGIN.encode()) != 1 or data.count(END.encode()) != 1:
+        raise ValueError('expected one managed instruction section')
+    start, _, managed = data.partition(BEGIN.encode())
+    _, end, tail = managed.partition(END.encode())
+    if not end:
+        raise ValueError('misordered managed instruction section')
+    return start, tail
+
+
+def verified_kit_paths(path, kit, state=None, *, status=None):
+    state = sync_state(path) if state is None else state
+    shared = state.get('mode') == 'shared'
+    if shared and status is None:
+        return set()
+    recorded = state.get('outputs', {})
+    if shared:
+        candidates = {name for name in recorded if name in SHARED_OUTPUTS or KIT_ADAPTER.fullmatch(name)}
+    elif state.get('mode') == 'private':
+        candidates = {name for name in recorded if name in PRIVATE_OUTPUTS or KIT_ADAPTER.fullmatch(name)}
+    elif 'mode' not in state:
+        # Older private receipts may lack a mode. Require the Git exclude evidence too.
+        candidates = kit & recorded.keys()
+    else:
         return set()
     verified = set()
-    for name in kit & recorded.keys():
-        target = safe_ignored_target(path, name)
+    for name in candidates:
         try:
-            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            with os.fdopen(fd, 'rb') as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    continue
-                data = stream.read(1024 * 1024 + 1)
-            if len(data) > 1024 * 1024 or hashlib.sha256(data).hexdigest() != recorded[name]:
+            target = safe_ignored_target(path, name)
+            data = regular_bytes(target)
+            if hashlib.sha256(data).hexdigest() != recorded[name]:
+                continue
+            if name == GUIDE and not is_generated_guide(target):
                 continue
             if name in ('CLAUDE.local.md', 'AGENTS.override.md'):
-                start, marker, managed = data.partition(BEGIN.encode())
-                _, end, tail = managed.rpartition(END.encode())
-                if not marker or not end or tail.strip():
+                start, tail = instruction_outside(data)
+                if tail.strip():
                     continue
                 if name == 'CLAUDE.local.md' and start.strip() not in (b'', b'@AGENTS.md'):
                     continue
@@ -136,13 +255,132 @@ def verified_kit_paths(path, kit):
                     source = path/'AGENTS.md'
                     if source.is_symlink() or (source.exists() and not source.is_file()):
                         continue
-                    original = source.read_bytes().rstrip() if source.exists() else b''
+                    original = regular_bytes(source).rstrip() if source.exists() else b''
                     if start.rstrip() != original:
                         continue
+            if name in ('AGENTS.md', 'CLAUDE.md'):
+                start, tail = instruction_outside(data)
+                if status.get(name) == ' M':
+                    old = git(path, 'show', ':'+name, text=False).stdout.decode()
+                    if (start, tail) != instruction_outside(section(old, '').encode()):
+                        continue
+                elif start.strip() or tail.strip():
+                    continue
             verified.add(name)
-        except OSError:
+        except (OSError, ValueError):
             continue
     return verified
+
+
+def release_files(manifest):
+    files = manifest['files']
+    version = manifest['version']
+    if (not isinstance(files, dict) or not isinstance(version, str)
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', version)
+            or hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() != manifest['hash']):
+        raise ValueError('invalid release manifest')
+    return files
+
+
+def installed_receipt_matches(manifest, raw):
+    from sync import locations
+    installed = locations()[1]/f"{manifest['version']}-{manifest['hash'][:16]}"/'MANIFEST.json'
+    try:
+        return regular_bytes(installed) == raw
+    except (OSError, ValueError):
+        return False
+
+
+def indexed_digest_matches(path, name, digest):
+    blob = git(path, 'show', ':'+name, check=False, text=False)
+    return not blob.returncode and hashlib.sha256(blob.stdout).hexdigest() == digest
+
+
+def verified_vendor_deletions(path, candidates, receipt, current_files):
+    if not candidates:
+        return set()
+    previous_raw = git(path, 'show', ':'+receipt, check=False, text=False)
+    if previous_raw.returncode:
+        return set()
+    try:
+        previous = json.loads(previous_raw.stdout)
+        previous_files = release_files(previous)
+        if not installed_receipt_matches(previous, previous_raw.stdout):
+            return set()
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return set()
+    verified = set()
+    for name in candidates:
+        relative = name.removeprefix('.agent-kit/')
+        if relative in current_files or relative not in previous_files:
+            continue
+        if indexed_digest_matches(path, name, previous_files[relative]):
+            verified.add(name)
+    return verified
+
+
+def verified_vendor_paths(path, state, changed, ignored):
+    prefix = '.agent-kit/'
+    touched = {name for name in changed if name.startswith(prefix)}
+    hidden = [name for name in ignored if name.startswith(prefix)]
+    if not touched and not hidden:
+        return set()
+    receipt = prefix+'MANIFEST.json'
+    try:
+        raw = regular_bytes(safe_ignored_target(path, receipt))
+        manifest = json.loads(raw)
+        files = release_files(manifest)
+        if manifest['version'] != state.get('version') or manifest['hash'] != state.get('hash'):
+            return set()
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return set()
+    verified = set()
+    for name, digest in files.items():
+        target = prefix+name
+        if not (target in touched or any(target == entry or
+                                        entry.endswith('/') and target.startswith(entry) for entry in hidden)):
+            continue
+        if not name or Path(name).is_absolute() or Path(name).as_posix() != name or '..' in Path(name).parts:
+            continue
+        try:
+            file = safe_ignored_target(path, target)
+            if hashlib.sha256(regular_bytes(file, limit=16*1024*1024)).hexdigest() == digest:
+                verified.add(target)
+        except (OSError, ValueError):
+            continue
+    # The release hash binds the file map, but the manifest itself includes
+    # additional metadata. Verify that file against the installed receipt.
+    if installed_receipt_matches(manifest, raw):
+        verified.add(receipt)
+        removed = {name for name in touched if changed[name] == ' D'}
+        verified.update(verified_vendor_deletions(path, removed, receipt, files))
+    return verified
+
+
+def report_changes(path, changed, synced):
+    # Only untracked and unstaged changes may be hidden. A hash
+    # match does not attest staged data, file type changes, or mode changes.
+    unstaged = {name: code for code, name in changed if code in (' M', ' D') and name in synced}
+    verified = set()
+    if unstaged:
+        entries = git(path, '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', *unstaged).stdout
+        for entry in entries.split('\0'):
+            if not entry:
+                continue
+            metadata, name = entry.split('\t', 1)
+            mode = metadata.split()[0]
+            if unstaged[name] == ' D':
+                if mode in ('100644', '100755'):
+                    verified.add(name)
+                continue
+            try:
+                current = (path/name).lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(current) and mode == ('100755' if current & stat.S_IXUSR else '100644'):
+                verified.add(name)
+    return [(code, name) for code, name in changed
+            if not (code == '??' and name in synced or code in (' M', ' D') and name in verified)]
 
 
 def timestamp(value):
@@ -755,6 +993,10 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     info['head'] = head
     if head != row.get('HEAD'):
         raise ValueError('worktree HEAD changed during discovery')
+    if held(path):
+        reason = 'worktree has an active keep-until hold'
+        info.update(verdict='keep', blockers=[reason], reasons=[reason], _held=True)
+        return info
     if auto_only:
         symbolic = git(path, 'symbolic-ref', '--quiet', 'HEAD', check=False)
         if symbolic.returncode not in (0, 1) or symbolic.stdout.strip() != row.get('branch', ''):
@@ -775,18 +1017,36 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     seen = max([seen]+[state['seen'] for state in states if state['seen'] is not None])
     info['quiet_hours'] = max(0, (dt.datetime.now(dt.timezone.utc).timestamp()-seen)/3600)
     changed, ignored = status_paths(path)
-    # Project-specific disposal overrides apply only to reviewed operations.
-    disposable_kit = verified_kit_paths(path, kit) if auto_only else kit
-    data, regenerated = ignored_paths(path, ignored, disposable_kit, () if auto_only else extra,
+    state = sync_state(path) if changed or ignored else {}
+    disposable_kit = verified_kit_paths(path, kit, state)
+    synced = disposable_kit
+    if not abandoned and state.get('mode') == 'shared':
+        status = {name: code for code, name in changed}
+        synced = verified_kit_paths(path, kit, state, status=status)
+        synced |= verified_vendor_paths(path, state, status, ignored)
+        removed_guide = state.get('removed_guide')
+        if (status.get(GUIDE) == ' D' and isinstance(removed_guide, str)
+                and indexed_digest_matches(path, GUIDE, removed_guide)):
+            synced.add(GUIDE)
+    # Reporting may hide shared output, but only private ignored output can
+    # qualify as disposable for an archive.
+    report_kit = disposable_kit if auto_only or abandoned else synced
+    data, regenerated = ignored_paths(path, ignored, report_kit, () if auto_only else extra,
                                       preserve=preserve, identical=() if auto_only else identical,
                                       main=main, default_discard=default_discard)
+    synced_ignored = (synced - {name for name in synced if matches(name, preserve)}
+                      if auto_only else synced - set(data))
+    reported_data = [name for name in data if name not in synced_ignored]
     info.update(ignored_data=data, disposable_ignored=regenerated,
-                disposable_ignored_count=sum(name.rstrip('/') not in kit for name in regenerated))
+                disposable_ignored_count=sum(name.rstrip('/') not in synced_ignored for name in regenerated),
+                _synced_ignored=synced_ignored)
     reasons = []
-    if changed:
-        reasons.append(f'{len(changed)} uncommitted or untracked files')
-    if data:
-        reasons.append('ignored data: '+', '.join(data[:5]))
+    reported_changes = changed if abandoned else report_changes(path, changed, synced)
+    sync_archive_blocker = auto_only and bool((changed and not reported_changes) or (data and not reported_data))
+    if reported_changes:
+        reasons.append(f'{len(reported_changes)} uncommitted or untracked files')
+    if reported_data:
+        reasons.append('ignored data: '+', '.join(reported_data[:5]))
     reachable = git(path, 'for-each-ref', '--contains', head, '--format=%(refname)').stdout.splitlines()
     if not reachable:
         reasons.append('HEAD not reachable from a branch or other ref')
@@ -812,8 +1072,12 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
             blockers.append(blocker)
     info['blockers'] = sorted(set(blockers))
     info['reasons'] = reasons+info['blockers']
-    info['verdict'] = ('auto' if not info['reasons'] else
-                       'review' if info['quiet_hours'] >= review_days*24 else 'keep')
+    if info['reasons']:
+        info['verdict'] = 'review' if info['quiet_hours'] >= review_days*24 else 'keep'
+    else:
+        info['verdict'] = 'keep' if sync_archive_blocker else 'auto'
+    if sync_archive_blocker:
+        info['reasons'].append('sync output changes block automatic archive')
     if sizes:
         result = run(['du', '-sk', str(path)], check=False)
         info['size_mb'] = int(result.stdout.split()[0])//1024 if result.returncode == 0 else None
@@ -843,13 +1107,20 @@ def audit_path(value=None):
 
 
 def public_info(info, details=False):
-    return {key: value for key, value in info.items() if details or key != 'disposable_ignored'}
+    synced = info.get('_synced_ignored', set())
+    public = {key: value for key, value in info.items()
+              if not key.startswith('_') and (details or key != 'disposable_ignored')}
+    for key in ('ignored_data', 'disposable_ignored'):
+        if key in public:
+            public[key] = [name for name in public[key] if name.rstrip('/') not in synced]
+    return public
 
 
 def audit(path, info, outcome, reason=None, discard=()):
     path.parent.mkdir(parents=True, exist_ok=True)
     event = {'at': dt.datetime.now(dt.timezone.utc).isoformat(), 'actor': os.environ.get('PASEO_AGENT_ID'),
-             'outcome': outcome, 'reason': reason, 'discard': list(discard), **info}
+             'outcome': outcome, 'reason': reason, 'discard': list(discard),
+             **{key: value for key, value in info.items() if not key.startswith('_')}}
     with path.open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(event, ensure_ascii=True)+'\n')
         stream.flush()
@@ -1017,6 +1288,10 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             if nested := nested_ignored_repository(path, regenerated):
                 raise ValueError('nested Git repository in disposable ignored data: '+nested)
 
+        def check_hold():
+            if held(path):
+                raise ValueError('archive blocked: worktree has an active keep-until hold')
+
         def unmatched(candidate):
             return [name for name in candidate['ignored_data'] if not matches(name, discard)]
 
@@ -1094,6 +1369,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                 raise ValueError('worktree or index content changed during snapshot; recovery ref retained')
             if blocker := process_blocker(path, process_cwds()):
                 raise ValueError('archive blocked: '+blocker)
+            check_hold()
             # No branch/HEAD movement. Dirty content is durable before cleaning the checkout.
             git(path, 'restore', '--source=HEAD', '--staged', '--worktree', '--', '.')
             git(path, 'clean', '-fd', '--')
@@ -1104,6 +1380,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             raise ValueError('archive blocked: '+blocker)
         if auto_only:
             check_automatic_checkout()
+        check_hold()
         if info['workspace']:
             run(['paseo', 'workspace', 'archive', info['workspace']])
             if auto_only and os.path.lexists(path):
@@ -1121,6 +1398,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                     raise ValueError('archive blocked: '+blocker)
                 if auto_only:
                     check_automatic_checkout()
+                check_hold()
             git(common, 'worktree', 'remove', '--', str(path))
             if not auto_only:
                 git(common, 'worktree', 'prune')
@@ -1171,7 +1449,8 @@ def expected_worktree(value):
 
 def parser(abandoned=False):
     p = argparse.ArgumentParser(prog='agent-kit worktrees'+(' archive' if abandoned else ''),
-                                description=__doc__, allow_abbrev=False)
+                                description=__doc__, allow_abbrev=False,
+                                epilog=None if abandoned else 'Set or clear a hold with worktrees keep-until --help.')
     p.add_argument('repo', type=Path, metavar='PATH' if abandoned else 'REPO')
     p.add_argument('--json', action='store_true')
     p.add_argument('--disposable-details', action='store_true', help='include disposable ignored paths in JSON')
@@ -1202,6 +1481,8 @@ def parser(abandoned=False):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['keep-until']:
+        return keep_until(argv[1:])
     evacuation = bool(argv and argv[0] == 'evacuate')
     if evacuation:
         from .evacuate import evacuate
@@ -1306,6 +1587,11 @@ def main(argv=None):
                                 auto_hours=args.auto_hours, no_pr_days=args.no_pr_days, review_days=args.review_days)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 info = error_info(row, exc)
+            if info.get('_held'):
+                if info['path'] in selected:
+                    info['action'] = 'skipped'
+                    rows.append(info)
+                continue
             approved = expected.get(info['path'])
             if approved is not None and not matches_preview(info, approved, agents):
                 info.update(verdict='error', action='error')

@@ -1,4 +1,5 @@
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -89,6 +90,7 @@ else: raise SystemExit(0)
                     'FAKE_TERMINALS': str(self.terminals), 'FAKE_LIVE_OVERRIDES': str(self.live_overrides),
                     'FAKE_GH_TARGETS': str(self.gh_targets),
                     'AGENT_KIT_CONFIG_HOME': str(self.base/'config'), 'PASEO_AGENT_ID': 'test-actor',
+                    'AGENT_KIT_DATA_HOME': str(self.base/'data'), 'XDG_STATE_HOME': str(self.base/'state'),
                     'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@example.test',
                     'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@example.test'}
         self.env.pop('PASEO_HOST', None)
@@ -137,12 +139,113 @@ else: raise SystemExit(0)
     def abandon(self, path, *args, ok=True):
         return self.cli('archive', path, '--abandoned', '--reason', 'superseded', '--audit-log', self.audit, *args, ok=ok)
 
+    def board(self, *args):
+        result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'board', *args], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr+result.stdout)
+
+    def marker(self, tree):
+        return Path(git(tree, 'rev-parse', '--absolute-git-dir'))/'agent-kit-keep-until.json'
+
+    def record_sync(self, tree, names, **metadata):
+        from sync import state_path
+        path = state_path(self.repo/'.git', tree)
+        path.parent.mkdir(exist_ok=True)
+        outputs = {name: hashlib.sha256((tree/name).read_bytes()).hexdigest() for name in names}
+        path.write_text(json.dumps(dict(metadata, outputs=outputs)))
+
+    def vendor_receipt(self, tree, version):
+        from sync import hashes
+        vendor = tree/'.agent-kit'
+        files = hashes(vendor)
+        digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+        manifest = {'version': version, 'commit': 'a'*40, 'hash': digest, 'files': files}
+        receipt = vendor/'MANIFEST.json'
+        receipt.write_text(json.dumps(manifest, indent=2)+'\n')
+        installed = self.base/'data'/f'{version}-{digest[:16]}'
+        installed.mkdir(parents=True)
+        shutil.copyfile(receipt, installed/receipt.name)
+        return manifest
+
+    def test_keep_until_date_is_local_to_linked_worktree(self):
+        held = self.worktree('held')
+        other = self.worktree('other')
+        future = dt.datetime.now(dt.timezone.utc).date()+dt.timedelta(days=2)
+        self.cli('keep-until', held, future)
+        marker = self.marker(held)
+        self.assertEqual(json.loads(marker.read_text()), {'date': str(future)})
+        self.assertFalse((held/marker.name).exists())
+        self.assertEqual(set(self.rows()), {other.name})
+        self.assertEqual(set(self.rows('--auto-only')), {other.name})
+        self.assertNotEqual(self.abandon(held, '--dry-run', ok=False).returncode, 0)
+        row = self.rows('--archive', '--only-worktree', held)[held.name]
+        self.assertEqual(row['action'], 'skipped')
+        self.assertTrue(held.exists())
+        self.assertNotEqual(self.cli('keep-until', self.repo, future, ok=False).returncode, 0)
+        self.assertNotEqual(self.cli('keep-until', held, '2026-02-30', ok=False).returncode, 0)
+        marker.write_text(json.dumps({'date': str(future-dt.timedelta(days=2))}))
+        self.assertIn(held.name, self.rows())
+        self.cli('keep-until', held, '--clear')
+        self.assertFalse(marker.exists())
+
+    def test_keep_until_board_answer_and_closure_release_hold(self):
+        tree = self.worktree('board-hold')
+        self.board('add', 'Cleanup decision', '--deliverable', 'cleanup')
+        self.board('ask', 'cleanup', 'Keep the worktree?', '--id', 'q-keep')
+        self.assertNotEqual(self.cli('keep-until', tree, 'cleanup/q-missing', ok=False).returncode, 0)
+        self.cli('keep-until', tree, 'cleanup/q-keep')
+        self.assertNotIn(tree.name, self.rows())
+        self.board('answer', 'cleanup', 'q-keep', '--text', 'Done')
+        self.assertIn(tree.name, self.rows())
+        self.assertNotEqual(self.cli('keep-until', tree, 'cleanup/q-keep', ok=False).returncode, 0)
+        self.board('ask', 'cleanup', 'Keep it for the other decision?', '--id', 'q-other')
+        self.cli('keep-until', tree, 'cleanup/q-other')
+        self.assertNotIn(tree.name, self.rows())
+        self.board('withdraw', 'cleanup', 'q-other', '--reason', 'Decision withdrawn')
+        self.assertIn(tree.name, self.rows())
+        self.board('ask', 'cleanup', 'An independent question?', '--id', 'q-independent')
+        self.cli('keep-until', tree, 'cleanup/q-independent')
+        self.board('done', 'cleanup')
+        self.assertNotIn(tree.name, self.rows())
+
+    def test_invalid_keep_until_marker_is_visible_and_blocks_archive(self):
+        tree = self.worktree('broken-hold')
+        marker = self.marker(tree)
+        for data in ('{', '{"question":"missing/q-1"}'):
+            with self.subTest(data=data):
+                marker.write_text(data)
+                self.assertEqual(self.rows()[tree.name]['verdict'], 'error')
+                result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit, ok=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('cannot evaluate worktree keep-until marker', result.stdout)
+                self.assertTrue(tree.exists())
+                self.assertFalse(self.audit.exists())
+
+    def test_auto_archive_rechecks_hold_created_after_recovery_ref(self):
+        tree = self.worktree('late-hold')
+        marker = self.marker(tree)
+        future = dt.datetime.now(dt.timezone.utc).date()+dt.timedelta(days=2)
+        real_git = shutil.which('git')
+        self.binary('git', f"""import os, pathlib, sys
+args = sys.argv[1:]
+if 'update-ref' in args and any(a.startswith('refs/agent-kit/auto/') for a in args):
+    pathlib.Path({str(marker)!r}).write_text({json.dumps({'date': str(future)})!r})
+os.execv({real_git!r}, [{real_git!r}]+args)
+""")
+        result = self.cli(self.repo, '--archive', '--json', '--audit-log', self.audit, ok=False)
+        self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
+        self.assertIn('active keep-until hold', result.stdout)
+        self.assertTrue(tree.exists())
+        self.assertTrue(marker.exists())
+
     def test_verdicts_and_ignored_defaults(self):
+        from generate import section
         self.worktree('clean')
         kit = self.worktree('kit-only')
-        (kit/'CLAUDE.local.md').write_text('rules')
+        (kit/'CLAUDE.local.md').write_text(section('', 'rules'))
         (kit/'.claude/skills/agent-kit-lead').mkdir(parents=True)
         (kit/'.claude/skills/agent-kit-lead/SKILL.md').write_text('x')
+        self.record_sync(kit, ['CLAUDE.local.md', '.claude/skills/agent-kit-lead/SKILL.md'], mode='private')
         (kit/'.venv').mkdir(); (kit/'.venv/lib').write_text('x')
         dirty = self.worktree('dirty'); (dirty/'notes.txt').write_text('x')
         logs = self.worktree('logs'); (logs/'logs').mkdir(); (logs/'logs/run.log').write_text('x')
@@ -165,15 +268,100 @@ else: raise SystemExit(0)
         self.assertFalse(v['kit-only']['ignored_data'])
 
     def test_disposable_output_is_summarized_without_synced_files(self):
+        from generate import section
         tree = self.worktree('quiet')
-        (tree/'CLAUDE.local.md').write_text('synced instructions')
+        (tree/'CLAUDE.local.md').write_text(section('', 'synced instructions'))
+        self.record_sync(tree, ['CLAUDE.local.md'], mode='private')
         (tree/'.venv').mkdir()
         (tree/'.venv/module').write_text('regenerable')
         row = self.rows()[tree.name]
         self.assertEqual(row['disposable_ignored_count'], 1)
         self.assertNotIn('disposable_ignored', row)
         self.assertNotIn('CLAUDE.local.md', json.dumps(row))
-        self.assertIn('.venv/', self.rows('--disposable-details')[tree.name]['disposable_ignored'])
+        self.assertEqual(self.rows('--disposable-details')[tree.name]['disposable_ignored'], ['.venv/'])
+
+    def test_shared_sync_filter_preserves_authored_staged_and_unverified_files(self):
+        from generate import section
+        tree = self.worktree('shared-sync')
+        instructions = tree/'AGENTS.md'
+        instructions.write_text(section('Project notes', 'Old rules'))
+        git(tree, 'add', instructions.name)
+        git(tree, 'commit', '-qm', 'project instructions', env=self.old_env)
+        git(tree, 'push', '-q', 'origin', 'HEAD:main')
+        instructions.write_text(section(instructions.read_text(), 'New rules'))
+        (tree/'CLAUDE.md').write_text(section('', '@AGENTS.md'))
+        vendor = tree/'.agent-kit'
+        vendor.mkdir()
+        (vendor/'generated').write_text('release contents')
+        digest = self.vendor_receipt(tree, 'v1')['hash']
+        self.record_sync(tree, [instructions.name, 'CLAUDE.md'], mode='shared', version='v1', hash=digest)
+
+        self.assertEqual(self.rows()[tree.name]['verdict'], 'auto')
+        strict = self.rows('--archive', '--audit-log', self.audit)[tree.name]
+        self.assertEqual(strict['verdict'], 'keep')
+        self.assertFalse(self.audit.exists())
+        self.assertTrue(tree.exists())
+
+        git(tree, 'add', 'CLAUDE.md')
+        (vendor/'generated').write_text('local edit')
+        (vendor/'personal').write_text('authored file')
+        instructions.write_text(instructions.read_text().replace('Project notes', 'Updated project notes'))
+        self.record_sync(tree, [instructions.name, 'CLAUDE.md'], mode='shared', version='v1', hash=digest)
+        row = self.rows()[tree.name]
+        self.assertIn('4 uncommitted or untracked files', row['reasons'])
+
+    def test_shared_sync_filter_hides_only_proven_unstaged_vendor_deletions(self):
+        tree = self.worktree('shared-upgrade')
+        vendor = tree/'.agent-kit'
+        vendor.mkdir()
+        (vendor/'obsolete').write_text('v1 release file')
+        self.vendor_receipt(tree, 'v1')
+        (vendor/'authored').write_text('authored content')
+        git(tree, 'add', '.agent-kit')
+        git(tree, 'commit', '-qm', 'previous release and authored content', env=self.old_env)
+        git(tree, 'push', '-q', 'origin', 'HEAD:main')
+        (vendor/'obsolete').unlink()
+        (vendor/'authored').unlink()
+        digest = self.vendor_receipt(tree, 'v2')['hash']
+        self.record_sync(tree, [], mode='shared', version='v2', hash=digest)
+
+        self.assertIn('1 uncommitted or untracked files', self.rows()[tree.name]['reasons'])
+        self.assertEqual(self.rows('--auto-only')[tree.name]['verdict'], 'review')
+        (vendor/'authored').write_text('authored content')
+        self.assertEqual(self.rows()[tree.name]['verdict'], 'auto')
+        self.assertIn('sync output changes block automatic archive', self.rows('--auto-only')[tree.name]['reasons'])
+        git(tree, 'add', '-u', '.agent-kit/obsolete')
+        self.assertIn('1 uncommitted or untracked files', self.rows()[tree.name]['reasons'])
+
+    def test_shared_sync_filter_requires_indexed_digest_for_removed_guide(self):
+        from generate import GUIDE, GUIDE_HEADER
+        tree = self.worktree('shared-guide-upgrade')
+        guide = tree/GUIDE
+        guide.write_text(GUIDE_HEADER+'# Agent-kit guide\n')
+        digest = hashlib.sha256(guide.read_bytes()).hexdigest()
+        git(tree, 'add', GUIDE)
+        git(tree, 'commit', '-qm', 'previous generated guide', env=self.old_env)
+        git(tree, 'push', '-q', 'origin', 'HEAD:main')
+        guide.unlink()
+
+        self.record_sync(tree, [], mode='shared', removed_guide='0'*64)
+        self.assertIn('1 uncommitted or untracked files', self.rows()[tree.name]['reasons'])
+        self.record_sync(tree, [], mode='shared', removed_guide=digest)
+        self.assertEqual(self.rows()[tree.name]['verdict'], 'auto')
+        self.assertEqual(self.rows('--auto-only')[tree.name]['verdict'], 'keep')
+        git(tree, 'add', '-u', GUIDE)
+        self.assertIn('1 uncommitted or untracked files', self.rows()[tree.name]['reasons'])
+
+    def test_unverified_private_output_remains_ignored_data(self):
+        from generate import section
+        tree = self.worktree('unverified-private')
+        output = tree/'CLAUDE.local.md'
+        output.write_text(section('', 'synced instructions'))
+        self.record_sync(tree, [output.name], mode='private')
+        output.write_text(section('private notes', 'synced instructions'))
+        row = self.rows('--disposable-details')[tree.name]
+        self.assertIn(output.name, row['ignored_data'])
+        self.assertNotEqual(row['verdict'], 'auto')
 
     def test_worktree_lock_reasons_are_available_without_bypassing_git_locks(self):
         held = self.worktree('held')
@@ -1082,7 +1270,9 @@ os.execv({real_git!r}, [{real_git!r}]+args)
         self.assertIn('valuable-private-data',row['ignored_data'])
         self.assertIn(GUIDE,row['ignored_data'])
         guide.write_text(GUIDE_HEADER+'# Agent-kit guide\n')
-        self.assertIn(GUIDE,self.rows('--disposable-details')['custom-exclude']['disposable_ignored'])
+        self.assertIn(GUIDE, self.rows('--disposable-details')['custom-exclude']['ignored_data'])
+        self.record_sync(wt, [GUIDE], mode='private')
+        self.assertNotIn(GUIDE, json.dumps(self.rows('--disposable-details')['custom-exclude']))
 
     def test_detached_head_with_surviving_ref_requires_remote_ref(self):
         wt=self.worktree('referenced',detached=True); head=self.commit(wt)

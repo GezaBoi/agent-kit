@@ -298,12 +298,20 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
                            replace_file=replace_file)
     if not keep_overlay: atomic(overlay_path,config_text,replace_file=replace_file)
     for name,text in out.items(): atomic(repo/name,text,replace_file=replace_file)
+    removed_guide = None
     if remove_guide:
         if remove_file is None:
             remove_guide.unlink()
         else:
             remove_file(remove_guide)
-    atomic(state,json.dumps({'mode':mode,'version':manifest['version'],'hash':manifest['hash'],'outputs':{name:digest(text.encode()) for name,text in out.items()}},indent=2)+'\n')
+        removed_guide = old_state.get('outputs', {}).get(GUIDE)
+    elif mode == 'shared' and GUIDE not in out and not os.path.lexists(repo/GUIDE):
+        removed_guide = old_state.get('removed_guide')
+    receipt = {'mode': mode, 'version': manifest['version'], 'hash': manifest['hash'],
+               'outputs': {name: digest(value.encode()) for name, value in out.items()}}
+    if mode == 'shared' and removed_guide and tracked(repo, GUIDE):
+        receipt['removed_guide'] = removed_guide
+    atomic(state, json.dumps(receipt, indent=2)+'\n')
     if register:
         root = registered_repo or str(repo)
         registry[str(common)] = {'mode':mode,'version':manifest['version'],'kit':str(kit),'repo':root}

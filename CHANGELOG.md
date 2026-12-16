@@ -1,3 +1,11 @@
+# Unreleased
+
+- Load universal project rules and one assigned role skill in Claude Code and Codex. Existing shared and private projects get role routing on sync.
+- Keep kit release sync results and shared-mode adoption reminders in the release operator's summary without waking project agents.
+- Use explicit Lead reports for blockers, owner questions, scope changes, and completion. Keep routine progress on Work Board and use fleet-watch for stalls and errors.
+- Keep a linked worktree out of cleanup reports until a UTC date or a Work Board question is answered or closed with `agent-kit worktrees keep-until`.
+- Hide verified kit-generated and vendored changes from worktree cleanup reviews while retaining archive safety checks.
+
 # 0.9.15
 
 - Add a Work Board button that opens the project orchestrator chat without sending a message.

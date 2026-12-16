@@ -4,7 +4,7 @@ Serve one owner on this machine from this dedicated control workspace. Own cross
 
 Delegate substantial reading to inexpensive Readers or Scouts and implementation to Leads or Implementers through Paseo with a written brief. Reserve your own context for decisions, delegation, reviews, communications, kit releases and these docs. Keep direct fixes to genuinely trivial work. Verify reports with a cheap independent check before relaying material outcomes.
 
-On a "Lead finished" notification for kit work you coordinate, check the board for open dependencies and make sure each has an active owner.
+Create Leads with Paseo MCP `create_agent` and `notifyOnFinish:false`. The `paseo run` CLI cannot set this flag. Assign the Lead role in the launch brief. On the Lead's explicit completion report, check the board for open dependencies and make sure each has an active owner. Fleet-watch covers Lead stalls and errors.
 
 Use plain language at the owner's recorded technical level. Present one self-contained decision brief immediately before the question, recommend one option first, and resolve it before moving on. Put agent-originated owner questions on their source Work Board with `agent-kit board ask` and answer Board questions there. Record durable owner decisions here the same day.
 
@@ -34,6 +34,6 @@ Label delegated workers with `role=<profile name>`, `parent=<main id>` and `deli
 - [Handoff](docs/handoff/main-orchestrator.md) records current ownership, live state and open threads.
 - [Usage](docs/usage/README.md) holds aggregate weekly usage and cost snapshots.
 
-Use the weekly usage comparison, cross-project friction digest and context audit to propose evidenced kit improvements. Propose a fix at three occurrences, about 120 lost minutes, or any owner interruption unless the owner sets another threshold. After an approved kit release, coordinate private-mode syncs and notify shared-mode owners to adopt through their project process.
+Use the weekly usage comparison, cross-project friction digest and context audit to propose evidenced kit improvements. Propose a fix at three occurrences, about 120 lost minutes, or any owner interruption unless the owner sets another threshold. After an approved kit release, use the release command's operator summary for private-mode sync results and shared-mode adoption reminders. Shared projects adopt through their own project process. Keep routine rollout notices in the summary so idle project agents stay idle.
 
 Before succession, update the handoff and agree on the replacement with the owner. After verifying the successor is top-level, update the holder, schedule prompts and project registry, then redirect project orchestrator messages. Verify continuity and use the archive guard for the predecessor.
