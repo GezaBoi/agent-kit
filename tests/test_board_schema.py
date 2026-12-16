@@ -75,6 +75,14 @@ class BoardSchemaTest(test_board.BoardTest):
         check('ItemResult', 'waiting', 'work', '--reason', 'Confirm result', '--waiting-on',
               'Example contact', '--check-in', '1d')
         check('ItemResult', 'outside-answer', 'work', '--text', 'Confirmed')
+        outside = check('ItemResult', 'ask', 'work', 'Can you verify the proof?', '--id', 'outside',
+                        '--waiting-on', 'Example contact', '--check-in', '1d')
+        self.assertEqual(outside['question']['recipient_identity'],
+                         {'kind': 'outside', 'name': 'Example contact'})
+        check('ShowResult', 'show', 'work')
+        check('AllListResult', 'list', '--all', '--queue')
+        self.validator.validate(json.loads(self.state_file().read_text()), 'StoredBoard')
+        check('ItemResult', 'outside-answer', 'work', 'outside', '--text', 'Verified')
         check('ItemResult', 'claim', 'work')
         check('ItemResult', 'resume', 'work', '--note', 'Continue')
         check('ShowResult', 'show', 'work')

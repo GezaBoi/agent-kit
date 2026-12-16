@@ -242,6 +242,9 @@
         },
         {
           "$ref": "#/$defs/LegacyQuestionAgent"
+        },
+        {
+          "$ref": "#/$defs/OutsideIdentity"
         }
       ]
     },
@@ -2828,6 +2831,27 @@
         "since",
         "interval_seconds",
         "next_check_in_at"
+      ]
+    },
+    "OutsideIdentity": {
+      "type": "object",
+      "description": "Existing question recipient label for an outside-person wait.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "outside"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "name"
       ]
     }
   }
