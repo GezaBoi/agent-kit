@@ -1715,10 +1715,10 @@ def parse_cli(argv):
         try:
             if fallback and (candidate := getattr(args, fallback)) is not None:
                 if positional is None and named is None:
-                    if fallback == 'question_id' and store.SLUG.fullmatch(candidate):
+                    positional = convert(candidate)
+                    if fallback == 'question_id' and store.SLUG.fullmatch(positional):
                         command.error('reply text is missing. Supply text after the question ID, '
                                       'or use --text for a standalone reply.')
-                    positional = convert(candidate)
                     setattr(args, fallback, None)
                 else:
                     setattr(args, fallback, slug(candidate))

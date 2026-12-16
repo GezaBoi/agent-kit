@@ -917,7 +917,7 @@ esac
         self.board('add', 'Venue review')
         item = self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d',
                           '--reason', 'Find a room')['item']
-        for value in ('q-1', 'access'):
+        for value in ('q-1', 'access', ' q-1 ', '\taccess\n'):
             with self.subTest(value=value):
                 self.assertIn('--text', self.rejected('outside-answer', 'work', value))
                 self.assertEqual(self.board('show', 'work')['item'], item)
