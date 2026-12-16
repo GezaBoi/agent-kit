@@ -103,6 +103,28 @@ class KitTests(unittest.TestCase):
         self.assertTrue(guard.with_suffix('.violation').exists())
         self.assertFalse(registry.exists())
 
+    def test_prune_preserves_live_private_checkout_with_legacy_entry(self):
+        self.sync('private')
+        registry = self.base/'config/repos.toml'
+        original = registry.read_text().replace(json.dumps(str(self.repo.resolve()))+'\n',
+                                                json.dumps(str(self.base/'removed-linked-checkout'))+'\n')
+        registry.write_text(original)
+        report = json.loads(self.cli('registry', 'prune', '--apply').stdout)
+        self.assertEqual(report['missing'], {})
+        self.assertEqual(registry.read_text(), original)
+
+    def test_prune_refuses_to_change_retained_toml_extensions(self):
+        self.sync('shared')
+        registry = self.base/'config/repos.toml'
+        with registry.open('a') as stream:
+            stream.write('extension = { enabled = true }\n'
+                         f'\n[repos."/missing/.git"]\nrepo = {json.dumps(str(self.base/"missing"))}\n')
+        original = registry.read_bytes()
+        result = self.cli('registry', 'prune', '--apply', ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('additional TOML data', result.stderr)
+        self.assertEqual(registry.read_bytes(), original)
+
     def test_doctor_checks_registered_shared_overlay_and_configured_hooks(self):
         self.sync('shared')
         run('git', 'config', 'core.hooksPath', '.husky/_', cwd=self.repo)
@@ -441,7 +463,9 @@ class KitTests(unittest.TestCase):
         self.assertFalse((common/'agent-kit-hooks/fsmonitor-watchman').exists())
         self.cli('doctor',self.repo)
         (common/'agent-kit-hooks/post-checkout').unlink()
-        self.assertNotEqual(self.cli('doctor',self.repo,ok=False).returncode,0)
+        result = self.cli('doctor', self.repo, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('dispatcher', json.loads(result.stdout)['warnings'][0])
     def test_private_preserves_edited_owned_override(self):
         self.sync('private')
         local=self.repo/'AGENTS.override.md'; text=local.read_text()+'\nOwner edit\n'; local.write_text(text)

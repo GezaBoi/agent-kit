@@ -43,14 +43,14 @@ class RunQuietTests(unittest.TestCase):
         self.assertEqual(result.returncode, 23)
         self.assertIn('exit code: 23', result.stdout)
         self.assertIn(str(log), result.stdout)
+        self.assertEqual(result.stdout.splitlines()[1:], ['line 72', 'line 73', 'line 74'])
+        self.assertEqual(len(log.read_text().splitlines()), 75)
 
     def test_child_does_not_inherit_internal_runner_markers(self):
         with patch.dict(os.environ, {'AGENT_KIT_PY_REEXEC': '1'}):
             result = self.run_quiet(
                 'import os; assert not {"AGENT_KIT_LAUNCHED_BY_RUNNER", "AGENT_KIT_PY_REEXEC"} & os.environ.keys()')
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(result.stdout.splitlines()[1:], ['line 72', 'line 73', 'line 74'])
-        self.assertEqual(len(log.read_text().splitlines()), 75)
 
     def test_default_tail_and_zero_tail(self):
         code = 'for i in range(75): print(i)\nraise SystemExit(7)'

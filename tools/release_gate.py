@@ -1,6 +1,6 @@
 """Run the release tests after the heavy runner admits the job."""
 import argparse
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import fcntl
 import os
 from pathlib import Path
@@ -31,6 +31,22 @@ CANDIDATE_CHECKS = (
     ('dev-insights tests', 'plugins/dev-insights', ('npm', 'test')),
     ('dev-insights typecheck', 'plugins/dev-insights', ('npm', 'run', 'typecheck')),
 )
+
+
+@contextmanager
+def isolated_test_registry():
+    home_config = Path.home()/'.config/agent-kit'
+    xdg_config = Path(os.environ.get('XDG_CONFIG_HOME') or home_config.parent)/'agent-kit'
+    configured = Path(os.environ.get('AGENT_KIT_CONFIG_HOME') or xdg_config).expanduser()
+    protected = {str((directory/'repos.toml').resolve()) for directory in (home_config, xdg_config, configured)}
+    with tempfile.TemporaryDirectory(prefix='agent-kit-test-config-') as scratch:
+        isolated = Path(scratch)
+        guard = isolated/'registry-guard'
+        if inherited := os.environ.get('AGENT_KIT_TEST_REGISTRY_GUARD'):
+            protected.update(Path(inherited).read_text().splitlines())
+        guard.write_text('\n'.join(sorted(protected)))
+        yield ({'AGENT_KIT_CONFIG_HOME': str(isolated/'config'),
+                'AGENT_KIT_TEST_REGISTRY_GUARD': str(guard)}, guard.with_suffix('.violation'))
 
 
 class GateTranscript:
@@ -193,7 +209,7 @@ def supervise(status, argv):
     return 0
 
 
-def run_command(argv, cwd, transcript, cancellation):
+def run_command(argv, cwd, transcript, cancellation, *, env=None):
     signum = cancellation()
     if signum is not None:
         return 'interrupted', 128 + signum
@@ -201,7 +217,7 @@ def run_command(argv, cwd, transcript, cancellation):
     try:
         try:
             supervisor = (sys.executable, '-I', str(Path(__file__).resolve()), '--supervise', str(writer), *argv)
-            process = subprocess.Popen(supervisor, cwd=cwd, start_new_session=True, pass_fds=(writer,),
+            process = subprocess.Popen(supervisor, cwd=cwd, env=env, start_new_session=True, pass_fds=(writer,),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE if transcript is not None else None,
                                        stderr=subprocess.STDOUT if transcript is not None else None)
         finally:
@@ -279,7 +295,19 @@ def run_suite(state, checkout=None, transcript=None, complete=False, failures=No
                 transcript.eof = False
                 transcript.add(f'\n=== {label} ===\n'.encode())
             try:
-                outcome, code = run_command(argv, cwd, transcript, cancellation)
+                if label == 'full unittest gate':
+                    with isolated_test_registry() as (isolated_env, violation):
+                        outcome, code = run_command(argv, cwd, transcript, cancellation,
+                                                    env={**os.environ, **isolated_env})
+                        if violation.exists() and outcome != 'interrupted':
+                            message = 'Tests attempted to access the machine registry'
+                            if transcript is not None:
+                                transcript.add((message+'\n').encode())
+                            else:
+                                print(message, file=sys.stderr)
+                            outcome, code = '1', 1
+                else:
+                    outcome, code = run_command(argv, cwd, transcript, cancellation)
             except OSError as error:
                 if transcript is not None:
                     transcript.add(f'{error}\n'.encode())

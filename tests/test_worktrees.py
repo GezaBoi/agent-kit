@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -322,6 +325,22 @@ else: raise SystemExit(0)
         self.assertEqual(failure['warnings'], [])
         self.assertFalse(self.calls.exists())
         self.assertTrue(tree.is_dir())
+
+    def test_json_inventory_reports_per_worktree_classifier_failure(self):
+        from tools import worktrees
+
+        self.worktree('broken-classification')
+        stdout, stderr = StringIO(), StringIO()
+        with (patch.dict(os.environ, self.env),
+              patch.object(worktrees, 'classify', side_effect=ValueError('cannot inspect tracked files')),
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            status = worktrees.main([str(self.repo), '--json'])
+        self.assertEqual(status, 2)
+        failure = json.loads(stdout.getvalue())
+        self.assertIn('broken-classification', failure['error'])
+        self.assertIn('cannot inspect tracked files', failure['error'])
+        self.assertEqual(failure['worktrees'], [])
+        self.assertEqual(failure['warnings'], [])
 
     def test_auto_blocks_nested_paseo_workspace_without_exact_owner(self):
         tree = self.worktree('nested-workspace')

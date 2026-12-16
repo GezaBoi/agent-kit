@@ -43,7 +43,8 @@ class ReleaseTests(unittest.TestCase):
                     'AGENT_KIT_PYTHON': sys.executable,
                     'AGENT_KIT_CONFIG_HOME': str(self.config), 'AGENT_KIT_DATA_HOME': str(self.data),
                     'HEAVY_STATE_DIR': str(self.base/'heavy'), 'FIXTURE_CALLS': str(self.calls),
-                    'FIXTURE_FAIL_TEST': str(self.base/'fail-test')}
+                    'FIXTURE_FAIL_TEST': str(self.base/'fail-test'),
+                    'FIXTURE_CONFIG': str(self.config)}
         self.env.pop('HEAVY_SCHEDULER', None)
         self.env.pop('HEAVY_JOB_CLASS', None)
         self.script(self.fake/'paseo', '[ "$*" = "plugin reload work-board" ] || exit 99\n'
@@ -65,6 +66,10 @@ class ReleaseTests(unittest.TestCase):
             'import os, unittest\nfrom pathlib import Path\n'
             'class Gate(unittest.TestCase):\n'
             '    def test_release(self):\n'
+            '        guard = Path(os.environ["AGENT_KIT_TEST_REGISTRY_GUARD"])\n'
+            '        config = Path(os.environ["FIXTURE_CONFIG"])\n'
+            '        self.assertNotEqual(Path(os.environ["AGENT_KIT_CONFIG_HOME"]), config)\n'
+            '        self.assertIn(str((config / "repos.toml").resolve()), guard.read_text().splitlines())\n'
             '        with open(os.environ["FIXTURE_CALLS"], "a") as calls:\n'
             '            calls.write("gate\\n")\n'
             '        self.assertEqual(Path("VERSION").read_text(), "0.9.3\\n")\n'

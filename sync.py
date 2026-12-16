@@ -64,12 +64,15 @@ def load_registry():
     return tomllib.loads(path.read_text()).get('repos', {}) if path.exists() else {}
 
 def save_registry(repos):
-    path = registry_path()
-    text = '# Machine-local repository choices. No credentials or remote URLs.\n'
+    atomic(registry_path(), registry_text(repos))
+
+
+def registry_text(repos):
+    text = '# Machine-local repository choices. No credentials or remote URLs.\n[repos]\n'
     for key, item in sorted(repos.items()):
         text += '\n[repos.' + json.dumps(key) + ']\n'
         for k,v in sorted(item.items()): text += k + ' = ' + json.dumps(v) + '\n'
-    atomic(path, text)
+    return text
 
 def atomic(path, text, *, replace_file=None):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,16 +96,26 @@ def registry_lock():
 
 def prune_registry(apply):
     with registry_lock() if apply else contextlib.nullcontext():
-        registry = load_registry()
+        path = registry_path()
+        original = path.read_bytes() if path.exists() else b''
+        document = tomllib.loads(original.decode())
+        registry = document.get('repos', {})
         missing = {key: entry for key, entry in sorted(registry.items())
-                   if entry.get('repo') and checkout_missing(Path(entry['repo']))}
+                   if stale_registration(key, entry)}
         backup = None
         if apply and missing:
-            path = registry_path()
+            remaining = {key: entry for key, entry in registry.items() if key not in missing}
+            try:
+                replacement = registry_text(remaining)
+                equivalent = tomllib.loads(replacement) == {**document, 'repos': remaining}
+            except (TypeError, ValueError):
+                equivalent = False
+            if not equivalent:
+                raise ValueError('Registry contains additional TOML data. Review the prune preview and reconcile the stale entries manually.')
             timestamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
             backup = path.with_name(f'{path.name}.{timestamp}.bak')
-            atomic(backup, path.read_bytes())
-            save_registry({key: entry for key, entry in registry.items() if key not in missing})
+            atomic(backup, original)
+            atomic(path, replacement)
     print(json.dumps({'applied': apply, 'missing': missing, 'backup': str(backup) if backup else None}, indent=2))
 
 
@@ -113,6 +126,19 @@ def checkout_missing(path):
     except FileNotFoundError:
         return True
     return False
+
+
+def stale_registration(key, entry):
+    if not entry.get('repo'):
+        return False
+    recorded = Path(entry['repo'])
+    if not checkout_missing(recorded):
+        return False
+    common = Path(key).resolve()
+    if checkout_missing(common):
+        return True
+    candidate = registered_root(common, recorded)
+    return checkout_identity(candidate) != (candidate, common)
 
 
 def registration_checkout(repo, common):
@@ -277,6 +303,9 @@ def hooks_warning(repo, common):
     path = repo / configured
     if path == common/'agent-kit-hooks' and (metadata := common/'agent-kit-hook.json').is_file():
         # Inspect the project hooks behind the kit dispatcher as well.
+        hook = path/'post-checkout'
+        if not hook.is_file() or not os.access(hook, os.X_OK):
+            return f'Git hook dispatcher {hook} is missing or disabled. Run agent-kit sync to repair the hook setup.'
         try:
             path = repo / json.loads(metadata.read_text())['previous']
         except (OSError, ValueError, KeyError, TypeError):

@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +12,7 @@ TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 sys.path.insert(0, str(ROOT))
 
-from tools.machine import config_dir
+from tools.release_gate import isolated_test_registry
 
 # Keep the default focused on local logic. Full discovery also exercises the
 # clone/sync/release matrices, provider processes and timeout/recovery paths.
@@ -101,15 +100,8 @@ def main():
         for name in sorted(selected):
             print(name)
         return 0
-    home_config = Path.home()/'.config/agent-kit'
-    xdg_config = Path(os.environ.get('XDG_CONFIG_HOME') or home_config.parent)/'agent-kit'
-    protected = {str((directory/'repos.toml').resolve()) for directory in (home_config, xdg_config, config_dir())}
-    with tempfile.TemporaryDirectory(prefix='agent-kit-test-config-') as scratch:
-        isolated = Path(scratch)
-        guard = isolated/'registry-guard'
-        guard.write_text('\n'.join(sorted(protected)))
-        with patch.dict(os.environ, {'AGENT_KIT_CONFIG_HOME': str(isolated/'config'),
-                                     'AGENT_KIT_TEST_REGISTRY_GUARD': str(guard)}):
+    with isolated_test_registry() as (isolated_env, violation):
+        with patch.dict(os.environ, isolated_env):
             loader = unittest.TestLoader()
             if selected == available:
                 suite = loader.discover(str(TESTS))
@@ -117,7 +109,7 @@ def main():
                 suite = unittest.TestSuite(loader.discover(str(TESTS), pattern=name) for name in sorted(selected))
             verbosity = 0 if args.quiet else 2 if args.verbose else 1
             result = unittest.TextTestRunner(verbosity=verbosity).run(suite)
-        if guard.with_suffix('.violation').exists():
+        if violation.exists():
             print('Tests attempted to access the machine registry', file=sys.stderr)
             return 1
     return 0 if result.wasSuccessful() else 1

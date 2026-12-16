@@ -1326,6 +1326,8 @@ def run_cli(argv, as_json):
                                 auto_only=strict, remote=remote, terminals=terminals, **ignored_policy,
                                 auto_hours=args.auto_hours, no_pr_days=args.no_pr_days, review_days=args.review_days)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                if args.json and not args.archive:
+                    raise ValueError(f'Could not classify {row["worktree"]}: {exc}') from exc
                 info = error_info(row, exc)
             approved = expected.get(info['path'])
             if approved is not None and not matches_preview(info, approved, agents):
