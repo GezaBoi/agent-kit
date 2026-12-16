@@ -403,16 +403,23 @@ class FailFastAndPhaseTests(unittest.TestCase):
                                request=request, interim=interim, deliver=deliver, events=events, log=out.getvalue())
 
     def test_red_delivers_once_without_review_or_post(self):
-        for bucket in ('fail','cancel'):
-            with self.subTest(bucket=bucket):
-                result=self.invoke([[{'name':'unit','bucket':bucket},PENDING]],
-                                   overlay={'pr_watch':{'codex_request':'on-demand','review_carryover_verifier':['verify']}})
-                self.assertIn('Overall: fail',result.report)
-                self.assertIn('Failing check: unit',result.report)
-                self.assertIn('Remaining checks were not awaited: E2E',result.report)
-                self.assertEqual(result.events,['final']); self.assertEqual(result.gh.call_count,1)
-                result.review.assert_not_called(); result.verify.assert_not_called(); result.request.assert_not_called()
-                self.assertIn('pending=1 fail=1 pass=0',result.log)
+        result=self.invoke([[{'name':'unit','bucket':'fail'},PENDING]],
+                           overlay={'pr_watch':{'codex_request':'on-demand','review_carryover_verifier':['verify']}})
+        self.assertIn('Overall: fail',result.report)
+        self.assertIn('Failing check: unit',result.report)
+        self.assertIn('Remaining checks were not awaited: E2E',result.report)
+        self.assertEqual(result.events,['final']); self.assertEqual(result.gh.call_count,1)
+        result.review.assert_not_called(); result.verify.assert_not_called(); result.request.assert_not_called()
+        self.assertIn('pending=1 fail=1 pass=0',result.log)
+
+    def test_cancellation_waits_for_pending_checks_and_skips_foreground_review(self):
+        cancelled = {'name': 'unit', 'bucket': 'cancel'}
+        result = self.invoke([[cancelled, PENDING], [cancelled, PASS]])
+        self.assertIn('Overall: cancelled', result.report)
+        self.assertIn('Cancelled check: unit', result.report)
+        self.assertEqual(result.events, ['final'])
+        self.assertEqual(result.gh.call_count, 2)
+        result.review.assert_not_called()
 
     def test_no_fail_fast_waits_but_skips_review_on_red(self):
         red={'name':'unit','bucket':'fail'}

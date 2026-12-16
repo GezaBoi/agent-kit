@@ -1,3 +1,8 @@
+# Unreleased
+
+- Add a one-shot exact-head PR watch for idle GitHub Actions workflows across all repository branches.
+- Report cancelled checks separately from failed checks and recognize passing required push workflows when verifying optional review cancellations.
+
 # 0.9.15
 
 - Add a Work Board button that opens the project orchestrator chat without sending a message.

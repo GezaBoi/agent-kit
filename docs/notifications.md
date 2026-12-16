@@ -36,6 +36,21 @@ stopped worker can be restarted with the same registration command and head.
 The worker holds its registration lease until it exits. Use
 `--events --notify AGENT_ID` for a detached event watch with an explicit recipient.
 
+For a one-shot workflow idle notice, add `--head FULL_SHA --idle-workflow NAME`
+and repeat `--idle-workflow` for each exact Actions workflow name. The watch
+sends a terminal notice when those workflows have no queued or in-progress runs
+across the whole repository, including all branches and commits. This mode
+watches workflow activity in place of PR checks and reviews. It verifies the
+open PR's head before and after each activity observation and stops on a head
+change, PR closure, or timeout. Missing workflow names and incomplete API
+results keep the idle state unverified. Use `--snapshot` with the same arguments
+to read `idle_workflows` (`idle`, `busy`, or `unknown`) and any polling errors
+without sending.
+
+Identical live registrations share one notice. A new invocation after
+completion starts a fresh observation, and `--recover` shows saved results
+and delivery receipts.
+
 `heavy --background --notify AGENT_ID` and `pr-watch --foreground --notify AGENT_ID`
 register a completion report before work starts. Both tools accept
 `--notify-fallback AGENT_ID`.

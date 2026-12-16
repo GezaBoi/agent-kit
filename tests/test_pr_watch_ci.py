@@ -120,9 +120,9 @@ class SupersededWorkflowTests(unittest.TestCase):
         failed = {**cancelled, 'bucket': 'fail', 'state': 'FAILURE'}
         for label, check, run, qa, required, expected in (
             ('optional', cancelled, refresh, REPLACEMENT, NEW_CHECKS, 'pass'),
-            ('required', cancelled, refresh, REPLACEMENT, NEW_CHECKS + [cancelled], 'fail'),
-            ('no protection proof', cancelled, refresh, REPLACEMENT, [], 'fail'),
-            ('wrong QA head', cancelled, refresh, {**REPLACEMENT, 'head_sha': 'a' * 40}, NEW_CHECKS, 'fail'),
+            ('required', cancelled, refresh, REPLACEMENT, NEW_CHECKS + [cancelled], 'cancelled'),
+            ('no protection proof', cancelled, refresh, REPLACEMENT, [], 'cancelled'),
+            ('wrong QA head', cancelled, refresh, {**REPLACEMENT, 'head_sha': 'a' * 40}, NEW_CHECKS, 'cancelled'),
             ('failed refresh', failed, {**refresh, 'conclusion': 'failure'}, REPLACEMENT, NEW_CHECKS, 'fail'),
             ('failed job in cancelled run', failed, refresh, REPLACEMENT, NEW_CHECKS, 'fail'),
         ):
@@ -130,6 +130,32 @@ class SupersededWorkflowTests(unittest.TestCase):
                 sample = poll([check, *NEW_CHECKS], qa, refresh)
                 report, _ = self.invoke([{**sample, 'required_checks': required}])
                 self.assertIn(f'Overall: {expected}', report)
+
+    def test_optional_cancelled_review_with_green_required_push(self):
+        refresh = {**CANCELLED, 'event': 'pull_request_review', 'workflow_id': 7002}
+        cancelled = {**OLD_CHECKS[0], 'name': 'Review metadata refresh'}
+        push = {**REPLACEMENT, 'event': 'push'}
+        for label, fields, status in (
+            ('unassociated push', {}, 'pass'),
+            ('associated push', {'pull_requests': [{'number': CASE['pr']}]}, 'pass'),
+            ('other PR', {'pull_requests': [{'number': 207}]}, 'cancelled'),
+            ('other head', {'head_sha': 'a' * 40}, 'cancelled'),
+        ):
+            with self.subTest(case=label):
+                sample = poll([cancelled, *NEW_CHECKS], {**push, **fields}, refresh)
+                report, _ = self.invoke([{**sample, 'required_checks': NEW_CHECKS}])
+                self.assertIn(f'Overall: {status}', report)
+                self.assertIn('Cancelled check: Review metadata refresh', report)
+                self.assertNotIn('Failing check:', report)
+
+    def test_cancellation_only_is_distinct_from_failure_and_success(self):
+        cancelled = OLD_CHECKS[0]
+        report, _ = self.invoke([poll([cancelled], cancelled=CANCELLED,
+                                      replacement={**REPLACEMENT, 'head_sha': 'a' * 40})])
+        self.assertIn('Overall: cancelled', report)
+        self.assertIn('Cancelled check: ' + cancelled['name'], report)
+        self.assertNotIn('Failing check:', report)
+        self.assertNotIn('fake log', report)
 
     def test_waits_for_same_head_replacement_after_old_rows_disappear(self):
         queued = {**REPLACEMENT, 'status': 'queued', 'conclusion': None}
@@ -194,7 +220,7 @@ class SupersededWorkflowTests(unittest.TestCase):
         metadata = {**REPLACEMENT, 'id': 8003, 'workflow_id': 7003}
         metadata_check = {**NEW_CHECKS[0], 'name': 'PR metadata',
                           'link': NEW_CHECKS[0]['link'].replace('/8002/', '/8003/')}
-        for head, expected in ((HEAD, 'pass'), ('b' * 40, 'fail')):
+        for head, expected in ((HEAD, 'pass'), ('b' * 40, 'cancelled')):
             with self.subTest(head=head):
                 required = [metadata_check, *NEW_CHECKS]
                 report, _ = self.invoke([{'checks': [cancelled, *required], 'required_checks': required,
