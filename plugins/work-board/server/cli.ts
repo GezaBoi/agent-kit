@@ -18,7 +18,11 @@ const exec = promisify(execFile);
 const itemResult = z.object({ item: boardItem });
 const plannedResult = itemResult.extend({ receipt_id: slug });
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
-type CheckoutIdentity = { repositoryKey: string; checkoutRoot: string | null };
+type CheckoutIdentity = {
+  repositoryKey: string;
+  checkoutRoot: string | null;
+  isMainWorktree: boolean | null;
+};
 class UnknownQueueFlag extends Error {}
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
@@ -368,7 +372,7 @@ export class BoardCli {
     ]));
   }
 
-  async checkoutIdentities(paths: string[]) {
+  async checkoutIdentities(paths: string[], projectRoots?: ReadonlySet<string>) {
     const args = ["rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--show-cdup", "--git-common-dir"];
     const checked = new Map<string, CheckoutIdentity | null>();
     const pending = paths.filter(isAbsolute).values();
@@ -389,13 +393,27 @@ export class BoardCli {
             const cdupEnd = stdout.indexOf(10, separator + 1);
             if (cdupEnd < 0) return null;
             // Git emits an empty cdup line at the checkout root, including for filesystem aliases.
-            const checkoutRoot = cdupEnd === separator + 1 ? await realpath(cwd).catch(() => null) : null;
-            const start = cdupEnd + 1;
-            // Keep path bytes intact to match board_store.repository_key, including embedded newlines.
-            let end = stdout.length;
-            while (end > start && stdout[end - 1] === 10) end--;
-            const common = await realpath(stdout.subarray(start, end), { encoding: "buffer" });
-            return { repositoryKey: createHash("sha256").update(common).digest("hex"), checkoutRoot };
+            const atCheckoutRoot = cdupEnd === separator + 1;
+            const checkoutRoot = atCheckoutRoot ? await realpath(cwd).catch(() => null) : null;
+            const commonPath = stdout.subarray(cdupEnd + 1, -1);
+            // Match the board store's existing key derivation, including its trailing LF trim.
+            let end = commonPath.length;
+            while (end > 0 && commonPath[end - 1] === 10) end--;
+            const common = await realpath(commonPath.subarray(0, end), { encoding: "buffer" });
+            const repositoryKey = createHash("sha256").update(common).digest("hex");
+            let isMainWorktree: boolean | null = false;
+            if (atCheckoutRoot && projectRoots?.has(cwd)) {
+              if (!checkoutRoot) return { repositoryKey, checkoutRoot, isMainWorktree: null };
+              // Read separately so newlines in either path cannot split the two values.
+              isMainWorktree = await exec(git, ["rev-parse", "--absolute-git-dir"], {
+                cwd, env, encoding: "buffer", timeout: 3_000, killSignal: "SIGKILL",
+              }).then(async ({ stdout }) => {
+                const gitDir = await realpath(stdout.subarray(0, -1), { encoding: "buffer" });
+                const gitCommonDir = end === commonPath.length ? common : await realpath(commonPath, { encoding: "buffer" });
+                return gitDir.equals(gitCommonDir);
+              }).catch(() => null);
+            }
+            return { repositoryKey, checkoutRoot, isMainWorktree };
           } catch {
             return null;
           }

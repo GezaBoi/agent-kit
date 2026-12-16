@@ -20,7 +20,7 @@ import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
-import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
 import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 type Target = RpcInput<typeof boardShowRpc>;
@@ -35,18 +35,15 @@ async function routedRepositories<T extends { repository_key: string }>(paseo: D
 function routeRepositories<T extends { repository_key: string }>(
   repositories: T[], locations: Awaited<ReturnType<typeof verifiedLocations>>,
 ) {
-  return repositories.map((row) => {
-    const matches = locations.get(row.repository_key);
-    return { ...row, projectId: matches?.size === 1 ? [...matches.keys()][0] : null };
-  });
+  return repositories.map((row) => ({ ...row, projectId: locations.get(row.repository_key)?.projectId ?? null }));
 }
 
 async function globalLocation(paseo: Daemon, cli: BoardCli, key: string) {
-  const matches = (await verifiedLocations(paseo, cli, new Set([key]))).get(key);
-  if (matches?.size !== 1) {
+  const location = (await verifiedLocations(paseo, cli, new Set([key]))).get(key);
+  if (!location) {
     throw new Error("No unique Paseo project matches this repository. Open the work board from the intended workspace’s Command Center.");
   }
-  return [...matches.values()][0];
+  return location;
 }
 
 async function readTarget(paseo: Daemon, cli: BoardCli, target: Target) {
@@ -84,7 +81,7 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
       if (input.other || (question.free_text_allowed && question.choices.length && !offeredChoice)) answerOther = true;
     }
   }
-  const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, location, item, input);
+  const { primary, notice, ownerTitle } = await resolveRecipients(paseo, cli, item, input);
   const routes = [{ kind: "primary" as const, ...primary }];
   return {
     location,
@@ -282,7 +279,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     if (!goal || goal.deliverables.some((item) => item.repository_key !== repositoryKey)) {
       throw new Error("The selected goal does not belong to this board repository.");
     }
-    return { lead: await resolveGoalLead(paseo, cli, location, repositoryKey, goal) };
+    return { lead: await resolveGoalLead(paseo, cli, repositoryKey, goal) };
   });
 
   server.handle(boardShowRpc, async (input, { paseo }) => {
@@ -315,9 +312,9 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     let github: MergeApprovalGitHub | undefined;
     const defaultBranches = new Map<string, string>();
     for (const { repository_key: repositoryKey, items } of requested) {
-      const matches = locations.get(repositoryKey);
-      if (matches?.size !== 1) continue;
-      const { cwd } = [...matches.values()][0];
+      const location = locations.get(repositoryKey);
+      if (!location) continue;
+      const { cwd } = location;
       const checkout = await mergeApprovalCheckout(cli, cwd, repositoryKey, approver);
       if (!checkout) continue;
       if (!github) {
@@ -414,6 +411,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
         const agent = (await handle.refresh())?.agent;
         if (agent?.id === recipient.agentId && agent.workspaceId === recipient.workspaceId
           && !agent.internal && !agent.archivedAt) {
+          await verifyRecipientCheckout(paseo, cli, item.repository_key, recipient.workspaceId, agent.cwd);
           await handle.send(plan[index].message, { activeTurnBehavior: "queue" });
           status = "accepted";
         }
