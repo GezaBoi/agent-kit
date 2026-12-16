@@ -47,6 +47,14 @@ results keep the idle state unverified. Use `--snapshot` with the same arguments
 to read `idle_workflows` (`idle`, `busy`, or `unknown`) and any polling errors
 without sending.
 
+Workflow activity is sampled from unfiltered run listings so queued and
+in-progress statuses are checked together. The watcher repeats a clear sweep
+when the first one spans multiple workflows or run pages. Complete run history
+is needed because an older run can be retried. Large histories can take longer
+to scan, and an API limit or timeout leaves the observation unknown. The
+notice describes what GitHub returned during the poll. New runs can start
+after a sample, and the watcher cannot reserve the merge window.
+
 Identical live registrations share one notice. A new invocation after
 completion starts a fresh observation, and `--recover` shows saved results
 and delivery receipts.

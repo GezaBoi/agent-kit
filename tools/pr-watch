@@ -602,39 +602,54 @@ def thread_state(opts, head):
 OBSERVATION_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 
 
+def actions_pages(endpoint, field):
+    pages = json_cmd(['gh', 'api', endpoint, '--paginate', '--slurp'])
+    records = {}
+    if not isinstance(pages, list) or not pages:
+        raise ValueError(f'incomplete Actions {field} list')
+    for page in pages:
+        rows = page[field]
+        if not isinstance(rows, list) or type(page['total_count']) is not int:
+            raise ValueError(f'invalid Actions {field} list')
+        for row in rows:
+            identifier = row['id']
+            if type(identifier) is not int or identifier < 1 or identifier in records:
+                raise ValueError(f'invalid or duplicate ID in Actions {field} list')
+            records[identifier] = row
+    if any(page['total_count'] != len(records) for page in pages):
+        raise ValueError(f'incomplete Actions {field} list')
+    return records, len(pages) > 1
+
+
 def busy_workflows(repo, names):
     base = f'repos/{repo}/actions/workflows'
-    pages = json_cmd(['gh', 'api', f'{base}?per_page=100', '--paginate', '--slurp'])
-    workflows = {}
-    if not isinstance(pages, list) or not pages:
-        raise ValueError('incomplete workflow list')
-    for page in pages:
-        rows = page['workflows']
-        if not isinstance(rows, list) or type(page['total_count']) is not int:
-            raise ValueError('invalid workflow list')
-        for row in rows:
-            workflow_id, name = row['id'], row['name']
-            if (type(workflow_id) is not int or workflow_id < 1 or workflow_id in workflows
-                    or not isinstance(name, str)):
-                raise ValueError('invalid workflow list')
-            workflows[workflow_id] = name
-    if any(page['total_count'] != len(workflows) for page in pages):
-        raise ValueError('incomplete workflow list')
-    unknown = set(names) - set(workflows.values())
+    workflows, _ = actions_pages(f'{base}?per_page=100', 'workflows')
+    if any(not isinstance(row['name'], str) for row in workflows.values()):
+        raise ValueError('invalid Actions workflow name')
+    selected = [(identifier, row['name']) for identifier, row in workflows.items() if row['name'] in names]
+    unknown = set(names) - {name for _, name in selected}
     if unknown:
         raise ValueError('Workflow name not found: ' + ', '.join(sorted(unknown)))
 
-    def has_runs(workflow_id, status):
-        # A filtered count answers the existence query across all branches.
-        # One row is enough to confirm a positive count, even at GitHub's result cap.
-        data = json_cmd(['gh', 'api', f'{base}/{workflow_id}/runs?status={status}&per_page=1'])
-        count, rows = data['total_count'], data['workflow_runs']
-        if type(count) is not int or count < 0 or not isinstance(rows, list) or len(rows) != min(count, 1):
-            raise ValueError('incomplete workflow run count')
-        return count > 0
+    def sweep(workflows):
+        busy = set()
+        paginated = False
+        for identifier, name in workflows:
+            path = f'{base}/{identifier}/runs?per_page=100&exclude_pull_requests=true'
+            runs, multiple_pages = actions_pages(path, 'workflow_runs')
+            paginated |= multiple_pages
+            states = {row['status'] for row in runs.values()}
+            if states - {'queued', 'in_progress', 'completed', 'requested', 'waiting', 'pending'}:
+                raise ValueError('unknown Actions workflow run status')
+            if states & {'queued', 'in_progress'}:
+                busy.add(name)
+        return busy, paginated
 
-    return sorted({name for workflow_id, name in workflows.items()
-                   if name in names and (has_runs(workflow_id, 'queued') or has_runs(workflow_id, 'in_progress'))})
+    busy, paginated = sweep(selected)
+    if not busy and (len(selected) > 1 or paginated):
+        # Revisit the earliest workflow last before accepting a multi-request idle result.
+        busy, _ = sweep(reversed(selected))
+    return sorted(busy)
 
 
 def poll_idle_workflows(opts, head):
@@ -671,7 +686,7 @@ def poll_idle_workflows(opts, head):
 
 def watch_idle_workflows(opts, head, identifier, previous=None):
     detached = previous is not None
-    if detached and previous.get('idle_workflows', {}).get('state') == 'idle':
+    if detached and previous.get('watch'):
         events.finish(identifier)
         return 0
     deadline = time.monotonic() + opts.timeout

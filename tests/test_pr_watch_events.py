@@ -34,12 +34,13 @@ elif args[:2] == ['pr', 'checks']:
 elif args == ['api', 'repos/owner/repo/actions/workflows?per_page=100', '--paginate', '--slurp']:
     result = [{'total_count': 2, 'workflows': [{'id': 42, 'name': 'QA Gates'}, {'id': 43, 'name': 'Release'}]}]
 elif args[0] == 'api' and args[1].startswith('repos/owner/repo/actions/workflows/'):
-    assert args[1] in {f'repos/owner/repo/actions/workflows/{workflow}/runs?status={status}&per_page=1'
-                       for workflow in (42, 43) for status in ('queued', 'in_progress')}
-    assert len(args) == 2
-    result = {'total_count': 0, 'workflow_runs': []}
-    if os.environ.get('RELEASE_BUSY') and '/43/runs?status=in_progress&' in args[1]:
-        result = {'total_count': 1, 'workflow_runs': [{'id': 64, 'head_branch': 'other-branch'}]}
+    assert args[1] in {f'repos/owner/repo/actions/workflows/{workflow}/runs?per_page=100&exclude_pull_requests=true'
+                       for workflow in (42, 43)}
+    assert args[2:] == ['--paginate', '--slurp']
+    result = [{'total_count': 0, 'workflow_runs': []}]
+    if os.environ.get('RELEASE_BUSY') and '/43/runs?' in args[1]:
+        result = [{'total_count': 1, 'workflow_runs': [
+            {'id': 64, 'status': 'in_progress', 'head_branch': 'other-branch'}]}]
 elif args[:2] == ['api', 'graphql']:
     result = [{'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [
         {'id': 'right', 'isResolved': True, 'comments': {'nodes': [{'originalCommit': {'oid': head}}]}},
@@ -217,6 +218,32 @@ class EventWatchTests(unittest.TestCase):
             self.assertEqual([event['id'] for event in row['events']], event_ids)
             self.assertEqual(len(Path(env['SEND_LOG']).read_text().splitlines()), 1)
 
+    def test_idle_restart_after_timeout_resumes_receipt_without_polling(self):
+        opts = watch.parser().parse_args(['--repo', 'owner/repo', '--pr', '7', '--head', HEAD,
+                                          '--idle-workflow', 'Release', '--timeout', '0s'])
+        identifier = 'e' * 32
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'HEAVY_STATE_DIR': directory}):
+            with watch.events.record(identifier) as (path, _):
+                watch.notifications.save(path, {'id': identifier, 'pid': os.getpid(), 'head': HEAD,
+                                                'repo': 'owner/repo', 'pr': 7, 'events': [],
+                                                'snapshot': {}, 'state': 'watching'})
+            busy = {'idle_workflows': {'names': ['Release'], 'state': 'busy', 'busy': ['Release']}, 'errors': {}}
+            with patch.object(watch, 'poll_idle_workflows', return_value=busy), \
+                    patch.object(watch.events, 'drain'), \
+                    patch.object(watch.events, 'finish', side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    watch.watch_events(opts, identifier)
+            saved = watch.events.recover(identifier)
+            self.assertIn('timed out', saved['events'][0]['report'])
+            with patch.object(watch, 'poll_idle_workflows', return_value=busy) as poll, \
+                    patch.object(watch.events, 'drain') as drain:
+                self.assertEqual(watch.watch_events(opts, identifier), 0)
+                drain.assert_called_once()
+                poll.assert_not_called()
+            finished = watch.events.recover(identifier)
+            self.assertEqual(finished['state'], 'finished')
+            self.assertEqual(finished['events'], saved['events'])
+
     def test_idle_snapshot_requires_explicit_head_and_does_not_send(self):
         with tempfile.TemporaryDirectory() as directory:
             env = self.setup_fixture(directory, 'caller', 'paseo', False)
@@ -368,9 +395,45 @@ class IdlePollingTests(unittest.TestCase):
     head = {'headRefOid': HEAD, 'state': 'OPEN'}
     empty = {'total_count': 0, 'workflow_runs': []}
 
+    def runs_command(self, workflow):
+        return ['gh', 'api', f'{self.base}/{workflow}/runs?per_page=100&exclude_pull_requests=true',
+                '--paginate', '--slurp']
+
     def opts(self, *extra):
         return watch.parser().parse_args(['--repo', 'owner/repo', '--pr', '7', '--head', HEAD,
                                          '--idle-workflow', 'QA Gates', '--idle-workflow', 'Release', *extra])
+
+    def test_newly_queued_run_is_seen_when_earlier_workflow_is_rechecked(self):
+        out = io.StringIO()
+        queued = False
+
+        def fake_gh(args):
+            nonlocal queued
+            if args[1] == 'pr':
+                return self.head
+            if args[2] == f'{self.base}?per_page=100':
+                return [{'total_count': 2, 'workflows': [
+                    {'id': 42, 'name': 'QA Gates'}, {'id': 43, 'name': 'Release'}]}]
+            if args[2].startswith(f'{self.base}/42/runs?'):
+                if queued and 'status=in_progress' not in args[2]:
+                    result = {'total_count': 1, 'workflow_runs': [
+                        {'id': 64, 'status': 'queued', 'head_branch': 'other-branch'}]}
+                else:
+                    result = self.empty
+                # The first response has already been sampled when a run queues.
+                queued = True
+            else:
+                self.assertTrue(args[2].startswith(f'{self.base}/43/runs?'), args)
+                result = self.empty
+            return [result] if '--slurp' in args else result
+
+        with patch.object(watch, 'json_cmd', side_effect=fake_gh) as gh, contextlib.redirect_stdout(out):
+            self.assertEqual(watch.watch_events(self.opts('--snapshot')), 0)
+        observation = json.loads(out.getvalue())['idle_workflows']
+        self.assertEqual(observation['state'], 'busy')
+        self.assertEqual(observation['busy'], ['QA Gates'])
+        self.assertEqual([call.args[0] for call in gh.call_args_list[2:-1]],
+                         [self.runs_command(number) for number in (42, 43, 43, 42)])
 
     def test_waits_for_cross_branch_runs_and_recovers_from_a_transient_poll(self):
         # The second named workflow only appears on page two.
@@ -388,18 +451,15 @@ class IdlePollingTests(unittest.TestCase):
                 return self.head
             if args == ['gh', 'api', f'{self.base}?per_page=100', '--paginate', '--slurp']:
                 return pages
-            expected = {f'{self.base}/{workflow}/runs?status={status}&per_page=1'
-                        for workflow in (100, 101) for status in ('queued', 'in_progress')}
-            self.assertIn(args[2], expected)
-            self.assertEqual(args, ['gh', 'api', args[2]])
-            if args[2].startswith(f'{self.base}/101/runs?'):
-                if clock[0] == 60 and 'status=in_progress&' in args[2]:
+            self.assertIn(args, [self.runs_command(100), self.runs_command(101)])
+            if args == self.runs_command(101):
+                if clock[0] == 60:
                     raise subprocess.CalledProcessError(1, args)
-                queued = clock[0] == 0 and 'status=queued&' in args[2]
-                running = clock[0] == 120 and 'status=in_progress&' in args[2]
-                if queued or running:
-                    return {'total_count': 1000, 'workflow_runs': [{'id': 501, 'head_branch': 'other-branch'}]}
-            return self.empty
+                if clock[0] in (0, 120):
+                    state = 'queued' if clock[0] == 0 else 'in_progress'
+                    return [{'total_count': 1, 'workflow_runs': [
+                        {'id': 501, 'status': state, 'head_branch': 'other-branch'}]}]
+            return [self.empty]
 
         with patch.object(watch, 'json_cmd', side_effect=fake_gh), patch.object(watch, 'time', fake_time), \
                 patch.object(watch.notifications, 'deliver') as deliver, contextlib.redirect_stdout(out):
@@ -415,8 +475,11 @@ class IdlePollingTests(unittest.TestCase):
         for label, responses in (
             ('missing page', [[{'total_count': 3, 'workflows': rows}]]),
             ('unknown name', [[{'total_count': 1, 'workflows': rows[:1]}]]),
-            ('truncated positive count', [[{'total_count': 2, 'workflows': rows}],
-                                          {'total_count': 1, 'workflow_runs': []}]),
+            ('truncated run list', [[{'total_count': 2, 'workflows': rows}],
+                                    [{'total_count': 1, 'workflow_runs': []}]]),
+            ('duplicate runs across pages', [[{'total_count': 2, 'workflows': rows}],
+                                              [{'total_count': 2, 'workflow_runs': [
+                                                  {'id': 64, 'status': 'completed'}]}] * 2]),
         ):
             with self.subTest(case=label):
                 out = io.StringIO()
@@ -427,10 +490,21 @@ class IdlePollingTests(unittest.TestCase):
                 self.assertEqual(data['idle_workflows']['state'], 'unknown')
                 self.assertIn('idle workflows', data['errors'])
 
+    def test_idle_uses_old_run_pages_and_corroborates_a_multipage_workflow(self):
+        newer = [{'id': number, 'status': 'completed'} for number in range(2, 102)]
+        older = {'id': 1, 'status': 'completed'}
+        first = [{'total_count': 101, 'workflow_runs': newer},
+                 {'total_count': 101, 'workflow_runs': [older]}]
+        second = [first[0], {'total_count': 101, 'workflow_runs': [{**older, 'status': 'in_progress'}]}]
+        workflows = [{'total_count': 1, 'workflows': [{'id': 42, 'name': 'QA Gates'}]}]
+        with patch.object(watch, 'json_cmd', side_effect=[workflows, first, second]) as gh:
+            self.assertEqual(watch.busy_workflows('owner/repo', ['QA Gates']), ['QA Gates'])
+        self.assertEqual([call.args[0] for call in gh.call_args_list[1:]], [self.runs_command(42)] * 2)
+
     def test_head_change_before_or_during_poll_takes_precedence(self):
         other = {'headRefOid': OTHER, 'state': 'OPEN'}
         workflows = [{'total_count': 2, 'workflows': [{'id': 42, 'name': 'QA Gates'}, {'id': 43, 'name': 'Release'}]}]
-        for responses in ([other], [self.head, workflows, *([self.empty] * 4), other],
+        for responses in ([other], [self.head, workflows, *([[self.empty]] * 4), other],
                           [self.head, subprocess.CalledProcessError(1, ['gh', 'api']), other]):
             with self.subTest(responses=responses):
                 with patch.object(watch, 'json_cmd', side_effect=responses) as gh, \
