@@ -6,7 +6,7 @@ The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for 
 `board goal list` returns `goals: BoardGoal[]`, with the same `BoardItem` shape in each
 goal's `deliverables`. Global reads wrap per-repository results in `repositories`.
 Goal mutations return `goal: BoardGoal`, and step mutations also return the changed
-`step: GoalStep`. Stale reports omit empty `goals` and `findings`; readers can default
+`step: GoalStep`. Stale reports omit empty `goals` and `findings`. Readers can default
 missing collections to empty arrays.
 
 Regenerate the plugin contract with `python3 tools/generate_board_schema.py`. CI checks the committed output and validates real CLI responses from isolated boards. Python runtime behavior uses its existing file and command checks.

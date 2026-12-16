@@ -10,12 +10,12 @@ import { filePreviewResult } from "../shared/file-preview";
 import { readFilePreview } from "./file-preview";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
-  boardItem, boardRepository, goalRepository, repositoryKey, slug,
+  boardItem, boardRepository, boardShowResult, goalRepository, repositoryKey, slug,
   type boardActionRpc, type boardDiscussionRpc, type boardPreviewRpc, type boardQueueActionRpc,
 } from "../shared/board";
 
 import {
-  allGoalListResultSchema, allListResultSchema, attentionResultSchema, itemResultSchema, showResultSchema,
+  allGoalListResultSchema, allListResultSchema, attentionResultSchema, itemResultSchema,
 } from "../shared/board.generated";
 
 const exec = promisify(execFile);
@@ -351,7 +351,7 @@ export class BoardCli {
   }
 
   show(cwd: string, deliverable: string) {
-    return this.run(cwd, ["show", deliverable], showResultSchema.extend({ item: boardItem }), "Could not read this deliverable.");
+    return this.run(cwd, ["show", deliverable], boardShowResult, "Could not read this deliverable.");
   }
 
   async filePreview(cwd: string, input: { repositoryKey: string; path: string; compatibleImages?: boolean }) {

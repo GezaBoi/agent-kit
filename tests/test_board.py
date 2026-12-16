@@ -1427,7 +1427,7 @@ elif verb == 'logs':
         self.assertFalse(any('board ask' in fix for fix in finding['fixes']))
 
     def test_lint_does_not_ask_for_existing_owner_question(self):
-        self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Alex to approve the plan')
+        self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Owner to approve the plan')
         self.board('add', 'Work', '--deliverable', 'work', '--goal-id', 'example')
         self.board('ask', 'work', 'Could you approve the plan?')
         self.assertNotIn('owner_todo_without_wait', {row['code'] for row in self.board('lint')['findings']})
@@ -1441,7 +1441,7 @@ elif verb == 'logs':
                     if row['code'] == 'goal_step_deliverable_mismatch']
         self.assertEqual(finding['goal_id'], 'example')
         output = self.run_cmd(CLI, 'board', 'check', '--stale', '--brief').stdout
-        self.assertIn('All goal steps complete; review open deliverables: work', output)
+        self.assertIn('All goal steps are complete. Review open deliverables work', output)
 
     def test_live_goal_with_planned_deliverable_is_not_paused(self):
         self.board('goal', 'create', 'Active work', '--id', 'active', '--step', 'Finish work')

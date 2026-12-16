@@ -2092,6 +2092,17 @@ test("scheduled-only goals show their activation and explicit next work stays vi
   assert.equal(goalStatusLabel(goal), "Idle · 0h");
 });
 
+test("CLI list, show, and goal list share the same deliverable record", async (t) => {
+  const f = await fixture(t);
+  const cli = await BoardCli.forRequest();
+  const { item } = await cli.show(f.repo, "work");
+  assert.deepEqual((await cli.list(f.repo, "work")).items, [item]);
+  assert.deepEqual((await cli.goals(f.repo)).goals[0].deliverables, [item]);
+  const global = (await cli.listAll("work")).repositories
+    .find(({ repository_key }) => repository_key === item.repository_key);
+  assert.deepEqual(global?.items, [item]);
+});
+
 test("Queue summaries use scoped goal projections without losing deliverable titles", async (t) => {
   const { findGoal, goalLabelsByDeliverable, goalStatusSummary } = await import("../client/goal-data");
   const { boardGoalLeadRpc } = await import("../shared/board");

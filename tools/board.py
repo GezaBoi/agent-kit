@@ -1630,7 +1630,7 @@ def emit_stale_brief(result):
             scope = finding.get('deliverable') or finding.get('goal_id') or repository['project']
             summary = finding['code']
             if summary == 'goal_step_deliverable_mismatch' and not finding['remaining_step_ids']:
-                summary = 'All goal steps complete; review open deliverables: '+', '.join(finding['open_deliverables'])
+                summary = 'All goal steps are complete. Review open deliverables '+', '.join(finding['open_deliverables'])
             print(f"  {scope} · {summary}")
         if not (repository.get('goals') or repository.get('findings')):
             print('  No stale findings.')

@@ -12,7 +12,7 @@ OUTPUT = ROOT / 'plugins' / 'work-board' / 'shared' / 'board.generated.ts'
 PLUGIN_DEFINITIONS = (
     'Slug', 'RepositoryKey', 'Timestamp', 'ProjectedPreview', 'ProjectedOwnerWait',
     'BoardQuestion', 'BoardItem', 'BoardGoal', 'GoalStep', 'DeliveryRecipient',
-    'ShowResult', 'ItemResult', 'AllListResult', 'AllGoalListResult', 'AttentionResult',
+    'ShowResult', 'ItemResult', 'GoalResult', 'AllListResult', 'AllGoalListResult', 'AttentionResult',
 )
 
 
