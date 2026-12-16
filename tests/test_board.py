@@ -107,8 +107,6 @@ esac
         for flag in ('--text', '--reason'):
             result = self.board('block', 'work', flag, 'Waiting')['item']
             self.assertEqual(result['blockers'][-1]['text'], 'Waiting')
-        answer = self.board('answer', 'work', 'q-1', '--by', 'Example owner', 'Yes')['question']
-        self.assertEqual(answer['answer']['text'], 'Yes')
 
     def test_confirmations_report_changed_record(self):
         self.board('add', 'Work', '--deliverable', 'work', '--next', 'Old action')

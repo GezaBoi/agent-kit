@@ -823,7 +823,12 @@ class BoardArgumentParser(ArgumentParser):
             self.intermix = True
 
     def _check_value(self, action, value):
-        argparse.ArgumentParser._check_value(self, action, value)
+        try:
+            super()._check_value(action, value)
+        except argparse.ArgumentError as exc:
+            if not isinstance(action, argparse._SubParsersAction):
+                raise
+            raise argparse.ArgumentError(action, f"{exc.message} Valid commands: {', '.join(action.choices)}") from None
 
 
 def main_text(cmd, option, *aliases, dest=None, convert=nonempty, required=True, fallback=None,
@@ -1000,12 +1005,9 @@ def parser():
     discuss = mutation('discuss', discuss_question)
     discuss.add_argument('question_id', type=slug, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
-    reply.intermix = True
     reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
     reply.set_defaults(_answer_parser=reply)
     reply.add_argument('question_id', type=slug)
-    reply.add_argument('positional_answer', nargs='?', metavar='TEXT', type=nonempty,
-                       help='answer text for an explicit deliverable and question ID')
     reply.add_argument('--also', type=slug, action='append', default=[], metavar='QUESTION_ID',
                        help='record the same answer on another question in this deliverable (repeatable)')
     reply.add_argument('--by', type=nonempty)
@@ -1727,17 +1729,13 @@ def parse_cli(argv):
             args._answer_parser.error('unexpected arguments. Supply answer text with --text or --other.')
         cli.error('unrecognized arguments: '+' '.join(extra))
     if args.verb == 'answer':
-        if args.positional_answer is not None:
-            if args.text is not None or args.other_text is not None or args.payload_stdin:
-                args._answer_parser.error('use either positional answer text, --text, or --other')
-            args.text = args.positional_answer
         if args.also and args.payload_stdin:
             args._answer_parser.error('bundled answers require CLI answer text and recorded attribution')
         args.other = args.other_text is not None
         if args.other and not args.payload_stdin:
             args.text = args.other_text
         if args.text is None and not args.payload_stdin:
-            args._answer_parser.error('answer requires positional text, --text, or --other')
+            args._answer_parser.error('answer requires --text or --other')
     if outside_parser := getattr(args, '_outside_parser', None):
         if bool(args.waiting_on) != bool(args.check_in):
             outside_parser.error('--waiting-on and --check-in must be provided together')

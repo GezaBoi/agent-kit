@@ -512,11 +512,12 @@ must remain outside every repository/worktree. `board list --all` discovers
 known repository boards; derived status/counts are computed when reading items.
 
 Use `--next` for the next action, `--reason` for waits and blockers, `--text` for
-message bodies, and `--note` for annotations. Commands with one main text
-argument accept quoted positional text before or after options. For example,
+message bodies, and `--note` for annotations. Commands with one unambiguous
+text argument accept quoted positional text before or after options. For example,
 `board ask guide --headline "Review" --choice Yes --choice No "Is the guide ready?"`
 and `board next guide --next "Publish the guide"`. On `board ask`, `--by` identifies
-the asker. Existing flags such as `board block --text` still work. Add `--brief`
+the asker. Use `--text` or `--other` to identify the answer mode on `board answer`.
+Existing flags such as `board block --text` still work. Add `--brief`
 to `board list` or `board ask` for compact text output.
 
 Goals describe an outcome in plain words. Steps are short text and can be
