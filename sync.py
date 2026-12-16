@@ -129,16 +129,10 @@ def checkout_missing(path):
 
 
 def stale_registration(key, entry):
-    if not entry.get('repo'):
-        return False
-    recorded = Path(entry['repo'])
-    if not checkout_missing(recorded):
-        return False
-    common = Path(key).resolve()
-    if checkout_missing(common):
-        return True
-    candidate = registered_root(common, recorded)
-    return checkout_identity(candidate) != (candidate, common)
+    # A missing recorded checkout may be an old linked worktree. A surviving
+    # common directory can still hold an active pin for other worktrees.
+    return bool(entry.get('repo') and checkout_missing(Path(entry['repo']))
+                and checkout_missing(Path(key)))
 
 
 def registration_checkout(repo, common):
@@ -571,7 +565,7 @@ def command_parser():
     sub.add_parser('status')
     r = sub.add_parser('registry', help='maintain the machine-local repository registry')
     prune = r.add_subparsers(dest='operation', required=True).add_parser(
-        'prune', help='list entries whose checkouts are gone')
+        'prune', help='list entries with a missing checkout and common Git directory')
     prune.add_argument('--apply', action='store_true', help='back up the registry and remove listed entries')
     sub.add_parser('gate', help='run or inspect a declared project gate')
     sub.add_parser('release',help='plan or publish an approved release; release --help for options')

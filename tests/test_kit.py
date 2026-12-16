@@ -113,6 +113,20 @@ class KitTests(unittest.TestCase):
         self.assertEqual(report['missing'], {})
         self.assertEqual(registry.read_text(), original)
 
+    def test_prune_preserves_bare_common_dir_with_surviving_linked_checkout(self):
+        registry = self.base/'config/repos.toml'
+        registry.parent.mkdir()
+        common = self.base/'bare.git'
+        run('git', 'clone', '--bare', self.repo, common)
+        linked = self.base/'surviving-worktree'
+        run('git', 'worktree', 'add', '-b', 'surviving', linked, cwd=common)
+        original = (f'[repos.{json.dumps(str(common))}]\nmode = "private"\n'
+                    f'repo = {json.dumps(str(self.base/"removed-linked-checkout"))}\n')
+        registry.write_text(original)
+        report = json.loads(self.cli('registry', 'prune', '--apply').stdout)
+        self.assertEqual(report['missing'], {})
+        self.assertEqual(registry.read_text(), original)
+
     def test_prune_refuses_to_change_retained_toml_extensions(self):
         self.sync('shared')
         registry = self.base/'config/repos.toml'

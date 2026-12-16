@@ -76,7 +76,8 @@ A sync or enrollment started in a temporary directory or Paseo-managed worktree
 uses the durable main checkout. If Git cannot verify that checkout, run setup
 or sync from a durable main checkout directly.
 
-Run `agent-kit registry prune` to preview entries whose checkouts are gone.
+Run `agent-kit registry prune` to preview entries whose checkout and common Git
+directory are both gone. A surviving common directory can serve other worktrees.
 `agent-kit registry prune --apply` writes a timestamped backup alongside
 `repos.toml` before removing the listed entries. Doctor points to prune for a
 missing registered checkout and to sync from the main checkout when its shared
@@ -1276,8 +1277,8 @@ cleanliness/exclusions, plain worktrees and Husky chaining, release tampering,
 conflict preservation, checkpoint safety and one-shot background notification.
 Live no-tools instruction discovery probes are recorded in `docs/probes.md`.
 
-When changing the release gate, run `python3 -m unittest discover -s tests -p
-test_release.py -v` on Python 3.11, 3.12, 3.13 and 3.14. The fixture CLI and
+When changing the release gate, run `python3 tests/run.py --full -q`
+on Python 3.11, 3.12, 3.13 and 3.14. The fixture CLI and
 gate worker use the unittest interpreter. On hosts with a scheduler, run each
 check through `agent-kit heavy unit-test --`.
 
