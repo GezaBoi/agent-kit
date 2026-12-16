@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 import {
-  allGoalListResultSchema, allListResultSchema, attentionResultSchema,
+  attentionResultSchema, goalListResultSchema, listResultSchema, showResultSchema,
   boardGoalSchema, boardItemSchema, boardQuestionSchema, deliveryRecipientSchema,
   projectedOwnerWaitSchema, projectedPreviewSchema, repositoryKeySchema, slugSchema, timestampSchema,
   type GoalStep,
@@ -76,7 +76,9 @@ export const boardItem = boardItemSchema.extend({
   })),
 });
 
-export const boardRepository = allListResultSchema.shape.repositories.element.extend({
+export const boardShowResult = showResultSchema.extend({ item: boardItem });
+
+export const boardRepository = listResultSchema.extend({
   items: z.array(boardItem),
 });
 
@@ -104,7 +106,7 @@ const boardGoal = boardGoalSchema.extend({
   const blocked = deliverables.some((item) => item.status === "blocked" || (item.status !== "done" && item.blockers.length));
   return { ...goal, status: blocked ? "blocked" as const : "idle" as const };
 });
-export const goalRepository = allGoalListResultSchema.shape.repositories.element.extend({
+export const goalRepository = goalListResultSchema.extend({
   goals: z.array(boardGoal),
 });
 

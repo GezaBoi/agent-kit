@@ -122,6 +122,14 @@ def slug(value):
     return value
 
 
+def question_reference(value, *, optional=False):
+    reference = value.strip()
+    if optional:
+        # A mistyped uppercase ID can still be mistaken for a standalone reply.
+        return reference if store.SLUG.fullmatch(reference.lower()) else None
+    return slug(reference)
+
+
 def agent_id(value):
     value = value.removeprefix('paseo:')
     return value if store.AGENT_ID.fullmatch(value) else None
@@ -402,7 +410,8 @@ def ask(item, args, stamp, by):
         if len(question['choices']) != len(args.choice):
             raise ValueError('choice labels must be unique when adding choice details')
         if max(details) > len(question['choices']):
-            raise ValueError('choice detail refers to a nonexistent choice')
+            valid = ', '.join(str(number) for number in range(1, len(question['choices']) + 1))
+            raise ValueError(f'choice detail refers to a nonexistent choice; valid numbers: {valid or "none"}')
         question['choice_details'] = [details.get(index, {}) for index in range(1, len(args.choice)+1)]
     extras = {'question': question}
     preview_port = getattr(args, 'preview_port', None)
@@ -488,7 +497,7 @@ def question_answer(item, question, args, stamp, by):
                 or not design_enrollment.has_primary_recipient(args.delivery_plan, question.get('asked_by'))):
             raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if not other and (choices or not question['free_text_allowed']) and args.text not in choices:
-        raise ValueError('answer must be one of the recorded choices')
+        raise ValueError('answer must be one of the recorded choices: '+', '.join(map(repr, choices)))
     if other and any(args.text.casefold() == label.casefold() and choice_requires_note(item, question, index)
                      for index, label in enumerate(choices)):
         raise ValueError('use the recorded choice when the answer matches an offered option that requires an explanation')
@@ -807,18 +816,54 @@ def link(item, args, stamp, by):
     return 'Updated links', {}
 
 
+class BoardArgumentParser(ArgumentParser):
+    intermix = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        if not self.intermix:
+            return super().parse_known_args(args, namespace)
+        # argparse supports intermixing on leaf parsers only. Its intermixed
+        # parser calls parse_known_args internally on older Python versions.
+        self.intermix = False
+        try:
+            return self.parse_known_intermixed_args(args, namespace)
+        finally:
+            self.intermix = True
+
+    def _check_value(self, action, value):
+        try:
+            super()._check_value(action, value)
+        except argparse.ArgumentError as exc:
+            if not isinstance(action, argparse._SubParsersAction):
+                raise
+            raise argparse.ArgumentError(action, f"{exc.message} Valid commands: {', '.join(action.choices)}") from None
+
+
+def main_text(cmd, option, *aliases, dest=None, convert=nonempty, required=True, fallback=None,
+              help_text=None):
+    field = dest or option[2:]
+    metavar = option[2:].upper()
+    cmd.intermix = True
+    cmd.add_argument('_positional_text', nargs='?', metavar=metavar, type=convert)
+    cmd.add_argument(option, *aliases, dest=field, type=convert, metavar=metavar,
+                     help=help_text or f'alternative to positional {metavar}')
+    cmd.set_defaults(_main_text=(cmd, field, option, required, fallback, convert))
+
+
 def parser():
-    cli = ArgumentParser(prog='agent-kit board', description=__doc__, allow_abbrev=False)
+    cli = BoardArgumentParser(prog='agent-kit board', description=__doc__, allow_abbrev=False)
     verbs = cli.add_subparsers(dest='verb', required=True)
 
-    def command(name, parent=verbs, *, viewer=False):
+    def command(name, parent=verbs, *, viewer=False, brief=False):
         cmd = parent.add_parser(name, allow_abbrev=False)
         cmd.add_argument('--json', action='store_true', help='emit the result as JSON')
         if viewer:
             cmd.add_argument('--viewer', type=nonempty, help='override the owner name used for waiting_on_you')
+        if brief:
+            cmd.add_argument('--brief', action='store_true', help='show a compact human-readable summary')
         return cmd
 
-    listing = command('list', viewer=True)
+    listing = command('list', viewer=True, brief=True)
     listing.add_argument('--all', action='store_true', help='discover all known repositories, from any directory')
     listing.add_argument('--deliverable', type=slug, help='return only this deliverable')
     projection = listing.add_mutually_exclusive_group()
@@ -840,49 +885,51 @@ def parser():
     create.add_argument('--next', type=nonempty)
     about_options(create)
 
-    def mutation(name, handler, parent=verbs):
-        cmd = command(name, parent)
+    def mutation(name, handler, parent=verbs, *, implicit_text=False, brief=False):
+        cmd = command(name, parent, brief=brief)
         cmd.set_defaults(handler=handler)
-        cmd.add_argument('deliverable', type=slug, nargs='?')
+        cmd.add_argument('deliverable', type=None if implicit_text else slug, nargs='?')
         cmd.add_argument('--repository-key', help='fail if the current repository key differs')
         return cmd
 
     about_options(mutation('about', describe), edit=True)
     command('reminders').add_argument('--wake', action='store_true', help='start background delivery for pending waits')
-    mutation('start', start).add_argument('--next', type=nonempty, required=True)
-    mutation('next', mark_next).add_argument('--next', type=nonempty, required=True)
+    main_text(mutation('start', start), '--next')
+    main_text(mutation('next', mark_next), '--next')
     blocker = mutation('block', block)
-    blocker.add_argument('--text', type=nonempty, required=True)
+    main_text(blocker, '--reason', '--text', dest='text')
     blocker.add_argument('--severity', type=nonempty, default='normal')
     wait = mutation('waiting', waiting)
     wait.add_argument('--for', dest='recipient', type=nonempty)
-    wait.add_argument('--reason', type=nonempty)
+    main_text(wait, '--reason', required=False)
     wait.add_argument('--waiting-on', type=one_line, metavar='PERSON')
     wait.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
     wait.set_defaults(_outside_parser=wait)
     schedule_help = 'activate on YYYY-MM-DD or YYYY-MM-DDTHH:MM in the board owner time zone'
     wait.add_argument('--not-before', help=schedule_help)
     reference = wait.add_mutually_exclusive_group()
-    reference.add_argument('--question', type=slug, metavar='QUESTION_ID', help='link an unanswered question on this item')
+    reference.add_argument('--question', type=question_reference, metavar='QUESTION_ID',
+                           help='link an unanswered question on this item')
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
     wait.add_argument('--design-url', type=design_review_url, help='loopback or kit-registered tailnet URL for an owner design review')
     wait.add_argument('--design-workspace', type=workspace_id, help='Paseo workspace ID containing the mockup')
     finish = mutation('done', done)
     later = mutation('defer', defer)
     defer_target = later.add_mutually_exclusive_group(required=True)
-    defer_target.add_argument('--question', type=slug, metavar='QUESTION_ID')
+    defer_target.add_argument('--question', type=question_reference, metavar='QUESTION_ID')
     defer_target.add_argument('--if-owner-wait-since', help='defer this standalone owner wait')
     later.add_argument('--not-before', required=True, help=schedule_help)
     finish.add_argument('--if-owner-wait-since', help='fail if this standalone owner wait changed')
     activity = mutation('log', log)
+    activity.intermix = True
     activity.add_argument('note', type=nonempty, nargs='?')
-    activity.add_argument('--text', '--note', type=nonempty)
+    activity.add_argument('--note', '--text', dest='text', type=nonempty)
 
     check = verbs.add_parser('check', allow_abbrev=False,
                              epilog='Use check --stale as an alias for check stale.')
     checks = check.add_subparsers(dest='check', required=True)
-    new_check = mutation('add', check_add, checks)
-    new_check.add_argument('text', type=nonempty)
+    new_check = mutation('add', check_add, checks, implicit_text=True)
+    main_text(new_check, '--text', fallback='deliverable')
     new_check.add_argument('--id', type=slug)
     new_check.add_argument('--kind', choices=KINDS, required=True)
     new_check.add_argument('--assignee', type=nonempty)
@@ -892,14 +939,13 @@ def parser():
     flag = mutation('flag', check_flag, checks)
     flag.add_argument('check_id', type=slug)
     flag.add_argument('--by', type=nonempty)
-    flag.add_argument('--note', type=nonempty, required=True)
-    stale = command('stale', checks)
+    main_text(flag, '--note')
+    stale = command('stale', checks, brief=True)
     stale.add_argument('--days', type=positive_int, default=2)
     stale.add_argument('--idle-hours', type=positive_int, default=24,
                        help='flag owners with known activity older than this many hours (default: 24)')
     stale.add_argument('--all', action='store_true', help='check all known repositories')
     stale.add_argument('--polling', action='store_true', help='include bounded live-agent polling findings')
-    stale.set_defaults(json=True)
 
     goals = verbs.add_parser('goal', allow_abbrev=False).add_subparsers(dest='goal', required=True)
     goal_list = command('list', goals, viewer=True)
@@ -917,7 +963,7 @@ def parser():
 
     steps = goals.add_parser('step', allow_abbrev=False).add_subparsers(dest='step', required=True)
     step_add = goal_command('add', steps)
-    step_add.add_argument('text', type=one_line)
+    main_text(step_add, '--text', convert=one_line)
     step_add.add_argument('--phase', type=one_line, help='optional phase label')
     step_add.add_argument('--deliverable', type=slug, help='derive completion from a deliverable in this goal')
     step_link = goal_command('link', steps)
@@ -927,7 +973,7 @@ def parser():
     goal_command('complete', steps).add_argument('step_id', type=slug)
     goal_command('remove', steps).add_argument('step_id', type=slug)
     goal_command('attach').add_argument('deliverable', type=slug)
-    goal_command('park').add_argument('--reason', type=one_line, required=True)
+    main_text(goal_command('park'), '--reason', convert=one_line)
     goal_command('reopen')
     about_options(goal_command('about'), edit=True)
     goal_done = goal_command('done')
@@ -936,14 +982,14 @@ def parser():
     authority.add_argument('--owner-approval', type=nonempty, help='cite the owner approval')
     goal_done.add_argument('--by', type=nonempty, help='orchestrator attribution for --owner-approval')
 
-    question = mutation('ask', ask)
-    question.add_argument('text', type=nonempty)
-    question.add_argument('--id', type=slug)
+    question = mutation('ask', ask, implicit_text=True, brief=True)
+    main_text(question, '--text', fallback='deliverable')
+    question.add_argument('--id', type=question_reference)
     question.add_argument('--preview-port', type=preview.port_number,
                           help='share an HTTP preview and include its links in the question')
     question.add_argument('--preview-helper-port', type=preview.port_number,
                           help='check an Impeccable live helper used only on a subpage')
-    question.add_argument('--by', type=nonempty)
+    question.add_argument('--by', type=nonempty, help='agent ID of the asker (defaults to the current agent)')
     question.add_argument('--not-before', help=schedule_help)
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--headline', type=one_line, help='short question separate from the full text')
@@ -959,19 +1005,19 @@ def parser():
                           metavar='N', help='require an explanation for the Nth --choice (repeatable)')
     question.add_argument('--free-text', action='store_true')
     replacement = question.add_mutually_exclusive_group()
-    replacement.add_argument('--follow-up', type=slug, metavar='QUESTION_ID',
+    replacement.add_argument('--follow-up', type=question_reference, metavar='QUESTION_ID',
                              help='ask a new question and close this answered question')
-    replacement.add_argument('--supersedes', type=slug, metavar='QUESTION_ID',
+    replacement.add_argument('--supersedes', type=question_reference, metavar='QUESTION_ID',
                              help='replace this question and keep it in history')
     for verb in ('seen', 'with-owner'):
-        mutation(verb, triage_question).add_argument('question_id', type=slug, metavar='QUESTION_ID')
+        mutation(verb, triage_question).add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     discuss = mutation('discuss', discuss_question)
-    discuss.add_argument('question_id', type=slug, metavar='QUESTION_ID')
+    discuss.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     reply = mutation('answer', answer)
     reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
     reply.set_defaults(_answer_parser=reply)
-    reply.add_argument('question_id', type=slug)
-    reply.add_argument('--also', type=slug, action='append', default=[], metavar='QUESTION_ID',
+    reply.add_argument('question_id', type=question_reference)
+    reply.add_argument('--also', type=question_reference, action='append', default=[], metavar='QUESTION_ID',
                        help='record the same answer on another question in this deliverable (repeatable)')
     reply.add_argument('--by', type=nonempty)
     reply.add_argument('--note', type=nonempty, help='explanation for the chosen answer')
@@ -980,20 +1026,22 @@ def parser():
     answer_text.add_argument('--other', dest='other_text', type=nonempty, metavar='TEXT',
                              help='record an answer outside the choices')
     close = mutation('resolve', resolve)
-    close.add_argument('question_id', type=slug)
-    close.add_argument('--note', type=nonempty, required=True, help='record how the answer was handled')
+    close.add_argument('question_id', type=question_reference)
+    main_text(close, '--note', help_text='record how the answer was handled')
     note = mutation('question-note', question_note)
-    note.add_argument('question_id', type=slug)
-    note.add_argument('--note', type=nonempty, required=True)
+    note.add_argument('question_id', type=question_reference)
+    main_text(note, '--note')
     withdraw = mutation('withdraw', withdraw_question)
-    withdraw.add_argument('question_id', type=slug)
-    withdraw.add_argument('--reason', type=nonempty, required=True)
+    withdraw.add_argument('question_id', type=question_reference)
+    main_text(withdraw, '--reason')
     outside_reply = mutation('outside-answer', outside_answer)
-    outside_reply.add_argument('question_id', type=slug, nargs='?', metavar='QUESTION_ID')
-    outside_reply.add_argument('--text', type=nonempty, required=True)
+    outside_reply.add_argument('question_id', nargs='?', metavar='QUESTION_ID',
+                               help='omit for a standalone wait')
+    main_text(outside_reply, '--text', fallback='question_id',
+              help_text='reply text, required for a standalone reply that looks like a question ID')
     outside_reply.add_argument('--handoff', action='store_true', help='send the question or wait back to the owner')
     confirm = mutation('confirm', confirm_question)
-    confirm.add_argument('question_id', type=slug, metavar='QUESTION_ID')
+    confirm.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     for action in (close, confirm):
         action.add_argument('--if-check', type=slug, help='require the check generation from an agent prompt')
     take = mutation('claim', claim)
@@ -1024,7 +1072,8 @@ def locate(items, deliverable):
     if not deliverable:
         raise ValueError('provide a deliverable slug or run from an agent with a deliverable label')
     if deliverable not in items:
-        raise ValueError('unknown deliverable: '+deliverable)
+        raise ValueError(f'unknown deliverable: {deliverable}. Create it with '
+                         f'agent-kit board add "TITLE" --deliverable {deliverable}')
     return items[deliverable]
 
 
@@ -1097,7 +1146,7 @@ def attention_count(data, viewer, timestamp, repository_matches):
 def locate_goal(data, identifier):
     if identifier not in data['goals']:
         raise ValueError('unknown goal: '+identifier)
-    return next((members, items) for members, items in store.goal_groups(data, synthesize=False)
+    return next((members, items) for members, items in store.goal_groups(data, synthesize=False, include_empty=True)
                 if any(goal['id'] == identifier for goal in members))
 
 
@@ -1186,7 +1235,11 @@ def change_goal(data, args, repo, stamp):
             if any(step.get('deliverable') == args.deliverable
                    for member in previous_members for step in member['steps']):
                 raise ValueError('deliverable is linked to a goal step; unlink it first')
-            previous['updated_at'] = stamp
+            if len(previous_items) == 1 and all(map(store.empty_implicit_goal, previous_members)):
+                for member in previous_members:
+                    del data['goals'][member['id']]
+            else:
+                previous['updated_at'] = stamp
         item['_goal_id'] = goal['id']
     elif args.goal == 'done':
         if any(item['status'] in store.RUNNING for item in items):
@@ -1201,11 +1254,13 @@ def change_goal(data, args, repo, stamp):
         return identifier
     elif args.step == 'add':
         step = goal_step(args.text, stamp, args.phase)
+        args.changed_step = step
         if args.deliverable:
             link_step(step, args.deliverable, items)
         goal['steps'].append(step)
     else:
         step = find([step for member in members for step in member['steps']], args.step_id, 'step')
+        args.changed_step = step
         goal = next(member for member in members if step in member['steps'])
         require_open_goal(goal)
         if args.step == 'remove':
@@ -1234,7 +1289,22 @@ def mutate_goal(args, directory, root, common, repo):
         identifier = change_goal(data, args, repo, store.iso(timestamp))
     members, items = locate_goal(data, identifier)
     activities = read_agent_activity(item.get('owner') for item in items)
-    return {'goal': store.project_goal(store.combined_goal(members, items), items, repo, timestamp, args.viewer, activities)}
+    goal = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, args.viewer, activities)
+    result = {'goal': goal}
+    if step := getattr(args, 'changed_step', None):
+        result['step'] = store.project_steps([step], items)[0]
+        args.confirmation = f"{args.step.capitalize()} step · {step['id']} · {step['text']}"
+    elif args.goal == 'park':
+        args.confirmation = f"Parked · {args.reason}"
+    elif args.goal == 'reopen':
+        args.confirmation = 'Reopened'
+    elif args.goal == 'attach':
+        args.confirmation = f'Attached deliverable · {args.deliverable}'
+    elif args.goal == 'about':
+        args.confirmation = 'Updated About' if goal.get('about') else 'Cleared About'
+    elif args.goal == 'done':
+        args.confirmation = 'Marked done'
+    return result
 
 
 def goal_listing(data, repo, args, timestamp, activities, repository_matches=None):
@@ -1277,7 +1347,10 @@ def stale_report(directory, args, timestamp, configured_owner):
         cwd = repo['cwd'] if args.all else root
         findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours, deadline)
         result = goal_listing(data, repo, args, timestamp, activity, repository_matches)
-        result['findings'] = findings + polling.get(repo['repository_key'], [])
+        if not result['goals']:
+            del result['goals']
+        if findings := findings + polling.get(repo['repository_key'], []):
+            result['findings'] = findings
         repositories.append(result)
         pending_reminders |= reminders_pending(data, timestamp)
 
@@ -1481,6 +1554,7 @@ def mutate(args, directory, root, common, repo):
             extras['preview'].update(extras['question']['preview'])
     if 'questions' in extras:
         extras['questions'] = [find(projected['questions'], question['id'], 'question') for question in extras['questions']]
+    args.confirmation = f"Next: {args.next}" if args.verb in ('start', 'next') else note
     return {'item': projected, **extras}
 
 
@@ -1555,7 +1629,27 @@ def emit_answer(question):
         print('    Explanation: '+note)
 
 
-def emit(result, as_json, *, show_history=False):
+def emit_stale_brief(result):
+    repositories = result.get('repositories', [result])
+    if not repositories:
+        print('No stale findings.')
+    for repository in repositories:
+        print(repository['project'])
+        for goal in repository.get('goals', ()):
+            stale = goal['stale']
+            reasons = ', '.join(stale['reasons'])
+            print(f"  {goal['id']} · {reasons} · {stale['days_without_movement']}d")
+        for finding in repository.get('findings', ()):
+            scope = finding.get('deliverable') or finding.get('goal_id') or repository['project']
+            summary = finding['code']
+            if summary == 'goal_step_deliverable_mismatch' and not finding['remaining_step_ids']:
+                summary = 'All goal steps are complete. Review open deliverables '+', '.join(finding['open_deliverables'])
+            print(f"  {scope} · {summary}")
+        if not (repository.get('goals') or repository.get('findings')):
+            print('  No stale findings.')
+
+
+def emit(result, as_json, *, show_history=False, brief=False, confirmation=None):
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return
@@ -1563,12 +1657,13 @@ def emit(result, as_json, *, show_history=False):
         for repository in result['repositories']:
             if 'project' in repository:
                 print(repository['project'])
-            emit(repository, False)
+            emit(repository, False, brief=brief)
     elif 'items' in result:
         for item in result['items']:
             print(f"{item['deliverable']}\t{display_status(item)}\t{item['title']}")
-            emit_questions(item['questions'])
-            emit_outside_waits(item)
+            if not brief:
+                emit_questions(item['questions'])
+                emit_outside_waits(item)
     elif 'goals' in result:
         for goal in result['goals']:
             emit({'goal': goal}, False)
@@ -1582,18 +1677,25 @@ def emit(result, as_json, *, show_history=False):
             if goal['parked']:
                 status += f" · {goal['parked']['reason']}"
         print(f"{goal['id']}\t{status}\t{goal['title']}")
-        for step in goal['remaining_steps']:
-            print(f"  {step['id']}\t{step['text']}")
+        if confirmation:
+            print(confirmation)
+        else:
+            for step in goal['remaining_steps']:
+                print(f"  {step['id']}\t{step['text']}")
     elif 'item' in result:
         item = result['item']
         print(f"{item['deliverable']} · {display_status(item)} · {item['title']}")
-        if item['next']:
+        if confirmation and not brief:
+            print(confirmation)
+        elif not brief and show_history and item['next']:
             print('Next: '+item['next'])
         if 'questions' in result:
             emit_questions(result['questions'])
         elif 'question' in result:
             question = result['question']
-            print(f"Question: {question['id']} · {display_state(question, question['state'])}")
+            headline = question.get('headline') or question['text'].splitlines()[0]
+            summary = f"Question: {question['id']} · {display_state(question, question['state'])}"
+            print(f'{summary} · {headline}' if brief else summary)
             emit_answer(question)
             if 'preview' in question:
                 print('\n'.join(preview.link_lines(question['preview'])))
@@ -1602,7 +1704,8 @@ def emit(result, as_json, *, show_history=False):
         elif show_history:
             emit_questions(item['questions'], details=True)
             emit_outside_answers(item)
-        emit_outside_waits(item)
+        if show_history:
+            emit_outside_waits(item)
     elif 'count' in result:
         print(f"{result['repository_key']}\t{result['count']}")
     else:
@@ -1615,6 +1718,27 @@ def parse_cli(argv):
         argv[1] = 'stale'
     cli = parser()
     args, extra = cli.parse_known_args(argv)
+    if spec := getattr(args, '_main_text', None):
+        command, field, option, required, fallback, convert = spec
+        positional, named = args._positional_text, getattr(args, field)
+        try:
+            if fallback and (candidate := getattr(args, fallback)) is not None:
+                if positional is None and named is None:
+                    if fallback == 'question_id' and question_reference(candidate, optional=True) is not None:
+                        command.error('reply text is missing. Supply text after the question ID, '
+                                      'or use --text for a standalone reply.')
+                    positional = convert(candidate)
+                    setattr(args, fallback, None)
+                else:
+                    validate = question_reference if fallback == 'question_id' else slug
+                    setattr(args, fallback, validate(candidate))
+        except argparse.ArgumentTypeError as exc:
+            command.error(str(exc))
+        if positional is not None and named is not None:
+            command.error(f'use either positional text or {option}')
+        if required and positional is None and named is None:
+            command.error(f'supply positional text or {option}')
+        setattr(args, field, positional if named is None else named)
     if extra:
         if args.verb == 'answer':
             args._answer_parser.error('unexpected arguments. Supply answer text with --text or --other.')
@@ -1724,7 +1848,12 @@ def main(argv=None):
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
             else:
                 result = mutate(args, directory, root, common, repo)
-        emit(result, args.json, show_history=args.verb == 'show')
+        brief = getattr(args, 'brief', False)
+        if checking_stale and brief and not args.json:
+            emit_stale_brief(result)
+        else:
+            emit(result, args.json or checking_stale, show_history=args.verb == 'show', brief=brief,
+                 confirmation=getattr(args, 'confirmation', None))
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'agent-kit board: {exc}', file=sys.stderr)

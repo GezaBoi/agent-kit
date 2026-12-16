@@ -524,6 +524,15 @@ Board JSON and lock files are user-owned mode 0600 in a mode 0700 directory and
 must remain outside every repository/worktree. `board list --all` discovers
 known repository boards; derived status/counts are computed when reading items.
 
+Use `--next` for the next action, `--reason` for waits and blockers, `--text` for
+message bodies, and `--note` for annotations. Commands with one unambiguous
+text argument accept quoted positional text before or after options. For example,
+`board ask guide --headline "Review" --choice Yes --choice No "Is the guide ready?"`
+and `board next guide --next "Publish the guide"`. On `board ask`, `--by` identifies
+the asker. Use `--text` or `--other` to identify the answer mode on `board answer`.
+Existing flags such as `board block --text` still work. Add `--brief`
+to `board list` or `board ask` for compact text output.
+
 Goals describe an outcome in plain words. Steps are short text and can be
 recorded before assigning any work. For example, run these from your repository.
 
@@ -629,17 +638,17 @@ applies that precedence only to deliverables with current live agent evidence.
 
 `board check --stale [--days N] [--idle-hours N] [--polling] [--all]` emits JSON with a
 `lint_command` pointer. `board check stale` accepts the same flags and returns
-the same JSON. It sweeps stale [preview shares](docs/preview.md) and reconciles
+the same JSON. Empty `goals` and `findings` lists are omitted. Use `--brief` for
+a compact text report and `--json` to explicitly request JSON. The check sweeps stale [preview shares](docs/preview.md) and reconciles
 conflicting owner questions. Freshness reporting itself leaves board records untouched.
 With `--all`, results include a row per known repository and can be requested from
-outside a Git checkout. The `goals` list includes open goals that have reached
+outside a Git checkout. The `goals` list includes unparked, open goals that have reached
 the day threshold (default 2), or have remaining steps and no active work. Each result adds `stale` with `days_without_movement` (whole 24-hour days),
 `reasons` (`no_movement`, `paused_with_steps`), `escalation` (null before day
 two, `orchestrator` from day two, `owner` from day five), and `action`
 (`restart_or_park` or `escalate_to_owner`). The goal's `updated_at` tracks
 movement from saved goal or deliverable changes. Reads, checkpoint projections,
-delivery receipts and parking notes leave that timestamp as stored, so a day-two
-parking note still allows day-five escalation.
+delivery receipts and parking notes leave that timestamp as stored.
 
 The `findings` list for each repository includes these checks:
 
@@ -678,6 +687,8 @@ listed by the archive guard. Warnings leave the archive exit status unchanged.
 commands. It reads legacy boards without migrating files or taking write locks.
 JSON includes `findings` and `unavailable_pr_checks` per repository. Findings
 leave the exit status at 0. Deliberately parked goals skip the no-work check.
+Lint reports parked owner dependencies when a linked deliverable records an
+owner wait or an unanswered question routed to the owner.
 Goal reads project orphaned items under implicit goals. Use
 `board goal attach OPEN_GOAL_ID DELIVERABLE` to repair the saved link.
 Owner to-dos inferred from step text are low confidence. For exact links, use
@@ -790,7 +801,9 @@ continues to reflect the explicit `board waiting` record and existing checkpoint
 behavior.
 
 For the Board 1.0 contract, each question keeps its local `id` (`q-N`) and adds a
-globally unique `global_id`. `asker_identity` records the originating agent and
+globally unique `global_id`. Use the exact lowercase local ID or custom ID in
+CLI question references. Surrounding whitespace is ignored.
+`asker_identity` records the originating agent and
 `recipient_identity` records the intended recipient. The asker has `kind: "agent"`
 and an `id`. The recipient has `kind: "owner"` or `kind: "outside"` and a `name`.
 `origin_host` is an opaque
@@ -832,8 +845,10 @@ When all remaining work is waiting outside, `derived.outside_only` is true
 and the stale sweep skips the deliverable.
 
 Record the reply with `board outside-answer DELIVERABLE q-N --text "REPLY"`.
-Omit `q-N` for a standalone wait. Add `--handoff` to return the decision to
-the owner. If a standalone owner wait already exists, the handoff creates an
+Omit `q-N` for a standalone wait. You can also put the reply after the
+deliverable or question ID. For a standalone reply that looks like a question ID,
+use `--text`. Add `--handoff` to return the decision to the owner.
+If a standalone owner wait already exists, the handoff creates an
 independent owner question. Every reply keeps its person, text, recorder and time in
 `outside_answers` as `person`, `text`, `by`, and `at`. The `answer` field
 continues to record the owner decision.
@@ -1200,7 +1215,11 @@ project-orchestrator confirmation.
 * `agent-kit checkpoint schema` emits a JSON checkpoint skeleton (successor handoff or the
   living checkpoint a long-lived role re-reads after every compaction). Fill all fields and pipe
   it to `agent-kit checkpoint write FILE`; `agent-kit checkpoint validate FILE` checks it.
-  Writes are atomic, permissions private, and require a nonempty full safety prelude.
+  Use `agent-kit checkpoint read FILE` to print the validated JSON,
+  `agent-kit checkpoint append FILE findings '"New finding"'` to append one JSON value,
+  or `printf '%s\n' '{"remaining":["Verify the result"]}' | agent-kit checkpoint update FILE`
+  to replace selected fields. Writes are atomic, permissions private, and require a
+  nonempty full safety prelude.
 
 The machine scheduler is deliberately outside this repository. No scheduler or
 Paseo installation is needed for foreground portable tools.

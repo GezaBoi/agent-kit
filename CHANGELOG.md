@@ -11,6 +11,17 @@
 - Update Dev Insights' locked `ws` and `terser` dependencies to address npm advisories.
 - Add a one-shot exact-head PR watch for idle GitHub Actions workflows across all repository branches.
 - Report cancelled checks separately from failed checks and recognize passing required push workflows when verifying optional review cancellations.
+- Accept positional Work Board text before or after options, standardize text flags with aliases, and clarify asker attribution.
+- Trim surrounding whitespace in Work Board question references and require explicit text for ambiguous standalone outside replies.
+- Show the changed action, wait, question, or goal step in Work Board confirmations.
+- Add compact Work Board list, ask, and stale reports with `--brief`, and omit empty stale JSON results.
+- Keep parked goals out of active and stale goal reports.
+- Require a recorded owner dependency before lint flags a parked goal, and suppress duplicate owner to-do suggestions for existing questions.
+- Discard empty implicit goal shells after reattaching their last deliverable.
+- Explain how to create a missing Work Board deliverable.
+- List allowed targets for an invalid friction state transition.
+- Share schema-defined records across Work Board list and show, including deliverables nested in goal list results.
+- Read validated checkpoints, append to list fields, and update selected fields atomically.
 
 # 0.9.15
 

@@ -157,32 +157,28 @@ def goal_findings(goal, items, owner):
     owner_party = r'\b(?:owner|' + re.escape(owner) + r')\b(?!-\w)'
     owner_action = owner_party + r"(?:['’]s)?(?:\s*[:—-]|\s+(?:to|needs? to|must|should)\b)"
     parked = goal['parked']
-    if parked and re.search(
-            r'\b(?:wait(?:ing)?\s+(?:on|for)|await(?:ing)?|blocked\s+(?:on|by)|pending)\b[^.!?]*'
-            + owner_party + r'|' + owner_party + r"(?:['’]s)?\s+(?:approval|decision|sign[- ]off)\b"
-            + r'|^' + owner_action,
-            parked['reason'], re.I):
-        fixes = [f'agent-kit board goal reopen {identifier}']
-        deliverable = active[0]['deliverable'] if active else 'DELIVERABLE'
-        if not active:
-            fixes.append(create)
-        fixes.extend([f'agent-kit board ask {deliverable} "<owner question>"',
-                      f'agent-kit board with-owner {deliverable} QUESTION_ID'])
+    owner_waits = [item for item in active if item['owner_wait']
+                   and item['owner_wait']['for'].casefold() == owner.casefold()]
+    pending = [(item['deliverable'], question) for item in active for question in item['questions']
+               if (state := store.question_state(question)) in store.OPEN_QUESTIONS
+               and not board_outside.active(question)
+               and (state == 'with_owner' or (question.get('recipient_identity') or {}).get('kind') == 'owner')]
+    routed = [(deliverable, question) for deliverable, question in pending
+              if store.question_state(question) == 'with_owner']
+    if parked and (owner_waits or routed):
         yield dict(code='parked_for_owner',
-                   message='Parked reason appears to require the owner. Reopen and ask on a linked deliverable. Add one if needed.',
-                   fixes=fixes)
+                   message='A linked deliverable records an owner wait or has a question routed to the owner.',
+                   fixes=[f'agent-kit board goal reopen {identifier}'])
 
     remaining = [step for step in steps if step['completed_at'] is None]
-    routed = [(item['deliverable'], question) for item in active for question in item['questions']
-              if store.question_state(question) == 'with_owner']
     if not parked and not remaining and not routed and not any(
             item['status'] in store.RUNNING or board_outside.pending(item) for item in active):
         yield dict(code='goal_without_work', message='Open goal has no remaining steps or running deliverables.',
                    fixes=[f'agent-kit board goal step add {identifier} "<next step>"'])
 
-    if any(item['owner_wait'] and item['owner_wait']['for'].casefold() == owner.casefold() for item in active):
+    if owner_waits:
         return
-    tracked = {(deliverable, owner_action_terms(text)) for deliverable, question in routed
+    tracked = {(deliverable, owner_action_terms(text)) for deliverable, question in pending
                for text in (question.get('headline', ''), question['text']) if text}
     for step in remaining:
         if match := re.match(owner_action, step['text'], re.I):

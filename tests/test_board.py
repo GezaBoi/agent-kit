@@ -88,6 +88,71 @@ esac
         key = self.board('list')['repository_key']
         return self.state/'agent-kit'/'board'/(key+'.json')
 
+    def test_main_text_accepts_both_positions_and_named_forms(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        choices = ('--headline', 'Decision', '--choice', 'Yes', '--choice', 'No')
+        for expected, arguments in (('First?', ('First?', *choices)),
+                                    ('Second?', (*choices, 'Second?')),
+                                    ('Third?', (*choices, '--text', 'Third?'))):
+            with self.subTest(arguments=arguments):
+                result = self.board('ask', 'work', *arguments)['question']
+                self.assertEqual(result['choices'], ['Yes', 'No'])
+                self.assertEqual(result['text'], expected)
+        for arguments in (('First action', '--repository-key', self.board('list')['repository_key']),
+                          ('--repository-key', self.board('list')['repository_key'], 'Second action'),
+                          ('--next', 'Third action')):
+            with self.subTest(arguments=arguments):
+                result = self.board('next', 'work', *arguments)['item']
+                self.assertIn(result['next'], ('First action', 'Second action', 'Third action'))
+        for flag in ('--text', '--reason'):
+            result = self.board('block', 'work', flag, 'Waiting')['item']
+            self.assertEqual(result['blockers'][-1]['text'], 'Waiting')
+
+    def test_confirmations_report_changed_record(self):
+        self.board('add', 'Work', '--deliverable', 'work', '--next', 'Old action')
+        self.board('block', 'work', '--text', 'External dependency')
+        output = self.run_cmd(CLI, 'board', 'next', 'work', '--next', 'New action').stdout
+        self.assertIn('New action', output)
+        self.assertNotIn('Old action', output)
+        output = self.run_cmd(CLI, 'board', 'waiting', 'work', '--reason', 'Review the draft').stdout
+        self.assertIn('Review the draft', output)
+        self.assertNotIn('New action', output)
+        self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Unrelated step')
+        result = self.board('goal', 'step', 'add', 'example', 'Target step')
+        target = result['goal']['steps'][-1]
+        self.assertEqual(result['step'], target)
+        completed = self.board('goal', 'step', 'complete', 'example', target['id'])['step']
+        self.assertEqual(completed['id'], target['id'])
+        self.assertIsNotNone(completed['completed_at'])
+        output = self.run_cmd(CLI, 'board', 'goal', 'step', 'complete', 'example', target['id']).stdout
+        self.assertIn('Target step', output)
+        self.assertNotIn('Unrelated step', output)
+
+    def test_brief_output_summarizes_board_content(self):
+        self.board('add', 'Work', '--deliverable', 'work', '--next', 'Next action')
+        self.board('ask', 'work', 'Earlier question?')
+        output = self.run_cmd(CLI, 'board', 'ask', 'work', 'New question?', '--brief').stdout
+        self.assertIn('New question?', output)
+        self.assertNotIn('Next action', output)
+        listing = self.run_cmd(CLI, 'board', 'list', '--brief').stdout
+        self.assertEqual(len(listing.splitlines()), 1)
+        self.assertIn('work', listing)
+        stale = self.run_cmd(CLI, 'board', 'check', '--stale', '--brief').stdout
+        self.assertIn('No stale findings', stale)
+
+    def test_ask_missing_deliverable_shows_create_command(self):
+        error = self.rejected('ask', 'missing', 'Approve?')
+        self.assertIn('agent-kit board add "TITLE" --deliverable missing', error)
+
+    def test_reads_share_the_same_deliverable_and_goal_records(self):
+        created = self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Verify the draft')
+        only_goal, = self.board('goal', 'list')['goals']
+        self.assertEqual(only_goal, created['goal'])
+        self.board('add', 'Work', '--deliverable', 'work', '--goal-id', 'example')
+        shown = self.board('show', 'work')['item']
+        self.assertEqual(self.board('list')['items'], [shown])
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['deliverables'], [shown])
+
     def agent_record(self, identifier, provider='example-provider', **fields):
         directory = Path(self.env['PASEO_HOME'])/'agents'/provider
         directory.mkdir(parents=True, exist_ok=True)
@@ -225,8 +290,6 @@ esac
         self.assertEqual(findings['owner_todo_without_wait']['confidence'], 'low')
         self.assertIn('agent-kit board waiting work', findings['owner_todo_without_wait']['fixes'][0])
         self.assertIn('agent-kit board goal reopen approval', findings['parked_for_owner']['fixes'])
-        self.assertIn('agent-kit board ask work "<owner question>"', findings['parked_for_owner']['fixes'])
-        self.assertIn('agent-kit board with-owner work QUESTION_ID', findings['parked_for_owner']['fixes'])
         self.assertEqual(findings['old_unanswered_question']['question_id'], 'q-1')
         self.assertEqual(findings['old_unanswered_question']['fixes'][0], 'agent-kit board show work --json')
         matching = self.board('ask', 'work', 'Could you approve the plan?')['question']
@@ -365,7 +428,7 @@ esac
 
     def test_goal_migration_preserves_legacy_history_and_projects_globally(self):
         self.assertEqual(self.board('goal', 'list')['goals'], [])
-        self.assertEqual(self.board('check', 'stale')['goals'], [])
+        self.assertNotIn('goals', self.board('check', 'stale'))
         self.assertFalse(self.state.exists())
         self.board('add', 'Project', 'Completed work', '--goal', 'Shared outcome')
         self.board('done', 'work')
@@ -803,7 +866,7 @@ esac
         self.board('add', 'Venue review')
         self.board('waiting', 'work', '--waiting-on', 'Venue desk', '--check-in', '3d', '--reason', 'Confirm room access')
         first = self.board('waiting', 'work', '--reason', 'Approve signage')['item']['owner_wait']
-        handed_off = self.board('outside-answer', 'work', '--text', 'The venue can open the side door', '--handoff')
+        handed_off = self.board('outside-answer', 'work', '--handoff', 'The venue can open the side door')
         self.assertEqual(handed_off['item']['owner_wait'], first)
         self.assertEqual(handed_off['item']['waiting_on_others'], [])
         self.assertEqual(len(handed_off['item']['owner_waits']), 2)
@@ -844,11 +907,81 @@ esac
             goal['updated_at'] = oldest
         path.write_text(json.dumps(stored))
         stale = self.board('check', '--stale')
-        self.assertEqual(stale['goals'], [])
-        self.assertFalse(any(finding.get('deliverable') == 'work' for finding in stale['findings']))
+        self.assertNotIn('goals', stale)
+        self.assertFalse(any(finding.get('deliverable') == 'work' for finding in stale.get('findings', [])))
         result = self.board('outside-answer', 'work', '--text', 'Room two is reserved')['item']
         self.assertEqual(result['waiting_on_others'], [])
         self.assertEqual(result['outside_answers'][0]['text'], 'Room two is reserved')
+
+    def test_outside_answer_requires_explicit_text_for_an_ambiguous_reply(self):
+        self.board('add', 'Venue review')
+        item = self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d',
+                          '--reason', 'Find a room')['item']
+        for value in ('q-1', 'access', ' q-1 ', '\taccess\n', ' Q-1 ', 'q_1'):
+            with self.subTest(value=value):
+                self.assertIn('--text', self.rejected('outside-answer', 'work', value))
+                self.assertEqual(self.board('show', 'work')['item'], item)
+        result = self.board('outside-answer', 'work', '--text', 'access')['item']
+        self.assertEqual(result['waiting_on_others'], [])
+        self.assertEqual(result['outside_answers'][-1]['text'], 'access')
+
+    def test_question_references_normalize_whitespace_and_match_exact_ids(self):
+        self.board('add', 'Venue review')
+        self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d',
+                   '--reason', 'Find a room')
+        for identifier, question in (('q-1', 'Confirm entrance'), ('q_1', 'Confirm room')):
+            self.board('ask', 'work', question, '--id', identifier,
+                       '--waiting-on', 'Venue', '--check-in', '3d')
+        self.board('ask', 'work', 'Approve signage', '--id', 'q-01')
+        self.board('ask', 'work', 'Approve access', '--id', 'access')
+
+        state = self.state_file()
+        before = state.read_bytes()
+        commands = (
+            ('answer', '{id}', '--text', 'Approved'),
+            ('answer', 'access', '--text', 'Approved', '--also', '{id}'),
+            ('outside-answer', '{id}', '--text', 'Confirmed'),
+            ('resolve', '{id}', '--note', 'Handled'),
+            ('withdraw', '{id}', '--reason', 'Closed'),
+            ('with-owner', '{id}'),
+            ('seen', '{id}'),
+            ('discuss', '{id}'),
+            ('confirm', '{id}'),
+            ('question-note', '{id}', '--note', 'Context'),
+            ('waiting', '--question', '{id}', '--reason', 'Review'),
+            ('defer', '--question', '{id}', '--not-before', '2099-01-01'),
+            ('ask', 'Follow up', '--follow-up', '{id}'),
+            ('ask', 'Replace', '--supersedes', '{id}'),
+        )
+        for identifier, error in ((' Q-1 ', 'lowercase slug'), ('q:1', 'lowercase slug'),
+                                  ('q-001', 'unknown question ID')):
+            for verb, *arguments in commands:
+                with self.subTest(verb=verb, arguments=arguments, identifier=identifier):
+                    result = self.rejected(verb, 'work', *(arg.format(id=identifier) for arg in arguments))
+                    self.assertIn(error, result)
+                    self.assertEqual(state.read_bytes(), before)
+
+        outside = self.board('outside-answer', 'work', ' \tq_1 ', 'Room confirmed')
+        self.assertEqual(outside['question']['id'], 'q_1')
+        remaining_waits = [None, 'q-1']
+        self.assertEqual([wait.get('question_id') for wait in outside['item']['waiting_on_others']], remaining_waits)
+        steps = (
+            ('with-owner', (' q-01 ',), 'q-01'),
+            ('waiting', ('--question', ' q-01 ', '--reason', 'Review'), 'q-01'),
+            ('answer', (' q-01 ', '--text', 'Approved', '--also', ' access '), 'q-01'),
+            ('resolve', (' q-01 ', '--note', 'Handled'), 'q-01'),
+            ('ask', ('Follow up', '--follow-up', ' access ', '--id', 'revision'), 'revision'),
+            ('ask', ('Replace', '--supersedes', ' revision ', '--id', 'replacement'), 'replacement'),
+            ('withdraw', (' replacement ', '--reason', 'Closed'), 'replacement'),
+        )
+        for verb, arguments, expected in steps:
+            with self.subTest(verb=verb, arguments=arguments):
+                result = self.board(verb, 'work', *arguments)
+                if verb == 'waiting':
+                    self.assertEqual(result['item']['owner_wait']['question_id'], expected)
+                else:
+                    self.assertEqual(result['question']['id'], expected)
+                self.assertEqual([wait.get('question_id') for wait in result['item']['waiting_on_others']], remaining_waits)
 
     def test_guarded_done_cannot_hide_active_outside_wait_and_withdrawal_clears_projection(self):
         self.board('add', 'Venue review')
@@ -1080,7 +1213,8 @@ esac
 
     def test_stale_alias_and_legacy_checks_never_write(self):
         empty = json.loads(self.run_cmd(CLI, 'board', 'check', '--stale').stdout)
-        self.assertEqual((empty['goals'], empty['findings']), ([], []))
+        self.assertNotIn('goals', empty)
+        self.assertNotIn('findings', empty)
         self.assertFalse(self.state.exists())
         self.board('add', 'Legacy work')
         path = self.state_file()
@@ -1094,7 +1228,7 @@ esac
         self.assertEqual(local, self.board('check', 'stale'))
         global_report = self.board('check', '--stale', '--all', cwd=self.base)
         self.assertEqual(global_report['lint_command'], 'agent-kit board lint --all')
-        self.assertEqual(global_report['repositories'][0]['findings'], local['findings'])
+        self.assertEqual(global_report['repositories'][0].get('findings'), local.get('findings'))
         self.assertEqual((path.read_bytes(), path.stat().st_ino), original)
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertIn('positive', self.rejected('check', '--stale', '--idle-hours', '0'))
@@ -1233,7 +1367,7 @@ elif verb == 'logs':
         pr = json.dumps({'number': 42, 'url': 'https://github.com/example/example/pull/42',
                          'ci': None, 'review': None})
         self.board('link', 'pr-subject-only', '--pr', pr)
-        self.assertEqual(self.board('check', '--stale', cwd=linked)['findings'], [])
+        self.assertNotIn('findings', self.board('check', '--stale', cwd=linked))
         self.run_cmd('git', 'update-ref', 'refs/remotes/origin/main', integrated)
         self.run_cmd('git', 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
         before_release = {row['deliverable']: row for row in self.board('check', '--stale', cwd=linked)['findings']}
@@ -1255,7 +1389,7 @@ elif verb == 'logs':
         saved = json.loads(path.read_text())
         saved['repository']['cwd'] = str(other)
         path.write_text(json.dumps(saved))
-        self.assertEqual(self.board('check', '--stale', '--all', cwd=self.base)['repositories'][0]['findings'], [])
+        self.assertNotIn('findings', self.board('check', '--stale', '--all', cwd=self.base)['repositories'][0])
 
     def test_stale_goal_mismatch_requires_both_steps_and_deliverables(self):
         for goal in ('open-steps', 'open-deliverables', 'no-deliverables'):
@@ -1310,8 +1444,7 @@ elif verb == 'logs':
         parked = self.board('goal', 'park', 'day-five', '--reason', 'Wait for next release')['goal']
         self.assertEqual(parked['updated_at'], saved['goals']['day-five']['updated_at'])
         self.assertEqual(parked['parked']['reason'], 'Wait for next release')
-        self.assertEqual(next(g['stale']['escalation'] for g in self.board('check', 'stale')['goals']
-                              if g['id'] == 'day-five'), 'owner')
+        self.assertNotIn('day-five', {g['id'] for g in self.board('check', 'stale')['goals']})
 
     def test_reopen_clears_parked_goal(self):
         self.board('goal', 'create', 'Waits on owner', '--id', 'owner-wait')
@@ -1321,6 +1454,73 @@ elif verb == 'logs':
         self.assertIsNone(reopened['parked'])
         listed = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
         self.assertIsNone(listed['owner-wait']['parked'])
+
+    def test_parked_implicit_goal_does_not_show_active(self):
+        self.board('add', 'Parked work', '--deliverable', 'work', '--owner', 'lead-full')
+        self.agent_record('lead-full', lastStatus='running')
+        goal, = self.board('goal', 'list')['goals']
+        self.assertEqual(goal['status'], 'active')
+        self.board('goal', 'park', goal['id'], '--reason', 'Deliberate hold')
+        parked, = self.board('goal', 'list')['goals']
+        self.assertEqual(parked['status'], 'idle')
+        self.assertEqual(parked['parked']['reason'], 'Deliberate hold')
+
+    def test_stale_omits_empty_lists(self):
+        result = self.board('check', '--stale')
+        self.assertNotIn('goals', result)
+        self.assertNotIn('findings', result)
+
+    def test_parked_goals_are_not_stale_with_or_without_steps(self):
+        for identifier, steps in (('with-steps', ('--step', 'Later work')), ('no-steps', ())):
+            self.board('goal', 'create', identifier, '--id', identifier, *steps)
+            self.board('goal', 'park', identifier, '--reason', 'Deliberate hold')
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        for goal in saved['goals'].values():
+            goal['updated_at'] = '2024-01-01T00:00:00Z'
+        path.write_text(json.dumps(saved))
+        stale = {goal['id'] for goal in self.board('check', '--stale').get('goals', [])}
+        self.assertNotIn('with-steps', stale)
+        self.assertNotIn('no-steps', stale)
+
+    def test_attaching_the_last_deliverable_removes_empty_implicit_shell(self):
+        self.board('add', 'First', '--deliverable', 'work', '--goal', 'Shared outcome')
+        self.board('add', 'Second', '--deliverable', 'second', '--goal', 'Shared outcome')
+        implicit, = self.board('goal', 'list')['goals']
+        self.board('goal', 'create', 'Example', '--id', 'example')
+        self.board('goal', 'attach', 'example', 'work')
+        self.assertIn(implicit['id'], json.loads(self.state_file().read_text())['goals'])
+        self.board('goal', 'attach', 'example', 'second')
+        self.assertEqual(set(json.loads(self.state_file().read_text())['goals']), {'example'})
+        self.assertEqual([goal['id'] for goal in self.board('goal', 'list')['goals']], ['example'])
+
+    def test_parked_owner_lint_requires_recorded_owner_wait(self):
+        self.board('goal', 'create', 'Example', '--id', 'example')
+        self.board('add', 'Work', '--deliverable', 'work', '--goal-id', 'example')
+        self.board('goal', 'park', 'example', '--reason', 'Waiting for owner approval')
+        self.assertNotIn('parked_for_owner', {row['code'] for row in self.board('lint')['findings']})
+        question = self.board('ask', 'work', 'Approve this?')['question']
+        self.board('with-owner', 'work', question['id'])
+        finding, = [row for row in self.board('lint')['findings'] if row['code'] == 'parked_for_owner']
+        self.assertEqual(finding['goal_id'], 'example')
+        self.assertFalse(any('board ask' in fix for fix in finding['fixes']))
+
+    def test_lint_does_not_ask_for_existing_owner_question(self):
+        self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Owner to approve the plan')
+        self.board('add', 'Work', '--deliverable', 'work', '--goal-id', 'example')
+        self.board('ask', 'work', 'Could you approve the plan?')
+        self.assertNotIn('owner_todo_without_wait', {row['code'] for row in self.board('lint')['findings']})
+
+    def test_stale_nudges_when_all_steps_are_done_but_deliverable_is_open(self):
+        result = self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Review the draft')
+        self.board('add', 'Work', '--deliverable', 'work', '--goal-id', 'example')
+        self.board('start', 'work', '--next', 'Record outcome')
+        self.board('goal', 'step', 'complete', 'example', result['goal']['steps'][0]['id'])
+        finding, = [row for row in self.board('check', '--stale')['findings']
+                    if row['code'] == 'goal_step_deliverable_mismatch']
+        self.assertEqual(finding['goal_id'], 'example')
+        output = self.run_cmd(CLI, 'board', 'check', '--stale', '--brief').stdout
+        self.assertIn('All goal steps are complete. Review open deliverables work', output)
 
     def test_live_goal_with_planned_deliverable_is_not_paused(self):
         self.board('goal', 'create', 'Active work', '--id', 'active', '--step', 'Finish work')
@@ -1341,11 +1541,11 @@ elif verb == 'logs':
                     for goal in self.board('goal', 'list')['goals']}
         self.board('goal', 'create', 'Named', '--id', 'named')
         self.board('goal', 'create', 'Later', '--id', 'later')
+        self.board('goal', 'step', 'add', implicit['superseded'], 'Old step')
         self.board('goal', 'attach', 'named', 'superseded')
         self.board('goal', 'attach', 'named', 'unparked')
         for identifier in (implicit['superseded'], implicit['attached'], 'later'):
             self.board('goal', 'park', identifier, '--reason', 'Deferred')
-        self.board('goal', 'step', 'add', implicit['superseded'], 'Old step')
         path = self.state_file()
         saved = json.loads(path.read_text())
         for goal in saved['goals'].values():
@@ -1354,7 +1554,7 @@ elif verb == 'logs':
 
         leftovers = implicit['superseded']
         self.assertEqual({goal['id'] for goal in self.board('check', 'stale')['goals']},
-                         {implicit['attached'], implicit['unparked'], 'named', 'later'})
+                         {'named'})
         listed = {goal['id']: goal for goal in self.board('goal', 'list')['goals']}
         self.assertTrue(listed[leftovers]['implicit'])
         self.assertEqual(listed[leftovers]['deliverables'], [])
@@ -1561,7 +1761,7 @@ elif verb == 'logs':
             return goal['id']
 
         identifier = age_goal()
-        self.assertNotIn(identifier, {goal['id'] for goal in self.board('check', 'stale')['goals']})
+        self.assertNotIn(identifier, {goal['id'] for goal in self.board('check', 'stale').get('goals', [])})
         self.assertTrue(self.board('goal', 'list')['goals'][0]['scheduled_only'])
         counts = self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories']
         self.assertEqual(counts[0]['count'], 0)

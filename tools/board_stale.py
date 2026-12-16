@@ -218,7 +218,7 @@ def goal_findings(data):
     for members, items in store.goal_groups(data):
         goal = store.combined_goal(members, items)
         items = list(items)
-        if not items or not goal['steps']:
+        if goal['parked'] or not items or not goal['steps']:
             continue
         remaining = [step['id'] for step in store.project_steps(goal['steps'], items)
                      if step['completed_at'] is None]

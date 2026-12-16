@@ -396,6 +396,8 @@ test("goal sidebar hides empty implicit goals and preserves deliberately parked 
   }
   const leftover = localRepo(await list()).goals.find(({ implicit }) => implicit)!;
   f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  // An implicit goal with a recorded hold survives detaching its last deliverable.
+  f.cli(f.repo, "goal", "park", leftover.id, "--reason", "Superseded");
   f.cli(f.repo, "goal", "attach", "release", "work");
   f.cli(f.repo, "with-owner", "work", "q-rate");
   f.cli(f.repo, "goal", "create", "Later", "--id", "later");
@@ -409,7 +411,6 @@ test("goal sidebar hides empty implicit goals and preserves deliberately parked 
   const before = goalOverview(await list(true), Date.now());
   const beforeLocal = before.groups.find(({ repo }) => repo.repository_key === f.target.repositoryKey)!;
   assert.ok(!beforeLocal.rows.some(({ goal }) => goal.id === leftover.id));
-  f.cli(f.repo, "goal", "park", leftover.id, "--reason", "Superseded");
   assert.ok(localRepo(await list()).goals.some(({ id }) => id === leftover.id));
   const sidebar = await list(true);
   assert.ok(!localRepo(sidebar).goals.some(({ id }) => id === leftover.id));
@@ -2090,6 +2091,17 @@ test("scheduled-only goals show their activation and explicit next work stays vi
   assert.equal(goal.deliverables[0].next, "Implement validation");
   assert.equal(hasCurrentWork(goal.deliverables[0]), true);
   assert.equal(goalStatusLabel(goal), "Idle · 0h");
+});
+
+test("CLI list, show, and goal list share the same deliverable record", async (t) => {
+  const f = await fixture(t);
+  const cli = await BoardCli.forRequest();
+  const { item } = await cli.show(f.repo, "work");
+  assert.deepEqual((await cli.list(f.repo, "work")).items, [item]);
+  assert.deepEqual((await cli.goals(f.repo)).goals[0].deliverables, [item]);
+  const global = (await cli.listAll("work")).repositories
+    .find(({ repository_key }) => repository_key === item.repository_key);
+  assert.deepEqual(global?.items, [item]);
 });
 
 test("Queue summaries use scoped goal projections without losing deliverable titles", async (t) => {

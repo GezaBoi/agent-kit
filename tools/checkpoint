@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write or validate a JSON checkpoint (successor handoff or post-compaction re-read); never accept a missing safety prelude."""
+"""Read, write or edit a handoff checkpoint with a full safety prelude."""
 import os, sys
 if sys.version_info < (3, 11):
     if 'AGENT_KIT_PY_REEXEC' not in os.environ:
@@ -10,10 +10,13 @@ if sys.version_info < (3, 11):
     sys.stderr.write(f'agent-kit needs Python 3.11+ (found {sys.version_info.major}.{sys.version_info.minor} at {sys.executable}); set AGENT_KIT_PYTHON or put Python 3.11+ on PATH\n'); sys.exit(2)
 os.environ.pop('AGENT_KIT_PY_REEXEC', None)
 import argparse
+import fcntl
 import json
 from pathlib import Path
 import tempfile
 FIELDS = ('safety_prelude', 'objective', 'approved_scope', 'acceptance_criteria', 'repository', 'branch', 'head', 'decisions', 'remaining', 'findings', 'questions', 'authority', 'verification')
+TEXT_FIELDS = ('safety_prelude', 'objective', 'repository', 'branch', 'head', 'authority')
+LIST_FIELDS = tuple(field for field in FIELDS if field not in TEXT_FIELDS)
 def validate(data):
     if not isinstance(data, dict): raise ValueError('checkpoint must be an object')
     missing = [k for k in FIELDS if k not in data]
@@ -22,26 +25,72 @@ def validate(data):
         raise ValueError('safety_prelude must contain the full nonempty safety text')
     for key in ('objective', 'repository', 'branch', 'head', 'authority'):
         if not isinstance(data[key], str) or not data[key].strip(): raise ValueError(key + ' must be nonempty text')
-    for key in ('approved_scope', 'acceptance_criteria', 'decisions', 'remaining', 'findings', 'questions', 'verification'):
+    for key in LIST_FIELDS:
         if not isinstance(data[key], list): raise ValueError(key + ' must be a list')
     return data
 
+def read(path):
+    return validate(json.loads(path.read_text()))
+
+
+def save(path, data):
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.checkpoint-')
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(validate(data), stream, indent=2)
+            stream.write('\n')
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def main():
-    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='action', required=True)
-    sub.add_parser('schema')
-    for name in ('write','validate'):
-        s=sub.add_parser(name); s.add_argument('path', type=Path)
-    a=p.parse_args()
-    if a.action=='schema': print(json.dumps({k: ('' if k in ('safety_prelude','objective','repository','branch','head','authority') else []) for k in FIELDS}, indent=2)); return
-    data=validate(json.loads(sys.stdin.read() if a.action=='write' else a.path.read_text()))
-    if a.action=='write':
-        a.path.parent.mkdir(parents=True,exist_ok=True)
-        fd,tmp=tempfile.mkstemp(dir=a.path.parent, prefix='.checkpoint-')
-        try:
-            with os.fdopen(fd,'w') as f: json.dump(data,f,indent=2); f.write('\n')
-            os.replace(tmp,a.path)
-        finally:
-            if os.path.exists(tmp): os.unlink(tmp)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('schema', help='print an empty checkpoint template')
+    actions = {
+        'write': 'replace the checkpoint with a complete JSON object from standard input',
+        'validate': 'check an existing file',
+        'read': 'validate and print an existing checkpoint as JSON',
+        'append': 'append one JSON value to a checkpoint list field',
+        'update': 'replace named fields using a partial JSON object from standard input',
+    }
+    for action, description in actions.items():
+        command = commands.add_parser(action, help=description, description=description)
+        command.add_argument('path', type=Path, help='checkpoint file')
+        if action == 'append':
+            command.add_argument('field', choices=LIST_FIELDS)
+            command.add_argument('value', metavar='JSON', help='one value to append, quoted as shell input')
+    args = parser.parse_args()
+    if args.action == 'schema':
+        print(json.dumps({field: '' if field in TEXT_FIELDS else [] for field in FIELDS}, indent=2))
+        return
+    if args.action in ('read', 'validate'):
+        data = read(args.path)
+        print(json.dumps(data, indent=2) if args.action == 'read' else 'valid checkpoint')
+        return
+    if args.action == 'append':
+        value = json.loads(args.value)
+    else:
+        value = json.load(sys.stdin)
+    if args.action == 'write':
+        validate(value)
+        args.path.parent.mkdir(parents=True, exist_ok=True)
+    elif args.action == 'update':
+        if not isinstance(value, dict):
+            raise ValueError('update requires a JSON object')
+        if unknown := value.keys() - set(FIELDS):
+            raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}. Valid fields: {', '.join(FIELDS)}")
+    lock = args.path.with_name(args.path.name + '.lock')
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        data = value if args.action == 'write' else read(args.path)
+        if args.action == 'append':
+            data[args.field].append(value)
+        elif args.action == 'update':
+            data.update(value)
+        save(args.path, data)
     print('valid checkpoint')
 if __name__=='__main__':
     try: main()
