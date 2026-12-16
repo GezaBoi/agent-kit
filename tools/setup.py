@@ -530,6 +530,7 @@ class Guide:
 
     def enroll(self, common):
         runner = self.sync_runner
+        self.repo = runner.registration_checkout(self.repo, common)
         version = 'v' + (ROOT / 'VERSION').read_text().strip()
         if not runner.git(ROOT, 'rev-parse', '--verify', f'refs/tags/{version}^{{commit}}', check=False):
             raise ValueError(f'Local release tag {version} is missing. Fetch it in the agent-kit checkout and rerun setup.')

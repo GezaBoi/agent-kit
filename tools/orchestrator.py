@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in ('', None):
     sys.path.insert(0, str(ROOT))
 from generate import orchestrator_options, validate_overlay  # noqa: E402
-from tools.machine import config_dir, impeccable_policy, project_context  # noqa: E402
+from tools.machine import config_dir, impeccable_policy, project_context, registry_path  # noqa: E402
 from tools.agents import agent_id  # noqa: E402
 from tools.board_store import board_directory, ensure_private, git, repository_key  # noqa: E402
 
@@ -33,7 +33,7 @@ class PaseoStartError(ValueError):
 
 
 def installation(context, nontechnical):
-    registry = config_dir()/'repos.toml'
+    registry = registry_path()
     entry = tomllib.loads(registry.read_text()).get('repos', {}).get(context['id']) if registry.exists() else None
     enrolled = bool(entry and context['overlay'])
     if not enrolled and not nontechnical:

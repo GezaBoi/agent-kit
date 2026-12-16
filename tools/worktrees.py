@@ -81,6 +81,8 @@ def worktrees(repo, *, include_main=False):
 
 
 def repository_overlay(repo):
+    if not repo.is_dir():
+        raise ValueError(f'checkout is missing or is not a directory: {repo}')
     # A branch-local shared configuration cannot opt the repository back in.
     common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()).resolve()
     if git(common, 'rev-parse', '--is-bare-repository').stdout.strip() == 'true':
@@ -1447,10 +1449,16 @@ def expected_worktree(value):
     return row
 
 
-def parser(abandoned=False):
-    p = argparse.ArgumentParser(prog='agent-kit worktrees'+(' archive' if abandoned else ''),
-                                description=__doc__, allow_abbrev=False,
-                                epilog=None if abandoned else 'Set or clear a hold with worktrees keep-until --help.')
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def parser(abandoned=False, *, as_json=False):
+    parser_type = JsonArgumentParser if as_json else argparse.ArgumentParser
+    p = parser_type(prog='agent-kit worktrees'+(' archive' if abandoned else ''),
+                    description=__doc__, allow_abbrev=False,
+                    epilog=None if abandoned else 'Set or clear a hold with worktrees keep-until --help.')
     p.add_argument('repo', type=Path, metavar='PATH' if abandoned else 'REPO')
     p.add_argument('--json', action='store_true')
     p.add_argument('--disposable-details', action='store_true', help='include disposable ignored paths in JSON')
@@ -1483,6 +1491,19 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ['keep-until']:
         return keep_until(argv[1:])
+    options = argv[:argv.index('--')] if '--' in argv else argv
+    as_json = '--json' in options and argv[:1] != ['evacuate']
+    try:
+        return run_cli(argv, as_json)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if not as_json:
+            raise
+        print(json.dumps({'error': str(exc), 'worktrees': [], 'warnings': []}))
+        print(f'agent-kit: {exc}', file=sys.stderr)
+        return 2
+
+
+def run_cli(argv, as_json):
     evacuation = bool(argv and argv[0] == 'evacuate')
     if evacuation:
         from .evacuate import evacuate
@@ -1506,7 +1527,7 @@ def main(argv=None):
         print(info.get('evidence', info['action']))
         return int(bool(info['blockers']))
     abandoned = bool(argv and argv[0] == 'archive')
-    p = parser(abandoned)
+    p = parser(abandoned, as_json=as_json)
     args = p.parse_args(argv[1:] if abandoned else argv)
     if abandoned:
         if not args.reason.strip():

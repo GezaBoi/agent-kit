@@ -79,6 +79,8 @@ print(json.dumps(data[key]))
             'PYTHONDONTWRITEBYTECODE': '1',
         }
         self.enterContext(patch.dict(os.environ, self.env))
+        os.environ.pop('AGENT_KIT_LAUNCHED_BY_RUNNER', None)
+        os.environ.pop('AGENT_KIT_CONFIG_HOME', None)
         self.paths, self.backups = machine_setup.locations()
         self.discovery()
 

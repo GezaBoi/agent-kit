@@ -1,6 +1,18 @@
 """Resolve a machine registry entry to its repository's primary worktree."""
 from pathlib import Path
+import os
 import subprocess
+import tempfile
+
+
+def transient_checkout(path):
+    path = Path(path).resolve()
+    roots = [Path('/tmp'), Path('/private/tmp'), Path(tempfile.gettempdir()),
+             Path(os.environ.get('PASEO_HOME') or Path.home()/'.paseo')/'worktrees']
+    if tmpdir := os.environ.get('TMPDIR'):
+        roots.append(Path(tmpdir))
+    return (any(path.is_relative_to(root.resolve()) for root in roots)
+            or any(pair == ('.paseo', 'worktrees') for pair in zip(path.parts, path.parts[1:])))
 
 
 def registered_root(common, registered, fallback=None):

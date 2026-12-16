@@ -888,6 +888,17 @@ esac
         self.assertEqual(updated['last_check_in']['status'], 'queued')
         self.assertGreater(datetime.fromisoformat(updated['next_check_in_at']), datetime.now(timezone.utc))
 
+    def test_question_digest_defaults_to_three_days(self):
+        from unittest.mock import patch
+        from tools import board_reminders
+
+        with patch.object(board_reminders.store, 'work_board_settings', return_value={}):
+            days, _, _ = board_reminders.settings()
+        self.assertEqual(days, 3)
+        with patch.object(board_reminders.store, 'work_board_settings',
+                          return_value={'question_reminder_days': 4}):
+            self.assertEqual(board_reminders.settings()[0], 4)
+
     def test_aged_owner_waits_send_one_digest_after_quiet_hours(self):
         self.board('add', 'Two approvals')
         for index, description in enumerate(('Approve delivery timing?', 'Approve the printed guide?')):

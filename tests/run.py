@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Run agent-kit's fast, full, or affected Python test suite."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 sys.path.insert(0, str(ROOT))
+
+from tools.release_gate import isolated_test_registry
 
 # Keep the default focused on local logic. Full discovery also exercises the
 # clone/sync/release matrices, provider processes and timeout/recovery paths.
@@ -78,6 +82,7 @@ def main():
     mode.add_argument('--affected', metavar='BASE', help='select tests for changes since a Git base')
     parser.add_argument('--list', action='store_true', help='list selected modules without running them')
     parser.add_argument('-v', '--verbose', action='store_true')
+    parser.add_argument('-q', '--quiet', action='store_true')
     args = parser.parse_args()
     available = {path.name for path in TESTS.glob('test_*.py')}
     if args.full:
@@ -95,12 +100,18 @@ def main():
         for name in sorted(selected):
             print(name)
         return 0
-    loader = unittest.TestLoader()
-    if selected == available:
-        suite = loader.discover(str(TESTS))
-    else:
-        suite = unittest.TestSuite(loader.discover(str(TESTS), pattern=name) for name in sorted(selected))
-    result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
+    with isolated_test_registry() as (isolated_env, violation):
+        with patch.dict(os.environ, isolated_env):
+            loader = unittest.TestLoader()
+            if selected == available:
+                suite = loader.discover(str(TESTS))
+            else:
+                suite = unittest.TestSuite(loader.discover(str(TESTS), pattern=name) for name in sorted(selected))
+            verbosity = 0 if args.quiet else 2 if args.verbose else 1
+            result = unittest.TextTestRunner(verbosity=verbosity).run(suite)
+        if violation.exists():
+            print('Tests attempted to access the machine registry', file=sys.stderr)
+            return 1
     return 0 if result.wasSuccessful() else 1
 
 
