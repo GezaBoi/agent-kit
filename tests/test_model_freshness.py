@@ -36,7 +36,7 @@ class ModelFreshnessTests(unittest.TestCase):
 
     def provider_rows(self, home, command, provider=None, *, key):
         if command == 'ls':
-            return [{'id': provider} for provider in self.catalogs]
+            return [{'id': provider, 'status': 'available'} for provider in self.catalogs]
         rows = self.catalogs.get(provider)
         return [{'id': model, 'thinkingOptionIds': ['high']} for model in rows] if rows is not None else None
 
@@ -226,13 +226,16 @@ class ModelFreshnessTests(unittest.TestCase):
         self.assertEqual(mutations, ['create', 'delete'])
         self.assertEqual(schedules, [{'id': 'unrelated', 'name': 'operator-schedule'}])
 
-    def test_scheduler_ignores_cheaper_disabled_provider_with_cached_catalog(self):
+    def test_scheduler_ignores_cheaper_unavailable_providers_with_cached_catalogs(self):
         self.catalogs['claude'] = ['claude-haiku-4-5']
 
-        def discovery(home, command, provider=None, *, key):
-            if command == 'ls':
-                return [{'id': 'codex', 'enabled': False}, {'id': 'claude', 'status': 'available'}]
-            return self.provider_rows(home, command, provider, key=key)
+        for fields in ({'enabled': False}, {'status': 'loading'}, {'status': 'pending', 'available': True}):
+            with self.subTest(fields=fields):
+                def discovery(home, command, provider=None, *, key):
+                    if command == 'ls':
+                        return [{'id': 'codex', **fields}, {'id': 'claude', 'status': 'available'}]
+                    return self.provider_rows(home, command, provider, key=key)
 
-        with patch.object(machine_setup, 'paseo_rows', side_effect=discovery):
-            self.assertEqual(model_schedule.cheap_model(self.paths['paseo'].parent), ('claude', 'claude-haiku-4-5'))
+                with patch.object(machine_setup, 'paseo_rows', side_effect=discovery):
+                    self.assertEqual(model_schedule.cheap_model(self.paths['paseo'].parent),
+                                     ('claude', 'claude-haiku-4-5'))

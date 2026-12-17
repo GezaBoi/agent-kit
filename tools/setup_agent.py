@@ -873,14 +873,7 @@ def preflight(guide):
     except ValueError:
         return stop('Paseo provider availability could not be verified. Check provider setup and rerun preflight.')
     for name in machine_setup.PROVIDERS:
-        matching = [row for row in rows if row.get('provider', row.get('id')) == name]
-        pending = any(str(row.get('status', '')).lower() in ('loading', 'pending') for row in matching)
-        available = not pending and any(
-            machine_setup.advertised(row) and (
-                row.get('available') is True or str(row.get('status', '')).lower() in ('available', 'ready')
-            )
-            for row in matching
-        )
+        available, pending = machine_setup.provider_availability(rows, name)
         result['providers'].append({'id': name, 'available': available, 'pending': pending,
                                     'cli_available': shutil.which(name) is not None})
     if not any(provider['available'] for provider in result['providers']):

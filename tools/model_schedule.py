@@ -36,13 +36,12 @@ def save(path, data, before=None):
 
 
 def cheap_model(home):
-    providers = setup.paseo_rows(home, 'ls', key='providers')
-    available = {provider for provider in setup.PROVIDERS if any(
-        row.get('provider', row.get('id')) == provider and setup.advertised(row)
-        for row in providers or []
-    )}
+    providers = setup.paseo_rows(home, 'ls', key='providers') or []
     prices = []
-    for provider in sorted(available):
+    for provider in setup.PROVIDERS:
+        available, _ = setup.provider_availability(providers, provider)
+        if not available:
+            continue
         for model in freshness.catalog(home, provider) or {}:
             rate = standard_prices(provider, model)
             if rate:

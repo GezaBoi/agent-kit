@@ -113,6 +113,18 @@ def advertised(row):
             and str(row.get('status', '')).lower() not in UNAVAILABLE)
 
 
+def provider_availability(rows, provider):
+    matching = [row for row in rows if row.get('provider', row.get('id')) == provider]
+    pending = any(str(row.get('status', '')).lower() in ('loading', 'pending') for row in matching)
+    available = not pending and any(
+        advertised(row) and (
+            row.get('available') is True or str(row.get('status', '')).lower() in ('available', 'ready')
+        )
+        for row in matching
+    )
+    return available, pending
+
+
 def bounded_stdout(command, env):
     deadline = time.monotonic() + DISCOVERY_TIMEOUT
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
