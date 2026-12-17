@@ -2,7 +2,7 @@
 # replace individual role entries without changing the shipped defaults.
 [profiles.Orchestrator]
 claude = "opus"
-codex = "gpt-6.2-astra"
+codex = "gpt-6.3-astra"
 mixed = "claude"
 thinking = "high"
 
@@ -26,8 +26,14 @@ thinking = "medium"
 
 [profiles."Risk Reviewer"]
 claude = "opus"
-codex = "gpt-6.2-astra"
+codex = "gpt-6.3-astra"
 mixed = "codex"
+thinking = "high"
+
+[profiles.Advisor]
+claude = "claude-fable-5-2"
+codex = "gpt-6.3-astra"
+mixed = "claude"
 thinking = "high"
 
 [profiles.Scout]
@@ -52,6 +58,7 @@ thinking = "medium"
 opus = ["sonnet", "haiku"]
 sonnet = ["opus", "haiku"]
 haiku = ["sonnet", "opus"]
+fable = ["opus", "sonnet", "haiku"]
 
 [fallbacks.codex]
 chain = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.4"]

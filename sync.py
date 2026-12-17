@@ -717,12 +717,18 @@ def main(argv=None):
     p, _ = command_parser()
     a=p.parse_args(args)
     if a.action=='sync':
+        from tools.model_schedule import reconcile_note
         if a.release_guard:
             from tools.release_rollout import guarded_sync
             if a.mode or a.overlay or not a.version:
                 raise ValueError('release guard requires an explicit version and registered configuration')
-            return guarded_sync(a.repo, a.source, a.version, *a.release_guard)
-        sync(a.repo,a.mode,a.version,a.source,a.overlay)
+            status = guarded_sync(a.repo, a.source, a.version, *a.release_guard)
+            if status:
+                return status
+        else:
+            sync(a.repo,a.mode,a.version,a.source,a.overlay)
+        if note := reconcile_note():
+            print(f'Model freshness: {note}', file=sys.stderr)
     elif a.action=='doctor': return doctor(a.repo)
     elif a.action=='registry': prune_registry(a.apply)
     elif a.action=='link':

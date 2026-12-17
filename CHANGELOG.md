@@ -1,5 +1,8 @@
 # Unreleased
 
+- Check installed role profiles weekly for same-family model upgrades, with price approval on Work Board and backup and rollback for eligible updates.
+- Refresh shipped model routing, pricing and context limits, and report available models that need table or default updates.
+
 - Define the Work Board file and CLI JSON contract in one schema, with generated plugin types and structured owner and answer attribution on reads.
 - Load universal project rules and one assigned role skill in Claude Code and Codex. Existing shared and private projects get role routing on sync.
 - Keep kit release sync results and shared-mode adoption reminders in the release operator's summary without waking project agents.

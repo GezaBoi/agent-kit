@@ -797,10 +797,19 @@ class BuiltinSteps:
         path = self.guide.managed_path(self.runner.SETUP_MARKER)
         before = machine_setup.snapshot(path)
         change = machine_setup.Change(path, before, RELOAD_MARKER) if before.data is None else None
-        return self.file_step(summary, change, {
-            'effect': 'Dismiss the first-install hint.',
+        step = self.file_step(summary, change, {
+            'effect': 'Dismiss the first-install hint and reconcile the weekly model check unless opted out.',
             'recovery': 'Remove the setup-completed marker from the local agent-kit configuration directory.',
         })
+        if step.run is None:
+            return step
+
+        def finish():
+            from tools.model_schedule import reconcile_note
+            result = step.run()
+            return {**result, 'model_schedule': reconcile_note()}
+
+        return Step(step.summary, step.state, step.review, step.fingerprint, finish)
 
 
 def preflight(guide):

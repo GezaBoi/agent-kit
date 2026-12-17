@@ -378,6 +378,7 @@ class Guide:
             actions.append('Refresh the machine-setup preview, apply the approved plan, and save a rollback backup.'
                            + (' ' + self.reload_detail(machine_plan=True) if self.machine_preview['reload_required'] else ''))
         actions.extend(f'Link {target} to {source}.' for _, source, target in self.skill_links)
+        actions.append('Reconcile the weekly model check unless opted out in machine.toml.')
         if not os.path.lexists(self.managed_path(self.sync_runner.SETUP_MARKER)):
             actions.append('Record that guided machine setup was reviewed and dismiss the first-install hint.')
         actions.append('Optionally set up a Git project, create or reuse a local workspace, and start its orchestrator.')
@@ -512,6 +513,11 @@ class Guide:
             with machine_setup.machine_lock():
                 if not os.path.lexists(path):
                     machine_setup.atomic_write(path, machine_setup.Snapshot(b'1\n', 0o600), machine_setup.ABSENT)
+
+    def model_schedule(self):
+        from tools.model_schedule import reconcile_note
+        if note := reconcile_note():
+            print(f'Model freshness: {note}')
 
     def local_workspace(self, repo=None):
         repo = self.repo if repo is None else repo
@@ -657,6 +663,7 @@ class Guide:
             ('Work Board', self.work_board), ('Machine profiles', self.machine_profiles),
             ('Claude skills', self.install_skills),
             ('Setup marker', self.record_completion), ('Project', self.project),
+            ('Weekly model check', self.model_schedule),
         )
         try:
             for name, stage in stages:

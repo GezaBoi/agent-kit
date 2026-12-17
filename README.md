@@ -2,8 +2,8 @@
 
 Portable operating rules and notification tools for coding agents. Python 3.11+
 standard library, Git and POSIX shell; no package installation required. Optional
-integrations: GitHub CLI for PR watching, Paseo CLI for notifications. No profiles,
-daemons, LaunchAgents or project rollout are installed automatically.
+integrations: GitHub CLI for PR watching, Paseo CLI for notifications and weekly
+model checks.
 
 ## Platforms and prerequisites
 
@@ -66,8 +66,7 @@ Shared mode produces project files you can review and commit.
 `--overlay /path/to/agent-kit.toml` supplies project-specific rules. Without it,
 first sync uses `core/templates/agent-kit.toml`; edit its safety prelude and gate
 commands before real adoption. Later syncs reuse the chosen mode, pin and overlay.
-`--source /path/to/release-repository` selects a local tagged source. Sync does not
-fetch, commit, push, merge, deploy or invoke project gates.
+`--source /path/to/release-repository` selects a local tagged source.
 
 The machine-local registry is `~/.config/agent-kit/repos.toml`, keyed by the
 absolute common Git directory (so all worktrees share one choice). Mode, tag,
@@ -88,6 +87,48 @@ overlay is missing.
 complete kit directories, for isolated machines/tests. Releases live at
 `~/.local/share/agent-kit/<tag>-<content-hash>/`, with commit and per-file SHA-256
 hashes in `MANIFEST.json`. Modified installed/vendored releases fail validation.
+
+## Weekly model checks
+
+Guided setup and sync through the installed kit reconcile one weekly schedule
+for the local Paseo daemon. It runs Mondays at 07:00 UTC. The schedule uses the
+cheapest supported model with a known price and an available catalog. Its fresh
+agent runs one local command with the permissions needed to update the machine
+configuration, then archives the run. The command defers writes and reloads if
+another Paseo agent is active or agent status is unavailable.
+
+```sh
+agent-kit machine-setup --check-models
+agent-kit machine-setup --check-models --apply
+agent-kit machine-setup --model-report
+```
+
+The check lists newer advertised models in each profile’s family, missing price
+or context entries, and proposals for shipped routing pins. Runtime checks leave
+shipped kit files alone. Apply updates the model IDs, saves a private backup, and
+reloads Paseo. When reload fails, the transaction restores the previous config.
+
+Set these machine-local options in `~/.config/agent-kit/machine.toml`:
+
+```toml
+[model_freshness]
+weekly = true
+price_policy = "ask-first"
+# board_repo = "/absolute/path/to/example-project"
+```
+
+With `ask-first`, an increase in any known standard price component or an
+unknown price holds the upgrade. Review the old and new rates in the current
+preview. To approve a specific held candidate, rerun with
+`--check-models --apply --expect-plan PLAN_ID --approve-upgrade PROVIDER:OLD:NEW`.
+The machine-wide `price_policy = "allow"` opts into higher and unknown prices.
+Set `weekly = false` and rerun setup or sync to remove the managed schedule.
+
+Held upgrades and pricing or context gaps appear under **Waiting on you** on
+the kit repository’s Work Board, when it has one. Set `board_repo` to choose
+another board. Each held candidate is recorded once. If no board is configured,
+changed findings appear in the schedule log. The latest report is available
+locally through `--model-report`.
 
 ## Merge train
 

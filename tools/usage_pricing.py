@@ -21,6 +21,43 @@ _CODEX_COMPARISONS = {
     "gpt-6.2-sol": (2e-6, .1e-6, 2.5e-6, 10e-6),
     "gpt-6.2-astra": (8e-6, .8e-6, 10e-6, 40e-6),
 }
+# Current standard, short-context list prices in USD per million tokens.
+# Keep these separate from historical usage comparisons.
+_STANDARD_PRICES = {
+    ("codex", "gpt-6.3-astra"): (8, .40, 10, 20, 40),
+    ("codex", "gpt-6.2-astra"): (8, .40, 10, 20, 40),
+    ("codex", "gpt-6.2-sol"): (2, .10, 2.5, 5, 10),
+    ("codex", "gpt-6.1-terra"): (1, .05, 1.25, 2.5, 5),
+    ("codex", "gpt-6-luna"): (.10, .01, .125, .25, .50),
+    ("claude", "claude-fable-5-2"): (8, .20, 10, 16, 40),
+    ("claude", "claude-fable-5-1"): (10, .25, 12.5, 20, 50),
+    ("claude", "claude-fable-5"): (10, 1, 12.5, 20, 50),
+    ("claude", "claude-opus-5-5"): (4, .20, 5, 8, 20),
+    ("claude", "claude-opus-5"): (5, .50, 6.25, 10, 25),
+    ("claude", "claude-sonnet-5-5"): (2, .10, 2.5, 4, 10),
+    ("claude", "claude-sonnet-5"): (2, .20, 2.5, 4, 10),
+    ("claude", "claude-haiku-5-5"): (.10, .01, .125, .20, .50),
+    ("claude", "claude-haiku-4-5"): (1, .10, 1.25, 2, 5),
+}
+# The higher Haiku 5.5 input tier applies above 100k input tokens.
+_LONG_STANDARD_PRICES = {
+    ("claude", "claude-haiku-5-5"): (.50, .05, .625, 1, 2.50),
+    ("codex", "gpt-6.3-astra"): (16, .80, 20, 40, 80),
+    ("codex", "gpt-6.2-astra"): (16, .80, 20, 40, 60),
+    ("codex", "gpt-6.2-sol"): (4, .20, 5, 10, 20),
+    ("codex", "gpt-6.1-terra"): (2, .10, 2.5, 5, 10),
+    ("codex", "gpt-6-luna"): (.20, .02, .25, .50, 1),
+}
+
+
+def standard_prices(provider, model):
+    key = (provider, model)
+    if key not in _STANDARD_PRICES:
+        return None
+    return {
+        "standard": dict(zip(_RATE_KEYS, _STANDARD_PRICES[key])),
+        "long": dict(zip(_RATE_KEYS, _LONG_STANDARD_PRICES.get(key, _STANDARD_PRICES[key]))),
+    }
 # Standard API comparison rates from the MiniMax API Pricing Overview.
 _MINIMAX_COMPARISONS = {
     "minimax-m3": (.30e-6, .06e-6, 1.20e-6),
@@ -101,6 +138,11 @@ def _model_rates(provider, model, rates, input_length):
         for component, value in zip(("input", "cache_read", "cache_write", "output"),
                                     _CODEX_COMPARISONS[bare_model]):
             resolved.setdefault(component, ComponentRate(value, "list-price-estimate", bare_model, True))
+    elif (provider, bare_model) in _STANDARD_PRICES:
+        tier = _LONG_STANDARD_PRICES if input_length > (100_000 if provider == "claude" else 272_000) else {}
+        key = (provider, bare_model)
+        for component, value in zip(_RATE_KEYS, tier.get(key, _STANDARD_PRICES[key])):
+            resolved.setdefault(component, ComponentRate(value / 1e6, "list-price-estimate", bare_model, True))
     elif bare_model in _MINIMAX_COMPARISONS:
         # The long-context comparison tier applies to the whole call. Apply
         # its multiplier only to built-in rates because configured rates may

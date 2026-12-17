@@ -31,10 +31,11 @@ STAMP = re.compile(r'\d{8}T\d{6}\.\d{6}Z')
 # https://learn.chatgpt.com/docs/models
 CLAUDE_NATIVE_1M = {
     'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-7',
-    'claude-sonnet-5', 'claude-haiku-5-5',
+    'claude-sonnet-5', 'claude-haiku-5-5', 'claude-sonnet-5-5',
+    'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2',
 }
 CODEX_DEFAULT_WINDOWS = {
-    'gpt-6.2-astra': 272_000, 'gpt-6.2-sol': 500_000, 'gpt-6.1-sol': 500_000,
+    'gpt-6.3-astra': 272_000, 'gpt-6.2-astra': 272_000, 'gpt-6.2-sol': 500_000, 'gpt-6.1-sol': 500_000,
 }
 UNAVAILABLE = {'unavailable', 'disabled', 'not-installed', 'not installed', 'error'}
 THINKING = ('high', 'medium', 'low')
@@ -197,15 +198,35 @@ def models_for(home, provider, legacy_fallbacks):
 
 
 def claude_model(models, family, fallbacks):
+    from tools.model_freshness import version
+
+    preferred = family
+    if family in models:
+        return family, family
+    if parsed := version('claude', family):
+        family = parsed[0]
     for choice in (family, *fallbacks[family]):
-        for model in models:
-            if re.match(rf'^(?:claude-)?{choice}(?:$|[-\[])', model):
-                return model, choice
+        candidates = [(parsed[1:], model) for model in models
+                      if (parsed := version('claude', model)) and parsed[0] == choice]
+        if candidates or choice in models:
+            model = max(candidates)[1] if candidates else choice
+            return model, preferred if choice == family else choice
     raise SetupError(f'no available Claude model matches {family} or its configured fallback chain; '
                      'check Paseo model availability or update routing preferences')
 
 
 def codex_model(models, preferred, fallbacks):
+    from tools.model_freshness import version
+
+    parsed = version('codex', preferred)
+    if parsed:
+        compatible = [(candidate, model) for model in models
+                      if (candidate := version('codex', model)) and candidate[0] == parsed[0]]
+        if preferred in models:
+            return preferred, preferred
+        if compatible:
+            chosen = max(compatible)[1]
+            return chosen, chosen
     for model in (preferred, *fallbacks):
         if model in models:
             return model, model
@@ -267,6 +288,8 @@ def compact_limit(provider, window):
 
 
 def routing(home, preset, providers, *, require_catalog=False):
+    from tools.model_freshness import version
+
     try:
         defaults = tomllib.loads(ROUTING_FILE.read_text())
         machine_file = Path(os.environ.get('AGENT_KIT_CONFIG_HOME') or
@@ -285,8 +308,8 @@ def routing(home, preset, providers, *, require_catalog=False):
     legacy_fallbacks = defaults.get('legacy_catalog_fallbacks')
     if (not isinstance(claude_fallbacks, dict)
             or any(not isinstance(claude_fallbacks.get(family), list)
-                   or any(item not in ('opus', 'sonnet', 'haiku') for item in claude_fallbacks[family])
-                   for family in ('opus', 'sonnet', 'haiku'))
+                   or any(item not in ('opus', 'sonnet', 'haiku', 'fable') for item in claude_fallbacks[family])
+                   for family in ('opus', 'sonnet', 'haiku', 'fable'))
             or not isinstance(codex_fallbacks, dict)
             or not isinstance(codex_fallbacks.get('chain'), list)
             or any(not is_id(item) for item in codex_fallbacks['chain'])
@@ -322,7 +345,10 @@ def routing(home, preset, providers, *, require_catalog=False):
             provider = spec.get('mixed')
             if provider not in providers:
                 raise SetupError(f'invalid mixed provider preference for {role}; select an available Claude or Codex provider')
-        if provider == 'claude' and family not in ('opus', 'sonnet', 'haiku'):
+        parsed_claude = version('claude', family)
+        if provider == 'claude' and family not in claude_fallbacks and (
+            parsed_claude is None or parsed_claude[0] not in claude_fallbacks
+        ):
             raise SetupError(f'invalid Claude routing preference for {role}')
         if provider == 'codex' and not is_id(codex_preference):
             raise SetupError(f'invalid Codex routing preference for {role}')
@@ -739,7 +765,7 @@ def save_backup(directory, changes, preset):
     return manifest
 
 
-def apply(root, changes, result):
+def apply(root, changes, result, *, after_write=None):
     try:
         directory = reserve_backup(root, result)
         manifest = save_backup(directory, changes, result['preset'])
@@ -761,6 +787,8 @@ def apply(root, changes, result):
             except PublishConflict:
                 attempted.pop(name)
                 raise
+        if after_write is not None:
+            after_write()
         manifest['state'] = 'applied'
         save_manifest(directory, manifest)
     except DurabilityError:
@@ -931,6 +959,11 @@ def main(argv=None):
     operation.add_argument('--apply', action='store_true', help='write settings and create a private backup')
     operation.add_argument('--rollback', metavar='STAMP', help='restore a previous setup backup')
     parser.add_argument('--expect-plan', metavar='PLAN_ID', help='apply only the matching preview')
+    parser.add_argument('--check-models', action='store_true', help='preview or apply same-family model upgrades')
+    parser.add_argument('--approve-upgrade', action='append', default=[], metavar='PROVIDER:OLD:NEW',
+                        help='approve a specific held candidate from the matching model preview')
+    parser.add_argument('--scheduled-models', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--model-report', action='store_true', help='show the latest scheduled model check')
     parser.add_argument('--json', action='store_true', help='emit a machine-readable result')
     args = parser.parse_args(argv)
     action = 'rollback' if args.rollback is not None else 'apply' if args.apply else 'dry-run'
@@ -939,6 +972,36 @@ def main(argv=None):
         'backup_stamp': None, 'reload_required': False, 'proposed_values': {},
     }
     paths, root = locations()
+    if args.check_models or args.scheduled_models or args.model_report or args.approve_upgrade:
+        from tools import model_freshness, model_schedule
+        try:
+            if args.model_report:
+                if (args.check_models or args.scheduled_models or args.approve_upgrade or args.expect_plan
+                        or args.apply or args.dry_run or args.rollback or args.providers or args.preset != 'auto'):
+                    raise SetupError('--model-report must be used on its own')
+                return model_schedule.latest(paths['paseo'].parent, root, args.json)
+            if (not args.check_models or args.rollback or args.providers or args.preset != 'auto'
+                    or (args.scheduled_models and (not args.apply or args.expect_plan))
+                    or (args.approve_upgrade and not args.expect_plan)
+                    or (args.expect_plan is not None and
+                        (not args.apply or not re.fullmatch(r'[0-9a-f]{64}', args.expect_plan)))):
+                raise SetupError('model checks use --check-models [--apply [--expect-plan PLAN_ID '
+                                 '[--approve-upgrade PROVIDER:OLD:NEW]]]')
+            if args.scheduled_models:
+                return model_schedule.run(args, paths, root)
+            result = model_freshness.run(args, paths, root)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                model_freshness.print_report(result)
+            return 0 if result['ok'] else 2
+        except (ValueError, OSError, RecursionError) as error:
+            message = str(error) if isinstance(error, SetupError) else 'could not check models safely'
+            if args.json:
+                print(json.dumps({'ok': False, 'error': message}))
+            else:
+                print(message)
+            return 2
     changes = {}
     try:
         if args.expect_plan is not None and (not args.apply or not re.fullmatch(r'[0-9a-f]{64}', args.expect_plan)):
