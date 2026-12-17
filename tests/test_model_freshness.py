@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tools import board_store, machine_setup, model_freshness as freshness, model_schedule
+from tools.setup_agent import BuiltinSteps
 
 
 class ModelFreshnessTests(unittest.TestCase):
@@ -82,6 +84,13 @@ class ModelFreshnessTests(unittest.TestCase):
              'thinkingOptionId': 'high', 'extra': {'preserved': True}},
         ])
         self.assertTrue((self.root / result['backup_stamp'] / 'paseo.before').exists())
+        rollback = {'changed_files': []}
+        with machine_setup.machine_lock(), machine_setup.transaction_lock(self.root):
+            machine_setup.rollback(self.root, self.paths, result['backup_stamp'], rollback)
+        self.assertEqual(self.profiles()[1]['model'], 'claude-fable-5-1')
+        with patch.object(freshness, 'reload_profiles', return_value=True):
+            again = self.run_check(apply=True)
+        self.assertTrue(again['reloaded'])
 
     def test_exact_approval_and_failed_reload_restore_original_bytes(self):
         self.catalogs['codex'].append('gpt-6.4-astra')
@@ -99,6 +108,38 @@ class ModelFreshnessTests(unittest.TestCase):
         self.assertEqual(reload.call_count, 2)
         with self.assertRaisesRegex(machine_setup.SetupError, 'no longer matches'):
             self.run_check(apply=True, expect_plan=preview['plan_id'], approve_upgrade=[row['candidate']])
+        next_preview = self.run_check()
+        with patch.object(freshness, 'reload_profiles', return_value=True):
+            again = self.run_check(apply=True, expect_plan=next_preview['plan_id'],
+                                   approve_upgrade=[row['candidate']])
+        self.assertTrue(again['reloaded'])
+
+    def test_explicit_reload_failure_takes_precedence_over_matching_paths(self):
+        self.profiles({'provider': 'claude', 'name': 'Advisor', 'model': 'claude-fable-5-1'})
+        before = self.paths['paseo'].read_bytes()
+        response = {'appliedPaths': [freshness.PROFILE_PATH], 'restartRequiredPaths': [],
+                    'overrideControlledPaths': []}
+        with patch.object(freshness, 'paseo_json', side_effect=[
+            {**response, 'ok': False}, {**response, 'error': 'reload failed'},
+        ]):
+            result = self.run_check(apply=True)
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['reload_required'])
+        self.assertIn('could not be confirmed', result['error'])
+        self.assertEqual(self.paths['paseo'].read_bytes(), before)
+
+    def test_scheduled_apply_respects_existing_reload_approval(self):
+        self.profiles({'provider': 'claude', 'name': 'Advisor', 'model': 'claude-fable-5-1'})
+        marker = self.paths['paseo'].parent / machine_setup.RELOAD_MARKER_NAME
+        marker.write_text('1\n')
+        before = self.paths['paseo'].read_bytes()
+        with patch.object(freshness, 'reload_profiles') as reload:
+            result = self.run_check(apply=True, scheduled_models=True)
+        self.assertIn('waiting for approval', result['deferred'])
+        self.assertIsNone(result['backup_stamp'])
+        self.assertEqual(self.paths['paseo'].read_bytes(), before)
+        self.assertEqual(marker.read_text(), '1\n')
+        reload.assert_not_called()
 
     def test_scheduled_apply_defers_when_agents_are_active(self):
         self.profiles({'provider': 'claude', 'name': 'Advisor', 'model': 'claude-fable-5-1'})
@@ -165,11 +206,32 @@ class ModelFreshnessTests(unittest.TestCase):
               patch.object(model_schedule.command_link, 'background_python', return_value='/bin/python3'),
               patch.object(model_schedule.shutil, 'which', return_value='/bin/paseo'),
               patch.object(freshness, 'paseo_json', side_effect=command)):
-            self.assertIn('scheduled', model_schedule.reconcile())
+            (self.options.parent / 'setup-completed').write_text('1\n')
+            setup_steps = BuiltinSteps(SimpleNamespace(
+                guide=SimpleNamespace(home=self.paths['paseo'].parent), runner=None,
+                inputs={'providers': [], 'projects': [], 'rollback': False},
+            ))
+            preview = setup_steps.planners()['model-schedule']()
+            self.assertEqual(preview.review['model'], 'gpt-6-luna')
+            self.assertEqual(preview.review['mode'], 'full-access')
+            self.assertIn('scheduled', preview.run()['model_schedule'])
             self.assertEqual(schedules[-1]['target']['config']['model'], 'gpt-6-luna')
             self.assertIsNone(model_schedule.reconcile())
             self.options.write_text('[model_freshness]\nweekly = false\n')
-            self.assertIn('removed', model_schedule.reconcile())
+            preview = setup_steps.planners()['model-schedule']()
+            self.assertEqual(preview.review['effect'], 'remove')
+            self.assertIn('removed', preview.run()['model_schedule'])
             self.assertIsNone(model_schedule.reconcile())
         self.assertEqual(mutations, ['create', 'delete'])
         self.assertEqual(schedules, [{'id': 'unrelated', 'name': 'operator-schedule'}])
+
+    def test_scheduler_ignores_cheaper_disabled_provider_with_cached_catalog(self):
+        self.catalogs['claude'] = ['claude-haiku-4-5']
+
+        def discovery(home, command, provider=None, *, key):
+            if command == 'ls':
+                return [{'id': 'codex', 'enabled': False}, {'id': 'claude', 'status': 'available'}]
+            return self.provider_rows(home, command, provider, key=key)
+
+        with patch.object(machine_setup, 'paseo_rows', side_effect=discovery):
+            self.assertEqual(model_schedule.cheap_model(self.paths['paseo'].parent), ('claude', 'claude-haiku-4-5'))

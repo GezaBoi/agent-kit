@@ -1,7 +1,6 @@
 """Guide the first local agent-kit machine and project setup."""
 import argparse
-from contextlib import contextmanager, nullcontext, redirect_stdout
-import fcntl
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -104,7 +103,7 @@ class Guide:
     def __init__(self, sync_runner):
         self.sync_runner = sync_runner
         self.home = local_paseo_home()
-        self.reload_marker = self.home / '.agent-kit-reload-pending'
+        self.reload_marker = self.home / machine_setup.RELOAD_MARKER_NAME
         self.env = {key: value for key, value in os.environ.items()
                     if key not in ('PASEO_HOST', 'PASEO_AGENT_ID')}
         self.checks = {}
@@ -167,14 +166,8 @@ class Guide:
     def pending_reload(self):
         return os.path.lexists(self.reload_marker)
 
-    @contextmanager
     def reload_lock(self):
-        # Serialize approved writes/reloads for this Paseo home. The shared
-        # machine-setup transaction uses its own lock on the system temp root.
-        with machine_setup.directory_fd(self.home, create=True) as directory:
-            if not os.path.samestat(os.fstat(directory), Path('/tmp').stat()):
-                fcntl.flock(directory, fcntl.LOCK_EX)
-            yield
+        return machine_setup.paseo_reload_lock(self.home)
 
     def begin_reload(self):
         machine_setup.atomic_write(self.reload_marker, RELOAD_MARKER, machine_setup.ABSENT)
@@ -183,9 +176,7 @@ class Guide:
         if machine_setup.snapshot(self.reload_marker, private=True) != RELOAD_MARKER:
             raise ValueError(f'Could not verify the pending reload marker at {self.reload_marker}.')
         result = self.paseo('reload')
-        if (not isinstance(result, dict) or result.get('error')
-                or result.get('ok') is False or result.get('success') is False
-                or result.get('reloaded') is False or result.get('restartRequired') is True):
+        if not machine_setup.reload_confirmed(result):
             raise ValueError('Paseo did not confirm the configuration reload.')
         machine_setup.atomic_write(self.reload_marker, machine_setup.ABSENT, RELOAD_MARKER)
 

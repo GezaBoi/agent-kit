@@ -42,6 +42,7 @@ THINKING = ('high', 'medium', 'low')
 DISCOVERY_TIMEOUT = 4
 DISCOVERY_MAX_BYTES = 256 * 1024
 STAMP_FORMAT = '%Y%m%dT%H%M%S.%fZ'
+RELOAD_MARKER_NAME = '.agent-kit-reload-pending'
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DISCOVERY_LIMITS = (
     'Discovery uses Paseo provider and model availability or local CLI installation. '
@@ -688,6 +689,21 @@ def machine_lock():
 
 
 @contextmanager
+def paseo_reload_lock(home):
+    # Match the lock order used by guided setup: Paseo home before machine lock.
+    with directory_fd(home, create=True) as directory:
+        if not os.path.samestat(os.fstat(directory), Path('/tmp').stat()):
+            fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+
+
+def reload_confirmed(result):
+    return (isinstance(result, dict) and not result.get('error')
+            and all(result.get(field) is not False for field in ('ok', 'success', 'reloaded'))
+            and result.get('restartRequired') is not True)
+
+
+@contextmanager
 def transaction_lock(root, *, fence_ancestry=False):
     # A previous invocation may have created an ancestor and failed to sync
     # its parent. Fence the entire chain even when every mkdir returns EEXIST.
@@ -825,9 +841,10 @@ def load_manifest(directory, paths):
     source = snapshot(directory / 'manifest.json', private=True)
     manifest = json_object(source.data, 'backup manifest')
     files = manifest.get('files')
-    if (manifest.get('version') != 1 or manifest.get('preset') not in (*PROVIDERS, 'mixed')
+    if (manifest.get('version') != 1 or manifest.get('preset') not in (*PROVIDERS, 'mixed', 'check-models')
             or manifest.get('state') not in ('pending', 'applied', 'rolled_back')
             or not isinstance(files, dict) or not files or files.keys() - paths.keys()
+            or (manifest['preset'] == 'check-models' and files.keys() != {'paseo'})
             or any(not isinstance(row, dict) or not isinstance(row.get('path'), str)
                    or 'before' not in row or not isinstance(row.get('after'), dict)
                    for row in files.values())):

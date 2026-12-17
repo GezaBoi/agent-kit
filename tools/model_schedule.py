@@ -1,5 +1,6 @@
 """Reconcile and run the local weekly model check."""
 from argparse import Namespace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -35,8 +36,13 @@ def save(path, data, before=None):
 
 
 def cheap_model(home):
+    providers = setup.paseo_rows(home, 'ls', key='providers')
+    available = {provider for provider in setup.PROVIDERS if any(
+        row.get('provider', row.get('id')) == provider and setup.advertised(row)
+        for row in providers or []
+    )}
     prices = []
-    for provider in setup.PROVIDERS:
+    for provider in sorted(available):
         for model in freshness.catalog(home, provider) or {}:
             rate = standard_prices(provider, model)
             if rate:
@@ -81,74 +87,119 @@ def matches(schedule, prompt, provider, model, mode, cwd):
     )
 
 
-def reconcile():
+@dataclass(frozen=True)
+class SchedulePlan:
+    action: str
+    home: Path
+    state: Path
+    before: setup.Snapshot
+    name: str | None = None
+    current_id: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    mode: str | None = None
+    prompt: str | None = None
+
+    def review(self):
+        information = {'effect': self.action, 'timezone': 'UTC', 'cron': CRON}
+        if self.provider:
+            information.update(provider=self.provider, model=self.model, mode=self.mode,
+                               archive_on_finish=True, working_directory=str(self.state),
+                               command=' '.join(CHECK_COMMAND))
+        return information
+
+    def fingerprint(self):
+        return [self.review(), self.before.fingerprint(), self.current_id, self.prompt]
+
+
+def schedule_locations():
     paths, root = setup.locations()
     home = paths['paseo'].parent
-    state = state_directory(home, root)
-    marker = state / 'schedule.json'
-    options = freshness.settings()
-    enabled = options.get('weekly', True)
+    return home, state_directory(home, root)
+
+
+def plan():
+    home, state = schedule_locations()
+    before = setup.snapshot(state / 'schedule.json', private=True)
+    enabled = freshness.settings().get('weekly', True)
+    binding = setup.json_object(before.data, 'model schedule state')
+    name = binding.get('name')
+    if before.data is not None and (
+        not isinstance(name, str) or not re.fullmatch(SCHEDULE_PREFIX + '[0-9a-f]{16}', name)
+    ):
+        raise setup.SetupError('The managed model schedule marker is invalid.')
+    if not enabled and name is None:
+        return SchedulePlan('disabled', home, state, before)
+
+    launcher = None
     if enabled:
         try:
             launcher = command_link.installed_launcher(ROOT / 'agent-kit')
         except ValueError:
-            # Vendored releases and worktrees must not register another job.
-            return None
-        paseo = shutil.which('paseo')
-        if not paseo or not Path(paseo).is_absolute():
-            return 'Paseo CLI is unavailable; the weekly model check will be installed on a future setup or sync.'
-    elif setup.snapshot(marker, private=True).data is None:
-        return None
+            return SchedulePlan('needs-installed-launcher', home, state, before)
 
-    with setup.transaction_lock(state, fence_ancestry=True):
-        before = setup.snapshot(marker, private=True)
-        binding = setup.json_object(before.data, 'model schedule state')
-        name = binding.get('name')
-        if name is None and not enabled:
-            return None
-        if name is None:
-            name = SCHEDULE_PREFIX + secrets.token_hex(8)
-        if not isinstance(name, str) or not re.fullmatch(SCHEDULE_PREFIX + '[0-9a-f]{16}', name):
-            raise setup.SetupError('The managed model schedule marker is invalid.')
-        current = current_schedule(home, name)
-        if not enabled:
-            if current:
-                freshness.paseo_json(home, 'schedule', 'delete', current['id'])
+    current = current_schedule(home, name) if name else None
+    identifier = current['id'] if current else None
+    if not enabled:
+        return SchedulePlan('remove', home, state, before, name, identifier)
+    if current and current['status'] == 'paused':
+        return SchedulePlan('paused', home, state, before, name, identifier)
+
+    paseo = shutil.which('paseo')
+    if not paseo or not Path(paseo).is_absolute():
+        raise setup.SetupError('Paseo CLI is unavailable; retry the weekly model check setup when it is available.')
+    provider, model = cheap_model(home)
+    mode = 'full-access' if provider == 'codex' else 'bypassPermissions'
+    python = command_link.background_python()
+    env = {
+        'AGENT_KIT_PYTHON': python, 'PASEO_HOME': str(home),
+        'PATH': str(Path(paseo).parent) + os.pathsep + os.defpath,
+        'AGENT_KIT_CONFIG_HOME': str(config_dir().absolute()),
+        'XDG_STATE_HOME': str(state.parent.parent.parent),
+    }
+    argv = ['env', '-u', 'PASEO_HOST', *(f'{key}={value}' for key, value in env.items()),
+            str(launcher), *CHECK_COMMAND]
+    if any(any(ord(character) < 32 or ord(character) == 127 for character in value) for value in argv):
+        raise setup.SetupError('Weekly model check paths must not contain control characters.')
+    prompt = 'Run this command once, then finish. The command writes the report.\n\n' + shlex.join(argv)
+    action = 'install' if current is None else (
+        'current' if matches(current, prompt, provider, model, mode, state) else 'update'
+    )
+    return SchedulePlan(action, home, state, before, name, identifier, provider, model, mode, prompt)
+
+
+def reconcile(expected=None):
+    planned = plan() if expected is None else expected
+    if planned.action not in ('install', 'update', 'remove'):
+        return None
+    with setup.transaction_lock(planned.state, fence_ancestry=True):
+        checked = plan()
+        if checked != planned:
+            raise setup.SetupError('The weekly model schedule inputs changed. Review the current setup plan.')
+        home, state = planned.home, planned.state
+        marker = state / 'schedule.json'
+        name = planned.name or (SCHEDULE_PREFIX + secrets.token_hex(8))
+        if planned.action == 'remove':
+            if planned.current_id:
+                freshness.paseo_json(home, 'schedule', 'delete', planned.current_id)
                 if current_schedule(home, name) is not None:
                     raise setup.SetupError('Paseo did not remove the managed model schedule.')
-            setup.atomic_write(marker, setup.ABSENT, before)
+            setup.atomic_write(marker, setup.ABSENT, planned.before)
             return 'Weekly model check removed.'
 
-        if current and current['status'] == 'paused':
-            return None
-        provider, model = cheap_model(home)
-        mode = 'full-access' if provider == 'codex' else 'bypassPermissions'
-        python = command_link.background_python()
-        env = {
-            'AGENT_KIT_PYTHON': python, 'PASEO_HOME': str(home),
-            'PATH': str(Path(paseo).parent) + os.pathsep + os.defpath,
-            'AGENT_KIT_CONFIG_HOME': str(config_dir().absolute()),
-            'XDG_STATE_HOME': str(root.parent.parent),
-        }
-        argv = ['env', '-u', 'PASEO_HOST', *(f'{key}={value}' for key, value in env.items()),
-                str(launcher), *CHECK_COMMAND]
-        if any(any(ord(character) < 32 or ord(character) == 127 for character in value) for value in argv):
-            raise setup.SetupError('Weekly model check paths must not contain control characters.')
-        prompt = 'Run this command once, then finish. The command writes the report.\n\n' + shlex.join(argv)
-        flags = ('--cron', CRON, '--timezone', 'UTC', '--provider', f'{provider}/{model}', '--mode', mode,
-                 '--archive-on-finish', '--cwd', str(state))
-        if current and matches(current, prompt, provider, model, mode, state):
-            return None
-        if current is None:
-            # Reserve ownership before calling Paseo so a lost response cannot create duplicates.
-            save(marker, {'name': name}, before)
-            freshness.paseo_json(home, 'schedule', 'create', '--name', name, *flags, prompt)
+        flags = ('--cron', CRON, '--timezone', 'UTC', '--provider', f'{planned.provider}/{planned.model}',
+                 '--mode', planned.mode, '--archive-on-finish', '--cwd', str(state))
+        if planned.action == 'install':
+            # Reserve ownership before asking Paseo to create the job.
+            save(marker, {'name': name}, planned.before)
+            freshness.paseo_json(home, 'schedule', 'create', '--name', name, *flags, planned.prompt)
         else:
-            identifier = current['id']
-            freshness.paseo_json(home, 'schedule', 'update', identifier, *flags, '--prompt', prompt,
-                                 '--no-max-runs', '--no-expires-in')
+            freshness.paseo_json(home, 'schedule', 'update', planned.current_id, *flags,
+                                 '--prompt', planned.prompt, '--no-max-runs', '--no-expires-in')
         verified = current_schedule(home, name)
-        if not verified or not matches(verified, prompt, provider, model, mode, state):
+        if not verified or not matches(
+            verified, planned.prompt, planned.provider, planned.model, planned.mode, state
+        ):
             raise setup.SetupError('Paseo did not confirm the managed weekly model schedule.')
         return 'Weekly model check scheduled.'
 

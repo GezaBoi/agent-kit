@@ -163,6 +163,12 @@ the result, and replan before asking for approval again. Report each outcome
 before proceeding to another step, and get a separate affirmative reply for
 every step, including Main Orchestrator.
 
+The `model-schedule` step shows the weekly check's selected model, execution
+permissions and cadence, or that it will remove the managed schedule. Apply
+`command-link` first. The schedule step can be planned again after the initial
+setup, including after a change to `model_freshness.weekly` in the local
+`machine.toml`.
+
 ## 7. Rollback and optional changes
 
 Use only recovery guidance returned by the relevant step or documented for

@@ -206,7 +206,7 @@ def busy(home):
 def reload_profiles(home, *, restore=False):
     result = paseo_json(home, 'reload')
     return (
-        isinstance(result, dict)
+        setup.reload_confirmed(result)
         and isinstance(result.get('appliedPaths'), list)
         and (restore or PROFILE_PATH in result['appliedPaths'])
         and all(isinstance(result.get(key), list) and PROFILE_PATH not in result[key]
@@ -229,7 +229,10 @@ def run(args, paths, root):
     if not args.apply or before == after:
         return result
     home = paths['paseo'].parent
-    with setup.machine_lock(), setup.transaction_lock(root, fence_ancestry=True):
+    with setup.paseo_reload_lock(home), setup.machine_lock(), setup.transaction_lock(root, fence_ancestry=True):
+        if os.path.lexists(home / setup.RELOAD_MARKER_NAME):
+            result['deferred'] = 'Guided setup has a reload waiting for approval. Resolve it before applying model changes.'
+            return result
         if setup.snapshot(paths['paseo']) != before:
             raise setup.SetupError('Paseo configuration changed during planning; run a new model check')
         if args.expect_plan is not None and setup.plan_id(

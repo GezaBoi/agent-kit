@@ -250,6 +250,7 @@ class BuiltinSteps:
             'paseo-plugins-enable': self.enable_plugins,
             'work-board-install': self.install_board,
             'work-board-activate': self.activate_board,
+            'model-schedule': self.model_schedule,
         }
         for provider in self.inputs['providers']:
             steps[f'skills-{provider}'] = lambda provider=provider: self.skills(provider)
@@ -797,19 +798,28 @@ class BuiltinSteps:
         path = self.guide.managed_path(self.runner.SETUP_MARKER)
         before = machine_setup.snapshot(path)
         change = machine_setup.Change(path, before, RELOAD_MARKER) if before.data is None else None
-        step = self.file_step(summary, change, {
-            'effect': 'Dismiss the first-install hint and reconcile the weekly model check unless opted out.',
+        return self.file_step(summary, change, {
+            'effect': 'Dismiss the first-install hint.',
             'recovery': 'Remove the setup-completed marker from the local agent-kit configuration directory.',
         })
-        if step.run is None:
-            return step
 
-        def finish():
-            from tools.model_schedule import reconcile_note
-            result = step.run()
-            return {**result, 'model_schedule': reconcile_note()}
+    def model_schedule(self):
+        from tools import model_schedule
 
-        return Step(step.summary, step.state, step.review, step.fingerprint, finish)
+        summary = 'Reconcile the weekly model check for the local Paseo daemon.'
+        try:
+            plan = model_schedule.plan()
+        except machine_setup.SetupError as error:
+            return Step(summary, 'blocked', {'stop': str(error)})
+        if plan.action == 'needs-installed-launcher':
+            return Step(summary, 'blocked', {'stop': 'Install the stable agent-kit command before scheduling.'})
+        if plan.action not in ('install', 'update', 'remove'):
+            return Step(summary, 'complete', plan.review())
+
+        def run():
+            return {'model_schedule': model_schedule.reconcile(expected=plan)}
+
+        return Step(summary, 'ready', plan.review(), plan.fingerprint(), run)
 
 
 def preflight(guide):
