@@ -3,6 +3,8 @@
 - Start plain Work Board owner to-dos with the orchestrator, schedule them for Later, or mark them done from Queue and Waiting on you.
 - Open Work Board design reviews in the current workspace when Paseo supplies its context on desktop. Global Queue uses the saved design workspace, and Paseo’s in-app browser tabs are unavailable on phone.
 
+# 0.9.16
+
 - Check installed role profiles weekly for same-family model upgrades, with price approval on Work Board and backup and rollback for eligible updates.
 - Refresh shipped model routing, pricing and context limits, and report available models that need table or default updates.
 
