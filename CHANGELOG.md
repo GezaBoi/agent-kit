@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.16
 
 - Check installed role profiles weekly for same-family model upgrades, with price approval on Work Board and backup and rollback for eligible updates.
 - Refresh shipped model routing, pricing and context limits, and report available models that need table or default updates.
