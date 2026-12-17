@@ -208,15 +208,29 @@ export const boardActionRpc = defineRpc({
   }),
 });
 
+export type DiscussionSubject = { questionId: string } | { waitSince: string };
+
 export const boardDiscussionRpc = defineRpc({
   name: "board.discuss",
-  input: z.strictObject({ ...actionTarget, questionId: slug }),
+  input: z.union([
+    z.strictObject({ ...actionTarget, questionId: slug }),
+    z.strictObject({ ...actionTarget, waitSince: timestamp }),
+  ]),
   output: z.object({ item: boardItem, agentId: id.nullable() }),
 });
 
-export function discussionReceipt(item: BoardItem, questionId: string) {
-  return item.delivery_receipts.filter(({ kind, question_id }) => kind === "discuss" && question_id === questionId)
+export function discussionReceipt(item: BoardItem, subject: DiscussionSubject) {
+  return item.delivery_receipts.filter((receipt) => receipt.kind === "discuss" &&
+    ("questionId" in subject ? receipt.question_id === subject.questionId
+      : receipt.question_id === null && receipt.wait_since === subject.waitSince))
     .at(-1)?.recipients[0];
+}
+
+export function standaloneOwnerRequest(item: BoardItem, waitSince: string) {
+  const wait = item.owner_wait;
+  return item.status !== "done" && item.derived.waiting_on_you && !item.derived.owner_wait_suppressed &&
+    wait && wait.since === waitSince && !wait.question_id && !wait.pr_number &&
+    !wait.derived?.linked_question_id && !wait.derived?.scheduled ? wait : null;
 }
 
 export function linkedOwnerRequest(item: BoardItem, questionId: string) {

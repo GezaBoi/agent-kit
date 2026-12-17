@@ -207,6 +207,23 @@ esac
         self.assertEqual(answered['question']['answer']['note'], 'Show one example.')
         self.assertIn('already answered', self.rejected('discuss', 'work', identifier))
 
+    def test_standalone_discussion_rejects_duplicate_delivery_under_a_fresh_revision(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        item = self.board('waiting', 'work', '--reason', 'Start the setup together')['item']
+        wait_since = item['owner_wait']['since']
+        payload = json.dumps({'by': 'Alex', 'delivery_plan': [
+            {'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+             'title': 'Orchestrator', 'message': 'Start the setup together.'},
+        ]})
+        command = ('discuss', 'work', '--if-owner-wait-since', wait_since, '--payload-stdin',
+                   '--repository-key', item['repository_key'], '--if-updated-at')
+        started = self.board(*command, item['updated_at'], input=payload)
+        self.assertIn('has already been submitted',
+                      self.rejected(*command, started['item']['updated_at'], input=payload))
+        replacement = self.board('waiting', 'work', '--reason', 'Start the next setup')['item']
+        self.assertIn('owner wait changed',
+                      self.rejected(*command, replacement['updated_at'], input=payload))
+
     def test_legacy_restart_takes_precedence_over_the_previous_pr_approval(self):
         self.board('add', 'Work', '--deliverable', 'work')
         pr = dict(number=17, url='https://example.test/pull/17', review='approved', ci=None)

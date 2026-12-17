@@ -21,6 +21,8 @@ Run `agent-kit board check --stale` at turn start after time away and before rou
 
 Put routine progress and gate results on Work Board. Send the Orchestrator one explicit report for each new or changed blocker, owner question, scope change, or deliverable completion. Send the report with `send_agent_prompt` and `notifyOnFinish:false` or `paseo send --no-wait`. Lead turn callbacks are disabled. Fleet-watch covers stalls and errors.
 
+When the owner needs to start work together with the Orchestrator, record a standalone owner to-do with `board waiting` or ask a question with choices if a decision is needed. When the owner names a day, including “tomorrow,” record that date with `--not-before`.
+
 Before ending a turn to wait on a dependency, record it on the deliverable. Use `board waiting` for owner waits and `board block` for other dependencies. Record what you are waiting for, who owns it, and when the wait began. Continue all work that can proceed independently. Escalate immediately to the Orchestrator if the dependency has no active owner.
 
 At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through `agent-kit friction add`, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.

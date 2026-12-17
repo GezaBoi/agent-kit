@@ -1,4 +1,4 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginScreenParams, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
 import { registerBoardCommands } from "./client/commands";
@@ -22,6 +22,10 @@ function QueueSidebar({ host, currentScreen, openScreen }: PluginSidebarItemProp
     onPress={() => openScreen({ screenId: queueScreenId })} />;
 }
 
+function reviewOrigin({ reviewWorkspaceId, reviewServerId }: PluginScreenParams): PluginScreenParams {
+  return reviewWorkspaceId && reviewServerId ? { reviewWorkspaceId, reviewServerId } : {};
+}
+
 export default function contribute(client: PluginClientContext) {
   const removers = [
     client.addComposerPillItem({ id: "board", title: "Work board", Component: BoardPill }),
@@ -34,26 +38,28 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({
       id: screenId, title: "All deliverables",
       Component: (props) => <BoardScreen {...props}
-        selectProject={(repositoryKey) => client.openScreen({ screenId, params: repositoryKey ? { repositoryKey } : {} })}
+        selectProject={(repositoryKey) => client.openScreen({ screenId, params: { ...reviewOrigin(props.params), ...(repositoryKey ? { repositoryKey } : {}) } })}
         openGoals={(repositoryKey, workspaceId) => client.openScreen({
-          screenId: goalScreenId, params: workspaceId ? { repositoryKey, workspaceId } : { repositoryKey },
+          screenId: goalScreenId, params: { ...reviewOrigin(props.params), repositoryKey, ...(workspaceId ? { workspaceId } : {}) },
         })} />,
     }),
     client.addScreen({
       id: goalScreenId, title: "Work board",
       Component: (props) => <GoalScreen {...props}
-        open={(params) => client.openScreen({ screenId: goalScreenId, params })}
-        openDeliverables={(params) => client.openScreen({ screenId, params })} />,
+        open={(params) => client.openScreen({ screenId: goalScreenId, params: { ...reviewOrigin(props.params), ...params } })}
+        openDeliverables={(params) => client.openScreen({ screenId, params: { ...reviewOrigin(props.params), ...params } })} />,
     }),
     client.addSidebarView({
       id: "work-board-goals", title: "Work board goals",
-      Component: ({ dismiss, ...props }) => {
+      Component: ({ dismiss, active, ...props }) => {
         const openScreen: PluginClientContext["openScreen"] = (input) => {
           client.openScreen(input);
           dismiss();
         };
         return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen }}>
-          <GoalsOverview {...props} open={(params) => openScreen({ screenId: goalScreenId, params })} />
+          <GoalsOverview {...props} open={(params) => openScreen({ screenId: goalScreenId, params: active.workspace
+            ? { ...params, reviewWorkspaceId: active.workspace.id, reviewServerId: active.workspace.hostId }
+            : params })} />
         </BoardAppearance.Provider>;
       },
     }),

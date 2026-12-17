@@ -9,7 +9,7 @@ import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from ".
 import { choiceNeedsNote, questionCopy } from "../shared/question-copy";
 import { boardKey, errorText, goalKey, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
-import { linkedDesignReview, openDesignReview } from "./design-review";
+import { linkedDesignReview, openDesignReview, type ReviewWorkspace } from "./design-review";
 import { QuestionBlocks, QuestionDetails, QuestionSummary } from "./question-details";
 import { QuestionDiscussion } from "./question-discussion";
 import { ChoiceNote } from "./choice-note";
@@ -17,7 +17,9 @@ import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint, useColors } f
 import { ownerRequests, overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 import { readableAgentName, useAgentName } from "./agent-name";
 
-export const BoardActions = createContext<Pick<PluginScreenProps, "host" | "navigation"> | null>(null);
+export const BoardActions = createContext<(Pick<PluginScreenProps, "host" | "navigation"> & {
+  reviewWorkspace?: ReviewWorkspace;
+}) | null>(null);
 
 export function useBoardActions() {
   const actions = useContext(BoardActions);
@@ -140,7 +142,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   item: BoardItem; question: BoardItem["questions"][number]; target: Target | null; overview?: boolean;
   now: number; followedUp?: boolean; hideSummary?: boolean;
 }) {
-  const { host, navigation } = useBoardActions();
+  const { host, navigation, reviewWorkspace } = useBoardActions();
   const [reviewError, setReviewError] = useState<string>();
   const [choice, setChoice] = useState<number | null>(null);
   const [custom, setCustom] = useState(false);
@@ -194,7 +196,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
       <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
     {review && navigation?.openBrowser && <Button label="Review design" press={() => {
       try {
-        openDesignReview(navigation, review, host.id);
+        openDesignReview(navigation, review, host.id, reviewWorkspace);
         setReviewError(undefined);
       } catch (error) {
         setReviewError(errorText(error));

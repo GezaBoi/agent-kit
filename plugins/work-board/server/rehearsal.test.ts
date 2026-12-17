@@ -23,7 +23,7 @@ import {
   mergeQueue, projectQueue, questionCopy, queueAttention, queueConnectionState, queueRequestCopy, queueSourceModel,
   queueToday, queueTurn, requestedApprovalCard,
 } from "../client/queue-data";
-import { linkedDesignReview, openDesignReview } from "../client/design-review";
+import { linkedDesignReview, openDesignReview, reviewWorkspaceFromParams } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
 import { BoardCli, runBoardProcess } from "./cli";
 import contribute from "../index.server";
@@ -1278,6 +1278,130 @@ test("Queue headings keep legacy text and render sequential lettered parts", () 
     { headline: "Approve the layout.", details: "Evidence is at file:///tmp/example.", parts: [] });
 });
 
+for (const [mode, providers] of [
+  ["Claude-only", ["claude", "claude"]],
+  ["Codex-only", ["codex", "codex"]],
+  ["mixed", ["claude", "codex"]],
+] as const) {
+  test(`standalone owner wait starts once and reopens its chat (${mode})`, async (t) => {
+    const f = await fixture(t);
+    const orchestrator = f.agents.get("parent")!;
+    orchestrator.provider = providers[1];
+    f.agents.get("lead")!.provider = providers[0];
+    f.cli(f.repo, "waiting", "work", "--reason", "Work through a setup together");
+    const { item } = await f.rpc(boardShowRpc, f.target);
+    const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
+    orchestrator.labels.role = "Lead";
+    await assert.rejects(f.rpc(boardDiscussionRpc, input), /No unique Orchestrator/);
+    assert.equal(f.messages.slice().length, 0);
+    orchestrator.labels.role = "Orchestrator";
+
+    let release!: () => void;
+    const holding = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const sending = new Promise<void>((resolve) => { entered = resolve; });
+    f.hooks.onSend = async () => { entered(); await holding; };
+    const started = f.rpc(boardDiscussionRpc, input);
+    try {
+      await Promise.race([sending, started]);
+      await assert.rejects(f.rpc(boardDiscussionRpc, input), /already in progress/);
+    } finally {
+      release();
+    }
+    const result = await started;
+    assert.equal(result.agentId, "parent");
+    assert.equal(result.item.owner_wait?.since, input.waitSince);
+    assert.equal(result.item.delivery_receipts.at(-1)?.recipients[0].status, "accepted");
+    assert.deepEqual(f.deliveryBehaviors, ["queue"]);
+    assert.equal(f.messages.length, 1);
+    assert.match(f.messages[0][1], /Deliverable:.*\nReason: "Work through a setup together"/);
+    assert.ok(f.messages[0][1].includes(`Waiting since: ${input.waitSince}`));
+    assert.equal((await f.rpc(boardDiscussionRpc, input)).agentId, "parent");
+    assert.equal(f.messages.length, 1);
+
+    const queue = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+    const waiting = projectQueue(queue.repositories).cards.find(({ kind }) => kind === "wait");
+    assert.equal(waiting?.item.delivery_receipts.at(-1)?.wait_since, input.waitSince);
+    await f.rpc(boardQueueActionRpc, {
+      ...input, revision: result.item.updated_at, kind: "defer-wait", notBefore: "2099-01-02",
+    });
+    const deferred = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+    assert.ok(projectQueue(deferred.repositories).later.some(({ headline }) => headline === "Work through a setup together"));
+    await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
+
+    f.cli(f.repo, "waiting", "work", "--reason", "Work through a different setup together");
+    await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
+    const fresh = await f.rpc(boardShowRpc, f.target);
+    const current = { ...f.target, revision: fresh.item.updated_at, waitSince: fresh.item.owner_wait!.since };
+    const restarted = await f.rpc(boardDiscussionRpc, current);
+    assert.equal(restarted.agentId, "parent");
+    assert.deepEqual(f.messages.map(([recipient]) => recipient), ["parent", "parent"]);
+    const finished = await f.rpc(boardQueueActionRpc, { ...current, revision: restarted.item.updated_at, kind: "done" });
+    assert.equal(finished.item.status, "done");
+  });
+}
+
+test("standalone owner wait replacement during recipient verification prevents the old send", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Start the original setup");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
+  let refreshes = 0;
+  f.hooks.onRefresh = (id) => {
+    if (id === "parent" && ++refreshes === 2) {
+      f.cli(f.repo, "waiting", "work", "--reason", "Start the replacement setup");
+    }
+  };
+  const replaced = await f.rpc(boardDiscussionRpc, input);
+  assert.equal(replaced.agentId, null);
+  assert.equal(replaced.item.owner_wait?.reason, "Start the replacement setup");
+  assert.equal(replaced.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
+  assert.equal(f.messages.length, 0);
+});
+
+test("standalone owner wait reopens persisted pending and unconfirmed receipts without resending", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Start the setup");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
+  const payload = JSON.stringify({ by: "Casey", delivery_plan: [
+    { kind: "primary", agentId: "parent", workspaceId: "main", title: "Orchestrator", message: "Start the setup" },
+  ] });
+  const planned = JSON.parse(execFileSync(join(kit, "agent-kit"), [
+    "board", "discuss", "work", "--if-owner-wait-since", input.waitSince, "--repository-key", input.repositoryKey,
+    "--if-updated-at", input.revision, "--payload-stdin", "--json",
+  ], { cwd: f.repo, input: payload, encoding: "utf8", timeout: 5000 })) as { receipt_id: string };
+  const pending = await f.rpc(boardDiscussionRpc, input);
+  assert.equal(pending.agentId, "parent");
+  assert.equal(pending.item.delivery_receipts.at(-1)?.recipients[0].status, "pending");
+  f.cli(f.repo, "delivery", "work", planned.receipt_id, "parent", "unconfirmed", "--repository-key", input.repositoryKey);
+  const unconfirmed = await f.rpc(boardDiscussionRpc, input);
+  assert.equal(unconfirmed.agentId, "parent");
+  assert.equal(unconfirmed.item.delivery_receipts.at(-1)?.recipients[0].status, "unconfirmed");
+  assert.equal(f.messages.length, 0);
+});
+
+test("standalone owner wait retries a persisted not_sent receipt", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "--reason", "Start the setup");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
+  const orchestrator = f.agents.get("parent")!;
+  let refreshes = 0;
+  f.hooks.onRefresh = (id) => {
+    if (id === "parent" && ++refreshes === 2) orchestrator.labels.role = "Lead";
+  };
+  const notSent = await f.rpc(boardDiscussionRpc, input);
+  assert.equal(notSent.agentId, null);
+  assert.equal(notSent.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
+  assert.equal(f.messages.slice().length, 0);
+  orchestrator.labels.role = "Orchestrator";
+  const retried = await f.rpc(boardDiscussionRpc, { ...input, revision: notSent.item.updated_at });
+  assert.equal(retried.agentId, "parent");
+  assert.equal(retried.item.delivery_receipts.at(-1)?.recipients[0].status, "accepted");
+  assert.equal(f.messages.length, 1);
+});
+
 test("owner discussion verifies the orchestrator and a choice explanation is saved and delivered", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "ask", "work", "(a) Read the example (b) Check the result",
@@ -1500,6 +1624,15 @@ test("design review waits stay attached to their exact owner question and open o
   };
   openDesignReview(navigation, review, "selected-host");
   assert.deepEqual(calls, [{ url: review.url, workspaceId: review.workspaceId, serverId: "selected-host" }]);
+  const scoped = reviewWorkspaceFromParams({ workspaceId: "current-workspace" }, "selected-host");
+  openDesignReview(navigation, review, "selected-host", scoped);
+  assert.deepEqual(calls.at(-1), { url: review.url, workspaceId: "current-workspace", serverId: "selected-host" });
+  const sidebar = reviewWorkspaceFromParams({
+    reviewWorkspaceId: "sidebar-workspace", reviewServerId: "sidebar-host",
+  }, "selected-host");
+  openDesignReview(navigation, review, "selected-host", sidebar);
+  assert.deepEqual(calls.at(-1), { url: review.url, workspaceId: "sidebar-workspace", serverId: "sidebar-host" });
+  assert.equal(reviewWorkspaceFromParams({}, "selected-host"), undefined);
   assert.throws(() => openDesignReview(undefined, review, "selected-host"), /workspace browser is unavailable/i);
   const unavailableWorkspace: NonNullable<PluginScreenProps["navigation"]> = {
     openAgent: () => {},

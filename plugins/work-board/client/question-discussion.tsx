@@ -1,31 +1,58 @@
 import { useHosts, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useRef } from "react";
+import { useRef, type ReactNode } from "react";
 import { View } from "react-native";
-import { boardDiscussionRpc, discussionReceipt, type BoardItem } from "../shared/board";
-import { errorText, refreshBoardLists, updateBoardItem, type Target } from "./data";
-import { Button, Copy } from "./ui";
+import { boardChatRpc, boardDiscussionRpc, discussionReceipt, standaloneOwnerRequest, type BoardItem, type DiscussionSubject } from "../shared/board";
+import { boardKey, errorText, refreshBoardLists, updateBoardItem, type Target } from "./data";
+import { useBoardQuery } from "./query";
+import { boardRefreshMs } from "./scope";
+import { Button, Chip, Copy, styles } from "./ui";
 
 const unconfirmed = "Context delivery could not be confirmed. Check the orchestrator’s chat before sending it yourself.";
 const notSent = "The orchestrator changed before the context could be sent. Try again.";
 
-export function QuestionDiscussion({ target, item, question, disabled, host, navigation }: {
-  target: Target; item: BoardItem; question: BoardItem["questions"][number]; disabled?: boolean;
-} & Pick<PluginScreenProps, "host" | "navigation">) {
+type DiscussionProps = Pick<PluginScreenProps, "host" | "navigation"> & {
+  target: Target; item: BoardItem; disabled?: boolean;
+};
+
+export function QuestionDiscussion({ question, ...props }: DiscussionProps & { question: BoardItem["questions"][number] }) {
+  return <BoardDiscussion {...props} subject={{ questionId: question.id }} />;
+}
+
+export function OwnerWaitDiscussion({ waitSince, children, ...props }: DiscussionProps & {
+  waitSince: string; children: (opening: boolean) => ReactNode;
+}) {
+  return <BoardDiscussion {...props} subject={{ waitSince }}>{children}</BoardDiscussion>;
+}
+
+function BoardDiscussion({ target, item, subject, disabled, host, navigation, children }: DiscussionProps & {
+  subject: DiscussionSubject; children?: (opening: boolean) => ReactNode;
+}) {
   const discuss = useRpc(boardDiscussionRpc);
   const online = useHosts().some(({ serverId, status }) => serverId === host.id && status === "online");
   const toast = useToast();
   const cache = useQueryClient();
   const opening = useRef(false);
-  const receipt = (actionItem: BoardItem) => discussionReceipt(actionItem, question.id);
+  const receipt = (actionItem: BoardItem) => discussionReceipt(actionItem, subject);
+  const wait = "waitSince" in subject;
+  const chat = useRpc(boardChatRpc);
+  const savedDelivery = receipt(item);
+  const orchestrator = useBoardQuery(host.id, {
+    queryKey: [...boardKey(host.id), "orchestrator", target],
+    enabled: wait && online && !!navigation && (!savedDelivery || savedDelivery.status === "not_sent"),
+    queryFn: () => chat({ ...target, destination: { kind: "orchestrator" } }),
+    refetchInterval: boardRefreshMs,
+    retry: false,
+  });
   const action = useMutation({
     retry: false,
     networkMode: "always",
     mutationFn: async () => {
-      const { item: updated, agentId } = await discuss({ ...target, revision: item.updated_at, questionId: question.id });
+      const { item: updated, agentId } = await discuss({ ...target, revision: item.updated_at, ...subject });
       updateBoardItem(cache, host.id, updated);
-      if (!agentId) toast.error(notSent);
+      if (!agentId) toast.error("waitSince" in subject && !standaloneOwnerRequest(updated, subject.waitSince)
+        ? "This to-do changed before the context could be sent." : notSent);
       else if (receipt(updated)?.status === "unconfirmed") toast.error(unconfirmed);
       if (agentId) navigation?.openAgent({ agentId, serverId: host.id });
       return updated;
@@ -37,14 +64,18 @@ export function QuestionDiscussion({ target, item, question, disabled, host, nav
     },
   });
   const delivery = receipt(action.data && action.data.updated_at >= item.updated_at ? action.data : item);
+  const canReopen = delivery && delivery.status !== "not_sent";
+  const button = (!wait || canReopen || orchestrator.isSuccess) && <Button
+    label={action.isPending ? "Opening orchestrator chat…"
+      : canReopen ? "Open orchestrator chat" : wait ? "Start with orchestrator" : "Iterate with orchestrator"}
+    primary={wait} androidTouchTarget={wait} disabled={disabled || action.isPending || !navigation || !online} press={() => {
+      if (opening.current || !online) return;
+      opening.current = true;
+      action.mutate();
+    }} />;
   return <>
-    <Button label={action.isPending ? "Opening orchestrator chat…"
-      : delivery && delivery.status !== "not_sent" ? "Open orchestrator chat" : "Iterate with orchestrator"}
-      disabled={disabled || action.isPending || !navigation || !online} press={() => {
-        if (opening.current || !online) return;
-        opening.current = true;
-        action.mutate();
-      }} />
+    {wait && delivery?.status === "accepted" && <Chip tone="success">Started</Chip>}
+    {wait ? <View style={styles.row}>{button}{children?.(action.isPending)}</View> : button}
     <View accessibilityLiveRegion="polite">
       {action.isError && <Copy tone="warning">{errorText(action.error)}</Copy>}
       {delivery?.status === "pending" && <Copy tone="muted">Context delivery is pending. Check the orchestrator’s chat for the message.</Copy>}

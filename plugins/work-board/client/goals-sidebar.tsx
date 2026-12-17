@@ -4,7 +4,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import type { FileTarget } from "../shared/file-preview";
 import { BoardLinks, itemFileTarget } from "./board-links";
-import type { BoardGoal, BoardScope, GoalRepository } from "../shared/board";
+import { discussionReceipt, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
 import { errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, goalStatusLabel, sinceLabel, type GoalAsk } from "./goal-data";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
@@ -118,6 +118,9 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
     {compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
     {ask.question?.discussion_started_at && !expanded &&
       <RowText theme={theme} text="Discussing with orchestrator" lines={0} small warning />}
+    {!ask.question && !expanded && ask.item.owner_wait &&
+      discussionReceipt(ask.item, { waitSince: ask.item.owner_wait.since })?.status === "accepted" &&
+      <RowText theme={theme} text="Started" lines={0} small muted />}
     {inline && expanded && (ask.question ? <QuestionCard item={ask.item} question={ask.question}
       target={scopedTarget(ask.repo, ask.item, scope.kind === "workspace" ? scope : undefined)} now={now} overview hideSummary />
       : <StandaloneWait ask={ask} scope={scope} now={now}

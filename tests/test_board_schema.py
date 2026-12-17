@@ -79,6 +79,14 @@ class BoardSchemaTest(test_board.BoardTest):
                         '--waiting-on', 'Example contact', '--check-in', '1d')
         self.assertEqual(outside['question']['recipient_identity'],
                          {'kind': 'outside', 'name': 'Example contact'})
+        waiting = check('ItemResult', 'waiting', 'work', '--reason', 'Start the setup together')['item']
+        wait_since = waiting['owner_wait']['since']
+        started = check('ItemResult', 'discuss', 'work', '--if-owner-wait-since', wait_since,
+                        '--payload-stdin', *routed_guard, '--if-updated-at', waiting['updated_at'], input=payload)
+        receipt = started['item']['delivery_receipts'][-1]
+        self.assertEqual(receipt['wait_since'], wait_since)
+        self.assertIsNone(receipt['question_id'])
+        check('ItemResult', 'delivery', 'work', receipt['id'], 'project-orchestrator', 'accepted', *routed_guard)
         check('ShowResult', 'show', 'work')
         check('AllListResult', 'list', '--all', '--queue')
         self.validator.validate(json.loads(self.state_file().read_text()), 'StoredBoard')

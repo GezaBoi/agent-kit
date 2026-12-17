@@ -57,7 +57,7 @@ export function Copy({ children, tone = "normal", heading, lines }: {
   </Text>;
 }
 
-export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio, quiet, note, badge }: {
+export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio, quiet, note, badge, androidTouchTarget }: {
   label: string;
   accessibilityLabel?: string;
   press: () => void;
@@ -67,9 +67,10 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
   radio?: boolean;
   quiet?: boolean;
   note?: string;
-  badge?: string;
+  badge?: string; androidTouchTarget?: boolean;
 }) {
-  const { colors, fontSize } = useAppearance().theme;
+  const { layout, theme: { colors, fontSize } } = useAppearance();
+  const minimumSize = androidTouchTarget && layout.platform === "android" ? 48 : 44;
   return <Pressable
     accessibilityLabel={accessibilityLabel ?? (note || badge ? [label, badge, note].filter(Boolean).join(", ") : undefined)}
     accessibilityRole={radio ? "radio" : "button"}
@@ -77,7 +78,7 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
     disabled={disabled}
     onPress={press}
     style={({ pressed }) => ({
-      minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 11, paddingVertical: 6,
+      minHeight: minimumSize, minWidth: minimumSize, justifyContent: "center", paddingHorizontal: 11, paddingVertical: 6,
       borderRadius: 8, borderWidth: quiet ? 0 : 1, flexShrink: 1, opacity: disabled ? 0.6 : pressed ? 0.75 : 1,
       backgroundColor: primary ? colors.accent : selected || (quiet && pressed) ? colors.surface2
         : quiet ? "transparent" : colors.surface1,
@@ -102,11 +103,13 @@ export function SubmitHint({ compact, action = "send" }: { compact?: boolean; ac
   return shortcut && <Copy tone="muted">{shortcut} to {action}</Copy>;
 }
 
-export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine, submit }: {
+export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine, submit, androidTouchTarget }: {
   label: string; value: string; change: (value: string) => void; disabled?: boolean;
   placeholder?: string; focus?: (focused: boolean) => void; singleLine?: boolean; submit?: () => void;
+  androidTouchTarget?: boolean;
 }) {
   const { layout, theme: { colors, fontSize } } = useAppearance();
+  const singleLineHeight = androidTouchTarget && layout.platform === "android" ? 48 : 44;
   return <TextInput
     accessibilityLabel={label}
     placeholder={placeholder}
@@ -124,7 +127,7 @@ export function Input({ label, value, change, disabled, placeholder = label, foc
     multiline={!singleLine}
     style={{
       color: colors.foreground, backgroundColor: colors.surface0, borderColor: colors.border,
-      borderWidth: 1, borderRadius: 8, padding: 10, fontSize: fontSize?.base ?? 14, minHeight: singleLine ? 44 : 56,
+      borderWidth: 1, borderRadius: 8, padding: 10, fontSize: fontSize?.base ?? 14, minHeight: singleLine ? singleLineHeight : 56,
       textAlignVertical: singleLine ? "center" : "top",
     }}
   />;

@@ -8,6 +8,7 @@ import { View } from "react-native";
 import { repositoryKey } from "../shared/board";
 import { BoardActions } from "./actions";
 import { errorText, useBoardList, useGoalList } from "./data";
+import { reviewWorkspaceFromParams, type ReviewWorkspace } from "./design-review";
 import { GoalScreen } from "./goal-screen";
 import { goalScreenId } from "./scope";
 import { BoardAppearance, Button, Copy, Page, styles } from "./ui";
@@ -16,9 +17,11 @@ import { DeliverableView, Overview, ProjectView } from "./views";
 
 type SurfaceProps = Pick<PluginScreenProps, "theme" | "host" | "layout" | "navigation" | "openScreen">;
 
-export function Surface({ theme, host, layout, navigation, openScreen, children }: SurfaceProps & { children: ReactNode }) {
+export function Surface({ theme, host, layout, navigation, openScreen, reviewWorkspace, children }: SurfaceProps & {
+  reviewWorkspace?: ReviewWorkspace; children: ReactNode;
+}) {
   return <BoardAppearance.Provider value={{ theme, layout, openScreen }}>
-    <BoardActions.Provider value={{ host, navigation }}>
+    <BoardActions.Provider value={{ host, navigation, reviewWorkspace }}>
       <Page>{children}</Page>
     </BoardActions.Provider>
   </BoardAppearance.Provider>;
@@ -46,7 +49,7 @@ export function BoardScreen(props: ScreenProps) {
   const now = catalog.dataUpdatedAt;
   const [width, setWidth] = useState(0);
 
-  return <Surface {...props}>
+  return <Surface {...props} reviewWorkspace={reviewWorkspaceFromParams(params, host.id)}>
     <View style={styles.section} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
       <View style={styles.split}>
         <View style={styles.row}>
@@ -95,7 +98,7 @@ export function AgentBoardPanel(props: PluginAgentPanelProps) {
     return <ProjectGoalsPanel key={`${params.agentId}/${workspaceId}`} {...props} />;
   }
 
-  return <Surface {...props}>
+  return <Surface {...props} reviewWorkspace={{ workspaceId, serverId: host.id }}>
     <View style={styles.section}>
       {resolution.data?.kind === "deliverable" ? <ScopedBoard key={params.agentId} host={host}
         workspaceId={workspaceId} openScreen={props.openScreen} deliverable={resolution.data.deliverable}

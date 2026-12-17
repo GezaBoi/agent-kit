@@ -100,3 +100,13 @@ export function discussionContext(item: BoardItem, question: Question) {
     `Board reference: ${item.deliverable} / ${question.id}`,
   ].filter(Boolean).join("\n");
 }
+
+export function ownerWaitDiscussionContext(item: BoardItem, wait: NonNullable<BoardItem["owner_wait"]>) {
+  return [
+    "I'd like to start this Work Board to-do together. Keep the to-do open until I mark it done.",
+    `Deliverable: ${quoteBoardMessage(item.title)}`,
+    `Reason: ${quoteBoardMessage(wait.reason)}`,
+    `Waiting since: ${wait.since}`,
+    `Board reference: ${item.deliverable}`,
+  ].join("\n");
+}

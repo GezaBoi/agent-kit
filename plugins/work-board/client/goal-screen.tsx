@@ -11,6 +11,7 @@ import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
 import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose } from "./goal-data";
+import { reviewWorkspaceFromParams } from "./design-review";
 import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
 import { StandaloneWait } from "./owner-wait-action";
@@ -34,7 +35,8 @@ function goalScope(params: PluginScreenParams) {
 
 export function GoalScreen(props: Props) {
   return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen: props.openScreen }}>
-    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation }}>
+    <BoardActions.Provider value={{ host: props.host, navigation: props.navigation,
+      reviewWorkspace: reviewWorkspaceFromParams(props.params, props.host.id) }}>
       {props.params.goalId ? <Page><GoalContent key={props.host.id} {...props} /></Page>
         : <GoalsOverview {...props} scope={goalScope(props.params)}
           repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}

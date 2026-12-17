@@ -15,6 +15,7 @@ import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, 
 import { deliverableAbout } from "./deliverable-data";
 import { goalLabelsByDeliverable } from "./goal-data";
 import { LaterRow } from "./later";
+import { OwnerWaitActions } from "./owner-wait-action";
 import { LiveQuestionCard } from "./live-question-card";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
@@ -416,6 +417,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   const { item } = card;
   const hostId = host.id;
   const question = card.kind === "question" ? card.question : null;
+  const plainWait = card.kind === "wait" && !card.wait.pr_number ? card.wait : null;
   const designReview = linkedDesignReview(question?.id ?? null, item.owner_wait);
   const target = scopedTarget(card.repo, item);
   const files = itemFileTarget(item);
@@ -553,6 +555,8 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
         </View>
       </View>}
     </>}
+    {plainWait && target && <OwnerWaitActions key={plainWait.since} item={item} target={target}
+      waitSince={plainWait.since} disabled={locked} run={act} />}
     {scheduling ? <View style={styles.stack}>
       <Copy tone="muted">Use the project’s owner time zone. A date alone starts at midnight.</Copy>
       <Input label="Not before" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM"
@@ -562,8 +566,8 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
         <Button label="Cancel" disabled={busy} press={() => { setScheduling(false); setInputFocused(false); }} />
       </View>
     </View> : <View style={styles.row}>
-      {card.kind === "wait" && <Button label="Done" primary disabled={locked || !target || doneBlocked || waitingOutside} press={markDone} />}
-      <Button label="Later" quiet disabled={locked || !target} press={() => setScheduling(true)} />
+      {card.kind === "wait" && !plainWait && <Button label="Done" primary disabled={locked || !target || doneBlocked || waitingOutside} press={markDone} />}
+      {!plainWait && <Button label="Later" quiet disabled={locked || !target} press={() => setScheduling(true)} />}
       {designReview && <Button label="Review design" disabled={locked || !navigation?.openBrowser} press={reviewDesign} />}
       {target && question && <QuestionDiscussion target={target} item={item} question={question}
         host={host} navigation={navigation} disabled={locked} />}

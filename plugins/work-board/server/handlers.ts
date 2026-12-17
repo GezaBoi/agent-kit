@@ -16,10 +16,11 @@ import {
   discussionReceipt,
   emptyImplicitGoal,
   linkedOwnerRequest,
+  standaloneOwnerRequest,
   type BoardGoal,
   type BoardItem,
 } from "../shared/board";
-import { choiceNeedsNote, discussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
+import { choiceNeedsNote, discussionContext, ownerWaitDiscussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
 import { BoardCli } from "./cli";
 import {
@@ -310,8 +311,10 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   server.handle(boardDiscussionRpc, (input, { paseo }) => mutate(input, async () => {
     const cli = await BoardCli.forRequest();
     const { item, location } = await readTarget(paseo, cli, input);
-    const question = actionableQuestion(item, input.questionId);
-    const previous = discussionReceipt(item, question.id);
+    const question = "questionId" in input ? actionableQuestion(item, input.questionId) : null;
+    const wait = "waitSince" in input ? standaloneOwnerRequest(item, input.waitSince) : null;
+    if (!question && !wait) throw new Error("This to-do is no longer waiting for the owner.");
+    const previous = discussionReceipt(item, input);
     if (previous && previous.status !== "not_sent") {
       const { agentId } = await resolveDiscussionRecipient(paseo, cli, location, item, previous);
       return { item, agentId };
@@ -320,18 +323,24 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     if (item.updated_at !== input.revision) {
       throw new Error("The deliverable changed. Refresh the board before discussing.");
     }
-    if (item.status === "done" || question.derived?.scheduled
-      || (question.state !== "with_owner" && !linkedOwnerRequest(item, question.id))) {
+    if (question && (item.status === "done" || question.derived?.scheduled
+      || (question.state !== "with_owner" && !linkedOwnerRequest(item, question.id)))) {
       throw new Error("This question is no longer waiting for the owner.");
     }
     const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
-    const message = discussionContext(item, question);
+    const message = wait ? ownerWaitDiscussionContext(item, wait) : discussionContext(item, question!);
     const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
     const { receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
     let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
     let agentId: string | null = null;
     try {
       const route = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
+      if ("waitSince" in input) {
+        const current = await readTargetItem(cli, location.cwd, input);
+        if (!standaloneOwnerRequest(current, input.waitSince)) {
+          throw new Error("This to-do changed before the context could be sent.");
+        }
+      }
       agentId = route.agentId;
       status = "unconfirmed";
       await route.handle.send(message, { activeTurnBehavior: "queue" });

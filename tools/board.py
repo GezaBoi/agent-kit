@@ -540,26 +540,34 @@ def unanswered_question(item, identifier):
     return question
 
 
-def discuss_question(item, args, stamp, by):
+def discuss(item, args, stamp, by):
     require_active(item)
-    question = unanswered_question(item, args.question_id)
-    require_owner_question(question)
-    require_question_available(item, question, stamp)
-    wait = item['owner_wait']
-    if (store.question_state(question) != 'with_owner'
-            and (item['claim'] or not wait or wait.get('question_id') != question['id']
-                 or wait['for'].casefold() not in (args.project_owner.casefold(), args.viewer.casefold()))):
-        raise ValueError('this question is not waiting for the owner')
-    linked = wait if wait and wait.get('question_id') == question['id'] else None
-    if store.scheduled_projection(datetime.fromisoformat(stamp), question, linked)['scheduled']:
-        raise ValueError('this question is scheduled for later')
+    wait_since = args.if_owner_wait_since
+    if wait_since is not None:
+        if args.current_wait.get('pr_number'):
+            raise ValueError('PR approvals cannot be started as a discussion')
+        note, extras = 'Started discussion on owner wait', {}
+    else:
+        question = unanswered_question(item, args.question_id)
+        require_owner_question(question)
+        require_question_available(item, question, stamp)
+        wait = item['owner_wait']
+        if (store.question_state(question) != 'with_owner'
+                and (item['claim'] or not wait or wait.get('question_id') != question['id']
+                     or wait['for'].casefold() not in (args.project_owner.casefold(), args.viewer.casefold()))):
+            raise ValueError('this question is not waiting for the owner')
+        linked = wait if wait and wait.get('question_id') == question['id'] else None
+        if store.scheduled_projection(datetime.fromisoformat(stamp), question, linked)['scheduled']:
+            raise ValueError('this question is scheduled for later')
+        note, extras = 'Requested discussion on '+question['id'], {'question': question}
     if len(getattr(args, 'delivery_plan', ())) != 1:
         raise ValueError('discussion requires one verified delivery recipient')
-    if any(receipt['kind'] == 'discuss' and receipt['question_id'] == question['id']
+    if any(receipt['kind'] == 'discuss' and receipt['question_id'] == args.question_id
+           and receipt.get('wait_since') == wait_since
            and any(recipient['status'] != 'not_sent' for recipient in receipt['recipients'])
            for receipt in item.get('delivery_receipts', ())):
-        raise ValueError('discussion context has already been submitted for this question')
-    return 'Requested discussion on '+question['id'], {'question': question}
+        raise ValueError('discussion context has already been submitted for this request')
+    return note, extras
 
 
 def require_owner_question(question):
@@ -776,7 +784,7 @@ def record_delivery(item, args):
     if recipient['status'] not in ('pending', args.outcome):
         raise ValueError('delivery already has a different outcome')
     recipient['status'] = args.outcome
-    if receipt['kind'] == 'discuss' and args.outcome == 'accepted':
+    if receipt['kind'] == 'discuss' and receipt['question_id'] and args.outcome == 'accepted':
         question = find(item['questions'], receipt['question_id'], 'question')
         question.setdefault('discussion_started_at', store.iso(store.now()))
 
@@ -1011,8 +1019,10 @@ def parser():
                              help='replace this question and keep it in history')
     for verb in ('seen', 'with-owner'):
         mutation(verb, triage_question).add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
-    discuss = mutation('discuss', discuss_question)
-    discuss.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
+    discussion = mutation('discuss', discuss)
+    discussion_target = discussion.add_mutually_exclusive_group(required=True)
+    discussion_target.add_argument('question_id', nargs='?', type=question_reference, metavar='QUESTION_ID')
+    discussion_target.add_argument('--if-owner-wait-since', help='discuss this standalone owner wait')
     reply = mutation('answer', answer)
     reply.example = 'agent-kit board answer my-deliverable q-1 --text "Approved"'
     reply.set_defaults(_answer_parser=reply)
@@ -1050,9 +1060,9 @@ def parser():
     release = mutation('resume', resume)
     release.add_argument('--by', type=nonempty)
     release.add_argument('--note', type=nonempty)
-    for action in (reply, take, release, finish, later, discuss):
+    for action in (reply, take, release, finish, later, discussion):
         action.add_argument('--if-updated-at', help='fail if the item changed since this revision')
-    for action in (reply, take, release, discuss):
+    for action in (reply, take, release, discussion):
         action.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     delivery = command('delivery')
     delivery.add_argument('deliverable', type=slug)
@@ -1114,7 +1124,8 @@ def queue_items(items, timestamp):
         item.update(activity=[], checklist=[], jobs=[], delivery_receipts=[
             receipt for receipt in item['delivery_receipts']
             if (receipt['kind'] == 'answer' and receipt.get('question_id') in answers)
-            or (receipt['kind'] == 'discuss' and receipt['question_id'] in visible)
+            or (receipt['kind'] == 'discuss' and (receipt['question_id'] in visible
+                or (standalone and receipt.get('wait_since') == wait['since'])))
         ])
         yield item
 
@@ -1496,6 +1507,8 @@ def mutate(args, directory, root, common, repo):
                 if (not wait or wait['since'] != wait_since or wait.get('question_id')
                         or not projected['derived']['waiting_on_you']):
                     raise ValueError('standalone owner wait changed; refresh the board before acting')
+                if args.verb == 'discuss' and wait.get('derived', {}).get('linked_question_id'):
+                    raise ValueError('standalone owner wait changed; refresh the board before acting')
                 if args.verb == 'done':
                     if projected['waiting_on_others']:
                         raise ValueError('deliverable has active outside waits')
@@ -1526,6 +1539,8 @@ def mutate(args, directory, root, common, repo):
             if plan:
                 receipt = {'id': uuid4().hex, 'kind': args.verb, 'recipients': plan,
                            'question_id': getattr(args, 'question_id', None)}
+                if args.verb == 'discuss' and wait_since is not None:
+                    receipt['wait_since'] = wait_since
                 item.setdefault('delivery_receipts', []).append(receipt)
                 extras['receipt_id'] = receipt['id']
         if note is not None:

@@ -793,6 +793,11 @@ fields, and multi-select options or custom answers with commas. Codex also
 requires matching form data in the request and its metadata. Asynchronous Codex
 questions that only surface in chat are handled there.
 
+For a standalone owner to-do, **Start with orchestrator** sends the request to
+the project’s orchestrator and opens their chat. Once started, **Open orchestrator
+chat** returns to the discussion. **Later** schedules the to-do in the board
+owner’s time zone, and **Mark done** completes it after confirmation.
+
 On a project's goals or deliverables view, select **Walk me through open
 items** to send `/o` and open the project orchestrator's chat. If the
 orchestrator is busy, Paseo queues the prompt. When several active

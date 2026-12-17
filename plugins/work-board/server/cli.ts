@@ -458,9 +458,10 @@ export class BoardCli {
   }
 
   discuss(cwd: string, action: RpcInput<typeof boardDiscussionRpc>, plan: Plan, ownerName: string) {
-    return this.run(cwd, ["discuss", action.deliverable, action.questionId,
+    const subject = "questionId" in action ? [action.questionId] : ["--if-owner-wait-since", action.waitSince];
+    return this.run(cwd, ["discuss", action.deliverable, ...subject,
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision, "--payload-stdin"],
-    plannedResult, "Could not record the discussion. Refresh the board and check the question.",
+    plannedResult, "Could not record the discussion. Refresh the board and check the request.",
     { by: ownerName, delivery_plan: plan });
   }
 
