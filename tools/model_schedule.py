@@ -104,12 +104,12 @@ class SchedulePlan:
         information = {'effect': self.action, 'timezone': 'UTC', 'cron': CRON}
         if self.provider:
             information.update(provider=self.provider, model=self.model, mode=self.mode,
-                               archive_on_finish=True, working_directory=str(self.state),
+                               archive_on_finish=True, working_directory='private model check state',
                                command=' '.join(CHECK_COMMAND))
         return information
 
     def fingerprint(self):
-        return [self.review(), self.before.fingerprint(), self.current_id, self.prompt]
+        return [self.review(), self.before.fingerprint(), self.current_id, str(self.state), self.prompt]
 
 
 def schedule_locations():

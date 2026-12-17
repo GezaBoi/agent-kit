@@ -214,6 +214,7 @@ class ModelFreshnessTests(unittest.TestCase):
             preview = setup_steps.planners()['model-schedule']()
             self.assertEqual(preview.review['model'], 'gpt-6-luna')
             self.assertEqual(preview.review['mode'], 'full-access')
+            self.assertNotIn(str(self.home), json.dumps(preview.review))
             self.assertIn('scheduled', preview.run()['model_schedule'])
             self.assertEqual(schedules[-1]['target']['config']['model'], 'gpt-6-luna')
             self.assertIsNone(model_schedule.reconcile())
