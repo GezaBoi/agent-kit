@@ -3,7 +3,7 @@ import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
-import { boardLinkLabels } from "../shared/board-links";
+import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
@@ -224,7 +224,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
                   <Copy tone={state === "Done" ? "success" : "muted"}>{state === "Done" ? "✓" : "○"}</Copy>
                 </View>}
               <View style={{ ...styles.stack, flex: 1 }}>
-                {(!item || boardLinkLabels(step.text).trim() !== boardLinkLabels(item.title).trim()) &&
+                {(!item || !repeatsBoardText(boardLinkLabels(item.title), step.text)) &&
                   <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>}
                 {step.phase && <Copy tone="muted">{step.phase}</Copy>}
                 {item && <View style={styles.row}><Button quiet label={boardLinkLabels(item.title)}

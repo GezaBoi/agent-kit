@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
-import { boardLinkLabels } from "../shared/board-links";
+import { repeatsBoardText } from "../shared/board-links";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { readableAgentName } from "./agent-name";
 import { BoardLinks, itemFileTarget } from "./board-links";
@@ -508,7 +508,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
 
   return <Card>
     <Copy heading="section"><BoardLinks text={headline} target={files} /></Copy>
-    {boardLinkLabels(headline).trim() !== boardLinkLabels(item.title).trim() &&
+    {!repeatsBoardText(headline, item.title) &&
       <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
     <QueueCardHeader project={project} pager={pager}>
       {agentId ? <AskingAgent agentId={agentId} title={primary?.title} since={since}
