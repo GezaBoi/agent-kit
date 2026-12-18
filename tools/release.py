@@ -12,13 +12,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 from sync import ROOT, atomic, digest, existing_worktrees, identity, load_registry, locations
 from tools.evidence import private_dirs
 from tools.machine import evidence_directory, heavy_mode, private_overlay_path, project_context
 from tools.registry_paths import checkout_identity, registered_root
-from tools.release_gate import (CANCELLATION_SIGNALS, CANDIDATE_CHECKS, GATE, GATE_TIMEOUT_MINUTES,
+from tools.release_gate import (CANCELLATION_SIGNALS, CANDIDATE_CHECKS, GATE, GATE_TIMEOUT_SETTING_ERROR,
                                 close_admission, gate_state_path)
 
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z', re.ASCII)
@@ -596,7 +597,19 @@ def run_gate(repo, args, outcome_file, state):
             signal.signal(sig, handler)
 
 
-def gate_result(outcome_file, runner_code, *, complete=False):
+def gate_timeout_message(check, status, submitted):
+    if status == b'timeout':
+        # A journal can pin a published worker that predates timing reports.
+        return f'{check} timed out after 30 min; no test result'
+    if match := re.fullmatch(rb'timeout ([0-9]{1,9}) ([0-9]{1,12}\.[0-9]{6})', status):
+        ran = int(match[1])
+        waited = max(0, round(float(match[2]) - submitted))
+        return (f'{check} timed out after running for {ran // 60} min {ran % 60:02d} sec '
+                f'(waited {waited // 60} min {waited % 60:02d} sec for the gate worker to start); no test result')
+    return None
+
+
+def gate_result(outcome_file, runner_code, submitted, *, complete=False):
     try:
         outcome = outcome_file.read_bytes()
     except FileNotFoundError:
@@ -608,15 +621,18 @@ def gate_result(outcome_file, runner_code, *, complete=False):
         print('Release gate diagnostics could not be saved in full', file=sys.stderr)
     if outcome == b'interrupted':
         raise ReleaseError(GATE_CANCELLED)
+    if outcome == b'invalid-timeout':
+        raise ReleaseError(GATE_TIMEOUT_SETTING_ERROR)
     if b'=' in outcome:
         label, status = outcome.split(b'=', 1)
         check = next((name for name, _, _ in CANDIDATE_CHECKS if name.encode() == label), None)
-        if check is not None and status == b'timeout':
-            raise ReleaseError(f'{check} timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
-        if check is not None and re.fullmatch(rb'-?[0-9]{1,3}', status):
-            raise ReleaseError(f'{check} failed (exit {int(status)})')
-    if outcome == b'timeout':
-        return True
+        if check is not None:
+            if message := gate_timeout_message(check, status, submitted):
+                raise ReleaseError(message)
+            if re.fullmatch(rb'-?[0-9]{1,3}', status):
+                raise ReleaseError(f'{check} failed (exit {int(status)})')
+    if message := gate_timeout_message('full unittest gate', outcome, submitted):
+        return message
     try:
         code = int(outcome)
     except ValueError:
@@ -630,7 +646,7 @@ def gate_result(outcome_file, runner_code, *, complete=False):
                            'to inspect the failure before retrying')
     if runner_code:
         raise ReleaseError(f'heavy runner failed (exit {runner_code}) after the full unittest gate passed')
-    return False
+    return None
 
 
 def gate_invocation(repo, checkout, args):
@@ -646,7 +662,7 @@ def gate_invocation(repo, checkout, args):
             '--project-max', str(context['max']), 'unit-test', '--', *args)
 
 
-def gate_timed_out(repo, plan, *, complete=False, controller=None):
+def gate_timeout(repo, plan, *, complete=False, controller=None):
     root = (locations()[1]/'release-gates').absolute()
     private_dirs(root, root)
     with tempfile.NamedTemporaryFile(prefix=f'{plan["tag"]}-', suffix='.log', dir=root,
@@ -671,14 +687,15 @@ def gate_timed_out(repo, plan, *, complete=False, controller=None):
                 args += ('--complete',)
             args = gate_invocation(repo, checkout, args)
             with gate_state_path(outcome).open('x+b') as state:
+                submitted = time.monotonic()
                 runner_code = run_gate(repo, args, outcome, state)
-            timed_out = gate_result(outcome, runner_code, complete=complete)
-            if not timed_out:
+            message = gate_result(outcome, runner_code, submitted, complete=complete)
+            if message is None:
                 try:
                     log.unlink(missing_ok=True)
                 except OSError:
                     print('Could not remove the completed release gate log', file=sys.stderr)
-                return False
+            return message
         except ReleaseError as error:
             with contextlib.suppress(OSError):
                 if not log.stat().st_size:
@@ -693,7 +710,6 @@ def gate_timed_out(repo, plan, *, complete=False, controller=None):
                         print('Failing tests', file=sys.stderr)
                         for test in failed:
                             print(f'  {test}', file=sys.stderr)
-    return True
 
 
 def publish(repo, plan, state, save, rows):
@@ -722,9 +738,9 @@ def publish(repo, plan, state, save, rows):
         expected = release_files(repo, tag, candidate)
         for name, value in expected.items():
             write_bytes(repo/name, value, mode=0o644)
-        if not commit and gate_timed_out(repo, plan, controller=state['gate_controller']):
+        if not commit and (message := gate_timeout(repo, plan, controller=state['gate_controller'])):
             rows[-1] = (rows[-1][0], 'timed out')
-            raise ReleaseError(f'full unittest gate timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
+            raise ReleaseError(message)
         check_checkout(repo, plan, state)
         for name, value in expected.items():
             if (repo/name).read_bytes() != value:

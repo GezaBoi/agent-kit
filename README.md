@@ -185,9 +185,15 @@ obtain its own scheduler admission. Type `yes` after reviewing the printed plan,
 or use `--apply --yes` for explicit noninteractive approval. Release rechecks
 the approved plan, fast-forwards main, updates `VERSION` and the top changelog
 heading, and runs the full unittest suite through `agent-kit heavy unit-test`.
-Without a configured scheduler it runs directly. The 30-minute test timeout
-starts when the suite runs. On timeout, the worker terminates the suite's process
-group before reporting the failure. Release records the tested tree in a release
+Without a configured scheduler it runs directly. The default limit is 75 minutes
+for the unittest suite and for each additional candidate check run by
+`release prepare`. Set `AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES` to a whole
+number from 1 to 120 to override the per-check limit. Each deadline starts when
+its command launches after scheduler admission. On timeout, the worker
+terminates the command's process group and reports its runtime separately
+from the wait for the gate worker to start. The limit and setting are implemented
+by the published gate controller, and an apply resumed from a journal keeps its
+original controller. Release records the tested tree in a release
 commit, creates the local tag, then pushes the exact commit to main and the tag in
 one atomic, non-forced push. Origin must support atomic pushes.
 

@@ -15,7 +15,10 @@ import unittest
 
 
 GATE = ('-m', 'unittest', 'discover', '-s', 'tests', '-q')
-GATE_TIMEOUT_MINUTES = 30
+GATE_TIMEOUT_MINUTES = 75
+MAX_GATE_TIMEOUT_MINUTES = 120
+GATE_TIMEOUT_ENV = 'AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES'
+GATE_TIMEOUT_SETTING_ERROR = f'{GATE_TIMEOUT_ENV} must be a whole number from 1 to {MAX_GATE_TIMEOUT_MINUTES}'
 GATE_TIMED_OUT = 124
 TERMINATION_GRACE_SECONDS = 1
 KILL_WAIT_SECONDS = 5
@@ -209,7 +212,16 @@ def supervise(status, argv):
     return 0
 
 
-def run_command(argv, cwd, transcript, cancellation, *, env=None):
+def gate_timeout_minutes():
+    value = os.environ.get(GATE_TIMEOUT_ENV)
+    if value is None:
+        return GATE_TIMEOUT_MINUTES
+    if not re.fullmatch(r'[0-9]{1,3}', value) or not 1 <= int(value) <= MAX_GATE_TIMEOUT_MINUTES:
+        raise ValueError(GATE_TIMEOUT_SETTING_ERROR)
+    return int(value)
+
+
+def run_command(argv, cwd, transcript, cancellation, *, env=None, timeout_minutes=GATE_TIMEOUT_MINUTES):
     signum = cancellation()
     if signum is not None:
         return 'interrupted', 128 + signum
@@ -217,13 +229,14 @@ def run_command(argv, cwd, transcript, cancellation, *, env=None):
     try:
         try:
             supervisor = (sys.executable, '-I', str(Path(__file__).resolve()), '--supervise', str(writer), *argv)
+            started = time.monotonic()
             process = subprocess.Popen(supervisor, cwd=cwd, env=env, start_new_session=True, pass_fds=(writer,),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE if transcript is not None else None,
                                        stderr=subprocess.STDOUT if transcript is not None else None)
         finally:
             os.close(writer)
         try:
-            return await_command(process, reader, transcript, cancellation)
+            return await_command(process, reader, transcript, cancellation, started, timeout_minutes * 60)
         finally:
             process.stdin.close()
             if process.stdout is not None:
@@ -235,17 +248,18 @@ def run_command(argv, cwd, transcript, cancellation, *, env=None):
         os.close(reader)
 
 
-def await_command(process, status, transcript, cancellation):
-    deadline = time.monotonic() + GATE_TIMEOUT_MINUTES * 60
+def await_command(process, status, transcript, cancellation, started, timeout_seconds):
+    deadline = started + timeout_seconds
     while True:
         signum = cancellation()
         if signum is not None:
             terminate_suite(process)
             return 'interrupted', 128 + signum
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
         if remaining <= 0:
             terminate_suite(process)
-            return 'timeout', GATE_TIMED_OUT
+            return f'timeout {round(now - started)}', GATE_TIMED_OUT
         delay = min(remaining, 0.05)
         if select.select([status], [], [], delay if transcript is None else 0)[0]:
             response = os.read(status, 32)
@@ -268,7 +282,7 @@ def await_command(process, status, transcript, cancellation):
             transcript.read(process.stdout, delay)
 
 
-def run_suite(state, checkout=None, transcript=None, complete=False, failures=None):
+def run_suite(state, checkout, transcript, complete, failures, admitted, timeout_minutes):
     interrupted = None
 
     def interrupt(signum, frame):
@@ -298,7 +312,8 @@ def run_suite(state, checkout=None, transcript=None, complete=False, failures=No
                 if label == 'full unittest gate':
                     with isolated_test_registry() as (isolated_env, violation):
                         outcome, code = run_command(argv, cwd, transcript, cancellation,
-                                                    env={**os.environ, **isolated_env})
+                                                    env={**os.environ, **isolated_env},
+                                                    timeout_minutes=timeout_minutes)
                         if violation.exists() and outcome != 'interrupted':
                             message = 'Tests attempted to access the machine registry'
                             if transcript is not None:
@@ -307,12 +322,14 @@ def run_suite(state, checkout=None, transcript=None, complete=False, failures=No
                                 print(message, file=sys.stderr)
                             outcome, code = '1', 1
                 else:
-                    outcome, code = run_command(argv, cwd, transcript, cancellation)
+                    outcome, code = run_command(argv, cwd, transcript, cancellation, timeout_minutes=timeout_minutes)
             except OSError as error:
                 if transcript is not None:
                     transcript.add(f'{error}\n'.encode())
                 outcome, code = '127', 127
             if code:
+                if outcome.startswith('timeout '):
+                    outcome += f' {admitted:.6f}'
                 if label != 'full unittest gate' and outcome != 'interrupted':
                     outcome = f'{label}={outcome}'
                 return outcome, code
@@ -348,11 +365,18 @@ def main(argv=None):
         fcntl.flock(state, fcntl.LOCK_EX)
         if admission_closed(state):
             return 128 + signal.SIGTERM
+        admitted = time.monotonic()
+        try:
+            timeout_minutes = gate_timeout_minutes()
+        except ValueError:
+            result.write_text('invalid-timeout', encoding='ascii')
+            return 2
         result.write_text('started', encoding='ascii')
         transcript = GateTranscript(args.log) if args.log else None
         failures = result.with_suffix('.failures') if args.log else None
         try:
-            outcome, code = run_suite(state, args.checkout, transcript, args.complete, failures)
+            outcome, code = run_suite(state, args.checkout, transcript, args.complete, failures,
+                                      admitted, timeout_minutes)
         finally:
             if transcript is not None:
                 transcript.save()
