@@ -564,6 +564,8 @@ esac
                             '--by', 'orchestrator-id')['goal']
         self.assertEqual(closed['closure'], {'at': closed['done_at'], 'by': 'orchestrator-id',
                                              'role': 'orchestrator', 'approved_by': 'Alex',
+                                             'by_identity': {'kind': 'legacy', 'raw': 'orchestrator-id'},
+                                             'approved_by_identity': {'kind': 'owner', 'name': 'Alex'},
                                              'approval': 'Chat message 10'})
         self.assertEqual(closed['status'], 'done')
         self.assertEqual(closed['remaining_steps'], updated['remaining_steps'])
