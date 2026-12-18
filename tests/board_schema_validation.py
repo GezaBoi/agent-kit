@@ -14,7 +14,7 @@ TYPES = {
     'null': lambda value: value is None,
 }
 KEYWORDS = {
-    '$ref', '$schema', '$id', '$defs', 'title', 'description',
+    '$ref', '$schema', '$id', '$defs', 'title', 'description', 'default',
     'type', 'anyOf', 'allOf', 'not', 'enum', 'const', 'properties',
     'required', 'propertyNames', 'additionalProperties', 'items',
     'pattern', 'format', 'minLength', 'maxLength', 'maxItems', 'minimum', 'maximum',

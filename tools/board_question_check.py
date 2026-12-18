@@ -8,15 +8,24 @@ from uuid import uuid4
 from . import agent_liveness, board_outside, board_store as store, machine, notifications
 
 
+def unanswered_target(item, reference):
+    return bool(reference and any(
+        row['id'] == reference and unanswered(row) and not board_outside.active(row)
+        for row in item['questions']))
+
+
+def linked_target(item):
+    reference = (item.get('owner_wait') or {}).get('question_id')
+    return reference if item['status'] != 'done' and unanswered_target(item, reference) else None
+
+
+def eligible(question):
+    return unanswered(question) and question.get('with_owner_at') and not board_outside.active(question)
+
+
 def candidate(item, question):
-    wait = item.get('owner_wait') or {}
-    reference = wait.get('question_id')
-    if (item['status'] != 'done' and reference and reference != question['id']
-            and unanswered(question) and question.get('with_owner_at') and not board_outside.active(question)
-            and any(row['id'] == reference and unanswered(row) and not board_outside.active(row)
-                    for row in item['questions'])):
-        return reference
-    return None
+    reference = linked_target(item)
+    return reference if reference != question['id'] and eligible(question) else None
 
 
 def unanswered(question):
@@ -37,12 +46,15 @@ def valid(check):
             and ('note' not in check or isinstance(check['note'], str)))
 
 
-def current(item, question):
+def retained(item, question):
     check = question.get('agent_check')
-    reference = candidate(item, question)
-    if reference and valid(check) and check['reference'] == reference and check.get('_owner') == item.get('owner'):
+    if valid(check) and check.get('_owner') == item.get('owner'):
         return check
     return None
+
+
+def current(item, question):
+    return retained(item, question) if candidate(item, question) else None
 
 
 def make_check(item, reference, timestamp, timeout, state):
@@ -51,47 +63,56 @@ def make_check(item, reference, timestamp, timeout, state):
 
 
 def project(item, question, timestamp):
-    check = current(item, question)
-    if check is None and 'agent_check' in question and not valid(question['agent_check']):
-        if reference := candidate(item, question):
+    reference = candidate(item, question)
+    if reference is None:
+        return None
+    check = retained(item, question)
+    if check is None:
+        if 'agent_check' in question and not valid(question['agent_check']):
             stamp = store.iso(timestamp)
             return {'state': 'unconfirmed', 'reference': reference, 'since': stamp, 'deadline': stamp}
-    if not check:
         return None
     result = {key: value for key, value in check.items() if not key.startswith('_')}
+    result['reference'] = reference
     if result['state'] == 'checking' and timestamp >= datetime.fromisoformat(result['deadline']):
         result['state'] = 'unconfirmed'
     return result
 
 
-def reconcile(item, timestamp, timeout, activity=None, *, begin=True, confirmed_question=None):
+def reconcile(item, timestamp, timeout, activity=None, *, begin=True, confirmed_question=None, before=None):
     """Update an item under the Board transaction, reserving nothing until the worker."""
     changed = False
     pending = False
     owner = item.get('owner')
     evidence = (activity or {}).get(notifications.agent_id(owner), {})
     no_agent = not owner or evidence.get('archived')
+    target = linked_target(item)
+    previous_target = linked_target(before) if before else None
+    ended = (target and previous_target and target != previous_target
+             and not unanswered_target(item, previous_target))
     for question in item['questions']:
-        reference = candidate(item, question)
-        if not reference:
+        qualifies = target and eligible(question)
+        is_target = target == question['id']
+        if ended or not qualifies or (is_target and retained(item, question) is None):
             if unanswered(question) and 'agent_check' in question:
                 del question['agent_check']
                 changed = True
+        if not qualifies or is_target:
             continue
         if store.scheduled_projection(timestamp, question)['scheduled']:
             continue
         if question['id'] == confirmed_question:
-            question['agent_check'] = {**make_check(item, reference, timestamp, timeout, 'confirmed'),
+            question['agent_check'] = {**make_check(item, target, timestamp, timeout, 'confirmed'),
                                        'note': 'Handed back after the outside answer'}
             changed = True
             continue
-        check = current(item, question)
+        check = retained(item, question)
         if check is None:
             if not begin:
                 continue
             damaged = 'agent_check' in question and not valid(question['agent_check'])
             state = 'no_agent' if no_agent else 'unconfirmed' if damaged else 'checking'
-            check = make_check(item, reference, timestamp, timeout, state)
+            check = make_check(item, target, timestamp, timeout, state)
             question['agent_check'] = check
             changed = True
         if check['state'] == 'checking':
@@ -178,7 +199,8 @@ def deliver(root, key):
         guard = f'--if-check {check["_generation"]}'
         question = next(row for row in data['items'][deliverable]['questions'] if row['id'] == identifier)
         workflow = store.unanswered_question_workflow(data, deliverable, question)
-        message = f'Work Board {deliverable}: {identifier} is open but you are waiting on {check["reference"]}. '
+        target = linked_target(data['items'][deliverable])
+        message = f'Work Board {deliverable}: {identifier} is open but you are waiting on {target}. '
         confirm = f'`agent-kit board confirm {deliverable} {identifier} {guard}`'
         if workflow:
             message += f'Confirm it with {confirm} from the deliverable repository so the owner can decide the {workflow}.'

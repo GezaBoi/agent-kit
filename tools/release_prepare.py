@@ -1,4 +1,5 @@
 """Assemble and verify a local release candidate against live main."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -14,13 +15,22 @@ from tools.release import (GATE_TIMEOUT_MINUTES, MAIN, UNRELEASED, ReleaseError,
 
 
 def unreleased_entries(repo, commit):
-    raw = regular_blob(repo, commit, 'CHANGELOG.md')
+    return set(unreleased_counts(repo, commit))
+
+
+def changelog_sections(raw):
     heading = UNRELEASED.match(raw)
     if not heading:
-        return set()
-    section = re.split(rb'(?m)^# ', raw[heading.end():], maxsplit=1)[0]
-    return {entry.strip() for entry in re.findall(rb'(?m)^[*+-][ \t]+([^\r\n]+)', section)
-            if entry.strip()}
+        return b'', raw
+    boundary = re.search(rb'(?m)^# ', raw[heading.end():])
+    cutoff = heading.end() + boundary.start() if boundary else len(raw)
+    return raw[:cutoff], raw[cutoff:]
+
+
+def unreleased_counts(repo, commit):
+    section, _ = changelog_sections(regular_blob(repo, commit, 'CHANGELOG.md'))
+    return Counter(entry.strip() for entry in re.findall(rb'(?m)^[*+-][ \t]+([^\r\n]+)', section)
+                   if entry.strip())
 
 
 def entry_text(name, text):
@@ -99,7 +109,7 @@ def changelog_entries(repo, base, tag, tips, supplied):
         entries[name] = entry_text(name, input(f'Changelog entry for {name}: '))
         record_entry(name, entries[name])
     for name, entry in entries.items():
-        attributed[name] = {entry.encode()}
+        attributed[name].add(entry.encode())
     return {name: to_commit[name] for name in names if name in to_commit}, attributed
 
 
@@ -120,11 +130,12 @@ def commit_entries(checkout, entries):
 
 
 def check_entries(combined, attributed):
-    surviving = {branch: notes & combined for branch, notes in attributed.items()}
-    for branch, notes in surviving.items():
-        if not notes:
+    for branch, notes in attributed.items():
+        if not notes or notes.difference(combined):
             raise ReleaseError(f'the final candidate lost the changelog entry for branch {branch!r}')
-    if missing := uncredited_branches(surviving):
+        if isinstance(combined, Counter) and any(combined[note] != 1 for note in notes):
+            raise ReleaseError(f'the final candidate duplicated a changelog entry for branch {branch!r}')
+    if missing := uncredited_branches(attributed):
         raise ReleaseError(f'the final candidate needs a distinct changelog entry for {", ".join(missing)}')
 
 
@@ -138,15 +149,45 @@ def check_merge(checkout, branch, tip):
 def merge_branch(checkout, integration, name, tip):
     merge = git(checkout, '-c', 'core.hooksPath=/dev/null', '-c', 'rerere.enabled=false',
                 '-c', f'branch.{integration}.mergeOptions=',
-                'merge', '--ff', '--commit', '--no-edit', '--no-autostash', '--no-overwrite-ignore', tip,
+                'merge', '--ff', '--no-commit', '--no-edit', '--no-autostash', '--no-overwrite-ignore', tip,
                 allowed=(0, 1, 2, 128))
     if merge.returncode:
         conflicts = git(checkout, 'diff', '--name-only', '--diff-filter=U', '-z').stdout
-        if conflicts:
+        if (merge.returncode == 1 and conflicts == b'CHANGELOG.md\0'
+                and ref(checkout, 'MERGE_HEAD') == tip and union_changelog(checkout)):
+            git(checkout, 'add', '--', 'CHANGELOG.md')
+        elif conflicts:
             paths = [repr(os.fsdecode(path)) for path in conflicts.split(b'\0') if path]
             raise ReleaseError(f'merge conflict in branch {name!r} at {checkout}: {", ".join(paths)}')
-        raise ReleaseError(f'could not merge branch {name!r} at {checkout} (Git exit {merge.returncode})')
+        else:
+            raise ReleaseError(f'could not merge branch {name!r} at {checkout} (Git exit {merge.returncode})')
+    if ref(checkout, 'MERGE_HEAD'):
+        git(checkout, '-c', 'core.hooksPath=/dev/null', 'commit', '--no-edit')
     check_merge(checkout, name, tip)
+
+
+def union_changelog(checkout):
+    stages = {}
+    for line in git(checkout, 'ls-files', '-u', '--', 'CHANGELOG.md').stdout.splitlines():
+        mode, blob, stage = line.split(b'\t', 1)[0].split()
+        if mode != b'100644':
+            return False
+        stages[stage] = git(checkout, 'cat-file', 'blob', blob.decode()).stdout
+    if not {b'2', b'3'} <= stages.keys():
+        return False
+    sections = [changelog_sections(stages.get(stage, b'')) for stage in (b'2', b'1', b'3')]
+    with tempfile.TemporaryDirectory(prefix='changelog-', dir=checkout.parent) as temp:
+        paths = [Path(temp)/name for name in ('ours', 'base', 'theirs')]
+        contents = []
+        for options, parts in zip((('--union',), ()), zip(*sections)):
+            for path, part in zip(paths, parts):
+                path.write_bytes(part)
+            merged = git(checkout, 'merge-file', *options, '--stdout', *map(str, paths), allowed=range(128))
+            if merged.returncode:
+                return False
+            contents.append(merged.stdout)
+    write_bytes(checkout/'CHANGELOG.md', b''.join(contents), mode=0o644)
+    return True
 
 
 def prepare_release(repo, common, tag, branch_names, supplied_entries, controller):
@@ -167,9 +208,12 @@ def prepare_release(repo, common, tag, branch_names, supplied_entries, controlle
     if len(set(branch_names)) != len(branch_names):
         raise ReleaseError('each approved branch may appear only once')
     tips = [(name, local_branch_tip(repo, name)) for name in branch_names]
+    _, last_release = release_prior(repo, tag, base, refs)
     for name, tip in tips:
         if not tip or not git(repo, 'merge-base', base, tip, allowed=(0, 1)).stdout:
             raise ReleaseError(f'branch {name!r} is missing or has no common history with live main')
+        if last_release and not ancestor(repo, last_release, tip):
+            raise ReleaseError(f'branch {name!r} predates the last release; merge origin/main into {name} first')
     entries, attributed = changelog_entries(repo, base, tag, tips, supplied_entries)
     note_untracked_overlay(repo)
     checkout = Path(tempfile.mkdtemp(prefix='agent-kit-prepare-')).resolve()/'candidate'
@@ -189,7 +233,7 @@ def prepare_release(repo, common, tag, branch_names, supplied_entries, controlle
     for name, tip in tips:
         if not ancestor(checkout, tip, candidate):
             raise ReleaseError(f'approved branch {name!r} is missing from the final candidate')
-    check_entries(unreleased_entries(checkout, candidate), attributed)
+    check_entries(unreleased_counts(checkout, candidate), attributed)
     release_files(checkout, tag, candidate)
     release_prior(checkout, tag, candidate, refs)
     print(f'Run the complete candidate gate for {candidate}', flush=True)

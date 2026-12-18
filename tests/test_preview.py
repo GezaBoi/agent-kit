@@ -257,6 +257,26 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(self.cli('preview', 'list')['shares'], [])
         self.assertEqual([args[-1] for args in self.mutations()].count('off'), 2)
 
+    def test_invalid_board_extension_cannot_register_a_question_preview(self):
+        created = self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
+        state = self.base / 'state' / 'agent-kit'
+        board_path = state / 'board' / (created['item']['repository_key'] + '.json')
+        saved = json.loads(board_path.read_text())
+        saved['ext'] = {'x-alpha': [{'api_key': 'placeholder'}]}
+        before = json.dumps(saved)
+        board_path.write_text(before)
+
+        rejected = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead',
+                            '--preview-port', self.port, success=False)
+
+        self.assertIn('Board ext', rejected)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(json.loads(self.serve.read_text()), {})
+        ledger = state / 'preview' / 'shares.json'
+        if ledger.exists():
+            self.assertEqual(json.loads(ledger.read_text()), {})
+        self.assertEqual(board_path.read_text(), before)
+
     def test_board_question_contains_links_and_answer_cleans_owned_share(self):
         class Mockup(Page):
             def do_GET(self):

@@ -25,6 +25,8 @@ class StableCommandTests(unittest.TestCase):
             'AGENT_KIT_PYTHON': sys.executable,
             'AGENT_KIT_CONFIG_HOME': str(self.config),
             'AGENT_KIT_DATA_HOME': str(self.base / 'data'),
+            'XDG_STATE_HOME': str(self.base / 'state'),
+            'PASEO_HOME': str(self.base / 'paseo'),
             'GIT_CEILING_DIRECTORIES': str(self.base.parent),
         }
 

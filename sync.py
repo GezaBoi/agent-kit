@@ -449,6 +449,37 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         if failures: raise ValueError('some existing worktrees need human/orchestrator reconciliation; existing files were preserved')
 
 
+def refresh_board_reminder_worker(path):
+    from tools import board_reminder_worker, board_store
+
+    directory = board_store.board_directory()
+    if not directory.exists():
+        return
+    _, common = identity(path)
+    with registry_lock():
+        # Re-read the pin under the registry lock so a concurrent sync cannot
+        # elect a worker from an install superseded by another pin write.
+        install = Path(load_registry()[str(common)]['kit'])
+        if (install/'tools'/'board_reminder_worker.py').is_file():
+            board_reminder_worker.refresh(directory, install, locations()[1])
+
+
+def refresh_published_reminder_worker(repo, tag, commit):
+    from tools import board_reminder_worker, board_store
+
+    if git(repo, 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}') != commit:
+        raise ValueError('published reminder worker tag changed')
+    directory = board_store.board_directory()
+    if not directory.exists() or os.environ.get('AGENT_KIT_BOARD_REMINDER_AUTOSTART') == '0':
+        return
+    with registry_lock():
+        install, manifest = snapshot(repo, tag)
+        if manifest['commit'] != commit:
+            raise ValueError('published reminder worker commit changed')
+        if (install/'tools'/'board_reminder_worker.py').is_file():
+            board_reminder_worker.refresh(directory, install, locations()[1])
+
+
 def doctor_report(path):
     registry = load_registry()
     resolved = Path(path).resolve()
@@ -683,6 +714,8 @@ def main(argv=None):
     if args[:1] == ['release']:
         from tools.release import main as release_main
         return release_main(args[1:])
+    if len(args) == 3 and args[0] == '_refresh-published-board-reminders':
+        return refresh_published_reminder_worker(Path.cwd(), *args[1:])
     if args[:1] == ['instructions']:
         from tools.instructions import main as instructions_main
         return instructions_main(args[1:])
@@ -732,6 +765,7 @@ def main(argv=None):
                 return status
         else:
             sync(a.repo,a.mode,a.version,a.source,a.overlay)
+        refresh_board_reminder_worker(a.repo)
         if note := reconcile_note():
             print(f'Model freshness: {note}', file=sys.stderr)
     elif a.action=='doctor': return doctor(a.repo)

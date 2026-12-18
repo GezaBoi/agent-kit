@@ -36,6 +36,12 @@
         },
         "repository": {
           "type": "string"
+        },
+        "instance": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "remote_id": {
+          "$ref": "#/$defs/GlobalId"
         }
       },
       "propertyNames": {
@@ -255,10 +261,27 @@
           "$ref": "#/$defs/IdentityRef"
         },
         "acquired_at": {
-          "$ref": "#/$defs/Timestamp"
+          "$ref": "#/$defs/Timestamp",
+          "description": "Creation time of the lease."
         },
         "expires_at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "released_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "outcome": {
+          "enum": [
+            "fixed",
+            "released",
+            "expired"
+          ]
         }
       },
       "propertyNames": {
@@ -293,6 +316,9 @@
         },
         "lease": {
           "$ref": "#/$defs/Lease"
+        },
+        "by_identity": {
+          "$ref": "#/$defs/IdentityRef"
         }
       },
       "propertyNames": {
@@ -730,6 +756,9 @@
         },
         "project_ref": {
           "$ref": "#/$defs/ProjectRef"
+        },
+        "by_identity": {
+          "$ref": "#/$defs/IdentityRef"
         }
       },
       "propertyNames": {
@@ -752,6 +781,15 @@
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "by_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
         }
       },
       "propertyNames": {
@@ -774,6 +812,12 @@
         },
         "superseded_by": {
           "$ref": "#/$defs/Slug"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
         }
       },
       "propertyNames": {
@@ -1001,6 +1045,9 @@
         },
         "since": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "completed_by_identity": {
+          "$ref": "#/$defs/IdentityRef"
         }
       },
       "propertyNames": {
@@ -1121,6 +1168,11 @@
         "workspaceId",
         "title",
         "status"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/DeliveryTimestamps"
+        }
       ]
     },
     "DeliveryReceipt": {
@@ -1205,6 +1257,12 @@
         },
         "version": {
           "type": "string"
+        },
+        "preview_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "content_hash": {
+          "$ref": "#/$defs/ContentHash"
         }
       },
       "propertyNames": {
@@ -1483,6 +1541,12 @@
         },
         "project_ref": {
           "$ref": "#/$defs/ProjectRef"
+        },
+        "by_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "approved_by_identity": {
+          "$ref": "#/$defs/IdentityRef"
         }
       },
       "propertyNames": {
@@ -1504,6 +1568,12 @@
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "global_id": {
+          "$ref": "#/$defs/GlobalId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
         }
       },
       "propertyNames": {
@@ -1678,6 +1748,9 @@
         },
         "project_ref": {
           "$ref": "#/$defs/ProjectRef"
+        },
+        "project_owner_identity": {
+          "$ref": "#/$defs/IdentityRef"
         }
       },
       "propertyNames": {
@@ -1711,6 +1784,9 @@
         "schema_version": {
           "type": "integer",
           "minimum": 1
+        },
+        "ext": {
+          "$ref": "#/$defs/Extensions"
         }
       },
       "propertyNames": {
@@ -1752,6 +1828,9 @@
         "schema_version": {
           "type": "integer",
           "minimum": 1
+        },
+        "ext": {
+          "$ref": "#/$defs/Extensions"
         }
       },
       "propertyNames": {
@@ -2450,6 +2529,12 @@
         },
         "agent_check": {
           "$ref": "#/$defs/QuestionCheck"
+        },
+        "asked_by_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "ext": {
+          "$ref": "#/$defs/Extensions"
         }
       },
       "propertyNames": {
@@ -2623,6 +2708,9 @@
         },
         "owner_identity": {
           "$ref": "#/$defs/IdentityRef"
+        },
+        "ext": {
+          "$ref": "#/$defs/Extensions"
         }
       },
       "propertyNames": {
@@ -2718,6 +2806,9 @@
             "pattern": "^[^\\n\\r\\u000b\\u000c\\u001c-\\u001e\\u0085\\u2028\\u2029]+$"
           },
           "maxItems": 4
+        },
+        "ext": {
+          "$ref": "#/$defs/Extensions"
         }
       },
       "propertyNames": {
@@ -2856,6 +2947,196 @@
       "required": [
         "kind",
         "name"
+      ]
+    },
+    "ContentHash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-fA-F]{64}$"
+    },
+    "ExtensionKeySafety": {
+      "type": "string",
+      "not": {
+        "pattern": "[tT][oO][kK][eE][nN]|[sS][eE][cC][rR][eE][tT]|[pP][aA][sS][sS][wW][oO][rR][dD]|[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]|[aA][pP][iI][_-]?[kK][eE][yY]|[pP][aA][sS][sS][pP][hH][rR][aA][sS][eE]|[pP][rR][iI][vV][aA][tT][eE][_-]?[kK][eE][yY]|[aA][uU][tT][hH][oO][rR][iI][zZ][aA][tT][iI][oO][nN]"
+      }
+    },
+    "ExtensionName": {
+      "type": "string",
+      "pattern": "^(?:v2\\.|x-)[A-Za-z0-9][A-Za-z0-9_.-]*$(?![\\s\\S])",
+      "allOf": [
+        {
+          "$ref": "#/$defs/ExtensionKeySafety"
+        }
+      ]
+    },
+    "ExtensionValue": {
+      "propertyNames": {
+        "$ref": "#/$defs/ExtensionKeySafety"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/ExtensionValue"
+      },
+      "items": {
+        "$ref": "#/$defs/ExtensionValue"
+      }
+    },
+    "Extensions": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/ExtensionName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/ExtensionValue"
+      }
+    },
+    "MessageKind": {
+      "enum": [
+        "question",
+        "answer",
+        "request",
+        "notice",
+        "broadcast",
+        "claim",
+        "review_request",
+        "preview"
+      ]
+    },
+    "MessageUrgency": {
+      "enum": [
+        "queue",
+        "steer"
+      ],
+      "default": "queue"
+    },
+    "MessageReplyTo": {
+      "$ref": "#/$defs/GlobalId"
+    },
+    "MessageRefs": {
+      "type": "object",
+      "properties": {
+        "deliverable": {
+          "$ref": "#/$defs/Slug"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "commit": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      }
+    },
+    "IdempotencyKey": {
+      "type": "string",
+      "minLength": 1
+    },
+    "DeliveryTimestamps": {
+      "type": "object",
+      "properties": {
+        "queued_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "delivered_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "read_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "acted_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      }
+    },
+    "MessageEnvelope": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/MessageKind"
+        },
+        "urgency": {
+          "$ref": "#/$defs/MessageUrgency"
+        },
+        "reply_to": {
+          "$ref": "#/$defs/MessageReplyTo"
+        },
+        "refs": {
+          "$ref": "#/$defs/MessageRefs"
+        },
+        "idempotency_key": {
+          "$ref": "#/$defs/IdempotencyKey"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "RequestStatus": {
+      "enum": [
+        "new",
+        "accepted",
+        "declined",
+        "converted"
+      ]
+    },
+    "RequestDisposition": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/RequestStatus"
+        },
+        "link": {
+          "$ref": "#/$defs/MessageRefs"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "PreviewVersion": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "content_hash": {
+          "$ref": "#/$defs/ContentHash"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_by": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "feedback_question_id": {
+          "$ref": "#/$defs/GlobalId"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "number",
+        "content_hash",
+        "size",
+        "created_by",
+        "created_at"
       ]
     }
   }
