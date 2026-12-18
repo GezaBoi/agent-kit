@@ -111,7 +111,10 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
     : available.find(({ key }) => key === selected) ?? available[0];
   const skippedCount = filtered.length - available.length;
   const index = card ? available.indexOf(card) : 0;
-  const laterRows = projection.later.filter(({ project: rowProject }) => projectMatches(rowProject.key));
+  const scheduledRows = useMemo(() => tab === "later" && board.data && goalLabels.size
+    ? projectQueue(board.data.repositories, goalLabels).later : projection.later,
+  [tab, board.data, goalLabels, projection.later]);
+  const laterRows = scheduledRows.filter(({ project: rowProject }) => projectMatches(rowProject.key));
   const outsideRows = projection.outside.filter(({ project: rowProject }) => projectMatches(rowProject.key));
   const outsideDue = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) <= Date.now());
   const outsideUpcoming = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) > Date.now());
