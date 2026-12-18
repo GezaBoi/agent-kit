@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.19
 
 - Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.
 - Check documented CLI examples in the test gate.
