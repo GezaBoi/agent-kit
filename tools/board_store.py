@@ -365,6 +365,8 @@ def update_repository(repository, current):
     identity = repository.get('project_owner_identity')
     same_owner = repository.get('project_owner') == current['project_owner']
     repository.update(current)
+    if not repository.get('owner_aliases'):
+        repository.pop('owner_aliases', None)
     if identity is not None and same_owner:
         repository['project_owner_identity'] = identity
 
