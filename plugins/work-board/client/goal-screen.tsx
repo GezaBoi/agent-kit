@@ -239,7 +239,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           return state === "Done" || state === "Not started"
             ? <Disclosure key={state} label={label} initiallyExpanded={steps.some(({ step }) => step.id === focusStep)}>{rows}</Disclosure>
             : <View key={state} style={styles.stack}>
-              <Copy heading="item" tone={state === "Needs you" ? "warning" : state === "Blocked" ? "danger" : "normal"}>{label}</Copy>
+              <Copy heading="item" tone={state === "Needs you" || state === "Needs an owner" ? "warning" : state === "Blocked" ? "danger" : "normal"}>{label}</Copy>
               {rows}
             </View>;
         })}

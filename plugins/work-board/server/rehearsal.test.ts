@@ -228,7 +228,7 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   assert.deepEqual(goalProgress(goal, asks).groups.map(({ state, steps }) =>
     [state, steps.map(({ step }) => step.text)]), [
     ["Needs you", ["Review the design"]],
-    ["Underway", ["Write the guide"]],
+    ["Needs an owner", ["Write the guide"]],
     ["Not started", ["Announce the change"]],
   ]);
   assert.equal(readyToClose(goal), false);
@@ -366,7 +366,8 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
     [question, "Approve the release notes", "Approve timing?", "Review the sketch", "Foreign ask"]);
   const active = model.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(active.goal.status, "active");
-  assert.equal(goalStatusLabel(active.goal), "Active");
+  const activeSummary = "1 waiting on Vendor · 2 waiting on Casey · 3 need an owner";
+  assert.equal(goalStatusLabel(active.goal), activeSummary);
   assert.equal(active.asks.length, 4);
   assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 5);
   const first = model.waiting[0];
@@ -390,14 +391,18 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const updated = goalOverview(refreshed.repositories, Date.now());
   assert.deepEqual(updated.waiting.map(({ text }) => text), ["Approve the release notes", "Foreign ask"]);
   const reviewed = updated.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
-  assert.equal(goalStatusLabel(reviewed.goal), "In review");
+  assert.equal(reviewed.goal.status, "active");
+  assert.equal(reviewed.goal.live_running_status, "in_review");
+  const reviewedSummary = goalStatusLabel(reviewed.goal).split(" · ");
+  assert.ok(reviewedSummary.includes("1 waiting on Vendor"));
+  assert.ok(reviewedSummary.includes("1 waiting on Casey"));
   assert.equal(reviewed.asks.length, 1);
 
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
     updated_at: new Date(now).toISOString(), deliverables: [], owner_waits: [], wait_since: null };
   const old = { ...recent, id: "old", done_at: new Date(now - 7 * 86_400_000).toISOString() };
   const savedReview = { ...active.goal, id: "saved-review", running_status: "in_review" as const,
-    live_running_status: null, deliverables: [{
+    waiting_reasons: undefined, needs_owner_count: undefined, live_running_status: null, deliverables: [{
     ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
   }], owner_waits: [], wait_since: null };
   assert.equal(goalStatusLabel(savedReview), "Active");
@@ -406,7 +411,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const blocked = { ...idle, id: "blocked", status: "blocked" as const };
   const many = Array.from({ length: 10 }, (_, index) => ({ ...idle, id: `idle-${index}` }));
   const sections = goalOverview([{ ...local, goals: [...many, idle, blocked, recent, old, review, active.goal] }], now);
-  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)), ["Active", "In review", "Blocked"]);
+  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)), [activeSummary, "In review", "Blocked"]);
   assert.equal(sections.groups[0].rows.length, 14);
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });
@@ -2316,10 +2321,11 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   const labels = goalLabelsByDeliverable(scoped.repositories);
   assert.deepEqual(labels.get(`${repositoryKey}/work`), labels.get(`${repositoryKey}/second`));
   const goalLabel = labels.get(`${repositoryKey}/work`);
+  assert.equal(group.needs_owner_count, 1);
   assert.equal(goalLabel?.title, group.title);
   assert.equal(goalLabel?.goalId, group.id);
   assert.equal(goalLabel?.repositoryKey, repositoryKey);
-  assert.match(goalLabel?.status ?? "", /^Scheduled/);
+  assert.match(goalLabel?.status ?? "", /^Scheduled · .+ · 1 needs an owner$/);
   const { repositories } = await f.rpc(boardListRpc, { scope });
   const queue = projectQueue(repositories, labels);
   assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));

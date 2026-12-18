@@ -22,7 +22,7 @@ export function sinceLabel(since: string, now: number) {
   return `since ${label}`;
 }
 
-const stepStates = ["Needs you", "Answered, agent to act", "Underway", "Blocked", "Waiting", "Scheduled", "Not started", "Done"] as const;
+const stepStates = ["Needs you", "Needs an owner", "Answered, agent to act", "Underway", "Blocked", "Waiting", "Scheduled", "Not started", "Done"] as const;
 type StepState = typeof stepStates[number];
 
 export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, asks: readonly GoalAsk[] = []) {
@@ -35,6 +35,7 @@ export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, as
     const state = step.completed_at ? "Done" : item && attention.has(item.deliverable) ? "Needs you"
       : progress?.attention === "Answered, agent to act" ? "Answered, agent to act"
       : progress?.attention === "Blocked" ? "Blocked" : progress?.attention === "Scheduled" ? "Scheduled"
+      : progress?.attention === "Needs an owner" ? "Needs an owner"
       : progress?.attention ? "Waiting" : progress?.stage && progress.stage !== "Done" ? "Underway" : "Not started";
     groups.get(state)!.push({ step, item });
   }
@@ -93,16 +94,18 @@ export function goalStatusLabel(goal: BoardGoal): string {
     const count = goal.needs_owner_count;
     reasons.push(`${count} ${count === 1 ? "needs" : "need"} an owner`);
   }
+  if (goal.status === "scheduled") {
+    const date = goal.activation_at && new Date(goal.activation_at).toLocaleString(undefined, {
+      dateStyle: "medium", timeStyle: "short",
+    });
+    return ["Scheduled", date, ...reasons].filter(Boolean).join(" · ");
+  }
   if (reasons.length) return reasons.join(" · ");
   if (goal.answered_wait_count && goal.status === "idle") {
     return `${goal.answered_wait_count} answered, agent to act`;
   }
   const label = statusNames[goal.status];
   if (goal.status === "active" && goal.live_running_status === "in_review") return "In review";
-  if (goal.status === "scheduled" && goal.activation_at) {
-    const date = new Date(goal.activation_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-    return `${label} · ${date}`;
-  }
   if (goal.status === "idle" && goal.idle_hours !== null) return `${label} · ${goal.idle_hours}h`;
   return label;
 }
