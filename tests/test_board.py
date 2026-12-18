@@ -865,6 +865,14 @@ esac
         self.board('waiting', 'open', '--reason', 'First question?', '--question', 'q-1')
         self.assertEqual(counts('Alex'), {'repositories': [{'repository_key': key, 'count': 1}]})
 
+    def test_known_outside_recipient_is_named_in_confirmation_and_activity(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('waiting', 'work', '--waiting-on', 'Vendor', '--reason', 'Find contact', '--check-in', '1d')
+        result = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'vendor', '--reason', 'Check availability')
+        self.assertIn('Waiting on Vendor: Check availability', result.stdout)
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['activity'][0]['text'], 'Waiting on Vendor: Check availability')
+
     def test_owner_aliases_resolve_for_legacy_and_new_waits(self):
         overlay = self.repo/'agent-kit.toml'
         overlay.write_text(overlay.read_text()+'\n[work_board]\nowner_aliases = ["AlphaLogin"]\n')

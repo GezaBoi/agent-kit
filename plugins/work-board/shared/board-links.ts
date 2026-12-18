@@ -88,3 +88,11 @@ export function parseBoardLinks(value: string): BoardLinkPart[] {
 export function boardLinkLabels(value: string) {
   return parseBoardLinks(value).map(({ text }) => text).join("");
 }
+
+export function repeatsBoardText(displayed: string, candidate: string) {
+  const visible = parseBoardLinks(displayed);
+  const additional = parseBoardLinks(candidate);
+  return visible.map(({ text }) => text).join("").trim() === additional.map(({ text }) => text).join("").trim()
+    && additional.every(({ text, path, href }) => (!path && !href) ||
+      visible.some((part) => part.text === text && part.path === path && part.href === href));
+}
