@@ -219,11 +219,10 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           const rows = steps.map(({ step, item }) => <View key={step.id} style={{ ...styles.stack, padding: 8,
             borderBottomWidth: 1, borderColor: colors.border, backgroundColor: step.id === focusStep ? colors.surface2 : undefined }}>
             <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-              <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                <Copy tone={state === "Done" ? "success" : state === "Needs you" ? "warning" : "muted"}>
-                  {state === "Done" ? "✓" : state === "Not started" ? "○" : "•"}
-                </Copy>
-              </View>
+              {(state === "Done" || state === "Not started") &&
+                <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                  <Copy tone={state === "Done" ? "success" : "muted"}>{state === "Done" ? "✓" : "○"}</Copy>
+                </View>}
               <View style={{ ...styles.stack, flex: 1 }}>
                 {(!item || boardLinkLabels(step.text).trim() !== boardLinkLabels(item.title).trim()) &&
                   <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>}
