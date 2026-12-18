@@ -218,6 +218,14 @@ def still_blocked(item):
     return item['status'] == 'blocked' or any(not row.get('resolved_at') for row in item['blockers'])
 
 
+def waiting_on_owner(item, timestamp):
+    return board_waits.owner_check_in(item) is not None or any(
+        store.question_state(question) == 'with_owner'
+        and (board_outside.date(question.get('not_before')) or timestamp) <= timestamp
+        and (question.get('agent_check') or {}).get('state') != 'checking'
+        for question in item['questions'])
+
+
 def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merged):
     root, common = path
     timestamp = store.now()
@@ -243,6 +251,8 @@ def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merge
             row['notified_at'] = stamp
             return None
         row['next_check_in_at'] = store.iso(timestamp + timedelta(minutes=15))
+        if row.get('resolved_at') and waiting_on_owner(item, timestamp):
+            return None
         return item.get('owner'), dict(row)
 
 
@@ -268,7 +278,7 @@ def deliver_check_in(directory, repo, path, deliverable, kind, seen, merged, rou
     item = saved['items'].get(deliverable) if saved else None
     if not reminder_row(item, kind, row) or item.get('owner') != owner:
         return False
-    if row.get('resolved_at') and still_blocked(item):
+    if row.get('resolved_at') and (still_blocked(item) or waiting_on_owner(item, store.now())):
         return False
     if send(recipient, message, root) != 'queued':
         return False
@@ -349,10 +359,13 @@ def poll_pr_dependency(directory, repo, path, data):
 
 
 def eligible_in_repo(identifier, repo, inspect, activity):
+    saved = activity.get(identifier) or {}
+    if saved.get('archived') or store.text(saved.get('status')).casefold() not in ('idle', 'initializing', 'running'):
+        return False
     record = inspect(identifier)
     if not record or notifications.archived(record):
         return False
-    status = (activity.get(identifier) or {}).get('status') or record.get('status') or record.get('laststatus')
+    status = store.text(record.get('status') or record.get('laststatus')).casefold()
     if status in ('closed', 'archived', 'stopped', 'unknown'):
         return False
     cwd = record.get('cwd')
@@ -394,7 +407,8 @@ def deliver_due(directory):
         fallback = cache(lambda: project_orchestrator(repo, inspect))
         owners = [item.get('owner') for item in data['items'].values()]
         watchers = [row.get('watcher') for item in data['items'].values() for row in item['blockers']]
-        activities = read_agent_activity([*owners, *watchers], include_missing=True)
+        activities = read_agent_activity([*owners, *(notifications.agent_id(watcher) for watcher in watchers)],
+                                         include_missing=True)
 
         def route(owner, watcher):
             assigned = notifications.agent_id(owner)

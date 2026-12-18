@@ -1289,6 +1289,41 @@ esac
         self.board('done', 'second', env={**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'})
         self.assertIn('work is ready after second completed', self.wait_for_sends(1)[0])
 
+    def test_completed_dependency_does_not_announce_readiness_during_owner_wait(self):
+        self.agent_record('lead-full', status='idle')
+        for slug in ('work', 'setup'):
+            self.board('add', slug, '--deliverable', slug)
+        self.board('block', 'work', '--wait-kind', 'dependency', '--depends-on', 'setup', '--reason', 'Needs setup')
+        question = self.board('ask', 'work', 'Owner review?')['question']['id']
+        self.board('with-owner', 'work', question)
+        self.board('waiting', 'work', '--question', question, '--reason', 'Owner review')
+        self.board('done', 'setup')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+        self.board('answer', 'work', question, '--text', 'Approved')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        data['items']['work']['blockers'][0]['next_check_in_at'] = (
+            datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertIn('work is ready after setup completed', self.wait_for_sends(1)[0])
+
+    def test_prefixed_watcher_requires_verified_active_status(self):
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', 'offline')
+        self.board('block', 'work', '--wait-kind', 'ci', '--watcher', 'paseo:reviewer-full', '--reason', 'CI')
+        path = self.state_file()
+        env = {**self.env, 'BOARD_TEST_WATCHER_CWD': str(self.repo)}
+        for status, archived, queued in (('stopped', False, 0), ('idle', True, 0), (None, False, 0), ('idle', False, 1)):
+            with self.subTest(status=status, archived=archived):
+                self.agent_record('reviewer-full', status=status, archived=archived)
+                state = json.loads(path.read_text())
+                state['items']['work']['blockers'][0]['next_check_in_at'] = (
+                    datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+                path.write_text(json.dumps(state))
+                self.assertEqual(self.board('reminders', env=env)['check_ins_queued'], queued)
+        self.assertEqual(len(self.wait_for_sends(1)), 1)
+
     def test_check_in_watcher_must_be_active_in_the_same_repository(self):
         other = self.make_repo('other')
         agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
@@ -1345,6 +1380,35 @@ esac
         row, = goal['owner_waits']
         self.assertEqual(row['next_check_in_at'], wait['next_check_in_at'])
         self.assertEqual(row['interval_seconds'], 4 * 60 * 60)
+
+    def test_deferred_linked_wait_rebases_goal_deadline_on_activation(self):
+        from tools import board_store as store
+
+        self.board('add', 'Work')
+        question = self.board('ask', 'work', 'Confirm?')['question']['id']
+        self.board('with-owner', 'work', question)
+        self.board('waiting', 'work', '--question', question, '--reason', 'Confirm', '--check-in', '4h')
+        self.board('defer', 'work', '--question', question, '--not-before', '2099-12-16T09:00')
+        data = json.loads(self.state_file().read_text())
+        repo, saved = data['repository'], data['items']['work']
+        activation = datetime.fromisoformat(saved['questions'][0]['not_before'])
+        projected = store.project_goal(data['goals'][saved['_goal_id']], [saved], repo, activation, repo['project_owner'])
+        wait, = projected['owner_waits']
+        self.assertEqual(datetime.fromisoformat(wait['next_check_in_at']), activation + timedelta(hours=4))
+
+    def test_completed_deliverable_rejects_linked_outside_check_in(self):
+        self.board('add', 'Work')
+        question = self.board('ask', 'work', 'Confirm?', '--waiting-on', 'Vendor', '--check-in', '1d')['question']
+        item = self.board('done', 'work')['item']
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        due = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        data['items']['work']['questions'][0]['outside_wait']['next_check_in_at'] = due
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        self.assertIn('deliverable is done', self.rejected('outside-check-in', 'work', '--question', question['id'],
+                      '--if-check-in-at', due, '--if-updated-at', item['updated_at']))
+        self.assertEqual(path.read_bytes(), before)
 
     def test_question_digest_defaults_to_three_days(self):
         from unittest.mock import patch

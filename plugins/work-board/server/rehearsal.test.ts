@@ -250,6 +250,17 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   assert.equal(goalStatusLabel((await load()).goal), "Done");
 });
 
+test("typed wait details stay with their own blocker in a mixed list", async (t) => {
+  const { deliverableProgress } = await import("../client/deliverable-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "block", "work", "--wait-kind", "ci", "--reason", "Verify the build");
+  f.cli(f.repo, "block", "work", "--reason", "Unrelated blocker");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const progress = deliverableProgress(item);
+  assert.equal(progress.label, "Waiting on CI");
+  assert.equal(progress.reason?.text, "Verify the build");
+});
+
 test("deliverable summaries derive milestones, unblockers and verified agent work", async (t) => {
   const { deliverableAbout, deliverableHistory, deliverableNext, deliverableNextCopy, deliverableProgress } =
     await import("../client/deliverable-data");

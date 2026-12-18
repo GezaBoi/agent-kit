@@ -53,9 +53,11 @@ export function deliverableProgress(item: BoardItem) {
     : attention === "Waiting on others" && outside ? `Waiting on ${outside.person}`
     : attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
   const block = [...item.blockers].sort((a, b) => Date.parse(b.since) - Date.parse(a.since))[0];
+  const recordedBlock = recordedWait && item.blockers.find((entry) =>
+    entry.kind === recordedWait.kind && entry.since === recordedWait.since && !entry.resolved_at);
   const outsideReason = outside && { text: outside.reason, since: outside.since, person: outside.person };
   const reason = item.superseded ? { text: item.superseded.reason, since: item.superseded.at }
-    : recordedWait && block ? { text: block.text, since: recordedWait.since, person: recordedWait.subject }
+    : recordedWait && recordedBlock ? { text: recordedBlock.text, since: recordedWait.since, person: recordedWait.subject }
     : attention === "Answered, agent to act" && answeredWait
       ? { text: answeredWait.reason, since: answeredWait.since }
     : attention === "Blocked" ? block ?? outsideReason

@@ -644,6 +644,7 @@ def person_confirm(item, args, stamp, by):
 
 
 def outside_check_in(item, args, stamp, by):
+    require_active(item)
     target = unanswered_question(item, args.question) if args.question else item
     wait = board_outside.active(target)
     if not wait or wait['next_check_in_at'] != args.if_check_in_at:

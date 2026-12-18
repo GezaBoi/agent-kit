@@ -972,6 +972,8 @@ def goal_waits(item, owner):
              for question in active_owner_questions(item)]
     wait = item['owner_wait']
     if wait and (reference := wait.get('question_id')):
+        if deadline := board_waits.check_in_at(wait, item):
+            wait = {**wait, 'next_check_in_at': deadline.isoformat()}
         fields = {key: wait[key] for key in ('interval_seconds', 'next_check_in_at', 'default_check_in') if key in wait}
         for entry in waits:
             if entry['question_id'] == reference:
