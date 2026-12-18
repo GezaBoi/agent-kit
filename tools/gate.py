@@ -56,13 +56,7 @@ def project_checkout(name):
     return matches.pop()
 
 
-def submit(args):
-    if not args.notify or not args.notify.strip():
-        raise ValueError('gate run requires PASEO_AGENT_ID or --notify AGENT_ID')
-    if os.environ.get('HEAVY_PROJECT') is not None:
-        raise ValueError('unset HEAVY_PROJECT and select the gate checkout with --project or cwd')
-    checkout = project_checkout(args.project)
-    project = project_context(checkout)
+def execution_plan(project, *, share_results=True):
     steps = gate_steps(project['overlay'])
     if not steps:
         raise ValueError('project overlay has no declared [[gate.steps]]')
@@ -71,6 +65,33 @@ def submit(args):
     if not scheduler:
         raise ValueError('gate run requires an executable heavy scheduler')
     scheduler = str(Path(scheduler).absolute())
+    return [
+        {'name': step['name'], 'class': step['class'], 'command': scheduler_invocation(
+            scheduler, [*(['--share-result'] if share_results and step.get('share_result') else []),
+                        step['class'], '--', *step['argv']], project)}
+        for step in steps
+    ]
+
+
+def plan_digest(plan):
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def submit(args):
+    checkout = project_checkout(args.project)
+    receipt = launch(checkout, project_context(checkout), args.notify, args.notify_fallback)
+    print(json.dumps(receipt))
+    return 0
+
+
+def launch(checkout, project, notify, notify_fallback, *, binding=None, run_id=None):
+    if not notify or not notify.strip():
+        raise ValueError('gate run requires PASEO_AGENT_ID or --notify AGENT_ID')
+    if os.environ.get('HEAVY_PROJECT') is not None:
+        raise ValueError('unset HEAVY_PROJECT and select the gate checkout with --project or cwd')
+    plan = execution_plan(project, share_results=binding is None)
+    if binding and binding['gate_plan_digest'] != plan_digest(plan):
+        raise ValueError('gate plan changed before submission')
     root = run_root().resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = hashlib.sha256(os.fsencode(checkout)).hexdigest()
@@ -80,11 +101,17 @@ def submit(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError(f'a gate is already active for {checkout}') from None
-        directory = Path(tempfile.mkdtemp(prefix='gate-', dir=root))
+        if run_id is None:
+            directory = Path(tempfile.mkdtemp(prefix='gate-', dir=root))
+        else:
+            if not re.fullmatch(r'gate-[a-z0-9_]+', run_id):
+                raise ValueError('invalid gate ID')
+            directory = root/run_id
+            directory.mkdir(mode=0o700)
         worker_log = directory/'worker.log'
         notification = uuid.uuid4().hex
-        target = notifications.agent_id(args.notify)
-        fallback = notifications.agent_id(args.notify_fallback)
+        target = notifications.agent_id(notify)
+        fallback = notifications.agent_id(notify_fallback)
         initial_route = (target, fallback, 'explicit' if fallback else 'unavailable')
         notifications.enqueue(notification, 'gate', initial_route, worker_log,
                               caller=os.environ.get('PASEO_AGENT_ID'))
@@ -93,13 +120,10 @@ def submit(args):
                   'submitter_pid': os.getpid(),
                   'steps': [{'name': step['name'], 'class': step['class'], 'state': 'pending',
                              'log': str(directory/f'{index:02}.log')}
-                            for index, step in enumerate(steps, start=1)]}
+                            for index, step in enumerate(plan, start=1)]}
+        if binding:
+            status['binding'] = binding
         notifications.save(directory/'status.json', status)
-        commands = []
-        for step in steps:
-            options = ['--share-result'] if step.get('share_result') else []
-            commands.append(scheduler_invocation(scheduler, [*options, step['class'], '--', *step['argv']], project))
-        plan = {'commands': commands}
         notifications.save(directory/'plan.json', plan)
         try:
             with worker_log.open('ab') as log:
@@ -116,12 +140,28 @@ def submit(args):
             raise
         # The worker owns status.json after launch. Record the PID separately
         # so a worker that exits before its first write is still diagnosable.
-        notifications.save(directory/'worker.json', {'pid': worker.pid})
+        try:
+            notifications.save(directory/'worker.json', {'pid': worker.pid})
+        except OSError as exc:
+            print(f'gate worker started but its PID record could not be saved ({exc.strerror})', file=sys.stderr)
     finally:
         os.close(lock)
-    print(json.dumps({'id': directory.name, 'pid': worker.pid, 'status': str(directory/'status.json'),
-                      'log': str(worker_log), 'notification': notification}))
-    return 0
+    return {'id': directory.name, 'pid': worker.pid, 'status': str(directory/'status.json'),
+            'log': str(worker_log), 'notification': notification}
+
+
+def verify_checkout(checkout, commit):
+    from .release import git, ref
+
+    def run(*args, allowed=(0,)):
+        return git(checkout, '-c', 'core.fileMode=true', *args, allowed=allowed)
+
+    entries = run('ls-files', '-v', '-z').stdout.split(b'\0')
+    if (run('symbolic-ref', '-q', 'HEAD', allowed=(0, 1)).returncode != 1
+            or ref(checkout, 'HEAD') != commit
+            or any(entry[:1] == b'S' or entry[:1].islower() for entry in entries)
+            or run('status', '--porcelain=v1', '-uno', '--ignore-submodules=none').stdout):
+        raise ValueError(f'gate requires a clean detached checkout of {commit}')
 
 
 def work(directory, lock):
@@ -142,16 +182,30 @@ def work(directory, lock):
             record.update(target=target, fallback=fallback, fallback_source=source)
             notifications.save(record_path, record)
         plan = directory/'plan.json'
-        commands = json.loads(plan.read_text())['commands']
+        execution = json.loads(plan.read_text())
         plan.unlink()
+        binding = status.get('binding')
+        # A detached ordinary gate may have been queued by the previous runner.
+        commands = execution['commands'] if isinstance(execution, dict) else [step['command'] for step in execution]
+        if binding and plan_digest(execution) != binding['gate_plan_digest']:
+            raise ValueError('recorded gate plan changed')
         for step, command in zip(status['steps'], commands, strict=True):
+            if binding:
+                verify_checkout(status['checkout'], binding['candidate'])
             step.update(state='submitted', started_at=time.time())
             notifications.save(path, status)
             try:
                 with Path(step['log']).open('ab') as log:
                     result = subprocess.run(command, cwd=status['checkout'], stdin=subprocess.DEVNULL,
-                                            stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock,))
+                                            stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock,),
+                                            env={**os.environ, 'AGENT_KIT_GATE_ACTIVE': '1'})
                 code = result.returncode if result.returncode >= 0 else 128-result.returncode
+                if binding:
+                    try:
+                        verify_checkout(status['checkout'], binding['candidate'])
+                    except (OSError, ValueError) as exc:
+                        step['reason'] = str(exc)
+                        code = 2
             except OSError as exc:
                 step['reason'] = str(exc)
                 code = 127
@@ -163,6 +217,14 @@ def work(directory, lock):
         status['reason'] = str(exc)
         code = 2
     finally:
+        if status.get('binding'):
+            from .release import git
+            checkout = Path(status['checkout'])
+            try:
+                git(checkout.parent/'candidate.git', '-c', f'core.hooksPath={os.devnull}',
+                    'worktree', 'remove', '--force', str(checkout))
+            except (OSError, ValueError) as exc:
+                status['cleanup_error'] = str(exc)
         for step in status['steps']:
             if step['state'] == 'pending':
                 step['state'] = 'skipped'
@@ -171,16 +233,20 @@ def work(directory, lock):
     os.close(lock)
     lines = [f"Project gate {status['state']} for {status['project']} (exit {code}).",
              f'Status: {path}']
+    if binding := status.get('binding'):
+        lines.append(f"Integration run: {binding['run_id']}")
     lines.extend(f"{step['name']}: {step['state']} — {step['log']}" for step in status['steps'])
     notifications.deliver(notification, '\n'.join(lines))
     return code
 
 
-def show(identifier):
+def read_status(identifier):
     if not re.fullmatch(r'gate-[a-z0-9_]+', identifier):
         raise ValueError('invalid gate ID')
     path = run_root()/identifier/'status.json'
     status = json.loads(path.read_text())
+    if not isinstance(status, dict):
+        raise ValueError('invalid gate status record')
     if status['state'] in ('starting', 'running'):
         pid = status.get('pid')
         if not pid:
@@ -195,7 +261,11 @@ def show(identifier):
             status = json.loads(path.read_text())
             if status['state'] in ('starting', 'running'):
                 status.update(state='interrupted', reason='gate worker no longer exists')
-    print(json.dumps(status, indent=2))
+    return status
+
+
+def show(identifier):
+    print(json.dumps(read_status(identifier), indent=2))
     return 0
 
 

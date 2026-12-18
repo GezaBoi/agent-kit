@@ -17,6 +17,15 @@ This is contract version 1. The board file’s existing `version` selects its di
 
 Writers retain display strings and local IDs. Structured actor references accompany them when available. Legacy labels keep their original text and can project as a `legacy` identity. Questions retain their existing `asker_identity` and `recipient_identity` fields.
 
+Reserved publication and deployment questions use the optional
+`approval_subject` field. Its `kind` selects the exact integration run or deploy
+target contract. The guarded answer transaction binds its delivery receipt to
+that subject and answer via `approval_binding`. Consuming a matching approval
+records an `approval_attempt` on the question in the same transaction. Old
+questions and delivery receipts continue to work without these fields.
+The optional `reconciliation` on an incomplete attempt records the observed
+outcome, note, time and actor through `board reconcile-action`.
+
 ## Reserved fields
 
 - `global_id` is opaque to readers. A future writer assigns a UUID or ULID independently of local slugs and paths. Existing local IDs remain in place. A legacy question’s projected compatibility ID is already in use and remains stable.

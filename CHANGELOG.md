@@ -2,6 +2,8 @@
 
 - Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.
 - Check documented CLI examples in the test gate.
+- Gate an ordered batch of reviewed GitHub PRs on one pinned integration candidate.
+- Publish a tested integration candidate or run a declared deployment with one exact Work Board owner approval.
 
 # 0.9.18
 
