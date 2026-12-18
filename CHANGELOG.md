@@ -5,6 +5,7 @@
 - Archive a linked worktree with a missing Git link using a recovery ref, while preserving other worktree registrations.
 - Refresh the Work Board reminder worker after sync or release and stop isolated workers when smoke checks finish.
 - Keep each owner question’s review status as the linked wait moves between open questions.
+- Route guided-setup consent through one Work Board question, with chat linking to the card and `/o` skipping duplicate prompts for those cards.
 
 # 0.9.17
 
