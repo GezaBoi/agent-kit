@@ -1,6 +1,8 @@
 # Unreleased
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
+- Merge parallel release notes during preparation and flag branches that need the latest release merged in.
+- Archive a linked worktree with a missing Git link using a recovery ref, while preserving other worktree registrations.
 
 # 0.9.17
 

@@ -955,6 +955,55 @@ class ReleaseTests(unittest.TestCase):
                                       'dev-insights ci --ignore-scripts --no-audit --no-fund',
                                       'dev-insights test', 'dev-insights run typecheck'])
 
+    def test_prepare_unions_three_parallel_changelogs_in_a_temporary_worktree(self):
+        self.prepare_fixture()
+        changelog = self.source/'CHANGELOG.md'
+        history = b'# 0.9.2\r\n\r\n- Published.\r\n'
+        changelog.write_bytes(history)
+        self.commit('close the released changelog section')
+        self.git('push', 'origin', 'main')
+        for name in ('alpha', 'beta', 'gamma'):
+            self.branch(name, f'{name}.txt')
+            changelog.write_bytes(f'# Unreleased\r\n\r\n- {name} feature.\r\n\r\n'.encode() + history)
+            self.commit(f'document {name}')
+            self.git('checkout', 'main')
+        config = (self.source/'.git'/'config').read_bytes()
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', '--branch', 'gamma')
+        candidate = self.git('show', 'integrate-0.9.3:CHANGELOG.md').stdout
+        unreleased, released = candidate.split('# 0.9.2', 1)
+        self.assertEqual(unreleased.count('# Unreleased'), 1)
+        for name in ('alpha', 'beta', 'gamma'):
+            self.assertEqual(unreleased.count(f'- {name} feature.'), 1)
+        self.assertEqual(released, '\n\n- Published.\n')
+        self.assertEqual((self.source/'.git'/'config').read_bytes(), config)
+        worktree = Path(next(line.removeprefix('Worktree ') for line in result.stdout.splitlines()
+                             if line.startswith('Worktree ')))
+        self.assertTrue(worktree.parent.name.startswith('agent-kit-prepare-'))
+        self.assertEqual(worktree.parent.parent, self.base.resolve())
+        shutil.rmtree(worktree)
+        candidate_sha = self.git('rev-parse', 'integrate-0.9.3').stdout.strip()
+        receipt = self.source/'.git'/f'agent-kit-prepared-{TAG}.json'
+        self.assertEqual(json.loads(receipt.read_text())['candidate'], candidate_sha)
+        recreated = self.base/'smoke'
+        self.git('worktree', 'add', '--detach', recreated, candidate_sha)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=recreated).stdout.strip(), candidate_sha)
+
+    def test_prepare_stops_before_merging_a_branch_based_before_the_last_release(self):
+        self.prepare_fixture()
+        self.branch('alpha')
+        self.add_changelog_entry('Alpha feature.')
+        self.git('checkout', 'main')
+        (self.source/'CHANGELOG.md').write_bytes(b'# 0.9.3\n\n- Published.\n')
+        (self.source/'VERSION').write_text('0.9.3\n')
+        self.commit('publish version 0.9.3')
+        self.git('tag', 'v0.9.3')
+        self.git('push', 'origin', 'main', 'v0.9.3')
+        failed = self.cli('release', 'prepare', 'v0.9.4', '--branch', 'alpha', code=2)
+        self.assertIn('merge origin/main into alpha first', failed.stderr)
+        self.assertNotIn('Merge alpha', failed.stdout)
+        self.assertFalse(list(self.base.glob('agent-kit-prepare-*')))
+        self.assertEqual(self.seen(), [])
+
     def test_apply_requires_the_receipt_for_the_named_integration_sha(self):
         base = self.prepare_fixture()
         self.branch('candidate')
@@ -1100,6 +1149,7 @@ class ReleaseTests(unittest.TestCase):
         self.prepare_fixture()
         self.branch('alpha')
         self.add_changelog_entry('Alpha feature.')
+        self.add_changelog_entry('Another alpha feature.')
         self.branch('beta')
         changelog = self.source/'CHANGELOG.md'
         changelog.write_bytes(changelog.read_bytes().replace(b'Alpha feature.', b'Beta feature.'))
@@ -1107,6 +1157,20 @@ class ReleaseTests(unittest.TestCase):
         self.git('checkout', 'main')
         result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
         self.assertIn("lost the changelog entry for branch 'alpha'", result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_refuses_union_of_conflicting_published_history(self):
+        self.prepare_fixture()
+        for name in ('alpha', 'beta'):
+            self.branch(name, f'{name}.txt')
+            self.add_changelog_entry(f'{name} feature.')
+            changelog = self.source/'CHANGELOG.md'
+            changelog.write_bytes(changelog.read_bytes().replace(b'# 0.9.2', f'# 0.9.2 ({name})'.encode()))
+            self.commit(f'edit published notes on {name}')
+            self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn("merge conflict in branch 'beta'", result.stderr)
+        self.assertIn('CHANGELOG.md', result.stderr)
         self.assertEqual(self.seen(), [])
 
     def test_prepare_never_resolves_a_tag_as_an_approved_local_branch(self):
