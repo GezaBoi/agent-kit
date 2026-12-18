@@ -40,7 +40,8 @@ export function deliverableProgress(item: BoardItem) {
   else if (review === "approved") stage = "Approved";
   else if (item.status === "in_review" || item.pr) stage = "In review";
   else if (blocked || item.status === "in_progress") stage = "Building";
-  const attention = stage === "Done" ? undefined
+  if (item.superseded) stage = undefined;
+  const attention = item.superseded || stage === "Done" ? undefined
     : requests.length ? "Needs you"
     : blocked ? "Blocked" : outside ? "Waiting on others" : wait ? "Waiting"
     : answeredWait ? "Answered, agent to act"

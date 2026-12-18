@@ -836,6 +836,16 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         item['derived']['answered_wait'] = answered_wait
     if milestone := lifecycle_evidence(saved):
         item['derived']['lifecycle'] = milestone
+    owner_name = repository['project_owner']
+    if (owner_wait := item['owner_wait']) and (owner_wait.get('for_identity') or {}).get('kind') != 'person':
+        if owner_recipient(owner_wait['for'], repository):
+            owner_wait['for'] = owner_name
+    for event in item['activity']:
+        for alias in sorted(repository.get('owner_aliases', ()), key=len, reverse=True):
+            prefix = f'Waiting on {alias}: '
+            if event['text'][:len(prefix)].casefold() == prefix.casefold():
+                event['text'] = f'Waiting on {owner_name}: ' + event['text'][len(prefix):]
+                break
     for question in item['questions']:
         if reference := question.get('preview'):
             scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],

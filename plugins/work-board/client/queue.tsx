@@ -507,7 +507,8 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
 
   return <Card>
     <Copy heading="section"><BoardLinks text={headline} target={files} /></Copy>
-    <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>
+    {boardLinkLabels(headline).trim() !== boardLinkLabels(item.title).trim() &&
+      <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
     <QueueCardHeader project={project} pager={pager}>
       {agentId ? <AskingAgent agentId={agentId} title={primary?.title} since={since}
         fallbackRole={agentId === item.owner ? item.role : null} />

@@ -856,6 +856,7 @@ esac
         self.board('add', 'Work', '--deliverable', 'work')
         item = self.board('waiting', 'work', '--for', 'ALPHALOGIN', '--reason', 'Verify result')['item']
         self.assertEqual(item['owner_wait']['for_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(item['owner_wait']['for'], 'Alex')
         self.assertTrue(item['derived']['waiting_on_you'])
         self.assertEqual(self.board('goal', 'list')['goals'][0]['status'], 'waiting_on_owner')
         self.assertTrue(self.board('show', 'work', '--viewer', 'alphalogin')['item']['derived']['waiting_on_you'])
@@ -863,9 +864,14 @@ esac
         path = self.state_file()
         data = json.loads(path.read_text())
         wait = data['items']['work']['owner_wait']
+        self.assertEqual(wait['for'], 'ALPHALOGIN')
         del wait['for_identity']
+        data['items']['work']['activity'][0]['text'] = 'Waiting on AlphaLogin: Verify result'
         path.write_text(json.dumps(data))
-        self.assertTrue(self.board('show', 'work')['item']['derived']['waiting_on_you'])
+        projected = self.board('show', 'work')['item']
+        self.assertTrue(projected['derived']['waiting_on_you'])
+        self.assertEqual(projected['owner_wait']['for'], 'Alex')
+        self.assertEqual(projected['activity'][0]['text'], 'Waiting on Alex: Verify result')
         before = path.read_bytes()
         error = self.rejected('waiting', 'work', '--for', 'Other', '--reason', 'Verify result')
         self.assertIn('Valid names: Alex, AlphaLogin', error)

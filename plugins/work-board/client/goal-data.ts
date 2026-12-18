@@ -5,6 +5,16 @@ import { laterRows, ownerRequests } from "./view-data";
 
 const dayMs = 86_400_000;
 
+export function successorDeliverable(item: BoardItem | undefined, goals: readonly BoardGoal[] = []) {
+  const replacement = item?.superseded;
+  if (!item || replacement?.target_kind !== "deliverable") return;
+  for (const goal of goals) {
+    const successor = goal.deliverables.find((row) =>
+      row.repository_key === item.repository_key && row.deliverable === replacement.target);
+    if (successor) return { goalId: goal.id, item: successor };
+  }
+}
+
 export function sinceLabel(since: string, now: number) {
   const date = new Date(since);
   const label = date.toDateString() === new Date(now).toDateString() ? "today"

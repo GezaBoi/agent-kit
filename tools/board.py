@@ -286,7 +286,7 @@ def waiting(item, args, stamp, by):
         item['owner_wait']['design_workspace'] = args.design_workspace
         if preview_check:
             item['owner_wait']['design_preview_check'] = preview_check
-    return 'Waiting on '+item['owner_wait']['for']+': '+args.reason, {}
+    return 'Waiting on '+args.project_owner+': '+args.reason, {}
 
 
 def done(item, args, stamp, by):

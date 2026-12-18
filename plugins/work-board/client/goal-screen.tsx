@@ -10,7 +10,7 @@ import { errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
-import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose } from "./goal-data";
+import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose, successorDeliverable } from "./goal-data";
 import { reviewWorkspaceFromParams } from "./design-review";
 import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
@@ -55,6 +55,7 @@ function GoalContent({ params, host, navigation, open }: Props) {
   const goal = repo && findGoal(repo.goals, goalId);
   const item = goal?.deliverables.find((row) => row.repository_key === key && row.deliverable === deliverable);
   const { deliverable: _deliverable, ...parent } = params;
+  const successor = successorDeliverable(item, repo?.goals);
   const now = list.dataUpdatedAt;
   return <View style={styles.section}>
     <View style={styles.split}>
@@ -69,6 +70,8 @@ function GoalContent({ params, host, navigation, open }: Props) {
     {repo && goal && (deliverable
       ? item ? <DeliverableView key={item.deliverable} repo={repo} item={item}
         scope={scope.kind === "workspace" || repo.projectId ? scope : undefined} now={now} goal={goal}
+        successor={successor && { title: successor.item.title,
+          open: () => open({ ...parent, goalId: successor.goalId, deliverable: successor.item.deliverable, stepId: "" }) }}
         openGoal={(stepId) => open({ ...parent, stepId: stepId ?? "" })} />
         : <Copy tone="muted">This deliverable is no longer attached to the goal.</Copy>
       : <GoalDetail key={`${key}/${goal.id}/${params.stepId ?? ""}`} repo={repo} goal={goal} scope={scope}
@@ -222,7 +225,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
                 </Copy>
               </View>
               <View style={{ ...styles.stack, flex: 1 }}>
-                <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>
+                {(!item || boardLinkLabels(step.text).trim() !== boardLinkLabels(item.title).trim()) &&
+                  <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>}
                 {step.phase && <Copy tone="muted">{step.phase}</Copy>}
                 {item && <View style={styles.row}><Button quiet label={boardLinkLabels(item.title)}
                   accessibilityLabel={`Open deliverable ${boardLinkLabels(item.title)}`} press={() => openItem(item.deliverable)} /></View>}
