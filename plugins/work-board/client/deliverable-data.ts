@@ -32,7 +32,7 @@ export function deliverableProgress(item: BoardItem) {
   const requests = ownerRequests(item);
   const outside = item.waiting_on_others?.[0] ?? item.outside_wait;
   const blocked = item.status === "blocked" || item.blockers.length > 0;
-  const recordedWait = item.derived.wait_reasons?.find(({ kind }) => kind !== "owner" && kind !== "outside");
+  const recordedWait = item.derived.wait_reasons?.find(({ kind }) => kind === "ci" || kind === "time" || kind === "dependency");
   const answeredWait = item.derived.answered_wait ? item.owner_wait : undefined;
   let stage: Stage | undefined;
   if (item.status === "done") stage = "Done";

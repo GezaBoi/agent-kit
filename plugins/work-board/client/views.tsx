@@ -32,7 +32,9 @@ export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_ke
 export function statusLabel(item: BoardItem) {
   if (item.superseded) return "Superseded";
   if (item.derived.answered_wait && !item.blockers.length) return "Answered, agent to act";
-  if (item.derived.wait_reasons?.[0]) return `Waiting on ${item.derived.wait_reasons[0].subject}`;
+  const wait = item.derived.wait_reasons?.[0];
+  if (wait?.kind === "legacy") return statusNames.blocked;
+  if (wait) return `Waiting on ${wait.subject}`;
   if (item.derived.needs_owner) return "Needs an owner";
   return item.status === "waiting_on_owner" && item.owner_wait?.derived?.scheduled ? "Later" : statusNames[item.status];
 }
