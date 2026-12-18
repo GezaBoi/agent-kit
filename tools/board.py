@@ -1537,6 +1537,11 @@ def mutate(args, directory, root, common, repo):
                 if previous:
                     return {'item': store.project_item(item, repo, store.now(), args.viewer),
                             'receipt_id': previous['id']}
+                question = find(item['questions'], args.question_id, 'question')
+                if (store.unanswered_question_workflow(data, deliverable, question)
+                        or (deliverable == design_enrollment.ITEM_ID
+                            and args.question_id == design_enrollment.QUESTION_ID)):
+                    raise ValueError('this question requires its local approval workflow')
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
