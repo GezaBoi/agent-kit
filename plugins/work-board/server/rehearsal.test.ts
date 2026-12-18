@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } fr
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
 import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginScreenProps, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
@@ -534,7 +535,7 @@ type Agent = {
   labels: Record<string, string>;
 };
 
-async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
+async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", reminderAutostart = false) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "work-board-rehearsal-")));
   const bin = join(base, "bin");
   await mkdir(bin);
@@ -560,7 +561,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
     PASEO_HOME: join(base, "paseo"),
     PASEO_AGENT_ID: "",
     AGENT_KIT_WORK_BOARD_SEND: legacySend,
-    AGENT_KIT_BOARD_REMINDER_AUTOSTART: "0",
+    AGENT_KIT_BOARD_REMINDER_AUTOSTART: reminderAutostart ? "1" : "0",
     PYTHONDONTWRITEBYTECODE: "1",
     WORK_BOARD_TEST_ARGV: argvLog,
     WORK_BOARD_TEST_CLI: join(kit, "agent-kit"),
@@ -571,9 +572,18 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   const saved = new Map(Object.keys(environment).map((key) => [key, process.env[key]]));
   Object.assign(process.env, environment);
   t.after(async () => {
-    for (const [key, value] of saved) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+    try {
+      if (reminderAutostart) {
+        const stopped = execFileSync(join(kit, "agent-kit"),
+          ["board", "reminders", "--stop-for", environment.PASEO_HOME, "--json"],
+          { cwd: base, env: { ...process.env, ...environment }, encoding: "utf8", timeout: 10000 });
+        assert.deepEqual(JSON.parse(stopped), { worker_stopped: true });
+      }
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
     await rm(base, { recursive: true, force: true });
   });
@@ -730,6 +740,24 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "") {
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
+
+test("the rehearsal fixture stops its background reminder worker during teardown", async (t) => {
+  const f = await fixture(t, true, "", true);
+  f.cli(f.repo, "ask", "work", "Confirm the venue?", "--by", "lead",
+    "--waiting-on", "Venue desk", "--check-in", "3d");
+  const targetPath = join(f.base, "state", "agent-kit", "board", "reminder-target");
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      const target = JSON.parse(await readFile(targetPath, "utf8"));
+      assert.equal(target.home, join(f.base, "paseo"));
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || Date.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
+});
 
 test("the viewer RPC binds the file request to the board item and keeps failures generic", async (t) => {
   const f = await fixture(t, false);

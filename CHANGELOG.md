@@ -1,8 +1,16 @@
 # Unreleased
 
-- Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
 - Gate an ordered batch of reviewed GitHub PRs on one pinned integration candidate.
 - Publish a tested integration candidate or run a declared deployment with one exact Work Board owner approval.
+
+# 0.9.18
+
+- Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
+- Merge parallel release notes during preparation and flag branches that need the latest release merged in.
+- Archive a linked worktree with a missing Git link using a recovery ref, while preserving other worktree registrations.
+- Refresh the Work Board reminder worker after sync or release and stop isolated workers when smoke checks finish.
+- Keep each owner question’s review status as the linked wait moves between open questions.
+- Route guided-setup consent through one Work Board question, with chat linking to the card and `/o` skipping duplicate prompts for those cards.
 
 # 0.9.17
 

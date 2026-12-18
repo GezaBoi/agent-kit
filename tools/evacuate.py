@@ -71,7 +71,8 @@ def _evacuate(repo, row, args, overlay, *, base, kit, prs, extra, cwds, discard=
     forbidden = janitor_paths(overlay, 'never_evacuate')
     def check():
         agents, owners, errors = w.discover(auto_hours=getattr(args, 'auto_hours', 24))
-        info = w.classify(w.linked_row(repo, path), base, kit, agents, owners,
+        info = w.classify(w.linked_row(repo, path, missing_link=policy.get('metadata') is not None),
+                          base, kit, agents, owners,
                           prs=prs, extra=extra, errors=errors, cwds=w.process_cwds(),
                           abandoned=True, **policy)
         actual = (info['head'], info['branch'], info['workspace'])

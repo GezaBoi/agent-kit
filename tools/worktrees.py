@@ -124,7 +124,7 @@ def keep_marker(path):
     return Path(git_dir)/KEEP_UNTIL
 
 
-def keep_active(path, marker):
+def keep_active(path, marker, *, common=None):
     if not isinstance(marker, dict) or len(marker) != 1:
         raise ValueError('invalid hold')
     if 'date' in marker:
@@ -137,7 +137,8 @@ def keep_active(path, marker):
     if len(identifiers) != 2 or not all(board_store.SLUG.fullmatch(part) for part in identifiers):
         raise ValueError('expected a Board reference in DELIVERABLE/QUESTION format')
     deliverable, question_id = identifiers
-    _, common = board_store.identity(path)
+    if common is None:
+        _, common = board_store.identity(path)
     board = board_store.read_board(board_store.board_directory(), board_store.repository_key(common))
     item = board['items'].get(deliverable) if board else None
     if not isinstance(item, dict):
@@ -158,13 +159,13 @@ def keep_active(path, marker):
     return answer is None and resolution is None
 
 
-def held(path):
+def held(path, *, marker=None, common=None):
     try:
         try:
-            data = regular_bytes(keep_marker(path), 4096)
+            data = regular_bytes(marker if marker is not None else keep_marker(path), 4096)
         except FileNotFoundError:
             return False
-        return keep_active(path, json.loads(data))
+        return keep_active(path, json.loads(data), common=common)
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
         raise ValueError('cannot evaluate worktree keep-until marker') from exc
 
@@ -201,9 +202,10 @@ def keep_until(argv):
     return 0
 
 
-def sync_state(path):
+def sync_state(path, common=None):
     from sync import state_path
-    common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.removesuffix('\n')).resolve()
+    if common is None:
+        common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.removesuffix('\n')).resolve()
     try:
         state = json.loads(regular_bytes(state_path(common, path)))
         if isinstance(state, dict) and isinstance(state.get('outputs'), dict):
@@ -719,8 +721,13 @@ def is_disposable(name, extra, default_discard=True):
              or any(fnmatch.fnmatchcase(part, '*.tsbuildinfo') for part in parts)))
 
 
-def status_paths(path):
-    entries = git(path, 'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all',
+def checkout_git(path, metadata, *args):
+    options = (f'--git-dir={metadata}', f'--work-tree={path}') if metadata is not None else ()
+    return git(path, *options, *args)
+
+
+def status_paths(path, *, metadata=None):
+    entries = checkout_git(path, metadata, 'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all',
                   '--ignore-submodules=none').stdout.split('\0')
     changed, ignored = [], []
     i = 0
@@ -969,8 +976,8 @@ def empty_info(row):
             'lock_reason': ('' if row['locked'] is True else row['locked']) if 'locked' in row else None}
 
 
-def index_blocker(path, *, automatic=False):
-    index = git(path, 'ls-files', '-v', '--stage', '-z').stdout.split('\0')
+def index_blocker(path, *, automatic=False, metadata=None):
+    index = checkout_git(path, metadata, 'ls-files', '-v', '--stage', '-z').stdout.split('\0')
     if any(entry and (entry[0] == 'S' or entry[0].islower()) for entry in index):
         return 'index has skip-worktree or assume-unchanged entries; hidden changes cannot be verified'
     if automatic and any(entry[2:9] == '160000 ' for entry in index):
@@ -981,9 +988,10 @@ def index_blocker(path, *, automatic=False):
 def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra=(), errors=(),
              auto_hours=24, no_pr_days=7, review_days=3,
              preserve=(), identical=(), main=None, cwds=None, abandoned=False,
-             default_discard=True, auto_only=False, remote=None, terminals=()):
+             default_discard=True, auto_only=False, remote=None, terminals=(),
+             metadata=None, discard_untracked_kit=False):
     info = empty_info(row)
-    if 'prunable' in row:
+    if 'prunable' in row and metadata is None:
         reason = row['prunable']
         message = 'prunable' if reason is True else f'prunable: {reason}'
         info.update(verdict='prunable', reasons=[message], blockers=[message])
@@ -991,11 +999,13 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     path = Path(info['path'])
     if not path.is_dir():
         raise ValueError('worktree directory missing; inspect git worktree prune manually')
-    head = git(path, 'rev-parse', '--verify', 'HEAD').stdout.strip()
+    head = checkout_git(path, metadata, 'rev-parse', '--verify', 'HEAD^{commit}').stdout.strip()
     info['head'] = head
     if head != row.get('HEAD'):
         raise ValueError('worktree HEAD changed during discovery')
-    if held(path):
+    common = metadata.parent.parent if metadata is not None else None
+    hold = held(path, marker=metadata/KEEP_UNTIL, common=common) if metadata is not None else held(path)
+    if hold:
         reason = 'worktree has an active keep-until hold'
         info.update(verdict='keep', blockers=[reason], reasons=[reason], _held=True)
         return info
@@ -1008,19 +1018,25 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
         blockers.append(blocker)
     if 'locked' in row:
         blockers.append('worktree locked')
-    if blocker := index_blocker(path, automatic=auto_only):
+    if blocker := index_blocker(path, automatic=auto_only, metadata=metadata):
         blockers.append(blocker)
     workspace, states, activity_blockers = workspace_activity(path, agents, workspaces,
                                                              terminals if auto_only else None)
     info['workspace'] = workspace
     info['agents'] = sum(state['active'] for state in states)
     blockers.extend(activity_blockers)
-    seen = float(git(path, 'show', '-s', '--format=%ct', 'HEAD').stdout.strip())
+    seen = float(checkout_git(path, metadata, 'show', '-s', '--format=%ct', 'HEAD').stdout.strip())
     seen = max([seen]+[state['seen'] for state in states if state['seen'] is not None])
     info['quiet_hours'] = max(0, (dt.datetime.now(dt.timezone.utc).timestamp()-seen)/3600)
-    changed, ignored = status_paths(path)
-    state = sync_state(path) if changed or ignored else {}
+    changed, ignored = status_paths(path, metadata=metadata)
+    state = sync_state(path, common) if changed or ignored else {}
     disposable_kit = verified_kit_paths(path, kit, state)
+    if discard_untracked_kit:
+        untracked = {name: code for code, name in changed if code == '??'}
+        verified = verified_kit_paths(path, kit, state, status=untracked) if state.get('mode') == 'shared' else disposable_kit
+        disposable = sorted(name for name in verified & untracked.keys() if not matches(name, preserve))
+        info['_disposable_untracked'] = disposable
+        changed = [(code, name) for code, name in changed if code != '??' or name not in disposable]
     synced = disposable_kit
     if not abandoned and state.get('mode') == 'shared':
         status = {name: code for code, name in changed}
@@ -1049,7 +1065,7 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
         reasons.append(f'{len(reported_changes)} uncommitted or untracked files')
     if reported_data:
         reasons.append('ignored data: '+', '.join(reported_data[:5]))
-    reachable = git(path, 'for-each-ref', '--contains', head, '--format=%(refname)').stdout.splitlines()
+    reachable = checkout_git(path, metadata, 'for-each-ref', '--contains', head, '--format=%(refname)').stdout.splitlines()
     if not reachable:
         reasons.append('HEAD not reachable from a branch or other ref')
     state = pr_state(path, info['branch'], head, prs)
@@ -1092,16 +1108,76 @@ def error_info(row, exc):
     return info
 
 
-def linked_row(repo, path):
+def linked_row(repo, path, *, missing_link=False):
     path = Path(path).resolve()
     for row in worktrees(repo):
         if Path(row['worktree']).resolve() == path:
+            if missing_link and Path(row['worktree']) != path:
+                raise ValueError('registered worktree path is redirected through a symlink')
+            if missing_link and path.is_dir() and not os.path.lexists(path/'.git'):
+                return row
             common = git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
             expected = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
             if Path(common).resolve() != Path(expected).resolve():
                 break
             return row
     raise ValueError('path is not a registered linked worktree; main checkout is protected')
+
+
+def missing_link_metadata(common, path):
+    directory = common/'worktrees'
+    if directory.is_symlink():
+        raise ValueError('linked worktree metadata directory is a symlink')
+    matches = []
+    for metadata in directory.iterdir():
+        if metadata.is_symlink() or not metadata.is_dir():
+            continue
+        try:
+            link = Path(os.fsdecode(regular_bytes(metadata/'gitdir', 16384).removesuffix(b'\n')))
+        except (OSError, ValueError):
+            continue
+        if not link.is_absolute():
+            link = metadata/link
+        if link.name == '.git' and Path(os.path.abspath(link.parent)) == path:
+            matches.append(metadata)
+    if len(matches) != 1:
+        raise ValueError('missing .git link has no unique worktree metadata entry')
+    metadata, = matches
+    target = Path(os.fsdecode(regular_bytes(metadata/'commondir', 16384).removesuffix(b'\n')))
+    if (metadata/target).resolve() != common:
+        raise ValueError('worktree metadata points to another repository')
+    return metadata
+
+
+def archive_repository(path, explicit):
+    if explicit is not None:
+        return explicit.resolve()
+    if os.path.lexists(path/'.git'):
+        return path
+    matches = {}
+    here = Path.cwd()
+    current = git(here, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
+    if current.returncode == 0:
+        if any(Path(row['worktree']).resolve() == path for row in worktrees(here)):
+            matches[Path(current.stdout.strip()).resolve()] = here
+    from sync import load_registry
+    for common, entry in load_registry().items():
+        common = Path(common).resolve()
+        if common in matches:
+            continue
+        root = Path(entry['repo'])
+        if not root.is_dir():
+            continue
+        actual = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
+        if actual.returncode or Path(actual.stdout.strip()).resolve() != common:
+            continue
+        if any(Path(row['worktree']).resolve() == path for row in worktrees(root)):
+            matches[common] = root
+    if len(matches) > 1:
+        raise ValueError('multiple repositories register this worktree path; pass --repo REPOSITORY')
+    if not matches:
+        raise ValueError('cannot identify the repository for the missing .git link; pass --repo REPOSITORY')
+    return next(iter(matches.values()))
 
 
 def audit_path(value=None):
@@ -1129,7 +1205,7 @@ def audit(path, info, outcome, reason=None, discard=()):
         os.fsync(stream.fileno())
 
 
-def capture_trees(path, head, identical=()):
+def capture_trees(path, head, identical=(), discard_untracked=()):
     """Read staged and worktree trees through a temporary index only."""
     env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
     with tempfile.TemporaryDirectory(prefix='agent-kit-abandoned-') as directory:
@@ -1147,8 +1223,12 @@ def capture_trees(path, head, identical=()):
                 if any(name == entry.rstrip('/') or name.startswith(entry.rstrip('/')+'/') for entry in ignored):
                     raise ValueError('cannot snapshot conditionally disposable ignored file: '+name)
         git(path, 'read-tree', head, env=env)
-        git(path, 'add', '-A', '--', '.', env=env)
-        existing = sorted(name for name in tracked if name and ((path/name).exists() or (path/name).is_symlink()))
+        git(path, 'add', '-A', '--', '.', *(f':(exclude,literal){name}' for name in discard_untracked), env=env)
+        if discard_untracked:
+            git(path, 'update-index', '--force-remove', '-z', '--stdin',
+                input='\0'.join(discard_untracked)+'\0', env=env)
+        existing = sorted(name for name in tracked.difference(discard_untracked)
+                          if name and os.path.lexists(path/name))
         if existing:
             git(path, 'add', '-f', '-A', '--pathspec-from-file=-', '--pathspec-file-nul',
                 env={**env, 'GIT_LITERAL_PATHSPECS': '1'}, input='\0'.join(existing)+'\0')
@@ -1162,20 +1242,27 @@ def recovery_ref(branch, kind):
     return f'refs/agent-kit/{kind}/{safe}-{stamp}'
 
 
-def snapshot(path, head, branch, reason, identical=()):
+def snapshot(path, head, branch, reason, identical=(), discard_untracked=(), clean_ref=None):
     ref = recovery_ref(branch, 'abandoned')
-    if not status_paths(path)[0]:
+    if not archive_changes(path, discard_untracked):
+        if clean_ref is not None:
+            return clean_ref
         git(path, 'update-ref', ref, head, '0'*len(head))
         return ref
     env = {**os.environ, 'GIT_AUTHOR_NAME': 'agent-kit janitor', 'GIT_AUTHOR_EMAIL': 'janitor@localhost',
            'GIT_COMMITTER_NAME': 'agent-kit janitor', 'GIT_COMMITTER_EMAIL': 'janitor@localhost'}
-    index_tree, tree = capture_trees(path, head, identical)
+    index_tree, tree = capture_trees(path, head, identical, discard_untracked)
     staged = git(path, 'commit-tree', index_tree, '-p', head, env=env,
                  input='Abandoned worktree staged state: '+reason+'\n').stdout.strip()
     commit = git(path, 'commit-tree', tree, '-p', staged, env=env,
                  input='Abandoned worktree snapshot: '+reason+'\n').stdout.strip()
     git(path, 'update-ref', ref, commit, '0'*len(head))
     return ref
+
+
+def archive_changes(path, discard_untracked):
+    return [(code, name) for code, name in status_paths(path)[0]
+            if code != '??' or name not in discard_untracked]
 
 
 def recovery(info, dirty, common):
@@ -1218,12 +1305,32 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
     discard = getattr(args, 'discard', ())
     reason = getattr(args, 'reason', None)
     try:
-        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
-        info['repo'] = str(Path(common).resolve())
+        common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()).resolve()
+        info['repo'] = str(common)
+        path = Path(original['worktree']).resolve()
+        if abandoned and Path(original['worktree']) != path:
+            raise ValueError('registered worktree path is redirected through a symlink')
+        missing = abandoned and path.is_dir() and not os.path.lexists(path/'.git')
+        metadata = missing_link_metadata(common, path) if missing else None
+        initial_metadata = metadata
+        directory_identity = path.stat(follow_symlinks=False) if missing else None
         auto_hours = getattr(args, 'auto_hours', RECENT_HOURS)
 
+        def check_directory_identity():
+            if directory_identity is not None and (path.resolve() != path
+                    or not os.path.samestat(path.stat(follow_symlinks=False), directory_identity)):
+                raise ValueError('worktree directory changed before archive')
+
         def inspect():
-            current = linked_row(common, original['worktree'])
+            check_directory_identity()
+            current = linked_row(common, path, missing_link=abandoned)
+            if metadata is not None and (os.path.lexists(path/'.git')
+                                         or missing_link_metadata(common, path) != metadata):
+                raise ValueError('worktree .git link or metadata changed before archive')
+            if initial_metadata is not None and metadata is None:
+                actual = git(path, 'rev-parse', '--absolute-git-dir').stdout.removesuffix('\n')
+                if Path(actual).resolve() != initial_metadata:
+                    raise ValueError('repaired .git link changed before archive')
             remote, terminals = None, []
             if auto_only:
                 if repository_overlay(repo)[2] != overlay:
@@ -1234,7 +1341,8 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                 agents, owners, errors = discover(auto_hours=auto_hours)
             candidate = classify(current, base, kit, agents, owners, prs=prs, extra=extra, errors=errors,
                                  cwds=cwds, abandoned=abandoned, auto_only=auto_only, remote=remote,
-                                 terminals=terminals, **ignored_policy,
+                                 terminals=terminals, metadata=metadata, discard_untracked_kit=missing,
+                                 **ignored_policy,
                                  auto_hours=auto_hours, no_pr_days=getattr(args, 'no_pr_days', 7),
                                  review_days=getattr(args, 'review_days', 3))
             if approved is not None and not matches_preview(candidate, approved, agents):
@@ -1306,7 +1414,8 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             from .evacuate import evacuate
             planned = evacuate(repo, original, args, overlay, base=base, kit=kit, prs=prs,
                                extra=extra, cwds=cwds, discard=discard,
-                               expected=(info['head'], info['branch'], info['workspace']), **ignored_policy)
+                               expected=(info['head'], info['branch'], info['workspace']),
+                               metadata=metadata, **ignored_policy)
             if planned['blockers']:
                 raise ValueError('evacuation blocked: '+'; '.join(planned['blockers']))
             info.update({key: planned[key] for key in ('evidence', 'evacuated_bytes', 'evacuated_files',
@@ -1322,10 +1431,10 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                 raise ValueError('ignored data requires --evacuate or matching --discard: '+', '.join(remaining[:5]))
             check_discard(info)
             # A dirty submodule cannot be captured by the superproject's index plumbing.
-            changed, _ = status_paths(path)
+            changed, _ = status_paths(path, metadata=metadata)
             if any(code == '??' and (path/name).is_dir() for code, name in changed):
                 raise ValueError('embedded untracked repository cannot be safely snapshotted')
-            submodules = [entry.split('\t', 1)[1] for entry in git(path, 'ls-files', '--stage', '-z').stdout.split('\0')
+            submodules = [entry.split('\t', 1)[1] for entry in checkout_git(path, metadata, 'ls-files', '--stage', '-z').stdout.split('\0')
                           if entry.startswith('160000 ')]
             if any(name == sub or name.startswith(sub+'/') for _, name in changed for sub in submodules):
                 raise ValueError('dirty submodule cannot be safely snapshotted')
@@ -1340,9 +1449,34 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             info['action'] = 'would-archive'
             return info
         audit(log, info, 'started', reason, discard)
+        head_ref = None
+        if initial_metadata is not None:
+            verify()
+            if blocker := process_blocker(path, process_cwds()):
+                raise ValueError('archive blocked: '+blocker)
+            head_ref = recovery_ref(info['branch'], 'abandoned')
+            git(common, 'update-ref', head_ref, info['head'], '0'*len(info['head']))
+            info['recorded_head_ref'] = head_ref
+            audit(log, info, 'recorded-head', reason, discard)
+            verify()
+            # Reconnect only this checkout, using the verified back-pointer.
+            directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if not os.path.samestat(os.fstat(directory), directory_identity):
+                    raise ValueError('worktree directory changed before link repair')
+                fd = os.open('.git', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=directory)
+                with os.fdopen(fd, 'wb') as link:
+                    link.write(b'gitdir: '+os.fsencode(metadata)+b'\n')
+            finally:
+                os.close(directory)
+            metadata = None
+            info.update(verify())
+            info['repo'] = str(common)
         if abandoned:
-            before = status_paths(path)[0]
-            info['recovery_ref'] = snapshot(path, info['head'], info['branch'], reason, ignored_policy.get('identical', ()))
+            discard_untracked = info.get('_disposable_untracked', ())
+            before = archive_changes(path, discard_untracked)
+            info['recovery_ref'] = snapshot(path, info['head'], info['branch'], reason,
+                                            ignored_policy.get('identical', ()), discard_untracked, head_ref)
             info['recovery'] = recovery(info, bool(before), common)
         elif auto_only:
             ref = recovery_ref(info['branch'], 'auto')
@@ -1363,15 +1497,19 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                 raise ValueError('new ignored data requires evacuation or matching --discard')
             check_discard(verified)
             info['ignored_data'] = verified['ignored_data']
-            if git(path, 'rev-parse', 'HEAD').stdout.strip() != info['head'] or status_paths(path)[0] != before:
+            if (verified.get('_disposable_untracked', ()) != discard_untracked
+                    or git(path, 'rev-parse', 'HEAD').stdout.strip() != info['head']
+                    or archive_changes(path, discard_untracked) != before):
                 raise ValueError('worktree changed during snapshot; recovery ref retained')
             expected_working = git(path, 'rev-parse', info['recovery_ref']+'^{tree}').stdout.strip()
             expected_staged = git(path, 'rev-parse', info['recovery_ref']+('^' if before else '')+'^{tree}').stdout.strip()
-            if capture_trees(path, info['head'], ignored_policy.get('identical', ())) != (expected_staged, expected_working):
+            if capture_trees(path, info['head'], ignored_policy.get('identical', ()),
+                             discard_untracked) != (expected_staged, expected_working):
                 raise ValueError('worktree or index content changed during snapshot; recovery ref retained')
             if blocker := process_blocker(path, process_cwds()):
                 raise ValueError('archive blocked: '+blocker)
             check_hold()
+            check_directory_identity()
             # No branch/HEAD movement. Dirty content is durable before cleaning the checkout.
             git(path, 'restore', '--source=HEAD', '--staged', '--worktree', '--', '.')
             git(path, 'clean', '-fd', '--')
@@ -1383,6 +1521,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
         if auto_only:
             check_automatic_checkout()
         check_hold()
+        check_directory_identity()
         if info['workspace']:
             run(['paseo', 'workspace', 'archive', info['workspace']])
             if auto_only and os.path.lexists(path):
@@ -1402,8 +1541,6 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
                     check_automatic_checkout()
                 check_hold()
             git(common, 'worktree', 'remove', '--', str(path))
-            if not auto_only:
-                git(common, 'worktree', 'prune')
         info['action'] = 'archived'
         audit(log, info, 'archived', reason, discard)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -1465,6 +1602,8 @@ def parser(abandoned=False, *, as_json=False):
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--audit-log', type=Path)
     if abandoned:
+        p.add_argument('--repo', dest='repo_override', type=Path,
+                       help='repository containing the linked worktree, if its .git link is missing')
         p.add_argument('--abandoned', action='store_true', required=True)
         p.add_argument('--reason', required=True)
         p.add_argument('--discard', action='append', default=[], metavar='GLOB')
@@ -1545,8 +1684,8 @@ def run_cli(argv, as_json):
         args.auto_only = args.auto_only or args.archive
     repo = args.repo.resolve()
     if abandoned:
-        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
-        overlay = project_context(repo)['overlay']
+        archive_path = repo
+        repo, common, overlay = repository_overlay(archive_repository(archive_path, args.repo_override))
     else:
         repo, common, overlay = repository_overlay(repo)
     mode = worktree_cleanup_mode(overlay)
@@ -1583,7 +1722,7 @@ def run_cli(argv, as_json):
                                 check=False).stdout.strip() or 'origin/main')
     if abandoned:
         # Explicit abandonment does not depend on GitHub or integration history.
-        original = linked_row(repo, repo)
+        original = linked_row(repo, archive_path, missing_link=True)
         rows = [archive_one(repo, original, args, base=base, kit=kit, prs=[], extra=extra, cwds=cwds,
                             overlay=overlay, abandoned=True, **ignored_policy)]
     else:

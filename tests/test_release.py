@@ -45,6 +45,8 @@ class ReleaseTests(unittest.TestCase):
                     'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
                     'AGENT_KIT_PYTHON': sys.executable,
                     'AGENT_KIT_CONFIG_HOME': str(self.config), 'AGENT_KIT_DATA_HOME': str(self.data),
+                    'XDG_STATE_HOME': str(self.base/'state'), 'PASEO_HOME': str(self.base/'paseo'),
+                    'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0',
                     'HEAVY_STATE_DIR': str(self.base/'heavy'), 'FIXTURE_CALLS': str(self.calls),
                     'FIXTURE_FAIL_TEST': str(self.base/'fail-test'),
                     'FIXTURE_CONFIG': str(self.config)}
@@ -120,13 +122,220 @@ class ReleaseTests(unittest.TestCase):
         self.commit(name)
         return self.git('rev-parse', 'HEAD').stdout.strip()
 
-    def register(self, mode, name):
+    def register(self, mode, name, version=OLD):
         repo = self.base/name
         self.git('init', '--initial-branch=main', repo)
         (repo/'README.md').write_text('rollout target\n')
         self.commit('target baseline', cwd=repo)
-        self.cli('sync', '--source', self.source, '--version', OLD, '--mode', mode, repo)
+        self.cli('sync', '--source', self.source, '--version', version, '--mode', mode, repo)
         return repo
+
+    def reminder_holder(self):
+        lock = self.base/'state/agent-kit/board/reminder-worker.lock'
+        if not lock.exists():
+            return None
+        result = subprocess.run(['lsof', '-nP', '-t', '--', str(lock)], capture_output=True,
+                                text=True, timeout=5)
+        pids = result.stdout.splitlines()
+        return int(pids[0]) if len(pids) == 1 else None
+
+    def wait_for_reminder(self, predicate):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if value := predicate():
+                return value
+            time.sleep(.05)
+        self.fail('reminder worker did not reach the expected fixture state')
+
+    def reminder_fixture(self, repo):
+        self.addCleanup(self.cli, 'board', 'reminders', '--stop-for', self.env['PASEO_HOME'], cwd=repo)
+        self.script(self.fake/'paseo', r'''
+if [ "$1" = inspect ]; then
+    printf '%s' '{"id":"alpha","provider":"codex"}'
+elif [ "$1" = send ]; then
+    if [ -n "${FIXTURE_DELIVERY_READY:-}" ] && [ ! -f "$FIXTURE_DELIVERY_READY" ]; then
+        touch "$FIXTURE_DELIVERY_READY"
+        until [ -f "$FIXTURE_DELIVERY_RELEASE" ]; do sleep .05; done
+    fi
+    printf '%s\n' "$3" >> "$FIXTURE_CALLS"
+else
+    exit 99
+fi
+''')
+        self.env['PASEO_AGENT_ID'] = 'alpha'
+        self.cli('board', 'add', 'Fixture reminders', '--deliverable', 'work', cwd=repo)
+        for person in ('Alpha desk', 'Beta desk'):
+            self.cli('board', 'ask', 'work', 'Check the room?', '--waiting-on', person,
+                     '--check-in', '3d', cwd=repo)
+        directory = self.base/'state/agent-kit/board'
+        return next(directory.glob('*.json'))
+
+    @staticmethod
+    def make_reminder_due(path, index):
+        data = json.loads(path.read_text())
+        data['items']['work']['questions'][index]['outside_wait']['next_check_in_at'] = '2020-01-01T00:00:00Z'
+        path.write_text(json.dumps(data))
+
+    def test_reminder_worker_migrates_v0915_during_guarded_sync(self):
+        legacy = 'v0.9.15'
+        if subprocess.run(['git', 'rev-parse', '--verify', f'refs/tags/{legacy}^{{commit}}'],
+                          cwd=ROOT, capture_output=True).returncode:
+            self.skipTest(f'{legacy} tag is unavailable')
+        self.git('fetch', '--no-tags', ROOT, f'refs/tags/{legacy}:refs/tags/{legacy}')
+        self.git('tag', TAG, self.initial)
+        repo = self.register('private', 'alpha', version=legacy)
+        common, entry = next(iter(self.registry().items()))
+        path = self.reminder_fixture(repo)
+        self.make_reminder_due(path, 0)
+        delivery_ready = self.base/'delivery-ready'
+        delivery_release = self.base/'delivery-release'
+        self.env.update(FIXTURE_DELIVERY_READY=str(delivery_ready), FIXTURE_DELIVERY_RELEASE=str(delivery_release))
+        old = subprocess.Popen([sys.executable, '-m', 'tools.board_reminders'], cwd=entry['kit'],
+                               env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def reap(process):
+            if process.poll() is None:
+                process.terminate()
+            process.communicate(timeout=5)
+
+        self.addCleanup(reap, old)
+        self.wait_for_reminder(delivery_ready.exists)
+        self.assertEqual(self.reminder_holder(), old.pid)
+        self.make_reminder_due(path, 1)
+        self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
+        sync = subprocess.Popen([self.source/'agent-kit', 'sync', repo, '--version', TAG,
+                                 '--release-guard', common, 'private', legacy, self.initial],
+                                cwd=self.source, env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(reap, sync)
+
+        def refreshing():
+            if sync.poll() is not None:
+                stdout, stderr = sync.communicate()
+                self.fail(f'guarded sync exited early ({sync.returncode}): {stdout}{stderr}')
+            return (path.parent/'reminder-target').exists()
+
+        self.wait_for_reminder(refreshing)
+        self.assertIsNone(old.poll())
+        self.assertIsNone(sync.poll())
+        delivery_release.touch()
+        stdout, stderr = sync.communicate(timeout=20)
+        self.assertEqual(sync.returncode, 0, stdout + stderr)
+        self.assertEqual(old.wait(timeout=5), -signal.SIGTERM)
+        successor = self.wait_for_reminder(self.reminder_holder)
+        self.assertNotEqual(successor, old.pid)
+        self.wait_for_reminder(lambda: self.calls.exists() and len(self.calls.read_text().splitlines()) == 2)
+        self.assertEqual([row.split('check in with ')[1].split('.')[0] for row in self.calls.read_text().splitlines()],
+                         ['Alpha desk', 'Beta desk'])
+        self.assertEqual(json.loads((path.parent/'reminder-target').read_text())['install'],
+                         self.registry()[common]['kit'])
+
+    def test_sync_and_shared_only_release_transfer_and_stop_reminder_worker(self):
+        repo = self.register('shared', 'alpha')
+        path = self.reminder_fixture(repo)
+        state = path.parent
+        self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
+        self.cli('board', 'reminders', '--wake', cwd=repo)
+        first = self.wait_for_reminder(self.reminder_holder)
+        self.cli('sync', repo)
+        synced = self.wait_for_reminder(self.reminder_holder)
+        self.assertNotEqual(first, synced)
+        before = (self.config/'repos.toml').read_bytes()
+        self.assertIn('Refresh Board reminders', self.release('--apply', '--yes').stdout)
+        released = self.wait_for_reminder(self.reminder_holder)
+        self.assertNotIn(released, (first, synced))
+        self.assertEqual((self.config/'repos.toml').read_bytes(), before)
+        chosen = json.loads((state/'reminder-target').read_text())['install']
+        self.assertTrue(Path(chosen).name.startswith(TAG+'-'))
+        wrong = self.base/'other-paseo'
+        self.cli('board', 'reminders', '--stop-for', wrong, cwd=repo, code=2)
+        expected_home = self.env['PASEO_HOME']
+        self.env['PASEO_HOME'] = str(wrong)
+        try:
+            denied = self.cli('board', 'reminders', '--stop-for', wrong, cwd=repo, code=2)
+            self.assertIn('different Paseo home', denied.stderr)
+        finally:
+            self.env['PASEO_HOME'] = expected_home
+        self.assertEqual(self.reminder_holder(), released)
+        self.cli('sync', '--version', OLD, repo)
+        downgraded = self.wait_for_reminder(self.reminder_holder)
+        self.assertNotEqual(downgraded, released)
+        self.assertEqual(json.loads((state/'reminder-target').read_text())['install'],
+                         next(iter(self.registry().values()))['kit'])
+        self.cli('board', 'reminders', '--stop-for', self.env['PASEO_HOME'], cwd=repo)
+        self.assertIsNone(self.reminder_holder())
+        with (state/'reminder-worker.lock').open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_reminder_worker_resumes_after_successor_exits_before_readiness(self):
+        repo = self.register('private', 'alpha')
+        path = self.reminder_fixture(repo)
+        self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
+        self.cli('sync', repo)
+        first = self.wait_for_reminder(self.reminder_holder)
+        target_path = path.parent/'reminder-target'
+        first_target = target_path.read_bytes()
+
+        child_started = self.base/'child-started'
+        child_exit = self.base/'child-exit'
+        self.env.update(FIXTURE_CHILD_STARTED=str(child_started), FIXTURE_CHILD_EXIT=str(child_exit))
+        module = self.source/'tools'/'board_reminder_worker.py'
+        module.write_text(module.read_text().removesuffix('    main()\n') + '''
+    Path(os.environ['FIXTURE_CHILD_STARTED']).touch()
+    while not Path(os.environ['FIXTURE_CHILD_EXIT']).exists():
+        time.sleep(.025)
+    raise SystemExit(17)
+''')
+        self.commit('fixture successor exits during startup')
+        self.git('tag', TAG)
+        with subprocess.Popen([self.source/'agent-kit', 'sync', repo, '--version', TAG], cwd=self.source,
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as sync:
+            try:
+                self.wait_for_reminder(child_started.exists)
+                self.assertIsNone(sync.poll())
+                self.assertNotEqual(target_path.read_bytes(), first_target)
+                self.make_reminder_due(path, 0)
+            finally:
+                child_exit.touch()
+            stdout, stderr = sync.communicate(timeout=10)
+        self.assertEqual(sync.returncode, 2, stdout + stderr)
+        self.assertIn('exited before initializing', stderr)
+        self.assertEqual(target_path.read_bytes(), first_target)
+        self.assertNotEqual(self.wait_for_reminder(self.reminder_holder), first)
+        self.wait_for_reminder(self.calls.exists)
+        self.cli('board', 'reminders', cwd=repo)
+        sends = self.calls.read_text().splitlines()
+        self.assertEqual(len(sends), 1)
+        self.assertIn('check in with Alpha desk', sends[0])
+
+    def test_reminder_worker_backs_off_for_unavailable_checkout(self):
+        repo = self.register('private', 'alpha')
+        other = self.register('private', 'beta')
+        self.reminder_fixture(repo)
+        moved = self.base/'moved'
+        repo.rename(moved)
+        self.addCleanup(moved.rename, repo)
+
+        probes = self.base/'unavailable-probes'
+        self.env.update(FIXTURE_UNAVAILABLE_CHECKOUT=str(repo), FIXTURE_PROBES=str(probes),
+                        FIXTURE_GIT=shutil.which('git', path=self.env['PATH']),
+                        AGENT_KIT_BOARD_REMINDER_AUTOSTART='1')
+        self.script(self.fake/'git', '''
+if [ "$1" = -C ] && [ "$2" = "$FIXTURE_UNAVAILABLE_CHECKOUT" ] && [ "$4" = --show-toplevel ]; then
+    printf 'probe\n' >> "$FIXTURE_PROBES"
+fi
+exec "$FIXTURE_GIT" "$@"
+''')
+        self.cli('board', 'reminders', '--wake')
+        self.wait_for_reminder(probes.exists)
+        first = self.wait_for_reminder(self.reminder_holder)
+        time.sleep(1)
+        self.assertEqual(probes.read_text().splitlines(), ['probe'])
+        self.cli('sync', other)
+        self.assertNotEqual(self.wait_for_reminder(self.reminder_holder), first)
+        self.wait_for_reminder(lambda: len(probes.read_text().splitlines()) == 2)
+        self.cli('board', 'reminders', '--stop-for', self.env['PASEO_HOME'])
+        self.assertIsNone(self.reminder_holder())
 
     def pins(self):
         return [entry['version'] for entry in json.loads(self.cli('status').stdout).values()]
@@ -955,6 +1164,55 @@ class ReleaseTests(unittest.TestCase):
                                       'dev-insights ci --ignore-scripts --no-audit --no-fund',
                                       'dev-insights test', 'dev-insights run typecheck'])
 
+    def test_prepare_unions_three_parallel_changelogs_in_a_temporary_worktree(self):
+        self.prepare_fixture()
+        changelog = self.source/'CHANGELOG.md'
+        history = b'# 0.9.2\r\n\r\n- Published.\r\n'
+        changelog.write_bytes(history)
+        self.commit('close the released changelog section')
+        self.git('push', 'origin', 'main')
+        for name in ('alpha', 'beta', 'gamma'):
+            self.branch(name, f'{name}.txt')
+            changelog.write_bytes(f'# Unreleased\r\n\r\n- {name} feature.\r\n\r\n'.encode() + history)
+            self.commit(f'document {name}')
+            self.git('checkout', 'main')
+        config = (self.source/'.git'/'config').read_bytes()
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', '--branch', 'gamma')
+        candidate = self.git('show', 'integrate-0.9.3:CHANGELOG.md').stdout
+        unreleased, released = candidate.split('# 0.9.2', 1)
+        self.assertEqual(unreleased.count('# Unreleased'), 1)
+        for name in ('alpha', 'beta', 'gamma'):
+            self.assertEqual(unreleased.count(f'- {name} feature.'), 1)
+        self.assertEqual(released, '\n\n- Published.\n')
+        self.assertEqual((self.source/'.git'/'config').read_bytes(), config)
+        worktree = Path(next(line.removeprefix('Worktree ') for line in result.stdout.splitlines()
+                             if line.startswith('Worktree ')))
+        self.assertTrue(worktree.parent.name.startswith('agent-kit-prepare-'))
+        self.assertEqual(worktree.parent.parent, self.base.resolve())
+        shutil.rmtree(worktree)
+        candidate_sha = self.git('rev-parse', 'integrate-0.9.3').stdout.strip()
+        receipt = self.source/'.git'/f'agent-kit-prepared-{TAG}.json'
+        self.assertEqual(json.loads(receipt.read_text())['candidate'], candidate_sha)
+        recreated = self.base/'smoke'
+        self.git('worktree', 'add', '--detach', recreated, candidate_sha)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=recreated).stdout.strip(), candidate_sha)
+
+    def test_prepare_stops_before_merging_a_branch_based_before_the_last_release(self):
+        self.prepare_fixture()
+        self.branch('alpha')
+        self.add_changelog_entry('Alpha feature.')
+        self.git('checkout', 'main')
+        (self.source/'CHANGELOG.md').write_bytes(b'# 0.9.3\n\n- Published.\n')
+        (self.source/'VERSION').write_text('0.9.3\n')
+        self.commit('publish version 0.9.3')
+        self.git('tag', 'v0.9.3')
+        self.git('push', 'origin', 'main', 'v0.9.3')
+        failed = self.cli('release', 'prepare', 'v0.9.4', '--branch', 'alpha', code=2)
+        self.assertIn('merge origin/main into alpha first', failed.stderr)
+        self.assertNotIn('Merge alpha', failed.stdout)
+        self.assertFalse(list(self.base.glob('agent-kit-prepare-*')))
+        self.assertEqual(self.seen(), [])
+
     def test_apply_requires_the_receipt_for_the_named_integration_sha(self):
         base = self.prepare_fixture()
         self.branch('candidate')
@@ -1100,6 +1358,7 @@ class ReleaseTests(unittest.TestCase):
         self.prepare_fixture()
         self.branch('alpha')
         self.add_changelog_entry('Alpha feature.')
+        self.add_changelog_entry('Another alpha feature.')
         self.branch('beta')
         changelog = self.source/'CHANGELOG.md'
         changelog.write_bytes(changelog.read_bytes().replace(b'Alpha feature.', b'Beta feature.'))
@@ -1107,6 +1366,20 @@ class ReleaseTests(unittest.TestCase):
         self.git('checkout', 'main')
         result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
         self.assertIn("lost the changelog entry for branch 'alpha'", result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_refuses_union_of_conflicting_published_history(self):
+        self.prepare_fixture()
+        for name in ('alpha', 'beta'):
+            self.branch(name, f'{name}.txt')
+            self.add_changelog_entry(f'{name} feature.')
+            changelog = self.source/'CHANGELOG.md'
+            changelog.write_bytes(changelog.read_bytes().replace(b'# 0.9.2', f'# 0.9.2 ({name})'.encode()))
+            self.commit(f'edit published notes on {name}')
+            self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn("merge conflict in branch 'beta'", result.stderr)
+        self.assertIn('CHANGELOG.md', result.stderr)
         self.assertEqual(self.seen(), [])
 
     def test_prepare_never_resolves_a_tag_as_an_approved_local_branch(self):
