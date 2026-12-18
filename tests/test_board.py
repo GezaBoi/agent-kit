@@ -868,7 +868,9 @@ esac
     def test_known_outside_recipient_is_named_in_confirmation_and_activity(self):
         self.board('add', 'Work', '--deliverable', 'work')
         self.board('waiting', 'work', '--waiting-on', 'Vendor', '--reason', 'Find contact', '--check-in', '1d')
-        result = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'vendor', '--reason', 'Check availability')
+        self.set_legacy_outside_person('work')
+        result = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'vendor', '--reason', 'Check availability',
+                              '--check-in', '1d')
         self.assertIn('Waiting on Vendor: Check availability', result.stdout)
         item = self.board('show', 'work')['item']
         self.assertEqual(item['activity'][0]['text'], 'Waiting on Vendor: Check availability')
