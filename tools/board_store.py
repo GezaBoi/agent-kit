@@ -203,6 +203,8 @@ def outside_recipients(items, people=()):
     for item in items:
         for row in (item, *item['questions']):
             for entry in ((row.get('outside_wait') or {}), *row.get('outside_answers', [])):
+                if (entry.get('person_id') or entry.get('recorded_by')) and not entry.get('legacy_person'):
+                    continue
                 if name := text(entry.get('person')):
                     if board_outside.valid_person_name(name):
                         names.setdefault(name.casefold(), name)
@@ -878,8 +880,13 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     for row in [item, *item['questions']]:
         if item['status'] != 'done' and (outside := board_outside.active(row)):
             outside.pop('_attempt', None)
+            outside['person'] = board_outside.person_label(outside)
         else:
             row.pop('outside_wait', None)
+        if (identity := row.get('recipient_identity')) and identity.get('kind') == 'outside':
+            identity['name'] = board_outside.person_label({'person': identity.get('name')})
+        for answer in row.get('outside_answers', []):
+            answer['person'] = board_outside.person_label(answer)
     return item
 
 
@@ -964,6 +971,11 @@ def goal_waits(item, owner):
               'reason': question['text'], 'since': active_since(question, 'with_owner_at')}
              for question in active_owner_questions(item)]
     wait = item['owner_wait']
+    if wait and (reference := wait.get('question_id')):
+        fields = {key: wait[key] for key in ('interval_seconds', 'next_check_in_at', 'default_check_in') if key in wait}
+        for entry in waits:
+            if entry['question_id'] == reference:
+                entry.update(fields)
     if (item['status'] == 'waiting_on_owner' and wait and not item['claim']
             and not item['derived']['owner_wait_suppressed']
             and not any(entry['question_id'] == wait.get('question_id') for entry in waits)):

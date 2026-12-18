@@ -344,8 +344,6 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
   f.cli(f.repo, "waiting", "external", "--waiting-on", "Vendor", "--check-in", "1d", "--reason", "Review");
-  f.cli(f.repo, "outside-answer", "external", "--text", "Reviewed");
-  f.cli(f.repo, "waiting", "external", "--for", "Vendor", "--reason", "Sign", "--check-in", "1d");
   f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
   f.cli(f.foreign, "with-owner", "work", "q-rate");
   const { repositories } = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });

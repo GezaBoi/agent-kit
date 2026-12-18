@@ -504,6 +504,7 @@
         "person": {
           "type": "string"
         },
+        "legacy_person": {"type": "boolean"},
         "text": {
           "type": "string"
         },
@@ -1866,6 +1867,12 @@
     "StoredBoardV2": {
       "type": "object",
       "properties": {
+        "_pr_dependency_cursor": {
+          "type": "array",
+          "items": {"type": "string"},
+          "minItems": 2,
+          "maxItems": 2
+        },
         "version": {
           "const": 2
         },
@@ -3016,6 +3023,7 @@
           "type": "string"
         },
         "person_id": {"type": "string"},
+        "legacy_person": {"type": "boolean"},
         "reason": {
           "type": "string"
         },

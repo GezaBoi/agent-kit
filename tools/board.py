@@ -629,7 +629,7 @@ def person_confirm(item, args, stamp, by):
     answer = question.get('answer')
     if (not person or not board_outside.valid_person_name(person) or store.owner_recipient(person, args.repository)
             or not question.get('with_owner_at')
-            or not answer or answer.get('text') != 'Create'
+            or not answer or answer.get('text') != 'Create' or answer.get('other')
             or not store.owner_recipient(answer['by'], args.repository)
             or (answer.get('by_identity') or {}).get('kind') in {'agent', 'role'}):
         raise ValueError('this request requires a recorded Create answer from the project owner')
@@ -649,6 +649,7 @@ def outside_answer(item, args, stamp, by):
     wait = board_outside.active(target)
     if not wait:
         raise ValueError('no active outside wait')
+    person = board_outside.person_label(wait)
     additional_question = args.handoff and not args.question_id and item['owner_wait']
     if additional_question:
         asker = agent_id(by or item['owner'] or '')
@@ -663,7 +664,7 @@ def outside_answer(item, args, stamp, by):
             target['with_owner_at'] = stamp
             target['recipient_identity'] = {'kind': 'owner', 'name': args.project_owner}
         else:
-            target['resolution'] = {'note': 'Outside answer received from '+wait['person'], 'at': stamp}
+            target['resolution'] = {'note': 'Outside answer received from '+person, 'at': stamp}
     elif additional_question:
         target = new_question(next_id(item['questions'], 'q-'), wait['reason'], asker, stamp, args.project_owner,
                               choices=[], free_text_allowed=True, seen_at=stamp, with_owner_at=stamp,
@@ -673,7 +674,7 @@ def outside_answer(item, args, stamp, by):
         transition(item, 'waiting_on_owner', stamp)
         item['owner_wait'] = {'for': args.project_owner, 'reason': wait['reason'], 'since': stamp,
                               'for_identity': {'kind': 'owner', 'name': args.project_owner}}
-    return 'Recorded outside answer from '+wait['person'], {'question': target} if args.question_id or additional_question else {}
+    return 'Recorded outside answer from '+person, {'question': target} if args.question_id or additional_question else {}
 
 
 def question_note(item, args, stamp, by):
@@ -1700,8 +1701,8 @@ def mutate(args, directory, root, common, repo):
             store.record_activity(item, note, stamp, by, pr_updated=pr_updated, review_started=review_started)
     if pending_checks:
         launch_question_checks(root, repo['repository_key'])
-    if (args.verb in ('start', 'ask', 'waiting', 'with-owner', 'outside-answer')
-            and reminders_pending({'items': {item['deliverable']: item}}, datetime.fromisoformat(stamp))):
+    if (args.verb in ('add', 'start', 'ask', 'waiting', 'with-owner', 'outside-answer', 'block', 'done', 'defer')
+            and reminders_pending(data, datetime.fromisoformat(stamp))):
         wake_reminders()
     if args.verb in ('answer', 'resolve', 'done', 'withdraw', 'outside-answer') or (args.verb == 'ask' and (args.follow_up or args.supersedes)):
         try:

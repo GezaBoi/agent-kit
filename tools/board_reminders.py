@@ -207,6 +207,17 @@ def reminder_row(item, kind, seen):
                  if row_kind == kind and row == seen), None)
 
 
+def find_target(data, deliverable, identifier):
+    item = data['items'].get(deliverable)
+    if not item or item['status'] == 'done':
+        return item, None
+    return item, next((row for row in item['questions'] if row['id'] == identifier), None)
+
+
+def still_blocked(item):
+    return item['status'] == 'blocked' or any(not row.get('resolved_at') for row in item['blockers'])
+
+
 def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merged):
     root, common = path
     timestamp = store.now()
@@ -225,8 +236,11 @@ def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merge
                 item.update(status='planned', updated_at=stamp, _status_at=stamp)
             if goal := data['goals'].get(store.goal_id(item)):
                 goal['updated_at'] = stamp
-            store.record_activity(item, 'Dependency ready · ' + board_waits.blocker_subject(row), stamp, None)
+            store.record_activity(item, 'Dependency completed · ' + board_waits.blocker_subject(row), stamp, None)
         elif due is None or timestamp < due:
+            return None
+        if row.get('resolved_at') and still_blocked(item):
+            row['notified_at'] = stamp
             return None
         row['next_check_in_at'] = store.iso(timestamp + timedelta(minutes=15))
         return item.get('owner'), dict(row)
@@ -241,7 +255,10 @@ def deliver_check_in(directory, repo, path, deliverable, kind, seen, merged, rou
     if not recipient:
         return False
     row = reservation
-    subject = row['for'] if kind == 'owner' else board_waits.blocker_subject(row)
+    if kind == 'owner':
+        subject = repo['project_owner'] if store.owner_recipient(row['for'], repo) else row['for']
+    else:
+        subject = board_waits.blocker_subject(row)
     if row.get('resolved_at'):
         message = f'Work Board {deliverable} is ready after {subject} completed.'
     else:
@@ -250,6 +267,8 @@ def deliver_check_in(directory, repo, path, deliverable, kind, seen, merged, rou
     saved = store.read_board(directory, repo['repository_key'])
     item = saved['items'].get(deliverable) if saved else None
     if not reminder_row(item, kind, row) or item.get('owner') != owner:
+        return False
+    if row.get('resolved_at') and still_blocked(item):
         return False
     if send(recipient, message, root) != 'queued':
         return False
@@ -310,6 +329,35 @@ def release_digest(directory, repo, path, rows):
                 del question['_digest_for']
 
 
+def poll_pr_dependency(directory, repo, path, data):
+    pending = sorted((item['deliverable'], row['id'], row['pr_number'])
+                     for item in data['items'].values() for _, row in board_waits.pending(item)
+                     if row.get('kind') == 'dependency' and row.get('id')
+                     and row.get('pr_number') and not row.get('resolved_at'))
+    if not pending:
+        return None
+    cursor = tuple(data.get('_pr_dependency_cursor', ()))
+    deliverable, identifier, number = next((entry for entry in pending if entry[:2] > cursor), pending[0])
+    root, common = path
+    with store.transaction(directory, repo, root, common, preserve_repository=True) as saved:
+        saved['_pr_dependency_cursor'] = [deliverable, identifier]
+    prs = board_lint.PullRequests(root, repo['repository_key'])
+    if prs.get(None, number)[1] == 'MERGED':
+        return deliverable, identifier
+    return None
+
+
+def eligible_in_repo(identifier, repo, inspect, activity):
+    record = inspect(identifier)
+    if not record or notifications.archived(record):
+        return False
+    status = (activity.get(identifier) or {}).get('status') or record.get('status') or record.get('laststatus')
+    if status in ('closed', 'archived', 'stopped', 'unknown'):
+        return False
+    cwd = record.get('cwd')
+    return isinstance(cwd, str) and Path(cwd).is_absolute() and store.same_repository(Path(cwd), repo['repository_key'])
+
+
 def deliver_due(directory):
     days, hours, timezone = settings()
     timestamp = store.now()
@@ -321,15 +369,6 @@ def deliver_due(directory):
     inspect = cache(inspect_local)
     labels = cache(local_agent_labels)
     local_server = cache(lambda: paseo_json(['status', '--json'], env=local_environment()).get('serverId'))
-    def route(owner, watcher):
-        candidate = notifications.agent_id(owner)
-        if recipient := orchestrator(candidate, inspect, labels, local_server):
-            return recipient
-        for identifier in (candidate, notifications.agent_id(watcher)):
-            if (record := inspect(identifier)) and not notifications.archived(record):
-                return identifier
-        return None
-
     for data in store.discovery(directory, on_error=lambda: None):
         outside_due += sum(timestamp >= board_outside.date(wait['next_check_in_at'])
                            for item in data['items'].values() for _, wait in board_outside.pending(item))
@@ -350,9 +389,20 @@ def deliver_due(directory):
                 zone = ZoneInfo(project.get('owner_timezone', timezone))
             except (OSError, ValueError, AttributeError, ZoneInfoNotFoundError, TypeError):
                 pass
-        prs = board_lint.PullRequests(root, repo['repository_key'])
+        merged_dependency = poll_pr_dependency(directory, repo, (root, common), data)
         fallback = cache(lambda: project_orchestrator(repo, inspect))
-        activities = read_agent_activity((item.get('owner') for item in data['items'].values()), include_missing=True)
+        owners = [item.get('owner') for item in data['items'].values()]
+        watchers = [row.get('watcher') for item in data['items'].values() for row in item['blockers']]
+        activities = read_agent_activity([*owners, *watchers], include_missing=True)
+
+        def route(owner, watcher):
+            assigned = notifications.agent_id(owner)
+            recipient = orchestrator(assigned, inspect, labels, local_server) or fallback()
+            if recipient:
+                return recipient
+            return next((identifier for identifier in (assigned, notifications.agent_id(watcher))
+                         if eligible_in_repo(identifier, repo, inspect, activities)), None)
+
         for item in data['items'].values():
             deliverable = item['deliverable']
             if notice := orphan_notice(item, activities):
@@ -362,11 +412,9 @@ def deliver_due(directory):
                 due = board_waits.check_in_at(row, item)
                 target = data['items'].get(row.get('depends_on'))
                 completed = target and target['status'] == 'done' and not row.get('resolved_at')
-                merged = bool(row.get('pr_number') and row.get('kind') == 'dependency'
-                              and not row.get('resolved_at') and prs.get(None, row['pr_number'])[1] == 'MERGED')
+                merged = merged_dependency == (deliverable, row.get('id'))
                 if completed or merged or (due and timestamp >= due):
-                    check_ins += deliver_check_in(directory, repo, (root, common), deliverable, kind, row, merged,
-                                                  lambda owner, watcher: route(owner, watcher) or fallback())
+                    check_ins += deliver_check_in(directory, repo, (root, common), deliverable, kind, row, merged, route)
             if not days or (hours and not zone) or quiet(timestamp, hours, zone):
                 continue
             due = [(deliverable, q['id'], item['owner'], since) for q in item['questions']
