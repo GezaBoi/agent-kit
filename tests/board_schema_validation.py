@@ -1,4 +1,4 @@
-"""Small test-only validator for the draft 2020-12 vocabulary used by Work Board."""
+"""Small test-only validator for the draft 2020-12 vocabulary used in schema tests."""
 from datetime import datetime
 import math
 import re
@@ -17,7 +17,8 @@ KEYWORDS = {
     '$ref', '$schema', '$id', '$defs', 'title', 'description', 'default',
     'type', 'anyOf', 'allOf', 'not', 'enum', 'const', 'properties',
     'required', 'propertyNames', 'additionalProperties', 'items',
-    'pattern', 'format', 'minLength', 'maxLength', 'maxItems', 'minimum', 'maximum',
+    'pattern', 'format', 'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems',
+    'minimum', 'maximum',
 }
 
 
@@ -110,8 +111,11 @@ class Validator:
                 rule = properties.get(name, schema.get('additionalProperties', True))
                 self.check(child, rule, f'{path}.{name}')
         if isinstance(value, list):
+            require(len(value) >= schema.get('minItems', 0), 'too few items')
             require('maxItems' not in schema or len(value) <= schema['maxItems'], 'too many items')
             for index, child in enumerate(value):
+                if schema.get('uniqueItems'):
+                    require(not any(json_equal(child, previous) for previous in value[:index]), 'duplicate item')
                 self.check(child, schema.get('items', True), f'{path}[{index}]')
         if isinstance(value, str):
             require('pattern' not in schema or re.search(schema['pattern'], value), 'pattern mismatch')

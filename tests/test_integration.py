@@ -8,11 +8,29 @@ import tempfile
 import time
 import unittest
 
+from board_schema_validation import InvalidValue, Validator
+
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = 'alpha/beta'
 URL = f'https://github.com/{NAME}.git'
 GIT = shutil.which('git')
+
+
+class IntegrationSchemaTests(unittest.TestCase):
+    def test_integration_overlay_schema(self):
+        overlay = json.loads((ROOT/'core/overlay.schema.json').read_text())
+        validator = Validator({'$defs': {'Integration': overlay['properties']['integration']}})
+        config = {'base': 'releases/main', 'approvers': ['reviewer-one', 'reviewer-two']}
+        validator.validate(config, 'Integration')
+        for invalid in (
+            {'base': 'main'}, {'approvers': ['reviewer']}, {**config, 'extra': True},
+            {**config, 'base': ''}, {**config, 'base': 'refs/heads/main'}, {**config, 'base': 'two words'},
+            {**config, 'approvers': []}, {**config, 'approvers': ['alpha', 'alpha']},
+            {**config, 'approvers': ['bad login']},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(InvalidValue):
+                validator.validate(invalid, 'Integration')
 
 
 class IntegrationTests(unittest.TestCase):
