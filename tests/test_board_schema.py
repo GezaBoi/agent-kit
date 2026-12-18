@@ -1,5 +1,6 @@
 """Exercise the published Board contract through the public runner."""
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -49,9 +50,11 @@ class BoardSchemaTest(test_board.BoardTest):
         check('ItemResult', 'next', 'work', '--next', 'Continue')
         check('ItemResult', 'check', 'add', 'work', 'Verify result', '--kind', 'finding', '--id', 'finding')
         check('ItemResult', 'check', 'flag', 'work', 'finding', '--note', 'Needs confirming')
-        check('ItemResult', 'check', 'done', 'work', 'finding')
+        completed = check('ItemResult', 'check', 'done', 'work', 'finding')['item']['checklist'][0]
+        self.assertEqual(completed['completed_by_identity'], {'kind': 'agent', 'id': 'lead-full'})
         check('ItemResult', 'link', 'work', '--design', 'example-design')
-        check('ItemResult', 'ask', 'work', 'Approve?', '--choice', 'Yes')
+        asked = check('ItemResult', 'ask', 'work', 'Approve?', '--choice', 'Yes')['question']
+        self.assertEqual(asked['asked_by_identity'], {'kind': 'agent', 'id': 'lead-full'})
         check('ItemResult', 'waiting', 'work', '--reason', 'Review', '--question', 'q-1')
         check('AllListResult', 'list', '--all', '--queue')
         check('AttentionResult', 'list', '--all', '--attention-counts')
@@ -66,12 +69,14 @@ class BoardSchemaTest(test_board.BoardTest):
                            *routed_guard, '--if-updated-at', routed['updated_at'], input=payload)
         check('ItemResult', 'delivery', 'work', discussion['receipt_id'], 'project-orchestrator',
               'accepted', *routed_guard)
-        check('ItemResult', 'question-note', 'work', 'q-1', '--note', 'Context')
+        noted = check('ItemResult', 'question-note', 'work', 'q-1', '--note', 'Context')['question']
+        self.assertEqual(noted['notes'][0]['by_identity'], asked['asked_by_identity'])
         check('ItemResult', 'answer', 'work', 'q-1', '--text', 'Yes', '--by', 'Example owner')
         check('ItemResult', 'resolve', 'work', 'q-1', '--note', 'Applied')
         check('ItemResult', 'ask', 'work', 'Future approval?', '--id', 'future')
         check('ItemResult', 'defer', 'work', '--question', 'future', '--not-before', '2099-12-01')
-        check('ItemResult', 'withdraw', 'work', 'future', '--reason', 'Superseded')
+        withdrawn = check('ItemResult', 'withdraw', 'work', 'future', '--reason', 'Superseded')['question']
+        self.assertEqual(withdrawn['withdrawal']['by_identity'], asked['asked_by_identity'])
         check('ItemResult', 'waiting', 'work', '--reason', 'Confirm result', '--waiting-on',
               'Example contact', '--check-in', '1d')
         check('ItemResult', 'outside-answer', 'work', '--text', 'Confirmed')
@@ -91,7 +96,8 @@ class BoardSchemaTest(test_board.BoardTest):
         check('AllListResult', 'list', '--all', '--queue')
         self.validator.validate(json.loads(self.state_file().read_text()), 'StoredBoard')
         check('ItemResult', 'outside-answer', 'work', 'outside', '--text', 'Verified')
-        check('ItemResult', 'claim', 'work')
+        claim = check('ItemResult', 'claim', 'work')['item']['claim']
+        self.assertEqual(claim['by_identity'], asked['asked_by_identity'])
         check('ItemResult', 'resume', 'work', '--note', 'Continue')
         check('ShowResult', 'show', 'work')
         check('ListResult', 'list', '--deliverable', 'work')
@@ -103,11 +109,14 @@ class BoardSchemaTest(test_board.BoardTest):
         check('StaleResult', 'check', 'stale', '--polling')
         check('AllStaleResult', 'check', 'stale', '--all')
         check('ItemResult', 'done', 'work')
-        check('GoalResult', 'goal', 'done', 'example', '--as-owner')
+        closure = check('GoalResult', 'goal', 'done', 'example', '--as-owner')['goal']['closure']
+        self.assertEqual(closure['by_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(closure['approved_by_identity'], closure['by_identity'])
         check('ReminderResult', 'reminders')
         check('ReminderWakeResult', 'reminders', '--wake')
         saved = json.loads(self.state_file().read_text())
         self.validator.validate(saved, 'StoredBoard')
+        self.assertEqual(saved['repository']['project_owner_identity'], closure['by_identity'])
         saved['items']['work']['questions'][0]['answer']['by'] = 1
         with self.assertRaises(InvalidValue):
             self.validator.validate(saved, 'StoredBoard')
@@ -127,11 +136,16 @@ class BoardSchemaTest(test_board.BoardTest):
 
     def test_existing_board_round_trip(self):
         path, saved = self.legacy_fixture()
+        saved['items']['work']['owner'] = 'legacy-orchestrator'
+        path.write_text(json.dumps(saved))
         original = path.read_bytes()
-        projected = self.board('show', 'work')['item']
+        schema = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        self.validator = Validator(json.loads(schema.read_text()))
+        self.validator.validate(saved, 'StoredBoard')
+        projected = self.checked('ShowResult', 'show', 'work')['item']
         self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(projected['owner'], 'main-orchestrator')
-        self.assertEqual(projected['owner_identity'], {'kind': 'role', 'role': 'main-orchestrator'})
+        self.assertEqual(projected['owner'], 'legacy-orchestrator')
+        self.assertEqual(projected['owner_identity'], {'kind': 'legacy', 'raw': 'legacy-orchestrator'})
         answer = projected['questions'][0]['answer']
         self.assertEqual(answer['by'], 'Example owner')
         self.assertEqual(answer['by_identity'], {'kind': 'legacy', 'raw': 'Example owner'})
@@ -141,6 +155,9 @@ class BoardSchemaTest(test_board.BoardTest):
         self.assertEqual(item['activity'].pop(0)['text'], 'Example progress')
         item['updated_at'] = saved['items']['work']['updated_at']
         rewritten['goals']['example']['updated_at'] = saved['goals']['example']['updated_at']
+        owner_ref = rewritten['repository'].pop('project_owner_identity')
+        self.assertEqual(owner_ref, {'kind': 'owner', 'name': 'Alex'})
+        self.validator.validate(rewritten, 'StoredBoard')
         self.assertEqual(rewritten, saved)
 
     def test_forward_fields_survive_rewrite(self):
@@ -207,18 +224,118 @@ class BoardSchemaTest(test_board.BoardTest):
         self.assertIn(item.pop('_goal_id'), rewritten['goals'])
         self.assertEqual(item, saved['items']['work'])
 
+    def test_v2_reserves_survive_cli_rewrite(self):
+        path, saved = self.legacy_fixture()
+        schema = json.loads((test_board.ROOT / 'schemas' / 'work-board.schema.json').read_text())
+        self.validator = Validator(schema)
+        item = saved['items']['work']
+        claim = item['claim']
+        question = item['questions'][0]
+        goal = saved['goals']['example']
+        stamp = question['asked_at']
+        agent = question['asker_identity']
+        owner = {'kind': 'owner', 'name': 'Alex', 'host': 'example-host'}
+        saved['repository']['project_owner_identity'] = owner
+        origin = {'host': 'example-host', 'repository': 'example-repo',
+                  'instance': 'example-instance', 'remote_id': 'remote-1'}
+        content_hash = 'sha256:' + '89abcdef' * 8
+        item['design'] = {'slug': 'alpha', 'source': 'linked', 'artboards': [],
+                          'preview_id': 'preview-1', 'content_hash': content_hash}
+        claim.update(by_identity=agent, lease={'holder': agent, 'acquired_at': stamp, 'expires_at': stamp,
+                                               'scope': 'alpha', 'reason': 'Review',
+                                               'released_at': stamp, 'outcome': 'fixed'})
+        item['checklist'] = [{'id': 's1', 'kind': 'acceptance', 'text': 'Review', 'status': 'done', 'assignee': None,
+                              'completed_by': 'example-agent', 'completed_by_identity': agent}]
+        question.update(asked_by_identity=agent, answer=None,
+                        notes=[{'text': 'Example note', 'by': 'example-agent', 'by_identity': agent, 'at': stamp}],
+                        withdrawal={'reason': 'Superseded', 'by': 'example-agent', 'by_identity': agent,
+                                    'at': stamp, 'global_id': 'withdrawal-1', 'origin': origin},
+                        resolution={'note': 'Superseded', 'at': stamp, 'global_id': 'resolution-1',
+                                    'origin': {**origin, 'remote_id': 'remote-2'}})
+        goal['parked'] = {'reason': 'Review', 'at': stamp, 'global_id': 'parking-1',
+                          'origin': {**origin, 'remote_id': 'remote-3'}}
+        goal['prior_closures'] = [{'at': stamp, 'by': 'example-agent', 'by_identity': agent,
+                                   'role': 'orchestrator', 'approved_by': 'Alex', 'approved_by_identity': owner,
+                                   'approval': 'Example approval'}]
+        timings = dict.fromkeys(('queued_at', 'delivered_at', 'read_at', 'acted_at'), stamp)
+        item['delivery_receipts'] = [{'id': 'delivery-1', 'kind': 'answer', 'question_id': 'q-1',
+                                      'recipients': [{'kind': 'primary', 'status': 'accepted',
+                                                      'agentId': 'example-agent', 'workspaceId': 'example',
+                                                      'title': 'Lead', **timings}]}]
+        for index, row in enumerate((saved, item, question, goal)):
+            row['ext'] = {'v2.example': [index, {'note': 'Preserve this'}], 'x-alpha': None}
+        self.validator.validate(saved, 'StoredBoard')
+        path.write_text(json.dumps(saved))
+        first = self.checked('ShowResult', 'show', 'work')['item']
+        self.assertEqual(first['ext'], item['ext'])
+        self.assertEqual(first['questions'][0]['ext'], question['ext'])
+        self.checked('ItemResult', 'log', 'work', 'Example progress')
+        rewritten = json.loads(path.read_text())
+        self.validator.validate(rewritten, 'StoredBoard')
+        got = rewritten['items']['work']
+        self.assertEqual(got['activity'].pop(0)['text'], 'Example progress')
+        got['updated_at'] = item['updated_at']
+        rewritten['goals']['example']['updated_at'] = goal['updated_at']
+        self.assertEqual(rewritten, saved)
+
+        refs = {'deliverable': 'work', 'pr': 1, 'commit': 'abcdef'}
+        self.validator.validate({'kind': 'review_request', 'urgency': 'steer', 'reply_to': 'message-1',
+                                 'refs': refs, 'idempotency_key': 'once'}, 'MessageEnvelope')
+        self.validator.validate({'kind': 'notice'}, 'MessageEnvelope')
+        self.validator.validate({'status': 'converted', 'link': refs}, 'RequestDisposition')
+        version = {'number': 1, 'content_hash': content_hash, 'size': 0, 'created_by': agent,
+                   'created_at': stamp, 'feedback_question_id': 'question-1'}
+        self.validator.validate(version, 'PreviewVersion')
+        for name, value in (('MessageUrgency', 'urgent'), ('MessageKind', 'unknown'),
+                            ('RequestStatus', 'closed'), ('ContentHash', 'sha256:0123')):
+            with self.subTest(definition=name), self.assertRaises(InvalidValue):
+                self.validator.validate(value, name)
+        self.assertEqual(schema['$defs']['MessageUrgency']['default'], 'queue')
+
+    def test_credential_property_names_and_extension_writes(self):
+        schema = json.loads((test_board.ROOT / 'schemas' / 'work-board.schema.json').read_text())
+        forbidden = re.compile(r'token|secret|password|credential|api[_-]?key', re.I)
+
+        def property_names(node):
+            if isinstance(node, dict):
+                yield from node.get('properties', {})
+                for child in node.values():
+                    yield from property_names(child)
+            elif isinstance(node, list):
+                for child in node:
+                    yield from property_names(child)
+
+        self.assertEqual([name for name in property_names(schema) if forbidden.search(name)], [])
+        validator = Validator(schema)
+        path, saved = self.legacy_fixture()
+        item = saved['items']['work']
+        for row, ext in ((saved, {'v2.AccessToken': 'placeholder'}),
+                         (item, {'v2.example': {'Password': 'placeholder'}}),
+                         (item['questions'][0], {'x-alpha': [{'api_key': 'placeholder'}]}),
+                         (saved['goals']['example'], {'v2.clientSecret': 'placeholder'}),
+                         (saved, {'untagged': 'example'}), (item, ['example'])):
+            with self.subTest(ext=ext):
+                row['ext'] = ext
+                original = json.dumps(saved)
+                path.write_text(original)
+                with self.assertRaises(InvalidValue):
+                    validator.validate(ext, 'Extensions')
+                self.assertIn('Board ext', self.rejected('log', 'work', 'Example progress'))
+                self.assertEqual(path.read_text(), original)
+                del row['ext']
+
     def test_generated_plugin_artifact_is_current(self):
         subprocess.run([sys.executable, 'tools/generate_board_schema.py', '--check'],
                        cwd=test_board.ROOT, check=True)
 
     def test_schema_edit_requires_regeneration(self):
         paths = ('tools/generate_board_schema.py', 'schemas/work-board.schema.json',
-                 'plugins/work-board/shared/board.generated.ts')
+                 'plugins/work-board/shared/board.generated.ts', 'tools/board_types.py')
         for relative in paths:
             target = self.base / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(test_board.ROOT / relative, target)
-        script, schema, _ = (self.base / name for name in paths)
+        script, schema = (self.base / name for name in paths[:2])
         schema.write_text(schema.read_text() + '\n')
         check = [sys.executable, script, '--check']
         stale = subprocess.run(check, capture_output=True, text=True)

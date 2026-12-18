@@ -1,3 +1,7 @@
+# Unreleased
+
+- Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
+
 # 0.9.17
 
 - Start plain Work Board owner to-dos with the orchestrator, schedule them for Later, or mark them done from Queue and Waiting on you.

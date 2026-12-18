@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .agent_liveness import LIVE_STATUSES
 from . import board_outside
+from .board_types import EXTENSION_FORBIDDEN_PATTERN, EXTENSION_NAMESPACE_PATTERN
 from .machine import config_dir, project_overlay
 
 SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}\Z')
@@ -34,6 +35,8 @@ OPEN_QUESTIONS = ('open', 'seen', 'with_owner')
 LOCAL_DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?\Z')
 OWNER_REFRESH_SECONDS = 2
 OWNER_PROBE_SECONDS = 0.5
+EXTENSION_NAMESPACE = re.compile(EXTENSION_NAMESPACE_PATTERN)
+EXTENSION_FORBIDDEN = re.compile(EXTENSION_FORBIDDEN_PATTERN)
 
 
 def text(value):
@@ -196,6 +199,7 @@ def context(cwd, *, configured_owner=configured_owner_name):
         'project': text(overlay.get('project')) or canonical.name,
         'cwd': str(canonical),
         'project_owner': owner,
+        'project_owner_identity': {'kind': 'owner', 'name': owner},
     }
 
 
@@ -277,6 +281,38 @@ def read_board(directory, key):
     return data
 
 
+def validate_extension(value, *, root=False):
+    if root and not isinstance(value, dict):
+        raise ValueError('Board ext must be an object')
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if EXTENSION_FORBIDDEN.search(key):
+                raise ValueError('Board ext contains a forbidden credential-like key')
+            if root and not EXTENSION_NAMESPACE.fullmatch(key):
+                raise ValueError('Board ext keys must use the v2.* or x-* namespace')
+            validate_extension(child)
+    elif isinstance(value, list):
+        for child in value:
+            validate_extension(child)
+
+
+def validate_extensions(data):
+    records = [data, *data['items'].values(), *data['goals'].values()]
+    for item in data['items'].values():
+        records.extend(item.get('questions', ()))
+    for row in records:
+        if 'ext' in row:
+            validate_extension(row['ext'], root=True)
+
+
+def update_repository(repository, current):
+    identity = repository.get('project_owner_identity')
+    same_owner = repository.get('project_owner') == current['project_owner']
+    repository.update(current)
+    if identity is not None and same_owner:
+        repository['project_owner_identity'] = identity
+
+
 def new_goal(identifier, title, created_at, updated_at, *, implicit=False):
     return {'id': identifier, 'title': title, 'implicit': implicit, 'created_at': created_at,
             'updated_at': updated_at, 'steps': [], 'closure': None, 'prior_closures': [], 'parked': None}
@@ -333,10 +369,11 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
         data = migrate(deepcopy(before)) if before is not None else {
             'version': 2, 'items': {}, 'goals': {}, 'repository': repository}
         if not preserve_repository:
-            data['repository'].update(repository)
+            update_repository(data['repository'], repository)
         yield data
         if before == data:
             return
+        validate_extensions(data)
         fd, tmp = tempfile.mkstemp(prefix='.board-', dir=directory)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -382,7 +419,11 @@ def discovery(directory, *, configured_owner=None, on_error=None):
                     repository = data['repository']
                     owner = current_overlay_owner(repository, deadline)
                     if owner is not None:
-                        repository['project_owner'] = owner or configured_owner() or DEFAULT_OWNER
+                        owner = owner or configured_owner() or DEFAULT_OWNER
+                        update_repository(repository, {
+                            'project_owner': owner,
+                            'project_owner_identity': {'kind': 'owner', 'name': owner},
+                        })
                 yield data
 
 

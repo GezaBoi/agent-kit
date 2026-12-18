@@ -9,18 +9,31 @@ Goal mutations return `goal: BoardGoal`, and step mutations also return the chan
 `step: GoalStep`. Stale reports omit empty `goals` and `findings`. Readers can default
 missing collections to empty arrays.
 
-Regenerate the plugin contract with `python3 tools/generate_board_schema.py`. CI checks the committed output and validates real CLI responses from isolated boards. Python runtime behavior uses its existing file and command checks.
+Regenerate the TypeScript schemas and Python types with `python3 tools/generate_board_schema.py`. CI checks both generated outputs and validates real CLI responses from isolated boards. Python uses its existing file and command checks at runtime.
 
 ## Compatibility
 
 This is contract version 1. The board file’s existing `version` selects its disk format. Both formats 1 and 2 are represented. The optional `schema_version` is reserved for explicit contract identification and defaults conceptually to 1 when absent. Make compatible changes additive. Add new fields as optional and keep their meanings stable. Readers tolerate unfamiliar non-secret fields. Writers preserve them when rewriting surviving records. An incompatible contract change requires a new major version.
 
-Current writes retain the legacy identity strings and local IDs. The CLI read projection can show a structured owner or answerer alongside the original text. A known agent UUID or recognized role slug carries its corresponding kind. Unverified attribution stays exact legacy text. Questions retain their existing asker and recipient identity fields. Before the 1.0 freeze, decide whether new writes should persist structured identities.
+Writers retain display strings and local IDs. Structured actor references accompany them when available. Legacy labels keep their original text and can project as a `legacy` identity. Questions retain their existing `asker_identity` and `recipient_identity` fields.
 
 ## Reserved fields
 
 - `global_id` is opaque to readers. A future writer assigns a UUID or ULID independently of local slugs and paths. Existing local IDs remain in place. A legacy question’s projected compatibility ID is already in use and remains stable.
-- Identity refs use `kind` as a discriminator. An agent ref can identify a host and include a person in `on_behalf_of`. A project ref identifies a project independently of its orchestrator.
-- `origin` records opaque host and repository identifiers. A claim may carry a common lease with its holder, acquisition time and expiration time. Design references may include a version.
+- Identity refs use `kind` as a discriminator. An agent ref can identify a host and include a person in `on_behalf_of`. A project ref identifies a project independently of its orchestrator. Questions can carry `asked_by_identity`. Notes, withdrawals, goal closures and claims can carry `by_identity`. Goal closures can also carry `approved_by_identity`, checklist entries `completed_by_identity`, and repositories `project_owner_identity`.
+- `origin` records opaque host and repository identifiers. A remote record can identify its source instance with `instance` and its record identifier there with `remote_id`. Local records omit those two fields. Withdrawals, resolutions and goal parking support `origin` and `global_id`.
+- A claim lease records its holder, creation time as `acquired_at`, and expiration time as `expires_at`. It can carry `scope`, `reason`, `released_at` and an `outcome` of `fixed`, `released` or `expired`.
+- Design references can carry `preview_id` and a `content_hash` with the `sha256:` prefix and 64 hexadecimal digits. Existing slug-based references and local design URLs remain valid.
+- The board root, items, questions and goals can each carry an `ext` object. Its keys use a `v2.` or `x-` prefix followed by an alphanumeric character and may continue with letters, digits, dots, underscores or hyphens. Values can be any JSON value. Readers ignore unfamiliar keys and writers preserve those keys and values when rewriting surviving records.
 
-Credentials and secret values are forbidden anywhere in board data, including extension fields and free text. The schema rejects common secret-bearing property names on typed records. This is a data policy as well as a structural check. Schema validation cannot determine whether arbitrary text contains a secret.
+## Message shapes
+
+The schema reserves message shapes for future delivery. Message kinds are `question`, `answer`, `request`, `notice`, `broadcast`, `claim`, `review_request` and `preview`. Urgency defaults to `queue` and also supports `steer`. An envelope can refer to an earlier message with `reply_to`, include deliverable, PR and commit references in `refs`, and carry an `idempotency_key`. Delivery recipients support optional `queued_at`, `delivered_at`, `read_at` and `acted_at` timestamps.
+
+Request dispositions use `new`, `accepted`, `declined` or `converted` status and can link to deliverable, PR and commit references. A preview version records its number, content hash, size in bytes, creator identity and creation time, with an optional feedback question ID.
+
+## Authority and data policy
+
+Authority never comes from a message. An answer binds only the question it answers, and only when it comes from the person asked. Secrets, credentials, files outside the project, money, deletes and deploys are a fixed hard floor that no message can unlock.
+
+Credentials and secret values are forbidden anywhere in board data, including extension fields and free text. The schema rejects common secret-bearing property names on typed records. Extension key checks are case-insensitive at every nesting level, including objects inside arrays, and the CLI refuses writes containing those keys. Schema validation cannot determine whether arbitrary text contains a secret.

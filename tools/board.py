@@ -154,6 +154,7 @@ def attribution(identifier):
 def actor_context(args):
     specified_by = getattr(args, 'payload_by', None) or getattr(args, 'by', None)
     if specified_by and args.deliverable and args.verb in ('answer', 'claim', 'resume'):
+        args.actor_identity = store.owner_identity(specified_by)
         return specified_by, None, None, None
     caller_env = os.environ.get('PASEO_AGENT_ID', '')
     caller = agent_id(caller_env)
@@ -172,8 +173,13 @@ def actor_context(args):
     else:
         owner_id = caller_id
     by = caller_id if args.verb == 'ask' and caller else specified_by or caller_id
+    args.actor_identity = None
+    if by:
+        args.actor_identity = ({'kind': 'agent', 'id': caller_id} if by == caller_id
+                               else store.owner_identity(by))
     if not by and args.verb in ('answer', 'claim', 'resume'):
         by = args.project_owner
+        args.actor_identity = {'kind': 'owner', 'name': by}
     return by, owner_id, role, deliverable
 
 
@@ -343,6 +349,7 @@ def check_done(item, args, stamp, by):
     check['status'] = 'done'
     if by:
         check['completed_by'] = by
+        check['completed_by_identity'] = args.actor_identity
     return 'Completed check '+check['id'], {}
 
 
@@ -382,6 +389,7 @@ def warn_duplicate_question(item, question):
 def new_question(identifier, text, by, stamp, owner, **fields):
     question = {'id': identifier, 'text': text, 'asked_by': by, 'asked_at': stamp, 'answer': None, **fields}
     store.question_identity(question, owner, str(uuid4()), store.origin_host(store.board_directory()))
+    question['asked_by_identity'] = question['asker_identity'].copy()
     return question
 
 
@@ -607,7 +615,10 @@ def outside_answer(item, args, stamp, by):
 
 def question_note(item, args, stamp, by):
     question = unanswered_question(item, args.question_id)
-    question.setdefault('notes', []).append({'text': args.note, 'by': by or args.project_owner, 'at': stamp})
+    actor = by or args.project_owner
+    identity = args.actor_identity or {'kind': 'owner', 'name': actor}
+    question.setdefault('notes', []).append({'text': args.note, 'by': actor, 'at': stamp,
+                                             'by_identity': identity})
     return 'Added note to '+question['id'], {'question': question}
 
 
@@ -616,7 +627,8 @@ def withdraw_question(item, args, stamp, by):
     actor = by or args.project_owner
     if actor not in (question.get('asked_by'), agent_id(store.text(item.get('owner'))), args.project_owner):
         raise ValueError('only the asker, deliverable owner agent, or project owner can withdraw a question')
-    question['withdrawal'] = {'reason': args.reason, 'by': actor, 'at': stamp}
+    identity = args.actor_identity or {'kind': 'owner', 'name': actor}
+    question['withdrawal'] = {'reason': args.reason, 'by': actor, 'at': stamp, 'by_identity': identity}
     question['resolution'] = {'note': 'Withdrawn: '+args.reason, 'at': stamp}
     if (item['owner_wait'] or {}).get('question_id') == question['id']:
         transition(item, 'in_progress', stamp)
@@ -670,7 +682,7 @@ def claim(item, args, stamp, by):
     require_active(item)
     if item['claim'] is not None:
         raise ValueError('deliverable is already claimed')
-    item['claim'] = {'by': by, 'note': args.note or '', 'since': stamp}
+    item['claim'] = {'by': by, 'note': args.note or '', 'since': stamp, 'by_identity': args.actor_identity}
     return 'Claimed by '+item['claim']['by'], {}
 
 
@@ -1183,16 +1195,19 @@ def goal_step(description, stamp, phase=None):
 
 
 def closure(args, repo, stamp):
+    owner = repo['project_owner']
+    owner_ref = repo['project_owner_identity']
     if args.as_owner:
         if args.by:
             raise ValueError('--by applies to --owner-approval')
-        return {'at': stamp, 'by': repo['project_owner'], 'role': 'owner',
-                'approved_by': repo['project_owner'], 'approval': None}
+        return {'at': stamp, 'by': owner, 'role': 'owner', 'by_identity': owner_ref,
+                'approved_by': owner, 'approved_by_identity': owner_ref, 'approval': None}
     by = args.by or agent_id(os.environ.get('PASEO_AGENT_ID', ''))
     if not by:
         raise ValueError('orchestrator closure requires --by or PASEO_AGENT_ID')
-    return {'at': stamp, 'by': by, 'role': 'orchestrator',
-            'approved_by': repo['project_owner'], 'approval': args.owner_approval}
+    identity = store.owner_identity(by) if args.by else {'kind': 'agent', 'id': by}
+    return {'at': stamp, 'by': by, 'role': 'orchestrator', 'by_identity': identity,
+            'approved_by': owner, 'approved_by_identity': owner_ref, 'approval': args.owner_approval}
 
 
 def link_step(step, deliverable, items):
@@ -1297,7 +1312,7 @@ def change_goal(data, args, repo, stamp):
 def mutate_goal(args, directory, root, common, repo):
     with store.transaction(directory, repo, root, common) as data:
         timestamp = store.now()
-        identifier = change_goal(data, args, repo, store.iso(timestamp))
+        identifier = change_goal(data, args, data['repository'], store.iso(timestamp))
     members, items = locate_goal(data, identifier)
     activities = read_agent_activity(item.get('owner') for item in items)
     goal = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, args.viewer, activities)
