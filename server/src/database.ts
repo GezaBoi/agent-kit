@@ -1,6 +1,11 @@
-import { authMigration, enrollmentMigration, initialMigration } from './migrations.ts';
+import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorMigration } from './migrations.ts';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { boardHasHandle } from './hygiene.ts';
+import { MirrorEvents } from './mirror-events.ts';
+import { Mirrors } from './mirrors.ts';
+import { canonicalizeRedirects } from './erasure.ts';
+import { MirrorGrants } from './mirror-grants.ts';
+import { StoreError } from './store-error.ts';
 import { AuthStore } from './auth-store.ts';
 import { openEngine } from './sql.ts';
 import type { DatabaseConfig, Engine, Sql } from './sql.ts';
@@ -21,15 +26,7 @@ export interface Person {
   deleted: number;
 }
 
-export class StoreError extends Error {
-  readonly code: string;
-
-  constructor(code: string) {
-    super(code);
-    this.code = code;
-  }
-}
-
+export { StoreError } from './store-error.ts';
 
 const access = `
   SELECT projects.org, projects.id, projects.owner, member.person, member.role
@@ -44,12 +41,21 @@ const access = `
 export class BoardStore {
   #engine: Engine;
   readonly auth: AuthStore;
+  readonly mirrorGrants: MirrorGrants;
+  readonly mirrors: Mirrors;
+  readonly mirrorEvents: MirrorEvents;
   #erasureKey: string;
 
   private constructor(engine: Engine, key: string) {
     this.#engine = engine;
     this.auth = new AuthStore(engine);
+    this.mirrorGrants = new MirrorGrants(engine);
     this.#erasureKey = key;
+    this.mirrorEvents = new MirrorEvents(engine);
+    this.mirrors = new Mirrors(engine,
+      (db, scope, person) => this.#project(db, scope, person),
+      (db, org, board) => this.#mirrorRegistryPolicy(db, org, board),
+      (db, scope) => this.mirrorEvents.withdraw(db, scope));
   }
 
   static async open(config: DatabaseConfig = { sqlite: ':memory:' }): Promise<BoardStore> {
@@ -68,6 +74,14 @@ export class BoardStore {
         if (!await db.get('SELECT version FROM migrations WHERE version = 3')) {
           await db.script(enrollmentMigration);
           await db.run('INSERT INTO migrations VALUES (3)');
+        }
+        if (!await db.get('SELECT version FROM migrations WHERE version = 4')) {
+          await db.script(mirrorMigration);
+          await db.run('INSERT INTO migrations VALUES (4)');
+        }
+        if (!await db.get('SELECT version FROM migrations WHERE version = 5')) {
+          await db.script(mirrorAnswersMigration);
+          await db.run('INSERT INTO migrations VALUES (5)');
         }
         await db.run('INSERT INTO erasure_key VALUES (1, ?) ON CONFLICT DO NOTHING', randomBytes(32).toString('hex'));
         return String((await db.get('SELECT key FROM erasure_key'))?.key);
@@ -278,6 +292,7 @@ export class BoardStore {
       await db.run('UPDATE accounts SET person = ? WHERE org = ? AND person = ?', survivor, org, retired);
       if (old?.name) await db.run('INSERT INTO aliases VALUES (?, ?, ?) ON CONFLICT DO NOTHING', org, retired, old.name);
       await db.run('UPDATE persons SET redirect = ?, name = NULL WHERE org = ? AND (id = ? OR redirect = ?)', survivor, org, retired, retired);
+      await this.mirrors.scrub(db, org);
       await db.run("INSERT INTO registry_events VALUES (?, ?, 'merge', ?, ?)", org, viewer, retired, survivor);
     });
   }
@@ -309,6 +324,8 @@ export class BoardStore {
       `, org, org, person.id, person.id);
       await db.run('UPDATE persons SET name = NULL, deleted = 1 WHERE org = ? AND id = ?', org, person.id);
       await this.#scrubBoards(db, org);
+      await this.mirrorEvents.erase(db, org, person.id);
+      await this.mirrors.scrub(db, org);
       await db.run("INSERT INTO registry_events VALUES (?, ?, 'delete', ?, NULL)", org, viewer, person.id);
     });
   }
@@ -328,6 +345,17 @@ export class BoardStore {
       id: id => ids.has(id),
       label: label => labels.size > 0 && labels.has(this.#labelDigest(org, label)),
     }) as JsonObject;
+  }
+
+  async #mirrorRegistryPolicy(db: Sql, org: string, board: JsonObject): Promise<JsonObject> {
+    const masked = await this.#mask(db, org, board);
+    const redirects = new Map((await db.all(`
+      SELECT old.id, active.id AS target, active.name, active.deleted FROM persons AS old
+      JOIN persons AS active ON active.org = old.org AND active.id = old.redirect WHERE old.org = ?
+    `, org)).map(row => [String(row.id), {
+      id: String(row.target), name: row.deleted ? null : String(row.name),
+    }]));
+    return canonicalizeRedirects(masked, redirects) as JsonObject;
   }
 
   async #scrubBoards(db: Sql, org: string) {

@@ -88,6 +88,24 @@ esac
         key = self.board('list')['repository_key']
         return self.state/'agent-kit'/'board'/(key+'.json')
 
+    def test_export_preserves_persisted_versions_in_linked_worktrees(self):
+        missing = self.run_cmd(CLI, 'board', 'export', ok=False)
+        self.assertIn('no persisted Work Board', missing.stderr)
+        self.board('add', 'Work', '--deliverable', 'work')
+        path = self.state_file()
+        v2 = json.loads(path.read_text())
+        v2['ext'] = {'x-fixture': {'value': ['kept', 2, None]}}
+        v1 = {**v2, 'version': 1}
+        del v1['goals']
+        linked = self.linked()
+        for state in (v1, v2):
+            with self.subTest(version=state['version']):
+                encoded = json.dumps(state)
+                path.write_text(encoded)
+                response = self.run_cmd(CLI, 'board', 'export', cwd=linked)
+                self.assertEqual(json.loads(response.stdout), state)
+                self.assertEqual(path.read_text(), encoded)
+
     def test_main_text_accepts_both_positions_and_named_forms(self):
         self.board('add', 'Work', '--deliverable', 'work')
         choices = ('--headline', 'Decision', '--choice', 'Yes', '--choice', 'No')

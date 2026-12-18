@@ -1,0 +1,107 @@
+"""Interactive fixture driver for the public agent-kit board server CLI."""
+import errno
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = Path(__file__).resolve().parents[2] / 'agent-kit'
+
+
+def command(repo, env, *args, succeeds=True):
+    result = subprocess.run([CLI, 'board', *args], env=env, cwd=repo, capture_output=True, timeout=15, text=True)
+    if (result.returncode == 0) != succeeds:
+        # Keep command failures free of fixture credentials.
+        raise AssertionError(f'Unexpected exit from board {args[0]} {args[1]}')
+    return result.stdout + result.stderr
+
+
+def link(repo, env, origin, project, secret):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(repo)
+        os.execve(CLI, [str(CLI), 'board', 'server', 'link', origin, '--org', 'org-alpha',
+                        '--project', project, '--machine', 'machine-alpha',
+                        '--credential-file', '--test-loopback'], env)
+    pending = b''
+    expected = [(b'[y/N] ', b'y\n'), (b'Server token: ', secret.encode('ascii') + b'\n')]
+    try:
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            if not select.select([fd], [], [], until - time.monotonic())[0]:
+                break
+            try:
+                segment = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not segment:
+                break
+            pending += segment
+            if expected and expected[0][0] in pending:
+                _, answer = expected.pop(0)
+                os.write(fd, answer)
+        else:
+            raise TimeoutError('fixture link did not complete')
+        if expected or b'Linked.' not in pending:
+            raise AssertionError('fixture link did not complete')
+    finally:
+        os.close(fd)
+        _, status = os.waitpid(pid, 0)
+    if status:
+        raise AssertionError('fixture link exited unsuccessfully')
+
+
+def repo_at(base, name):
+    repo = base / name
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+    return repo
+
+
+def main():
+    a, b = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix='board-mirror-fixture-') as temp:
+        base = Path(temp)
+        env = {**os.environ, 'XDG_STATE_HOME': str(base / 'state'), 'AGENT_KIT_CONFIG_HOME': str(base / 'config'),
+               'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0'}
+        for name in ('PASEO_HOME', 'PASEO_AGENT_ID', 'PASEO_WORKSPACE_ID'):
+            env.pop(name, None)
+        first = repo_at(base, 'first')
+        second = repo_at(base, 'second')
+        command(first, env, 'add', 'First fixture', '--deliverable', 'work')
+        command(second, env, 'add', 'Second fixture', '--deliverable', 'work')
+        assert 'not linked' in command(first, env, 'server', 'push', succeeds=False)
+        for repo, config in ((first, a), (second, b)):
+            link(repo, env, config['origin'], config['project'], config['token'])
+            assert 'No push recorded' in command(repo, env, 'server', 'status')
+            assert 'revision 1' in command(repo, env, 'server', 'push')
+            assert 'revision 1' in command(repo, env, 'server', 'push')
+
+        command(first, env, 'next', 'work', '--next', 'Changed in first project')
+        assert 'revision 2' in command(first, env, 'server', 'push')
+        state = base / 'state' / 'agent-kit' / 'board-server'
+        bindings = [json.loads(path.read_text()) for path in state.glob('*.json')]
+        sources = {binding['project']: binding['source'] for binding in bindings}
+        for path in state.glob('*.secret'):
+            assert path.stat().st_mode & 0o777 == 0o600
+        print(json.dumps(sources), flush=True)
+        for line in sys.stdin:
+            if line.strip() == 'conflict':
+                assert 'revision conflict' in command(second, env, 'server', 'push', succeeds=False)
+            elif line.strip() == 'revoked':
+                assert 'rejected the credential' in command(first, env, 'server', 'push', succeeds=False)
+                command(first, env, 'server', 'unlink', '--keep-remote')
+                assert 'not linked' in command(first, env, 'server', 'status')
+                assert 'revision conflict' in command(second, env, 'server', 'push', succeeds=False)
+            print('ok', flush=True)
+
+
+if __name__ == '__main__':
+    main()

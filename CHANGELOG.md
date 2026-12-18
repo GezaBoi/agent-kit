@@ -1,3 +1,8 @@
+# Unreleased
+
+- Link a local Work Board to a server with per-project opt-in, scoped machine tokens, automatic snapshot updates through Paseo, and a manual CLI fallback.
+- Answer mirrored questions from the server with local race protection and durable delivery through Paseo 0.21.6 or later.
+
 # 0.9.18
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.

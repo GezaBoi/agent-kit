@@ -1,9 +1,10 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { filePreviewResult } from "../shared/file-preview";
@@ -17,6 +18,8 @@ import {
 import {
   allGoalListResultSchema, allListResultSchema, attentionResultSchema, itemResultSchema,
 } from "../shared/board.generated";
+
+import { mirrorBindings, mirrorEvents, mirrorStatus, type MirrorLink } from "../shared/mirror";
 
 const exec = promisify(execFile);
 const itemResult = itemResultSchema.extend({ item: boardItem });
@@ -317,6 +320,78 @@ export class BoardCli {
     });
   }
 
+  mirrorBindings() {
+    return this.run(homedir(), ["server", "internal", "scan"], mirrorBindings, "Could not read Work Board mirror bindings.");
+  }
+
+  mirrorStatus(cwd: string) {
+    return this.run(cwd, ["server", "status"], mirrorStatus, "Could not read the Work Board mirror status.");
+  }
+
+  mirrorPush(cwd: string, disclosure?: string) {
+    const action = disclosure ? ["approve", "--disclosure", disclosure] : ["push"];
+    return this.run(cwd, ["server", "internal", ...action], mirrorStatus, "Could not update the Work Board mirror.");
+  }
+
+  mirrorEvents(link: MirrorLink) {
+    return this.run(link.checkout, ["server", "internal", "events", "--source", link.source],
+      mirrorEvents, "Could not read Work Board answer events.");
+  }
+
+  acknowledgeMirrorEvent(link: MirrorLink, sequence: number, outcome?: string) {
+    const status = outcome ? ["--outcome", outcome] : [];
+    return this.run(link.checkout, ["server", "internal", "ack", "--source", link.source,
+      "--sequence", String(sequence), ...status],
+    z.object({ cursor: z.number().int().nonnegative() }), "Could not acknowledge the Work Board answer.");
+  }
+
+  mirrorTransport(origin: string, links: readonly MirrorLink[], onReady: () => void, wake: (keys: string[]) => void) {
+    const args = links.flatMap(({ key }) => ["--repository", key]);
+    const child = spawn(this.executable, ["board", "server", "internal", "stream", "--origin", origin, ...args], {
+      env: { ...process.env, PATH: this.path, PYTHONDONTWRITEBYTECODE: "1" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lines = createInterface({ input: child.stdout });
+    const frame = z.union([z.object({ ready: z.literal(true) }), z.object({ wake: z.array(repositoryKey).max(50) })]);
+    lines.on("line", line => {
+      try {
+        const value = frame.parse(JSON.parse(line));
+        if ("ready" in value) onReady();
+        else wake(value.wake);
+      } catch {
+        child.kill();
+      }
+    });
+    return {
+      close: () => { child.kill(); },
+      closed: new Promise<void>(resolve => {
+        child.once("close", () => { lines.close(); resolve(); });
+        child.once("error", () => { lines.close(); resolve(); });
+      }),
+    };
+  }
+
+  reserveMirrorAttempt(link: MirrorLink, event: string) {
+    return this.run(link.checkout, ["server", "internal", "reserve", "--source", link.source, "--event", event],
+      z.object({ reserved: z.boolean() }), "Could not reserve the Work Board answer delivery.");
+  }
+
+  recordMirrorResend(link: MirrorLink, deliverable: string, event: string, previous: string) {
+    return this.run(link.checkout, ["server", "internal", "resend", "--source", link.source,
+      "--deliverable", deliverable, "--event", event, "--previous", previous], z.object({ recorded: z.literal(true) }),
+    "Could not record the explicit Work Board answer resend.");
+  }
+
+  mirrorReceipt(link: MirrorLink, deliverable: string, event: string) {
+    return this.run(link.checkout, ["server", "internal", "receipt", "--source", link.source,
+      "--deliverable", deliverable, "--event", event], z.object({
+      receipt: z.object({ id: slug, recipients: z.array(z.object({
+        agentId: z.string(), workspaceId: z.string(), message: z.string(),
+        status: z.enum(["pending", "accepted", "unconfirmed", "not_sent"]),
+      })) }).nullable(),
+    }), "Could not read the Work Board answer delivery receipt.");
+  }
+
   async listAll(deliverable?: string, queue = false) {
     const args = ["list", "--all", ...deliverableFilter(deliverable)];
     const schema = allListResultSchema.extend({ repositories: z.array(boardRepository) });
@@ -440,7 +515,8 @@ export class BoardCli {
     }
   }
 
-  mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan, ownerName: string) {
+  mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan, ownerName: string,
+    remote?: { event: string; source: string; actor: string; version: string }) {
     const guard = [
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision,
       "--payload-stdin",
@@ -450,7 +526,7 @@ export class BoardCli {
     if (kind === "answer") {
       return this.run(
         cwd, [kind, action.deliverable, action.questionId, ...guard],
-        plannedResult, failure, { text: action.text, note: action.note, by: ownerName, other: action.other, delivery_plan: plan },
+        plannedResult, failure, { text: action.text, note: action.note, by: ownerName, other: action.other, delivery_plan: plan, remote },
       );
     }
     const args = [kind, action.deliverable, ...guard];

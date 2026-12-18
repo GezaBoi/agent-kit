@@ -52,3 +52,35 @@ export function maskErased(value: Json, erased: Erasures, extension = false, dis
   }
   return output;
 }
+
+export function canonicalizeRedirects(
+  value: Json,
+  redirects: ReadonlyMap<string, { id: string; name: string | null }>,
+): Json {
+  if (!redirects.size) return value;
+  if (Array.isArray(value)) return value.map(child => canonicalizeRedirects(child, redirects));
+  if (!object(value)) return value;
+  function redirected(reference: Json): { id: string; name: string | null } | undefined {
+    if (!object(reference)) return undefined;
+    if (reference.kind === 'person' && typeof reference.id === 'string') return redirects.get(reference.id);
+    if (reference.kind === 'agent') return redirected(reference.on_behalf_of);
+  }
+
+  const output: JsonObject = Object.fromEntries(Object.entries(value).map(([key, child]) => [
+    key, key === 'ext' || structuralObjects.has(key) ? child : canonicalizeRedirects(child, redirects),
+  ]));
+  if (value.kind === 'person' && typeof value.id === 'string') {
+    const target = redirects.get(value.id);
+    if (target) {
+      output.id = target.id;
+      if (target.name && typeof value.name === 'string') output.name = target.name;
+      else delete output.name;
+    }
+  }
+  for (const [identity, labels] of Object.entries(twins)) {
+    const target = redirected(value[identity]);
+    if (!target) continue;
+    for (const field of labels) if (typeof value[field] === 'string') output[field] = target.name ?? deleted;
+  }
+  return output;
+}

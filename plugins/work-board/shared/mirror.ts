@@ -1,0 +1,50 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { repositoryKey } from "./board";
+
+const fingerprint = z.string().regex(/^[a-f0-9]{64}$/u);
+export const mirrorStatus = z.discriminatedUnion("linked", [
+  z.object({ linked: z.literal(false) }),
+  z.object({ linked: z.literal(true), origin: z.string(), org: z.string(), project: z.string(),
+    last_pushed: z.string().nullable(), pending_since: z.string().nullable(),
+    reason: z.string().nullable(), disclosure: fingerprint.nullable() }),
+]);
+
+export const mirrorStatusRpc = defineRpc({
+  name: "board.mirror.status",
+  input: z.strictObject({ repositoryKey }),
+  output: mirrorStatus,
+});
+
+export const mirrorApproveRpc = defineRpc({
+  name: "board.mirror.approve",
+  input: z.strictObject({ repositoryKey, disclosure: fingerprint }),
+  output: mirrorStatus,
+});
+
+export const mirrorBindings = z.object({
+  boards: z.string(), bindings: z.string(),
+  links: z.array(z.object({ key: repositoryKey, checkout: z.string(), file: z.string(), origin: z.string(),
+    source: z.string(), receives: z.boolean() })),
+});
+export type MirrorLink = z.output<typeof mirrorBindings>["links"][number];
+
+export const mirrorEvent = z.object({
+  sequence: z.number().int().positive(),
+  status: z.string(),
+  deliverable: z.string().optional(),
+  question: z.string().optional(),
+  questionVersion: fingerprint.optional(),
+  actor: z.string().optional(),
+  text: z.string().max(4000).nullable().optional(),
+  note: z.string().max(4000).nullable().optional(),
+  other: z.boolean().optional(),
+  retryOf: z.number().int().positive().optional(),
+});
+export const mirrorEvents = z.object({
+  events: z.array(mirrorEvent).max(50),
+  cursor: z.number().int().nonnegative().optional(),
+  disconnected: z.boolean().optional(),
+  server_person: z.string().optional(),
+});
+export type MirrorEvent = z.output<typeof mirrorEvent>;

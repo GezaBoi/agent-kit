@@ -3,6 +3,9 @@ import rateLimit from '@fastify/rate-limit';
 import type { Auth } from './auth.ts';
 import type { FastifyRequest } from 'fastify';
 import { BoardConflict } from './board.ts';
+import { registerMirrorPages } from './mirror-pages.ts';
+import { registerMirrorRoutes } from './mirror-routes.ts';
+import { RevisionConflict } from './mirrors.ts';
 import { StoreError } from './database.ts';
 import type { BoardStore, Scope } from './database.ts';
 
@@ -36,17 +39,30 @@ export async function createApp(options: AppOptions) {
     reply.header('Referrer-Policy', 'no-referrer');
     if (options.auth) reply.header('Strict-Transport-Security', 'max-age=31536000');
   });
-  app.setErrorHandler((error, _request, reply) => {
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof RevisionConflict) {
+      return reply.code(409).send({ error: error.message, revision: error.revision });
+    }
     if (error instanceof BoardConflict) return reply.code(409).send({ error: error.message, records: error.keys });
     if (error instanceof StoreError) {
-      const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : 400;
+      const statuses: Record<string, number> = {
+        not_found: 404, forbidden: 403, invalid_token: 401, mirror_retired: 410, mirror_record_limit: 413,
+      };
+      const status = statuses[error.code] ?? 400;
       return reply.code(status).send({ error: error.code });
     }
     const status = (error as { statusCode?: number }).statusCode ?? 500;
+    if (status === 413 && request.routeOptions.url?.includes('/mirrors/')) {
+      return reply.code(413).send({ error: 'mirror_body_limit' });
+    }
     if (status >= 400 && status < 500) return reply.code(status).send({ error: 'invalid_request' });
     return reply.code(500).send({ error: 'internal_error' });
   });
-  options.auth?.register(app);
+  if (options.auth) {
+    options.auth.register(app);
+    registerMirrorRoutes(app, options.store, options.auth);
+    registerMirrorPages(app, options.store, options.auth);
+  }
   app.get('/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }));
   const route = '/orgs/:org/projects/:project/boards/:source';
   app.get<{ Params: Source }>(route, async (request, reply) => {

@@ -27,8 +27,8 @@ function cookie(reply: FastifyReply, name: string, value: string, seconds: numbe
   reply.header('Set-Cookie', name + '=' + value + '; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=' + seconds);
 }
 
-function validCSRF(request: FastifyRequest, viewer: SignedIn, origin: string): boolean {
-  const csrf = request.headers['x-csrf-token'];
+function validCSRF(request: FastifyRequest, viewer: SignedIn, origin: string,
+  csrf: unknown = request.headers['x-csrf-token']): boolean {
   return request.headers.origin === origin && typeof csrf === 'string' && tokenPattern.test(csrf) &&
     timingSafeEqual(Buffer.from(csrf), Buffer.from(viewer.csrf));
 }
@@ -50,6 +50,8 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
   return {
     viewer,
     mutation: (request: FastifyRequest, identity: SignedIn) => validCSRF(request, identity, origin),
+    formMutation: (request: FastifyRequest, identity: SignedIn, csrf: unknown) =>
+      typeof csrf === 'string' && validCSRF(request, identity, origin, csrf),
     register(app: FastifyInstance) {
       app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_request, body, done) => {
         done(null, Object.fromEntries(new URLSearchParams(String(body))));
@@ -60,7 +62,8 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
         return new URL('/auth/' + provider + '/callback', origin);
       }
 
-      app.get('/', async (_request, reply) => {
+      app.get('/', async (request, reply) => {
+        if (await viewer(request)) return reply.code(303).redirect('/mirrors');
         const links = providers.map(({ name }) => `<li><a href="/auth/${name}/start">Sign in with ${name}</a>
           <form method="post" action="/auth/${name}/start">
           <label>Invite token <input name="invite" required autocomplete="off"></label>
