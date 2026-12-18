@@ -14,6 +14,8 @@ FENCE = re.compile(r'^\s*(`{3,}|~{3,})\s*(\w*)')
 FLAG = re.compile(r'--?[a-zA-Z][\w-]*')
 FLAG_DEFINITION = re.compile(r'^  (--?[a-zA-Z][\w-]*(?:, --?[a-zA-Z][\w-]*)*)(?: ([^ ].*?))?(?:  +|$)')
 CHOICES = re.compile(r'^\s*\{([\w,-]+)\}')
+RELEASE_TAG = re.compile(r'v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}')
+TAG_PLACEHOLDER = re.compile(r'(?:[A-Z][A-Z_0-9]*|<[\w-]+>|\$\w+|\$\{\w+\}|vX\.Y\.Z)')
 # These leading verbs have their own parsers outside the top-level help.
 DISPATCHED = {
     ('release',): {'prepare', 'abort'},
@@ -97,6 +99,7 @@ def checker(launcher):
         lexer.whitespace_split = True
         tokens = iter(lexer)
         path = ()
+        release_tag_seen = False
         options, choices = help_signature(path)
         # Some shell entry points document an explicit delimiter only.
         globals_ = {}
@@ -113,9 +116,15 @@ def checker(launcher):
                     return f'unknown option {flag} for agent-kit {" ".join(path)}'
                 if supported[flag] and not equals and not raw.endswith(']'):
                     next(tokens, None)
-            elif token in DISPATCHED.get(path, ()):
+            elif token in DISPATCHED.get(path, ()) and not release_tag_seen:
                 path += (token,)
                 options, choices = help_signature(path)
+            elif token and path == ('release',):
+                if release_tag_seen:
+                    return f'unexpected argument {token!r} after the release tag'
+                if not (RELEASE_TAG.fullmatch(token) or TAG_PLACEHOLDER.fullmatch(token)):
+                    return f'unknown release command or invalid tag {token!r}'
+                release_tag_seen = True
             elif token and choices:
                 # Upper-case positional placeholders are common in usage templates.
                 if token.isupper():

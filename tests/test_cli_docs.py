@@ -39,3 +39,12 @@ class CliDocsTests(unittest.TestCase):
         self.assertIsNone(check('release prepare v1.2.3 --branch alpha --entry alpha=Example'))
         self.assertEqual(check('release abort v1.2.3 --branch alpha'),
                          'unknown option --branch for agent-kit release abort')
+
+    def test_release_rejects_removed_verb_before_tag(self):
+        check = checker(ROOT/'agent-kit')
+        self.assertEqual(check('release removed-verb v1.0.0 --branch alpha'),
+                         "unknown release command or invalid tag 'removed-verb'")
+        self.assertIn('after the release tag', check('release REMOVED_VERB v1.0.0 --branch alpha'))
+        for tag in ('v1.0.0', 'TAG', '<tag>', '${RELEASE_TAG}', 'vX.Y.Z'):
+            with self.subTest(tag=tag):
+                self.assertIsNone(check(f'release {tag} --branch alpha'))
