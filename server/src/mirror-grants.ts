@@ -44,12 +44,18 @@ export class MirrorGrants {
       const grants = await db.all('SELECT id, label, revoked FROM mirror_grants WHERE org = ? ORDER BY label, id', org);
       const projects = await db.all('SELECT id FROM projects WHERE org = ? ORDER BY id', org);
       const scopes = await db.all('SELECT grant_id, project, receive_answers FROM mirror_grant_projects WHERE org = ? ORDER BY project', org);
+      const mirrors = await db.all(`
+        SELECT grant_id, project, machine FROM mirror_sources WHERE org = ? AND board IS NOT NULL ORDER BY project, machine, source
+      `, org);
       return {
         projects: projects.map(project => String(project.id)),
         grants: grants.map(grant => ({
           id: String(grant.id), label: String(grant.label), revoked: grant.revoked === 1,
           projects: scopes.filter(project => project.grant_id === grant.id).map(project => String(project.project)),
           receiveAnswers: scopes.some(project => project.grant_id === grant.id && project.receive_answers === 1),
+          mirrors: mirrors.filter(mirror => mirror.grant_id === grant.id).map(mirror => ({
+            project: String(mirror.project), machine: String(mirror.machine),
+          })),
         })),
       };
     });

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -47,8 +47,15 @@ for (const backend of backends) {
         ['project_' + scope.project]: '1' }).toString(),
     });
     assert.equal(issue.statusCode, 201);
-    const token = issue.body.match(/<code>(akm_[A-Za-z0-9_-]{43})<\/code>/)?.[1];
+    const token = issue.body.match(/<code id="machine-token">(akm_[A-Za-z0-9_-]{43})<\/code>/)?.[1];
     assert.ok(token);
+    assert.match(issue.body, /<button type="button" id="copy-token" hidden>Copy<\/button>/);
+    const script = issue.body.match(/<script>([\s\S]+)<\/script>/)?.[1];
+    assert.ok(script);
+    assert.ok(!script.includes(token));
+    const hash = createHash('sha256').update(script).digest('base64');
+    assert.ok(String(issue.headers['content-security-policy']).includes(`script-src 'sha256-${hash}'`));
+    assert.equal(issue.headers['cache-control'], 'no-store');
     const grants = await store.mirrorGrants.list(scope.org, owner);
     assert.equal(grants.grants.length, 1);
     const grant = grants.grants[0];
@@ -56,6 +63,7 @@ for (const backend of backends) {
 
     const source = randomUUID();
     const peer = randomUUID();
+    const staleSource = randomUUID();
     const board = fixture('kit');
     const headers = { authorization: 'Bearer ' + token };
     const push = (id: string, revision: number, boardInput: JsonObject = board, credential = token, machine = 'machine-alpha') =>
@@ -90,22 +98,30 @@ for (const backend of backends) {
     assert.match(html.body, /Read-only mirror/);
     assert.match(html.body, /Conflicts/);
     assert.ok(!html.body.includes(token));
+    const currentTitle = writes[0].statusCode === 200 ? 'Revised &lt;fixture&gt;' : 'Another revision';
+    assert.ok(html.body.includes(`Deliverable &quot;${currentTitle}&quot;: machine-alpha and machine-beta differ.`));
 
+    const stale = await store.mirrorGrants.issue(scope.org, owner, 'machine-gamma', [scope.project]);
+    const oldNow = Date.now;
+    try {
+      Date.now = () => now - 40 * 24 * 60 * 60 * 1000;
+      const old = await push(staleSource, 0, { ...fixture('orchestrator'), items: {} }, stale.token, 'machine-gamma');
+      assert.equal(old.statusCode, 200);
+    } finally {
+      Date.now = oldNow;
+    }
+    const list = (await app.inject({ url: '/mirrors', headers: { cookie } })).body;
+    assert.ok(!list.includes(token));
+    assert.match(list, /<strong>Stale: not updated for 40 days\.<\/strong>/);
+    const stalePage = await app.inject({ url: '/mirrors/' + scope.project + '/' + staleSource, headers: { cookie } });
+    assert.match(stalePage.body, /<strong>Stale: not updated for 40 days\.<\/strong>/);
+    const alphaGrant = list.match(/<strong>machine-alpha<\/strong>[\s\S]+?<\/details>/)?.[0];
+    assert.ok(alphaGrant);
+    assert.ok(alphaGrant.includes('project-beta from machine-alpha will stop updating.'));
+    assert.ok(!alphaGrant.includes('machine-beta'));
     if (evidence && backend === 'sqlite') {
       const fixtureDir = join(evidence, 'pages');
       await mkdir(fixtureDir, { recursive: true });
-      const stale = await store.mirrorGrants.issue(scope.org, owner, 'machine-gamma', [scope.project]);
-      const oldNow = Date.now;
-      try {
-        Date.now = () => now - 40 * 24 * 60 * 60 * 1000;
-        const old = await push(randomUUID(), 0, { ...fixture('orchestrator'), items: {} }, stale.token, 'machine-gamma');
-        assert.equal(old.statusCode, 200);
-      } finally {
-        Date.now = oldNow;
-      }
-      const list = (await app.inject({ url: '/mirrors', headers: { cookie } })).body;
-      assert.ok(!list.includes(token));
-      assert.match(list, /<strong>Stale\.<\/strong>/);
       const scrub = (body: string) => body.replaceAll('/mirrors.css', './mirrors.css')
         .replaceAll(identity.csrf, 'fixture-csrf').replaceAll(token, 'example-token-for-the-preview');
       const confirmation = (summary: string) => list.replace(`<details><summary>${summary}`, `<details open><summary>${summary}`);

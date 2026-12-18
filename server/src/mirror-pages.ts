@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Auth } from './auth.ts';
 import { object } from './contract.ts';
@@ -26,14 +27,32 @@ summary { cursor: pointer; min-block-size: 1.65rem; }
 const escapeMap: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (value: string) => value.replace(/[&<>"']/g, char => escapeMap[char]);
 const fmt = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' });
+const sourceList = new Intl.ListFormat('en');
+const staleText = (days: number) => `Stale: not updated for ${days} days`;
+const copyToken = `
+const button = document.getElementById('copy-token');
+const token = document.getElementById('machine-token');
+const status = document.getElementById('copy-status');
+button.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(token.textContent);
+    status.textContent = 'Token copied.';
+  } catch {
+    status.textContent = 'Select the token and copy it manually.';
+  }
+});
+button.hidden = false;
+`;
+const copyTokenHash = createHash('sha256').update(copyToken).digest('base64');
 
-function page(reply: FastifyReply, title: string, content: string) {
+function page(reply: FastifyReply, title: string, content: string, showTokenCopy = false) {
   return reply.header('Content-Security-Policy',
-    "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" +
+    (showTokenCopy ? `; script-src 'sha256-${copyTokenHash}'` : ''))
     .type('text/html').send(`<!doctype html><html lang="en"><meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${escape(title)}</title><link rel="stylesheet" href="/mirrors.css">
-      <main>${content}</main></html>`);
+      <main>${content}</main>${showTokenCopy ? `<script>${copyToken}</script>` : ''}</html>`);
 }
 
 const csrfField = (csrf: string) => `<input type="hidden" name="csrf" value="${escape(csrf)}">`;
@@ -79,13 +98,15 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
         <form method="post" action="${url}/remove">${csrf}
           <input type="hidden" name="revision" value="${source.revision}"><button>Remove mirror</button>
         </form></details>` : '';
-      return `<li>${title}<p>${source.stale ? '<strong>Stale.</strong> ' : ''}
+      return `<li>${title}<p>${source.stale ? `<strong>${staleText(source.ageDays)}.</strong> ` : ''}
         Mirrored from ${escape(source.machine)}. Last pushed ${fmt.format(new Date(source.lastPushed))} UTC.</p>${remove}</li>`;
     }).join('');
     const tokenControls = grants ? `<section><h2>Machine tokens</h2>
       ${grants.grants.length ? `<ul>${grants.grants.map(grant => `<li><strong>${escape(grant.label)}</strong>
         <p>${grant.projects.map(escape).join(', ')}</p>${grant.revoked ? '<p>Revoked</p>' :
         `<details><summary>Revoke token</summary><p>This machine loses access immediately.</p>
+          ${grant.mirrors.length ? `<ul>${grant.mirrors.map(mirror =>
+            `<li>${escape(mirror.project)} from ${escape(mirror.machine)} will stop updating.</li>`).join('')}</ul>` : ''}
           <form method="post" action="/mirrors/tokens/${encodeURIComponent(grant.id)}/revoke">
             ${csrf}<button>Revoke token</button></form></details>`}</li>`).join('')}</ul>` : '<p>No tokens created.</p>'}
       ${grants.projects.length ? `<h3>Create a machine token</h3><form method="post" action="/mirrors/tokens">
@@ -108,8 +129,9 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       `${back}<h1>Select projects</h1><p>Choose at least one project before creating a token.</p>`);
     const created = await store.mirrorGrants.issue(viewer.org, viewer.id, request.body.label, projects, request.body.receive_answers === '1');
     return page(reply.code(201), 'Machine token created', `<h1>Machine token created</h1>
-      <p>Copy this token now. This is the only time it appears.</p><p><code>${escape(created.token)}</code></p>
-      <p>Paste it when the Work Board CLI prompts for the server token.</p>${back}`);
+      <p>Copy this token now. This is the only time it appears.</p><p><code id="machine-token">${escape(created.token)}</code></p>
+      <button type="button" id="copy-token" hidden>Copy</button><span id="copy-status" role="status"></span>
+      <p>Paste it when the Work Board CLI prompts for the server token.</p>${back}`, true);
   });
 
   app.post<{ Params: { grant: string }; Body: Form }>('/mirrors/tokens/:grant/revoke', async (request, reply) => {
@@ -128,7 +150,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       if (error instanceof StoreError && error.code === 'forbidden') return undefined;
       throw error;
     });
-    const { board, machine, lastPushed, conflicts } = mirror;
+    const { board, machine, lastPushed, conflictDetails } = mirror;
     const deliverables = Object.values(object(board.items) ? board.items : {}).filter(object);
     const goals = Object.values(object(board.goals) ? board.goals : {}).filter(object);
     const action = '/mirrors/' + encodeURIComponent(request.params.project) + '/' + encodeURIComponent(request.params.source);
@@ -168,9 +190,9 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     }</ul></section>` : '';
     return page(reply, request.params.project, `${back}<h1>${escape(request.params.project)}</h1>
       <p>Read-only mirror from ${escape(machine)}. Last pushed ${fmt.format(new Date(lastPushed))} UTC.</p>
-      ${mirror.stale ? '<p><strong>Stale.</strong> This mirror has not been pushed in 30 days.</p>' : ''}
-      ${conflicts.length ? `<section><h2>Conflicts</h2><p>Other sources have different content for these record IDs.</p>
-        <ul>${conflicts.map(id => `<li>${escape(id)}</li>`).join('')}</ul></section>` : ''}
+      ${mirror.stale ? `<p><strong>${staleText(mirror.ageDays)}.</strong></p>` : ''}
+      ${conflictDetails.length ? `<section><h2>Conflicts</h2><ul>${conflictDetails.map(({ kind, title, sources }) =>
+        `<li>${escape(kind)} &quot;${escape(title)}&quot;: ${escape(sourceList.format(sources))} differ.</li>`).join('')}</ul></section>` : ''}
       ${answers.length ? `<section><h2>Questions</h2><ul>${answers.join('')}</ul></section>` : ''}
       ${show(goals, 'Goals')}${show(deliverables, 'Deliverables')}
       ${!goals.length && !deliverables.length ? '<p>This Work Board is empty.</p>' : ''}

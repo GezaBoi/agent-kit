@@ -1,6 +1,6 @@
 import { decompose } from './board.ts';
-import { isBoard, normalize, unsafeField } from './contract.ts';
-import type { JsonObject } from './contract.ts';
+import { isBoard, normalize, object, unsafeField } from './contract.ts';
+import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import type { Engine, Row, Sql } from './sql.ts';
@@ -8,7 +8,7 @@ import { StoreError } from './store-error.ts';
 
 export const mirrorBodyLimit = 2 * 1024 * 1024;
 export const mirrorRecordLimit = 5000;
-const staleAfter = 30 * 24 * 60 * 60 * 1000;
+const day = 24 * 60 * 60 * 1000;
 const sourcePattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 type MirrorScope = Scope & { source: string };
@@ -43,13 +43,30 @@ function sourceRow(db: Sql, scope: MirrorScope) {
 
 function metadata(row: Row, now: number) {
   const lastPushed = String(row.last_pushed);
+  const ageDays = Math.max(0, Math.floor((now - Date.parse(lastPushed)) / day));
   return {
     source: String(row.source),
     machine: String(row.machine),
     revision: Number(row.revision),
     lastPushed,
-    stale: now - Date.parse(lastPushed) >= staleAfter,
+    stale: ageDays >= 30,
+    ageDays,
   };
+}
+
+function recordLabel(board: JsonObject, path: (string | number)[]) {
+  const kind = path.length === 2 ? (path[0] === 'goals' ? 'Goal' : 'Deliverable') :
+    ({ owner_wait: 'Owner wait', outside_wait: 'Outside wait', answer: 'Answer' }[String(path.at(-1))] ?? 'Question');
+  let title = 'Untitled';
+  let record: Json | undefined = board;
+  for (const part of path) {
+    record = Array.isArray(record) ? record[Number(part)] : object(record) ? record[String(part)] : undefined;
+    if (object(record)) {
+      const label = record.title ?? record.text ?? record.reason;
+      if (typeof label === 'string' && label.trim()) title = label;
+    }
+  }
+  return { kind, title };
 }
 
 function checkDepth(input: unknown) {
@@ -155,23 +172,30 @@ export class Mirrors {
       const row = await sourceRow(db, scope);
       if (!row || row.board === null) throw new StoreError('not_found');
       const board = JSON.parse(String(row.board)) as JsonObject;
-      const records = decompose(board, scope.source).records;
-      const conflicts = new Set<string>();
-      function compare(key: string, payload: string) {
+      const { records, placements } = decompose(board, scope.source);
+      const disagreements = new Map<string, Set<string>>();
+      function compare(key: string, payload: string, source: string) {
         if (key.startsWith('["global",') && records.has(key) && records.get(key)!.payload !== payload) {
-          conflicts.add(JSON.parse(key)[1]);
+          const sources = disagreements.get(key) ?? new Set<string>();
+          sources.add(source);
+          disagreements.set(key, sources);
         }
       }
       const imports = await db.all('SELECT key, payload FROM board_records WHERE org = ? AND project = ?', scope.org, scope.project);
-      for (const imported of imports) compare(String(imported.key), String(imported.payload));
+      for (const imported of imports) compare(String(imported.key), String(imported.payload), 'Imported Work Board');
       const peers = await db.all(`
-        SELECT source, board FROM mirror_sources WHERE org = ? AND project = ? AND source <> ? AND board IS NOT NULL
+        SELECT source, machine, board FROM mirror_sources WHERE org = ? AND project = ? AND source <> ? AND board IS NOT NULL
       `, ...keys(scope));
       for (const peer of peers) {
         const contributions = decompose(JSON.parse(String(peer.board)), String(peer.source)).records;
-        for (const { key, payload } of contributions.values()) compare(key, payload);
+        for (const { key, payload } of contributions.values()) compare(key, payload, String(peer.machine));
       }
-      return { ...metadata(row, this.#now()), board, conflicts: [...conflicts].sort() };
+      const conflicts = [...disagreements.keys()].map(key => (JSON.parse(key) as [string, string])[1]).sort();
+      const conflictDetails = placements.flatMap(({ path, key }) => {
+        const sources = disagreements.get(key);
+        return sources ? [{ ...recordLabel(board, path), sources: [String(row.machine), ...[...sources].sort()] }] : [];
+      });
+      return { ...metadata(row, this.#now()), board, conflicts, conflictDetails };
     });
   }
 
