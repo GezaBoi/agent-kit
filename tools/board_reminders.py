@@ -336,11 +336,12 @@ def poll_pr_dependency(directory, repo, path, data):
                      and row.get('pr_number') and not row.get('resolved_at'))
     if not pending:
         return None
-    cursor = tuple(data.get('_pr_dependency_cursor', ()))
+    position = data.get('_pr_dependency_cursor')
+    cursor = (position['deliverable'], position['id']) if isinstance(position, dict) else ()
     deliverable, identifier, number = next((entry for entry in pending if entry[:2] > cursor), pending[0])
     root, common = path
     with store.transaction(directory, repo, root, common, preserve_repository=True) as saved:
-        saved['_pr_dependency_cursor'] = [deliverable, identifier]
+        saved['_pr_dependency_cursor'] = {'deliverable': deliverable, 'id': identifier}
     prs = board_lint.PullRequests(root, repo['repository_key'])
     if prs.get(None, number)[1] == 'MERGED':
         return deliverable, identifier

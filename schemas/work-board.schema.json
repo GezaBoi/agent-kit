@@ -1868,10 +1868,13 @@
       "type": "object",
       "properties": {
         "_pr_dependency_cursor": {
-          "type": "array",
-          "items": {"type": "string"},
-          "minItems": 2,
-          "maxItems": 2
+          "type": "object",
+          "properties": {
+            "deliverable": {"$ref": "#/$defs/Slug"},
+            "id": {"type": "string"}
+          },
+          "required": ["deliverable", "id"],
+          "additionalProperties": false
         },
         "version": {
           "const": 2
