@@ -1185,6 +1185,13 @@ esac
         path = self.state_file()
         data = json.loads(path.read_text())
         wait = data['items']['work']['questions'][0]['outside_wait']
+        counts = ('list', '--all', '--attention-counts')
+        extended = (*counts, '--include-outside-check-ins')
+        empty_count = {'repository_key': data['repository']['repository_key'], 'count': 0}
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [empty_count])
+        self.assertEqual(self.board(*extended, cwd=self.base)['repositories'],
+                         [dict(empty_count, next_activation=wait['next_check_in_at'])])
+        self.assertEqual(self.board(*extended, '--viewer', 'Other', cwd=self.base)['repositories'], [empty_count])
         wait['next_check_in_at'] = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         path.write_text(json.dumps(data))
 
@@ -1194,8 +1201,8 @@ esac
         pending = item['waiting_on_others'][0]
         self.assertEqual(pending['next_check_in_at'], wait['next_check_in_at'])
         self.assertNotIn('last_check_in', pending)
-        counts = self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories']
-        self.assertEqual(counts[0]['count'], 1)
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [empty_count])
+        self.assertEqual(self.board(*extended, cwd=self.base)['repositories'], [dict(empty_count, count=1)])
         flags = ('work', '--question', 'q-1', '--if-check-in-at', pending['next_check_in_at'],
                  '--if-updated-at', item['updated_at'])
         self.assertIn('deliverable changed', self.rejected('outside-check-in', *flags[:-1], 'stale'))
@@ -1206,7 +1213,8 @@ esac
         self.assertNotIn('last_check_in', next_check)
         self.assertEqual(datetime.fromisoformat(next_check['next_check_in_at']) - datetime.fromisoformat(postponed['updated_at']),
                          timedelta(days=1))
-        self.assertEqual(self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories'][0]['count'], 0)
+        self.assertEqual(self.board(*extended, cwd=self.base)['repositories'],
+                         [dict(empty_count, next_activation=next_check['next_check_in_at'])])
         data = json.loads(path.read_text())
         data['items']['work']['questions'][0]['outside_wait']['next_check_in_at'] = pending['next_check_in_at']
         path.write_text(json.dumps(data))
@@ -1484,6 +1492,7 @@ esac
         from unittest.mock import patch
         from tools import board_reminder_worker as worker
 
+        self.agent_record('lead-full', status='idle')
         self.board('add', 'Fixture reminders')
         self.board('block', 'work', '--wait-kind', 'time', '--reason', 'Confirm entrance hours', '--check-in', '3d')
         path = self.state_file().resolve()

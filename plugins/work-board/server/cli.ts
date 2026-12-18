@@ -27,7 +27,7 @@ type CheckoutIdentity = {
   checkoutRoot: string | null;
   isMainWorktree: boolean | null;
 };
-class UnknownQueueFlag extends Error {}
+class UnsupportedListFlag extends Error {}
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
 const configResult = z.object({
@@ -285,7 +285,7 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
-    allowQueueFallback = false,
+    fallbackFlag?: string,
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
     return runBoardProcess(async () => {
@@ -307,9 +307,9 @@ export class BoardCli {
         return schema.parse(JSON.parse(stdout));
       } catch (error) {
         const rejected = error as { code?: unknown; stderr?: unknown };
-        if (allowQueueFallback && rejected.code === 2 && typeof rejected.stderr === "string"
-          && rejected.stderr.trimEnd().endsWith("\nagent-kit board: error: unrecognized arguments: --queue")) {
-          throw new UnknownQueueFlag();
+        if (fallbackFlag && rejected.code === 2 && typeof rejected.stderr === "string"
+          && rejected.stderr.trimEnd().endsWith(`\nagent-kit board: error: unrecognized arguments: ${fallbackFlag}`)) {
+          throw new UnsupportedListFlag();
         }
         // CLI errors can contain private paths or input.
         throw new Error(failure);
@@ -323,17 +323,24 @@ export class BoardCli {
     const failure = "Could not read the work board.";
     if (queue) {
       try {
-        return await this.run(homedir(), [...args, "--queue"], schema, failure, undefined, true);
+        return await this.run(homedir(), [...args, "--queue"], schema, failure, undefined, "--queue");
       } catch (error) {
-        if (!(error instanceof UnknownQueueFlag)) throw error;
+        if (!(error instanceof UnsupportedListFlag)) throw error;
       }
     }
     return this.run(homedir(), args, schema, failure);
   }
 
-  attentionCounts() {
-    return this.run(homedir(), ["list", "--all", "--attention-counts"],
-      attentionResultSchema, "Could not read Work Board attention counts.");
+  async attentionCounts() {
+    const args = ["list", "--all", "--attention-counts"];
+    const checkIns = "--include-outside-check-ins";
+    const failure = "Could not read Work Board attention counts.";
+    try {
+      return await this.run(homedir(), [...args, checkIns], attentionResultSchema, failure, undefined, checkIns);
+    } catch (error) {
+      if (!(error instanceof UnsupportedListFlag)) throw error;
+    }
+    return this.run(homedir(), args, attentionResultSchema, failure);
   }
 
   list(cwd: string, deliverable?: string) {

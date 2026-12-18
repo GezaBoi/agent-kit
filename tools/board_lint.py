@@ -161,6 +161,8 @@ def owner_action_terms(text):
 def goal_findings(goal, items, repository):
     owner = repository['project_owner']
     steps = store.project_steps(goal['steps'], items)
+    if store.goal_done_at(goal, items, steps):
+        return
     identifier = goal['id']
     create = f'agent-kit board add "<deliverable title>" --deliverable "<slug>" --goal-id {identifier}'
     for step in goal['steps']:
@@ -175,8 +177,6 @@ def goal_findings(goal, items, repository):
             yield dict(code='goal_step_deliverable_done', step_id=step['id'],
                        message='The linked deliverable is done. The goal now projects this step as complete.',
                        fixes=['agent-kit board goal list'])
-    if store.goal_done_at(goal, items, steps):
-        return
     active = [item for item in items if item['status'] != 'done']
     owner_party = r'\b(?:owner|' + re.escape(owner) + r')\b(?!-\w)'
     owner_action = owner_party + r"(?:['’]s)?(?:\s*[:—-]|\s+(?:to|needs? to|must|should)\b)"

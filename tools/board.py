@@ -969,6 +969,8 @@ def parser():
     projection = listing.add_mutually_exclusive_group()
     projection.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
     projection.add_argument('--queue', action='store_true', help='with --all, return Queue items and recent answer receipts')
+    listing.add_argument('--include-outside-check-ins', action='store_true',
+                         help='with --attention-counts, include due and upcoming outside check-ins')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
     command('identity')
     lint = command('lint')
@@ -1247,7 +1249,7 @@ def queue_items(items, timestamp):
         ])
         yield item
 
-def attention_count(data, viewer, timestamp, repository_matches):
+def attention_count(data, viewer, timestamp, repository_matches, *, include_outside_check_ins=False):
     repo = data['repository']
     count = 0
     next_activation = None
@@ -1257,7 +1259,7 @@ def attention_count(data, viewer, timestamp, repository_matches):
         item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
         count += queue_owner_wait(item)
         count += sum(1 for _ in store.active_owner_questions(item))
-        if store.owner_recipient(viewer, repo):
+        if include_outside_check_ins and store.owner_recipient(viewer, repo):
             for _, wait in board_outside.pending(saved):
                 check_in = board_outside.date(wait['next_check_in_at'])
                 if timestamp >= check_in:
@@ -1969,6 +1971,8 @@ def parse_cli(argv):
     if args.verb == 'list' and (args.attention_counts or args.queue) and (not args.all or args.deliverable):
         flag = '--queue' if args.queue else '--attention-counts'
         cli.error(flag+' requires --all and cannot be combined with --deliverable')
+    if args.verb == 'list' and args.include_outside_check_ins and not args.attention_counts:
+        cli.error('--include-outside-check-ins requires --attention-counts')
     return args
 
 
@@ -2030,7 +2034,8 @@ def main(argv=None):
             if args.attention_counts:
                 repository_matches = cache(store.same_repository)
                 result = {'repositories': [attention_count(data, args.viewer or data['repository']['project_owner'],
-                                                           timestamp, repository_matches)
+                                                           timestamp, repository_matches,
+                                                           include_outside_check_ins=args.include_outside_check_ins)
                                            for data in boards]}
             else:
                 result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)

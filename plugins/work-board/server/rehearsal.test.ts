@@ -1600,6 +1600,10 @@ test("outside waits stay visible in compact Queue data and reject owner actions"
   ]);
   assert.equal(attention.waiting, 1);
   assert.equal(attention.projects.filter(({ waiting, outside }) => waiting === 0 && outside === 1).length, 1);
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), {
+    workspaces: [{ workspaceId: "linked", count: 1 }, { workspaceId: "main", count: 1 }],
+    next_activation: projection.outside[0].wait.next_check_in_at,
+  });
   const question = projection.outside[1].question!;
   assert.ok(question.global_id);
   assert.ok(question.origin_host);
@@ -2454,6 +2458,20 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
   f.directory.pop();
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  const beforeFallback = (await readFile(f.argvLog, "utf8")).length;
+  await writeFile(join(f.bin, "agent-kit"), [
+    "#!/bin/sh",
+    "printf '%s\\0' \"$@\" >> \"$WORK_BOARD_TEST_ARGV\"",
+    'if [ "$5" = "--include-outside-check-ins" ]; then',
+    "  printf '\\nagent-kit board: error: unrecognized arguments: --include-outside-check-ins\\n' >&2",
+    "  exit 2",
+    "fi",
+    'exec "$WORK_BOARD_TEST_CLI" "$@"',
+    "",
+  ].join("\n"));
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  const fallbackArgs = (await readFile(f.argvLog, "utf8")).slice(beforeFallback).split("\0");
+  assert.equal(fallbackArgs.filter((arg) => arg === "--attention-counts").length, 2);
   assert.deepEqual(f.messages, []);
 });
 

@@ -163,17 +163,22 @@ else
 fi
 ''')
         self.env['PASEO_AGENT_ID'] = 'alpha'
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        agents.mkdir(parents=True)
+        (agents/'alpha.json').write_text(json.dumps({'id': 'alpha', 'status': 'idle',
+                                                     'labels': {'role': 'Orchestrator'}}))
         self.cli('board', 'add', 'Fixture reminders', '--deliverable', 'work', cwd=repo)
-        for person in ('Alpha desk', 'Beta desk'):
-            self.cli('board', 'ask', 'work', 'Check the room?', '--waiting-on', person,
-                     '--check-in', '3d', cwd=repo)
+        # The legacy CLI can create this blocker and the successor can check in on it.
+        self.cli('board', 'block', 'work', '--text', 'Check the room', cwd=repo)
         directory = self.base/'state/agent-kit/board'
         return next(directory.glob('*.json'))
 
     @staticmethod
-    def make_reminder_due(path, index):
+    def make_reminder_due(path, *, legacy_question=False):
         data = json.loads(path.read_text())
-        data['items']['work']['questions'][index]['outside_wait']['next_check_in_at'] = '2020-01-01T00:00:00Z'
+        item = data['items']['work']
+        wait = item['questions'][0]['outside_wait'] if legacy_question else item['blockers'][0]
+        wait['next_check_in_at'] = '2020-01-01T00:00:00Z'
         path.write_text(json.dumps(data))
 
     def test_reminder_worker_migrates_v0915_during_guarded_sync(self):
@@ -186,7 +191,9 @@ fi
         repo = self.register('private', 'alpha', version=legacy)
         common, entry = next(iter(self.registry().items()))
         path = self.reminder_fixture(repo)
-        self.make_reminder_due(path, 0)
+        self.cli('board', 'ask', 'work', 'Check the room?', '--waiting-on', 'Alpha desk',
+                 '--check-in', '3d', cwd=repo)
+        self.make_reminder_due(path, legacy_question=True)
         delivery_ready = self.base/'delivery-ready'
         delivery_release = self.base/'delivery-release'
         self.env.update(FIXTURE_DELIVERY_READY=str(delivery_ready), FIXTURE_DELIVERY_RELEASE=str(delivery_release))
@@ -201,7 +208,7 @@ fi
         self.addCleanup(reap, old)
         self.wait_for_reminder(delivery_ready.exists)
         self.assertEqual(self.reminder_holder(), old.pid)
-        self.make_reminder_due(path, 1)
+        self.make_reminder_due(path)
         self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
         sync = subprocess.Popen([self.source/'agent-kit', 'sync', repo, '--version', TAG,
                                  '--release-guard', common, 'private', legacy, self.initial],
@@ -225,8 +232,9 @@ fi
         successor = self.wait_for_reminder(self.reminder_holder)
         self.assertNotEqual(successor, old.pid)
         self.wait_for_reminder(lambda: self.calls.exists() and len(self.calls.read_text().splitlines()) == 2)
-        self.assertEqual([row.split('check in with ')[1].split('.')[0] for row in self.calls.read_text().splitlines()],
-                         ['Alpha desk', 'Beta desk'])
+        legacy_send, successor_send = self.calls.read_text().splitlines()
+        self.assertIn('check in with Alpha desk', legacy_send)
+        self.assertIn('work is due for a check-in on a blocker review', successor_send)
         self.assertEqual(json.loads((path.parent/'reminder-target').read_text())['install'],
                          self.registry()[common]['kit'])
 
@@ -294,7 +302,7 @@ fi
                 self.wait_for_reminder(child_started.exists)
                 self.assertIsNone(sync.poll())
                 self.assertNotEqual(target_path.read_bytes(), first_target)
-                self.make_reminder_due(path, 0)
+                self.make_reminder_due(path)
             finally:
                 child_exit.touch()
             stdout, stderr = sync.communicate(timeout=10)
@@ -306,7 +314,7 @@ fi
         self.cli('board', 'reminders', cwd=repo)
         sends = self.calls.read_text().splitlines()
         self.assertEqual(len(sends), 1)
-        self.assertIn('check in with Alpha desk', sends[0])
+        self.assertIn('work is due for a check-in on a blocker review', sends[0])
 
     def test_reminder_worker_backs_off_for_unavailable_checkout(self):
         repo = self.register('private', 'alpha')
