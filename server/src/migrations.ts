@@ -1,0 +1,48 @@
+export const initialMigration = `
+  CREATE TABLE IF NOT EXISTS orgs (id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS persons (
+    org TEXT NOT NULL REFERENCES orgs, id TEXT NOT NULL, name TEXT, redirect TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (org, id), FOREIGN KEY (org, redirect) REFERENCES persons,
+    CHECK (redirect IS NULL OR (redirect <> id AND name IS NULL AND deleted = 0)),
+    CHECK (deleted = 0 OR name IS NULL)
+  );
+  CREATE TABLE IF NOT EXISTS org_members (
+    org TEXT NOT NULL, person TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+    PRIMARY KEY (org, person), FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE IF NOT EXISTS projects (
+    org TEXT NOT NULL REFERENCES orgs, id TEXT NOT NULL, owner TEXT,
+    PRIMARY KEY (org, id), FOREIGN KEY (org, owner) REFERENCES org_members
+  );
+  CREATE TABLE IF NOT EXISTS project_members (
+    org TEXT NOT NULL, project TEXT NOT NULL, person TEXT NOT NULL,
+    PRIMARY KEY (org, project, person), FOREIGN KEY (org, project) REFERENCES projects,
+    FOREIGN KEY (org, person) REFERENCES org_members
+  );
+  CREATE TABLE IF NOT EXISTS accounts (
+    org TEXT NOT NULL, person TEXT NOT NULL, type TEXT NOT NULL, instance TEXT NOT NULL, handle TEXT NOT NULL,
+    verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+    PRIMARY KEY (org, type, instance, handle), FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE IF NOT EXISTS aliases (
+    org TEXT NOT NULL, person TEXT NOT NULL, label TEXT NOT NULL,
+    PRIMARY KEY (org, person, label), FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE IF NOT EXISTS board_records (
+    org TEXT NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (org, project, key), FOREIGN KEY (org, project) REFERENCES projects
+  );
+  CREATE TABLE IF NOT EXISTS board_sources (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL, shape TEXT NOT NULL,
+    PRIMARY KEY (org, project, source), FOREIGN KEY (org, project) REFERENCES projects
+  );
+  CREATE TABLE IF NOT EXISTS erased_labels (
+    org TEXT NOT NULL, digest TEXT NOT NULL, person TEXT NOT NULL,
+    PRIMARY KEY (org, digest, person), FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE IF NOT EXISTS erasure_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS registry_events (
+    org TEXT NOT NULL REFERENCES orgs, actor TEXT NOT NULL, action TEXT NOT NULL, person TEXT NOT NULL, target TEXT
+  );
+
+`;

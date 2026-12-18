@@ -30,6 +30,10 @@ CANDIDATE_CHECKS = (
     ('dev-insights dependencies', 'plugins/dev-insights', ('npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund')),
     ('dev-insights tests', 'plugins/dev-insights', ('npm', 'test')),
     ('dev-insights typecheck', 'plugins/dev-insights', ('npm', 'run', 'typecheck')),
+    ('Work Board server dependencies', 'server', ('npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund')),
+    ('Work Board server tests', 'server', ('npm', 'run', 'test:gate')),
+    ('Work Board server typecheck', 'server', ('npm', 'run', 'typecheck')),
+    ('Work Board server schema drift', 'server', ('npm', 'run', 'drift')),
 )
 
 

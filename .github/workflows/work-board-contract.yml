@@ -17,3 +17,37 @@ jobs:
           persist-credentials: false
       - run: python3 tools/generate_board_schema.py --check
       - run: python3 -m unittest discover -s tests -p test_board_schema.py -q
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_DB: fixture
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U fixture -d fixture"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run test:gate
+        env:
+          AGENT_KIT_TEST_POSTGRES_URL: postgresql://fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/fixture
+      - run: npm run typecheck
+      - run: npm run drift

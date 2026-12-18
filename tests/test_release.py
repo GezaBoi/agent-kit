@@ -1,6 +1,7 @@
 """Release acceptance scenarios through real CLI commands and isolated Git repositories."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unicodedata
@@ -129,6 +131,18 @@ class ReleaseTests(unittest.TestCase):
         self.commit('target baseline', cwd=repo)
         self.cli('sync', '--source', self.source, '--version', version, '--mode', mode, repo)
         return repo
+
+    def test_server_is_excluded_from_release_snapshot_and_shared_sync(self):
+        archive = subprocess.check_output(['git', 'archive', '--format=tar', OLD], cwd=self.source)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+            names = source.getnames()
+        self.assertIn('schemas/work-board.schema.json', names)
+        self.assertFalse(any(name == 'server' or name.startswith('server/') for name in names))
+        target = self.register('shared', 'synthetic-server-exclusion')
+        vendor = target / '.agent-kit'
+        manifest = json.loads((vendor / 'MANIFEST.json').read_text())
+        self.assertNotIn('server', {path.split('/', 1)[0] for path in manifest['files']})
+        self.assertFalse((vendor / 'server').exists())
 
     def reminder_holder(self):
         lock = self.base/'state/agent-kit/board/reminder-worker.lock'

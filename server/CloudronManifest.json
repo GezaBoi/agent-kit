@@ -1,0 +1,19 @@
+{
+  "id": "io.github.gezaboi.work-board",
+  "title": "Work Board",
+  "description": "Agent Kit Work Board server",
+  "tagline": "Import and read Work Boards",
+  "version": "0.0.1",
+  "manifestVersion": 2,
+  "minBoxVersion": "10.0.0",
+  "healthCheckPath": "/health",
+  "httpPort": 8080,
+  "memoryLimit": 268435456,
+  "website": "https://github.com/GezaBoi/agent-kit",
+  "packageUrl": "https://github.com/GezaBoi/agent-kit",
+  "addons": {
+    "postgresql": {},
+    "localstorage": {},
+    "proxyAuth": { "path": "/" }
+  }
+}
