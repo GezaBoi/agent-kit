@@ -29,3 +29,13 @@ class CliDocsTests(unittest.TestCase):
         self.assertIn('unknown option --removed-flag for agent-kit board list', check(command))
         self.assertIn("unknown command or choice 'removed-verb'", check('board removed-verb --json'))
         self.assertIsNone(check('heavy unit-test -- python3 --removed-flag'))
+
+    def test_wrapped_inline_command_and_release_subcommand_options(self):
+        source = 'Use the\n`agent-kit release prepare v1.2.3\n--branch alpha --removed-flag`.\n'
+        [(line, command)] = list(examples(source))
+        self.assertEqual(line, 2)
+        check = checker(ROOT/'agent-kit')
+        self.assertEqual(check(command), 'unknown option --removed-flag for agent-kit release prepare')
+        self.assertIsNone(check('release prepare v1.2.3 --branch alpha --entry alpha=Example'))
+        self.assertEqual(check('release abort v1.2.3 --branch alpha'),
+                         'unknown option --branch for agent-kit release abort')

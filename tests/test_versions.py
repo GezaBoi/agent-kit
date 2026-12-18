@@ -10,7 +10,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.machine import private_overlay_path
-from tools.versions import compatibility_warnings, paseo_compatibility, relation
+from tools.versions import compatibility_warnings, paseo_compatibility, project_versions, relation
 
 
 class VersionsTests(unittest.TestCase):
@@ -87,6 +87,41 @@ class VersionsTests(unittest.TestCase):
                              ('Beta', 'private', f'v{machine}', 'equal'))
             self.assertEqual(registry.read_bytes(), previous_registry)
             self.assertEqual(manifest.read_text(), '{"version":"v9.0.0"}')
+
+    def test_stale_shared_entry_and_path_label_do_not_expose_overlay_details(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo = root/'alpha'
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            overlay = repo/'agent-kit.toml'
+            overlay.write_text('project = "Unrelated project"\n')
+            stale = project_versions(ROOT, {str(root/'missing/.git'): {'mode': 'shared', 'repo': str(repo)}})
+            self.assertEqual(stale['projects'][0]['project'], 'alpha')
+            overlay.write_text('project = "/private/example/project"\n')
+            current = project_versions(ROOT, {str(repo.resolve()/'.git'): {'mode': 'shared', 'repo': str(repo)}})
+            self.assertEqual(current['projects'][0]['project'], 'alpha')
+
+    def test_shared_partial_clone_does_not_fetch_missing_manifest(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            source, repo = root/'source', root/'alpha'
+            subprocess.run(['git', 'init', '-q', str(source)], check=True)
+            self.git(source, 'config', 'uploadpack.allowFilter', 'true')
+            self.git(source, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+            manifest = source/'.agent-kit/MANIFEST.json'
+            manifest.parent.mkdir()
+            manifest.write_text('{"version":"v0.0.1"}')
+            self.git(source, 'add', '.')
+            self.git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                     'commit', '--quiet', '-m', 'Vendor release')
+            subprocess.run(['git', 'clone', '-q', '--filter=blob:none', '--no-checkout', source.as_uri(), str(repo)],
+                           check=True)
+            pack_dir = repo/'.git/objects/pack'
+            packs = sorted(pack_dir.iterdir())
+            report = project_versions(ROOT, {str(repo.resolve()/'.git'): {'mode': 'shared', 'repo': str(repo)}})
+            self.assertIsNone(report['projects'][0]['version'])
+            self.assertEqual(report['projects'][0]['comparison'], 'unknown')
+            self.assertEqual(sorted(pack_dir.iterdir()), packs)
 
     @staticmethod
     def git(repo, *args):

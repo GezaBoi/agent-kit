@@ -14,9 +14,19 @@ FENCE = re.compile(r'^\s*(`{3,}|~{3,})\s*(\w*)')
 FLAG = re.compile(r'--?[a-zA-Z][\w-]*')
 FLAG_DEFINITION = re.compile(r'^  (--?[a-zA-Z][\w-]*(?:, --?[a-zA-Z][\w-]*)*)(?: ([^ ].*?))?(?:  +|$)')
 CHOICES = re.compile(r'^\s*\{([\w,-]+)\}')
-# Worktrees accepts these leading verbs through a compatibility dispatcher
-# whose top-level help describes the original REPO positional form.
-DISPATCHED = {('worktrees',): {'archive', 'evacuate', 'keep-until'}}
+# These leading verbs have their own parsers outside the top-level help.
+DISPATCHED = {
+    ('release',): {'prepare', 'abort'},
+    ('worktrees',): {'archive', 'evacuate', 'keep-until'},
+}
+
+
+def inline_examples(prose, start):
+    text = '\n'.join(prose)
+    for span in re.finditer(r'`([^`]+)`', text):
+        command = re.sub(r'\n[\t ]*', ' ', span[1])
+        if invocation := INVOCATION.fullmatch(command):
+            yield start + text.count('\n', 0, span.start()), invocation[1]
 
 
 def examples(text):
@@ -24,9 +34,13 @@ def examples(text):
     shell = False
     pending = ''
     start = 0
+    prose = []
+    prose_start = 0
     for line_number, line in enumerate(text.splitlines(), 1):
         marker = FENCE.match(line)
         if marker:
+            yield from inline_examples(prose, prose_start)
+            prose.clear()
             if fence and marker[1][0] == fence[0] and len(marker[1]) >= len(fence):
                 fence = None
                 pending = ''
@@ -46,10 +60,14 @@ def examples(text):
             if invocation := INVOCATION.fullmatch(pending):
                 yield start, invocation[1]
             pending = ''
+        elif line.strip():
+            if not prose:
+                prose_start = line_number
+            prose.append(line)
         else:
-            for snippet in re.findall(r'`([^`]+)`', line):
-                if invocation := INVOCATION.fullmatch(snippet):
-                    yield line_number, invocation[1]
+            yield from inline_examples(prose, prose_start)
+            prose.clear()
+    yield from inline_examples(prose, prose_start)
 
 
 def checker(launcher):

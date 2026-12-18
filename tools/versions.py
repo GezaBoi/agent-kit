@@ -3,14 +3,16 @@ import json
 from pathlib import Path
 import plistlib
 import re
-import subprocess
 import sys
+from time import monotonic
 import tomllib
 from xml.parsers.expat import ExpatError
 
+from tools.board_stale import LocalGit
+from tools.board_store import repository_key
 from tools.machine import private_overlay_path
 from tools.orchestrator import bounded_paseo
-from tools.registry_paths import checkout_identity, registered_root
+from tools.registry_paths import registered_root
 
 
 VERSION = re.compile(r'v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
@@ -86,21 +88,32 @@ def compatibility_warnings(checks):
                    f"Update the Paseo {component} to {check['minimum']} or later.")
 
 
-def committed_version(repo, common):
-    identity = checkout_identity(repo)
-    if identity is None or identity[1] != Path(common).resolve():
+def committed_version(git):
+    try:
+        output = bounded_paseo(
+            ['git', '--no-optional-locks', '-C', str(git.cwd),
+             'show', 'HEAD:.agent-kit/MANIFEST.json'],
+            'Shared kit manifest read', env=git.env, timeout=2, limit=1024 * 1024,
+        )
+        data = json.loads(output)
+    except (ValueError, RecursionError):
         return None
-    result = subprocess.run(
-        ['git', '-C', str(repo), 'show', 'HEAD:.agent-kit/MANIFEST.json'],
-        capture_output=True, check=False,
-    )
-    if result.returncode == 0:
+    return data.get('version') if isinstance(data, dict) else None
+
+
+def display_name(overlay, repo):
+    project = None
+    if overlay is not None and not overlay.is_symlink():
         try:
-            data = json.loads(result.stdout)
-            return data.get('version') if isinstance(data, dict) else None
-        except ValueError:
+            project = tomllib.loads(overlay.read_text()).get('project')
+        except (OSError, ValueError):
             pass
-    return None
+    project = project.strip() if isinstance(project, str) else ''
+    if (project and project.isprintable()
+            and not any(separator in project for separator in ('/', '\\'))
+            and not re.match(r'^[A-Za-z]:', project)):
+        return project
+    return repo.name if repo.name and repo.name.isprintable() else 'Project'
 
 
 def project_versions(kit, registry):
@@ -110,13 +123,15 @@ def project_versions(kit, registry):
         mode = entry.get('mode')
         registered = entry.get('repo') or str(Path(common).parent)
         repo = registered_root(common, registered)
-        overlay = private_overlay_path(common) if mode == 'private' else repo/'agent-kit.toml'
-        try:
-            project = tomllib.loads(overlay.read_text()).get('project')
-        except (OSError, ValueError):
-            project = None
-        version = entry.get('version') if mode == 'private' else committed_version(repo, common)
-        projects.append({'project': project if isinstance(project, str) and project else repo.name,
+        if mode == 'private':
+            overlay = private_overlay_path(common)
+            version = entry.get('version')
+        else:
+            git = LocalGit(repo, repository_key(Path(common).resolve()), monotonic() + 2)
+            verified = git.verify()
+            overlay = repo/'agent-kit.toml' if verified else None
+            version = committed_version(git) if verified else None
+        projects.append({'project': display_name(overlay, repo),
                          'repo': str(repo), 'mode': mode, 'version': version if version_key(version) else None,
                          'comparison': relation(version, installed)})
     projects.sort(key=lambda project: (project['project'].casefold(), project['repo']))
