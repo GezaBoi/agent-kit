@@ -290,7 +290,7 @@ def defer(item, args, stamp, by):
             raise ValueError('only unanswered questions can be deferred')
         require_owner_question(question)
         require_question_available(item, question, stamp)
-        if check := board_question_check.current(item, question):
+        if check := board_question_check.retained(item, question):
             check['_generation'] = uuid4().hex
         question.update(args.schedule)
         return 'Deferred '+question['id'], {'question': question}

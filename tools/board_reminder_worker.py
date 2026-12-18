@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -24,6 +25,7 @@ ADMISSION = 'reminder-handoff.lock'
 DELIVERY = 'reminder-delivery.lock'
 TARGET = 'reminder-target'
 INTERVAL = 60
+STARTUP_TIMEOUT = 5
 
 
 def paseo_home(env):
@@ -70,11 +72,28 @@ def write_target(directory, row):
 
 def spawn(install, inherited=None, generation=None, *, module=MODULE):
     command = [sys.executable, '-m', module]
-    if inherited is not None:
-        command.extend((str(inherited), generation))
-    subprocess.Popen(command, cwd=install, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True,
-                     pass_fds=() if inherited is None else (inherited,))
+    options = dict(cwd=install, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, start_new_session=True)
+    if inherited is None:
+        subprocess.Popen(command, **options)
+        return
+    reader, writer = os.pipe()
+    with os.fdopen(reader, 'rb', buffering=0) as ready:
+        with os.fdopen(writer, 'wb', buffering=0) as acknowledge:
+            command.extend((str(inherited), generation, str(acknowledge.fileno())))
+            process = subprocess.Popen(command, **options, pass_fds=(inherited, acknowledge.fileno()))
+        try:
+            readable, _, _ = select.select([ready], [], [], STARTUP_TIMEOUT)
+            if not readable:
+                raise ValueError('the successor Board reminder worker did not become ready in time')
+            if ready.read(1) != b'1':
+                raise ValueError('the successor Board reminder worker exited before initializing')
+        except BaseException:
+            # Reap the successor while the transfer still owns the worker lock.
+            with suppress(ProcessLookupError):
+                process.kill()
+            process.wait(timeout=STARTUP_TIMEOUT)
+            raise
 
 
 def launch():
@@ -99,13 +118,15 @@ def work(directory, home, generation, worker):
         if not reminders.run(directory)['pending']:
             # A writer either reaches this final read or its launch starts
             # after we release admission and the worker lock together.
-            with reminders.lock(directory, ADMISSION) as admission:
-                if admission and not pending(directory):
-                    worker.close()
-                    return
-            # A sync holding admission can change the target and wait for us.
-            time.sleep(.1)
-            continue
+            while active(directory, home, generation):
+                with reminders.lock(directory, ADMISSION) as admission:
+                    if admission:
+                        if not pending(directory):
+                            worker.close()
+                            return
+                        break
+                # The transfer can change the target while it holds admission.
+                time.sleep(.1)
         until = time.monotonic() + INTERVAL
         while time.monotonic() < until and active(directory, home, generation):
             time.sleep(1)
@@ -118,12 +139,18 @@ def main():
     home = paseo_home(os.environ)
     with ExitStack() as worker:
         if len(sys.argv) > 1:
-            _, inherited, generation = sys.argv
+            _, inherited, generation, ready = sys.argv
             fd = int(inherited)
             os.set_inheritable(fd, False)
             worker.enter_context(os.fdopen(fd, 'r+'))
             if not os.path.samestat(os.fstat(fd), (directory/WORKER).lstat()):
                 raise ValueError('inherited reminder lock does not belong to this Board')
+            with os.fdopen(int(ready), 'wb', buffering=0) as acknowledge:
+                os.set_inheritable(acknowledge.fileno(), False)
+                if not active(directory, home, generation):
+                    return
+                reminders.settings()
+                acknowledge.write(b'1')
         else:
             with reminders.lock(directory, ADMISSION, blocking=True):
                 chosen = target(directory, home)
@@ -228,9 +255,12 @@ def wait_lock(directory, name, seconds):
     deadline = time.monotonic() + seconds
     while True:
         with reminders.lock(directory, name) as held:
-            if held or time.monotonic() >= deadline:
+            if held:
                 yield held
                 return
+        if time.monotonic() >= deadline:
+            yield False
+            return
         time.sleep(.05)
 
 
@@ -240,34 +270,33 @@ def worker_slot(directory, home, cache):
         if worker:
             yield worker, None
             return
-    with wait_lock(directory, DELIVERY, 30) as delivery:
-        if not delivery:
-            raise ValueError('the Board reminder delivery did not finish in time')
-        with wait_lock(directory, WORKER, 2) as worker:
-            if worker:
-                yield worker, None
-                return
-        unverified = None
-        try:
-            pid, install = legacy_worker(directory, home, cache)
-        except ValueError as error:
-            unverified = error
-        # A worker may have exited during inspection. Admission still reserves
-        # its slot for this transfer.
-        with reminders.lock(directory, WORKER) as worker:
-            if worker:
-                yield worker, None
-                return
-        if unverified is not None:
-            raise unverified
-        # Admission excludes legacy contenders and delivery excludes an in-flight
-        # send. With both held, the legacy worker cannot cycle or hand off.
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)
-        with wait_lock(directory, WORKER, 5) as worker:
+    with ExitStack() as held:
+        legacy_install = None
+        with wait_lock(directory, DELIVERY, 30) as delivery:
+            if not delivery:
+                raise ValueError('the Board reminder delivery did not finish in time')
+            worker = held.enter_context(wait_lock(directory, WORKER, 2))
             if not worker:
-                raise ValueError('the previous Board reminder worker did not stop')
-            yield worker, install
+                unverified = None
+                try:
+                    pid, install = legacy_worker(directory, home, cache)
+                except ValueError as error:
+                    unverified = error
+                # The worker may have exited during inspection. Admission
+                # still reserves its slot for this transfer.
+                worker = held.enter_context(wait_lock(directory, WORKER, 0))
+                if not worker:
+                    if unverified is not None:
+                        raise unverified
+                    # Admission excludes contenders and delivery excludes sends.
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGTERM)
+                    worker = held.enter_context(wait_lock(directory, WORKER, 5))
+                    if not worker:
+                        raise ValueError('the previous Board reminder worker did not stop')
+                    legacy_install = install
+        # Keep worker admission reserved and let the successor deliver immediately.
+        yield worker, legacy_install
 
 
 def refresh(directory, install, cache, *, stop_for=None):

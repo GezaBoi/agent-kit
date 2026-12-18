@@ -1069,6 +1069,33 @@ esac
         self.assertEqual(spawn.call_args_list[0].args[0], successor.resolve())
         self.assertEqual(spawn.call_args_list[1].args, (prior,))
 
+    def test_reminder_handover_recovers_when_successor_readiness_times_out(self):
+        from unittest.mock import patch
+        from tools import board_reminder_worker as worker
+
+        self.board('add', 'Fixture reminders')
+        directory = self.state_file().parent.resolve()
+        home = Path(self.env['PASEO_HOME']).resolve()
+        target = {'home': str(home), 'install': str(worker.ROOT), 'selected': True, 'generation': 'prior'}
+        worker.write_target(directory, target)
+        successor = self.base/'install'
+        (successor/'tools').mkdir(parents=True)
+        (successor/'tools'/'board_reminder_worker.py').write_text('import time\ntime.sleep(30)\n')
+        actual_spawn = worker.spawn
+
+        def inherit_only(install, inherited=None, generation=None):
+            if inherited is not None:
+                actual_spawn(install, inherited, generation)
+
+        with patch.dict(os.environ, {**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'}):
+            with patch.object(worker, 'STARTUP_TIMEOUT', .5), patch.object(worker, 'spawn', side_effect=inherit_only) as spawn:
+                with self.assertRaisesRegex(ValueError, 'did not become ready in time'):
+                    worker.refresh(directory, successor, self.base)
+        self.assertEqual(worker.target(directory, home), target)
+        self.assertEqual(spawn.call_args_list[1].args, (worker.ROOT,))
+        with worker.reminders.lock(directory, worker.WORKER) as held:
+            self.assertTrue(held)
+
     def test_aged_owner_waits_send_one_digest_after_quiet_hours(self):
         self.board('add', 'Two approvals')
         for index, description in enumerate(('Approve delivery timing?', 'Approve the printed guide?')):
@@ -2170,10 +2197,17 @@ elif verb == 'logs':
             self.board('check', '--stale')
         self.assertEqual(len(self.sends.read_text().splitlines()), 2)
 
-        self.board('start', 'work', '--next', 'Update the discussion')
+        self.board('defer', 'work', '--question', 'q-2', '--not-before', '2099-01-01')
         wait_on(1)
-        self.wait_for_sends(3)
         self.assertIn('check changed', self.rejected('confirm', 'work', 'q-2', '--if-check', second_generation))
+        self.assertIn('check changed', self.rejected('resolve', 'work', 'q-2', '--note', 'Earlier review',
+                                                    '--if-check', second_generation))
+        self.assertEqual(len(self.sends.read_text().splitlines()), 2)
+
+        self.board('start', 'work', '--next', 'Update the discussion')
+        wait_on(2)
+        self.wait_for_sends(3)
+        self.assertIn('check changed', self.rejected('confirm', 'work', 'q-1', '--if-check', first_generation))
 
     def test_bad_optional_check_returns_visible_question_and_sweep_recovers(self):
         self.conflicting_questions()

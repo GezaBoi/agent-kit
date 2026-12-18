@@ -267,6 +267,76 @@ fi
         with (state/'reminder-worker.lock').open() as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_reminder_worker_resumes_after_successor_exits_before_readiness(self):
+        repo = self.register('private', 'alpha')
+        path = self.reminder_fixture(repo)
+        self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
+        self.cli('sync', repo)
+        first = self.wait_for_reminder(self.reminder_holder)
+        target_path = path.parent/'reminder-target'
+        first_target = target_path.read_bytes()
+
+        child_started = self.base/'child-started'
+        child_exit = self.base/'child-exit'
+        self.env.update(FIXTURE_CHILD_STARTED=str(child_started), FIXTURE_CHILD_EXIT=str(child_exit))
+        module = self.source/'tools'/'board_reminder_worker.py'
+        module.write_text(module.read_text().removesuffix('    main()\n') + '''
+    Path(os.environ['FIXTURE_CHILD_STARTED']).touch()
+    while not Path(os.environ['FIXTURE_CHILD_EXIT']).exists():
+        time.sleep(.025)
+    raise SystemExit(17)
+''')
+        self.commit('fixture successor exits during startup')
+        self.git('tag', TAG)
+        with subprocess.Popen([self.source/'agent-kit', 'sync', repo, '--version', TAG], cwd=self.source,
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as sync:
+            try:
+                self.wait_for_reminder(child_started.exists)
+                self.assertIsNone(sync.poll())
+                self.assertNotEqual(target_path.read_bytes(), first_target)
+                self.make_reminder_due(path, 0)
+            finally:
+                child_exit.touch()
+            stdout, stderr = sync.communicate(timeout=10)
+        self.assertEqual(sync.returncode, 2, stdout + stderr)
+        self.assertIn('exited before initializing', stderr)
+        self.assertEqual(target_path.read_bytes(), first_target)
+        self.assertNotEqual(self.wait_for_reminder(self.reminder_holder), first)
+        self.wait_for_reminder(self.calls.exists)
+        self.cli('board', 'reminders', cwd=repo)
+        sends = self.calls.read_text().splitlines()
+        self.assertEqual(len(sends), 1)
+        self.assertIn('check in with Alpha desk', sends[0])
+
+    def test_reminder_worker_backs_off_for_unavailable_checkout(self):
+        repo = self.register('private', 'alpha')
+        other = self.register('private', 'beta')
+        self.reminder_fixture(repo)
+        moved = self.base/'moved'
+        repo.rename(moved)
+        self.addCleanup(moved.rename, repo)
+
+        probes = self.base/'unavailable-probes'
+        self.env.update(FIXTURE_UNAVAILABLE_CHECKOUT=str(repo), FIXTURE_PROBES=str(probes),
+                        FIXTURE_GIT=shutil.which('git', path=self.env['PATH']),
+                        AGENT_KIT_BOARD_REMINDER_AUTOSTART='1')
+        self.script(self.fake/'git', '''
+if [ "$1" = -C ] && [ "$2" = "$FIXTURE_UNAVAILABLE_CHECKOUT" ] && [ "$4" = --show-toplevel ]; then
+    printf 'probe\n' >> "$FIXTURE_PROBES"
+fi
+exec "$FIXTURE_GIT" "$@"
+''')
+        self.cli('board', 'reminders', '--wake')
+        self.wait_for_reminder(probes.exists)
+        first = self.wait_for_reminder(self.reminder_holder)
+        time.sleep(1)
+        self.assertEqual(probes.read_text().splitlines(), ['probe'])
+        self.cli('sync', other)
+        self.assertNotEqual(self.wait_for_reminder(self.reminder_holder), first)
+        self.wait_for_reminder(lambda: len(probes.read_text().splitlines()) == 2)
+        self.cli('board', 'reminders', '--stop-for', self.env['PASEO_HOME'])
+        self.assertIsNone(self.reminder_holder())
+
     def pins(self):
         return [entry['version'] for entry in json.loads(self.cli('status').stdout).values()]
 
