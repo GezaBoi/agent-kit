@@ -155,12 +155,26 @@ class KitTests(unittest.TestCase):
                 elif state == 'executable':
                     (hooks/'pre-push').chmod(0o700)
                 report = json.loads(self.cli('doctor', self.repo).stdout)
-                self.assertEqual(bool(report['warnings']), state != 'executable')
-                if report['warnings']:
-                    self.assertIn('hook setup', report['warnings'][0])
+                hook_warnings = [warning for warning in report['warnings'] if 'hook setup' in warning]
+                self.assertEqual(bool(hook_warnings), state != 'executable')
         (self.repo/'agent-kit.toml').unlink()
         report = json.loads(self.cli('doctor', self.repo, ok=False).stdout)
         self.assertTrue(any('sync from the main checkout' in error for error in report['errors']))
+
+    def test_doctor_warns_about_older_paseo_without_failing(self):
+        self.sync('private')
+        binaries = self.base/'bin'
+        binaries.mkdir()
+        paseo = binaries/'paseo'
+        paseo.write_text("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = --version ] || exit 4\nprintf '0.0.1\\n'\n")
+        paseo.chmod(0o700)
+        self.env['PATH'] = str(binaries) + os.pathsep + os.environ['PATH']
+        report = json.loads(self.cli('doctor', self.repo).stdout)
+        self.assertTrue(report['ok'])
+        cli = next(check for check in report['paseo'] if check['component'] == 'cli')
+        self.assertEqual(cli['status'], 'older')
+        self.assertTrue(any(f"Update the Paseo CLI to {cli['minimum']} or later." in warning
+                            for warning in report['warnings']))
 
     def test_generated_rules_and_adapters_use_the_stable_command(self):
         config = ROOT/'core/templates/agent-kit.toml'

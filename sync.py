@@ -37,7 +37,7 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'gate', 'sync', 'registry', 'doctor', 'worktrees', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
+CURRENT_COMMANDS = {'gate', 'sync', 'registry', 'doctor', 'versions', 'worktrees', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
                     '_impeccable-hook', '_impeccable-skill'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
@@ -537,7 +537,10 @@ def missing_checkout_error(path):
     return f'Registered checkout {path} is missing. Run agent-kit registry prune to preview removal, or sync from the main checkout.'
 
 def doctor(path):
+    from tools.versions import compatibility_warnings, paseo_compatibility
     report = doctor_report(path)
+    report['paseo'] = paseo_compatibility(ROOT)
+    report['warnings'].extend(compatibility_warnings(report['paseo']))
     print(json.dumps(report,indent=2))
     return not report['ok']
 
@@ -571,6 +574,8 @@ def command_parser():
     s.add_argument('--release-guard', nargs=4, help=SUPPRESS)
     s=sub.add_parser('doctor'); s.add_argument('repo',type=Path)
     sub.add_parser('status')
+    s = sub.add_parser('versions', help='show the machine and registered project kit versions')
+    s.add_argument('--json', action='store_true', help='emit the version report as JSON')
     r = sub.add_parser('registry', help='maintain the machine-local repository registry')
     prune = r.add_subparsers(dest='operation', required=True).add_parser(
         'prune', help='list entries with a missing checkout and common Git directory')
@@ -730,6 +735,14 @@ def main(argv=None):
         if note := reconcile_note():
             print(f'Model freshness: {note}', file=sys.stderr)
     elif a.action=='doctor': return doctor(a.repo)
+    elif a.action == 'versions':
+        from tools.versions import paseo_compatibility, print_project_versions, project_versions
+        report = project_versions(ROOT, load_registry())
+        report['paseo'] = paseo_compatibility(ROOT)
+        if a.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print_project_versions(report)
     elif a.action=='registry': prune_registry(a.apply)
     elif a.action=='link':
         from tools.command_link import apply_link, check_link, plan_link

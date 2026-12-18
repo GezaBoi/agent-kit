@@ -1,6 +1,6 @@
 # Work Board data contract
 
-The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful `agent-kit board --json` responses. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
+The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful JSON responses from Work Board commands such as `agent-kit board list --json`. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
 
 `board list` returns `items: BoardItem[]` and `board show` returns `item: BoardItem`.
 `board goal list` returns `goals: BoardGoal[]`, with the same `BoardItem` shape in each

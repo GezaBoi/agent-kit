@@ -61,6 +61,7 @@ Shared mode produces project files you can review and commit.
 ./agent-kit sync /path/to/private-repo --mode private --version RELEASE_TAG
 ./agent-kit status
 ./agent-kit doctor /path/to/repo
+./agent-kit versions --json
 ```
 
 `--overlay /path/to/agent-kit.toml` supplies project-specific rules. Without it,
@@ -74,6 +75,16 @@ installed release location and the registered checkout are recorded there.
 A sync or enrollment started in a temporary directory or Paseo-managed worktree
 uses the durable main checkout. If Git cannot verify that checkout, run setup
 or sync from a durable main checkout directly.
+
+Run `agent-kit versions` to compare each registered project's kit version with
+the machine install. Private projects show their registered pin and shared
+projects show the manifest committed in the primary checkout. Use
+`agent-kit versions --json` for structured output. The command only reads
+local data.
+
+Doctor checks the installed Paseo CLI and macOS desktop app against Work
+Board's declared minimums when their versions are available. An older version
+adds an upgrade hint to doctor without changing its exit status.
 
 Run `agent-kit registry prune` to preview entries whose checkout and common Git
 directory are both gone. A surviving common directory can serve other worktrees.
@@ -564,7 +575,8 @@ For machine-wide kit coordination, see [Main Orchestrator setup](docs/main-orche
 `agent-kit board` records project deliverables, status, next action, blockers,
 checklists, questions and linked design. Its verbs include `list`, `show`, `add`, `about`,
 `start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `lint`, `ask`, `answer`,
-`resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
+`resolve`, `claim`, `resume` and `link`. Request help on a verb for its arguments,
+for example `agent-kit board list --help`.
 The plugin also uses `identity` for Git verification and `delivery` to record
 recipient outcomes.
 Run it from any worktree of the repository: linked worktrees share a private
@@ -600,7 +612,7 @@ agent-kit board goal step complete onboarding STEP_ID
 agent-kit board goal step remove onboarding STEP_ID
 agent-kit board goal list --json
 agent-kit board goal list --all --json
-agent-kit board check --stale --days 2 --idle-hours 24
+agent-kit board check stale --days 2 --idle-hours 24
 agent-kit board goal park onboarding --reason "Waiting for the next release"
 agent-kit board goal done onboarding --as-owner
 agent-kit board goal done onboarding --owner-approval "Owner's approval in project chat, message 123"

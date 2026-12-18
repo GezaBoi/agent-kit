@@ -1,3 +1,7 @@
+# Unreleased
+
+- Report installed Paseo versions below Work Board’s minimum in doctor, compare registered project kit versions with the machine install, and check documented CLI examples in the test gate.
+
 # 0.9.17
 
 - Start plain Work Board owner to-dos with the orchestrator, schedule them for Later, or mark them done from Queue and Waiting on you.
