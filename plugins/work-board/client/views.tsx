@@ -211,6 +211,8 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
     : progress.attention ? "warning" : progress.stage === "Approved" || progress.stage === "Done" ? "success" : "muted";
   const stageLabel = progress.attention && progress.stage ? `${progress.stage} · ${progress.attention}` : progress.label;
   const threads = questionThreads(item.questions);
+  const answeredAt = progress.attention === "Answered, agent to act"
+    ? item.questions.find(({ id }) => id === item.derived.answered_wait)?.answer?.at : undefined;
   const questionId = item.superseded?.target_kind === "question" ? item.superseded.target : undefined;
   const replacementQuestion = item.questions.find(({ id }) => id === questionId);
   const open = threads.filter((thread) => {
@@ -242,9 +244,10 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
         </Copy>}
         {showReplacementQuestion && replacementQuestion &&
           <QuestionCard item={item} question={replacementQuestion} target={target} now={now} />}
-        <Copy tone="muted">Since {new Date(progress.reason.since).toLocaleString(undefined, {
+        {answeredAt ? <Copy tone="muted">Answered {age(answeredAt, now)}</Copy>
+          : <Copy tone="muted">Since {new Date(progress.reason.since).toLocaleString(undefined, {
           month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-        })}</Copy>
+        })}</Copy>}
       </Card>}
       <Copy tone={item.derived.needs_owner ? "warning" : "muted"}>{item.derived.needs_owner ? "Needs an owner" : owner}</Copy>
       {waits.map(({ kind, subject, since, next_check_in_at: deadline }) => <Copy
