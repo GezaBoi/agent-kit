@@ -390,7 +390,7 @@ exec "$BOARD_TEST_REAL_GIT" "$@"
         path.write_text(json.dumps(data))
         findings = {row['code']: row for row in self.board('lint')['findings']}
         self.assertEqual(set(findings), {'old_unanswered_question', 'parked_for_owner',
-                                        'owner_todo_without_wait', 'goal_without_work'})
+                                        'owner_todo_without_wait', 'goal_without_work', 'unlinked_goal_step'})
         self.assertEqual(findings['goal_without_work']['goal_id'], 'empty')
         self.assertEqual(findings['owner_todo_without_wait']['confidence'], 'low')
         self.assertIn('agent-kit board waiting work', findings['owner_todo_without_wait']['fixes'][0])
@@ -521,7 +521,7 @@ esac
     def test_pr_lookup_timeout_preserves_local_findings(self):
         self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/owner/project.git')
         self.board('add', 'Work')
-        self.board('waiting', 'work', '--reason', 'Check the PR', '--pr', '4')
+        self.board('waiting', 'work', '--reason', 'Check the PR', '--pr', '4', '--check-in', '1d')
         gh = self.bin/'gh'
         gh.write_text("#!/bin/sh\nprintf '%s' 'private gh failure' >&2\nexec sleep 30\n")
         gh.chmod(0o700)
