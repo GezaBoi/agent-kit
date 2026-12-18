@@ -18,12 +18,17 @@ def unreleased_entries(repo, commit):
     return set(unreleased_counts(repo, commit))
 
 
-def unreleased_counts(repo, commit):
-    raw = regular_blob(repo, commit, 'CHANGELOG.md')
+def changelog_sections(raw):
     heading = UNRELEASED.match(raw)
     if not heading:
-        return Counter()
-    section = re.split(rb'(?m)^# ', raw[heading.end():], maxsplit=1)[0]
+        return b'', raw
+    boundary = re.search(rb'(?m)^# ', raw[heading.end():])
+    cutoff = heading.end() + boundary.start() if boundary else len(raw)
+    return raw[:cutoff], raw[cutoff:]
+
+
+def unreleased_counts(repo, commit):
+    section, _ = changelog_sections(regular_blob(repo, commit, 'CHANGELOG.md'))
     return Counter(entry.strip() for entry in re.findall(rb'(?m)^[*+-][ \t]+([^\r\n]+)', section)
                    if entry.strip())
 
@@ -104,7 +109,7 @@ def changelog_entries(repo, base, tag, tips, supplied):
         entries[name] = entry_text(name, input(f'Changelog entry for {name}: '))
         record_entry(name, entries[name])
     for name, entry in entries.items():
-        attributed[name] = {entry.encode()}
+        attributed[name].add(entry.encode())
     return {name: to_commit[name] for name in names if name in to_commit}, attributed
 
 
@@ -125,13 +130,12 @@ def commit_entries(checkout, entries):
 
 
 def check_entries(combined, attributed):
-    surviving = {branch: notes.intersection(combined) for branch, notes in attributed.items()}
-    for branch, notes in surviving.items():
-        if not notes:
+    for branch, notes in attributed.items():
+        if not notes or notes.difference(combined):
             raise ReleaseError(f'the final candidate lost the changelog entry for branch {branch!r}')
         if isinstance(combined, Counter) and any(combined[note] != 1 for note in notes):
             raise ReleaseError(f'the final candidate duplicated a changelog entry for branch {branch!r}')
-    if missing := uncredited_branches(surviving):
+    if missing := uncredited_branches(attributed):
         raise ReleaseError(f'the final candidate needs a distinct changelog entry for {", ".join(missing)}')
 
 
@@ -171,12 +175,18 @@ def union_changelog(checkout):
         stages[stage] = git(checkout, 'cat-file', 'blob', blob.decode()).stdout
     if not {b'2', b'3'} <= stages.keys():
         return False
+    sections = [changelog_sections(stages.get(stage, b'')) for stage in (b'2', b'1', b'3')]
     with tempfile.TemporaryDirectory(prefix='changelog-', dir=checkout.parent) as temp:
         paths = [Path(temp)/name for name in ('ours', 'base', 'theirs')]
-        for path, stage in zip(paths, (b'2', b'1', b'3')):
-            path.write_bytes(stages.get(stage, b''))
-        merged = git(checkout, 'merge-file', '--union', '--stdout', *map(str, paths))
-    write_bytes(checkout/'CHANGELOG.md', merged.stdout, mode=0o644)
+        contents = []
+        for options, parts in zip((('--union',), ()), zip(*sections)):
+            for path, part in zip(paths, parts):
+                path.write_bytes(part)
+            merged = git(checkout, 'merge-file', *options, '--stdout', *map(str, paths), allowed=range(128))
+            if merged.returncode:
+                return False
+            contents.append(merged.stdout)
+    write_bytes(checkout/'CHANGELOG.md', b''.join(contents), mode=0o644)
     return True
 
 

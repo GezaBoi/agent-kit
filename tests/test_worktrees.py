@@ -1187,11 +1187,18 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
     def test_abandoned_recovers_missing_git_link_and_discards_verified_untracked_output(self):
         from generate import section
         tree = self.worktree('missing-link', detached=True)
-        head = self.commit(tree)
+        self.commit(tree)
         metadata = self.marker(tree).parent
         output = tree/'CLAUDE.local.md'
         output.write_text(section('', 'synced instructions'))
-        self.record_sync(tree, [output.name], mode='private')
+        replaced = tree/'AGENTS.override.md'
+        replaced.write_text('committed override')
+        git(tree, 'add', replaced.name)
+        git(tree, 'commit', '-qm', 'track the previous override')
+        head = git(tree, 'rev-parse', 'HEAD')
+        git(tree, 'rm', replaced.name)
+        replaced.write_text(section('', 'synced replacement'))
+        self.record_sync(tree, [output.name, replaced.name], mode='private')
         (self.repo/'.git/info/exclude').write_text('')
         self.assertIn('?? CLAUDE.local.md', git(tree, 'status', '--porcelain'))
         (tree/'notes.txt').write_text('user notes')
@@ -1200,7 +1207,8 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
         registry = self.base/'config'/'repos.toml'
         registry.parent.mkdir()
         registry.write_text(f'[repos.{json.dumps(str(self.repo/".git"))}]\n'
-                            f'repo = {json.dumps(str(self.repo))}\nmode = "private"\n')
+                            f'repo = {json.dumps(str(self.repo))}\nmode = "shared"\n')
+        (self.repo/'agent-kit.toml').write_text('project = "alpha"\n')
         preview = self.abandon(tree, '--dry-run', '--json')
         self.assertEqual(json.loads(preview.stdout)['worktrees'][0]['action'], 'would-archive')
         self.assertFalse((tree/'.git').exists())
@@ -1212,7 +1220,45 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
         self.assertFalse(metadata.exists())
         self.assertEqual(git(self.repo, 'rev-parse', row['recorded_head_ref']), head)
         self.assertEqual(git(self.repo, 'show', row['recovery_ref']+':notes.txt'), 'user notes')
-        self.assertNotIn(output.name, git(self.repo, 'ls-tree', '--name-only', row['recovery_ref']))
+        recovered = git(self.repo, 'ls-tree', '--name-only', row['recovery_ref']).splitlines()
+        self.assertNotIn(output.name, recovered)
+        self.assertNotIn(replaced.name, recovered)
+
+    def test_missing_link_archive_respects_primary_preservation_policy_and_board_hold(self):
+        (self.repo/'agent-kit.toml').write_text('preserve = [".venv/keep.txt"]\n')
+        tree = self.worktree('held-broken')
+        self.board('add', 'Cleanup decision', '--deliverable', 'cleanup')
+        self.board('ask', 'cleanup', 'Keep the worktree?', '--id', 'q-keep')
+        self.cli('keep-until', tree, 'cleanup/q-keep')
+        (tree/'.venv').mkdir()
+        keep = tree/'.venv'/'keep.txt'
+        keep.write_text('preserved')
+        (tree/'.git').unlink()
+
+        blocked = self.abandon(tree, '--repo', self.repo/'.git', ok=False)
+        self.assertIn('active keep-until hold', blocked.stdout)
+        self.board('answer', 'cleanup', 'q-keep', '--text', 'Done')
+        blocked = self.abandon(tree, '--repo', self.repo/'.git', ok=False)
+        self.assertIn('ignored data requires', blocked.stdout)
+        self.assertEqual(keep.read_text(), 'preserved')
+        self.assertFalse((tree/'.git').exists())
+        self.abandon(tree, '--repo', self.repo/'.git', '--discard', '.venv/keep.txt')
+        self.assertFalse(tree.exists())
+
+    def test_missing_link_archive_rejects_a_redirected_registration(self):
+        tree = self.worktree('redirected')
+        unrelated = self.base/'unrelated'
+        unrelated.mkdir()
+        (unrelated/'notes.txt').write_text('preserve unrelated files')
+        (tree/'.git').unlink()
+        tree.rename(self.base/'original')
+        tree.symlink_to(unrelated, target_is_directory=True)
+
+        result = self.abandon(tree, '--repo', self.repo, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('redirected through a symlink', result.stdout+result.stderr)
+        self.assertEqual((unrelated/'notes.txt').read_text(), 'preserve unrelated files')
+        self.assertFalse((unrelated/'.git').exists())
 
     def test_abandoned_refuses_blockers_and_unknown_ignored_unless_discarded(self):
         busy=self.worktree('busy'); self.agent('busy',busy,status='running')

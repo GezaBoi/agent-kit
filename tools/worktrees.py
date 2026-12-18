@@ -124,7 +124,7 @@ def keep_marker(path):
     return Path(git_dir)/KEEP_UNTIL
 
 
-def keep_active(path, marker):
+def keep_active(path, marker, *, common=None):
     if not isinstance(marker, dict) or len(marker) != 1:
         raise ValueError('invalid hold')
     if 'date' in marker:
@@ -137,7 +137,8 @@ def keep_active(path, marker):
     if len(identifiers) != 2 or not all(board_store.SLUG.fullmatch(part) for part in identifiers):
         raise ValueError('expected a Board reference in DELIVERABLE/QUESTION format')
     deliverable, question_id = identifiers
-    _, common = board_store.identity(path)
+    if common is None:
+        _, common = board_store.identity(path)
     board = board_store.read_board(board_store.board_directory(), board_store.repository_key(common))
     item = board['items'].get(deliverable) if board else None
     if not isinstance(item, dict):
@@ -158,13 +159,13 @@ def keep_active(path, marker):
     return answer is None and resolution is None
 
 
-def held(path, *, marker=None, repo=None):
+def held(path, *, marker=None, common=None):
     try:
         try:
             data = regular_bytes(marker if marker is not None else keep_marker(path), 4096)
         except FileNotFoundError:
             return False
-        return keep_active(repo if repo is not None else path, json.loads(data))
+        return keep_active(path, json.loads(data), common=common)
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
         raise ValueError('cannot evaluate worktree keep-until marker') from exc
 
@@ -1003,7 +1004,7 @@ def classify(row, base, kit, agents, workspaces, sizes=False, *, prs=None, extra
     if head != row.get('HEAD'):
         raise ValueError('worktree HEAD changed during discovery')
     common = metadata.parent.parent if metadata is not None else None
-    hold = held(path, marker=metadata/KEEP_UNTIL, repo=common) if metadata is not None else held(path)
+    hold = held(path, marker=metadata/KEEP_UNTIL, common=common) if metadata is not None else held(path)
     if hold:
         reason = 'worktree has an active keep-until hold'
         info.update(verdict='keep', blockers=[reason], reasons=[reason], _held=True)
@@ -1112,6 +1113,8 @@ def linked_row(repo, path, *, missing_link=False):
     for row in worktrees(repo):
         if Path(row['worktree']).resolve() == path:
             if missing_link and path.is_dir() and not os.path.lexists(path/'.git'):
+                if Path(row['worktree']) != path:
+                    raise ValueError('registered worktree path is redirected through a symlink')
                 return row
             common = git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
             expected = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
@@ -1131,11 +1134,11 @@ def missing_link_metadata(common, path):
             continue
         try:
             link = Path(os.fsdecode(regular_bytes(metadata/'gitdir', 16384).removesuffix(b'\n')))
-        except FileNotFoundError:
+        except (OSError, ValueError):
             continue
         if not link.is_absolute():
             link = metadata/link
-        if link.name == '.git' and link.parent.resolve() == path:
+        if link.name == '.git' and Path(os.path.abspath(link.parent)) == path:
             matches.append(metadata)
     if len(matches) != 1:
         raise ValueError('missing .git link has no unique worktree metadata entry')
@@ -1151,6 +1154,10 @@ def archive_repository(path, explicit):
         return explicit.resolve()
     if os.path.lexists(path/'.git'):
         return path
+    here = Path.cwd()
+    if git(here, 'rev-parse', '--git-common-dir', check=False).returncode == 0:
+        if any(Path(row['worktree']).resolve() == path for row in worktrees(here)):
+            return here
     from sync import load_registry
     matches = []
     for common, entry in load_registry().items():
@@ -1211,7 +1218,11 @@ def capture_trees(path, head, identical=(), discard_untracked=()):
                     raise ValueError('cannot snapshot conditionally disposable ignored file: '+name)
         git(path, 'read-tree', head, env=env)
         git(path, 'add', '-A', '--', '.', *(f':(exclude,literal){name}' for name in discard_untracked), env=env)
-        existing = sorted(name for name in tracked if name and ((path/name).exists() or (path/name).is_symlink()))
+        if discard_untracked:
+            git(path, 'update-index', '--force-remove', '-z', '--stdin',
+                input='\0'.join(discard_untracked)+'\0', env=env)
+        existing = sorted(name for name in tracked.difference(discard_untracked)
+                          if name and os.path.lexists(path/name))
         if existing:
             git(path, 'add', '-f', '-A', '--pathspec-from-file=-', '--pathspec-file-nul',
                 env={**env, 'GIT_LITERAL_PATHSPECS': '1'}, input='\0'.join(existing)+'\0')
@@ -1294,9 +1305,16 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
         missing = abandoned and path.is_dir() and not os.path.lexists(path/'.git')
         metadata = missing_link_metadata(common, path) if missing else None
         initial_metadata = metadata
+        directory_identity = path.stat(follow_symlinks=False) if missing else None
         auto_hours = getattr(args, 'auto_hours', RECENT_HOURS)
 
+        def check_directory_identity():
+            if directory_identity is not None and (path.resolve() != path
+                    or not os.path.samestat(path.stat(follow_symlinks=False), directory_identity)):
+                raise ValueError('worktree directory changed before archive')
+
         def inspect():
+            check_directory_identity()
             current = linked_row(common, path, missing_link=metadata is not None)
             if metadata is not None and (os.path.lexists(path/'.git')
                                          or missing_link_metadata(common, path) != metadata):
@@ -1434,8 +1452,15 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             audit(log, info, 'recorded-head', reason, discard)
             verify()
             # Reconnect only this checkout, using the verified back-pointer.
-            with (path/'.git').open('xb') as link:
-                link.write(b'gitdir: '+os.fsencode(metadata)+b'\n')
+            directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if not os.path.samestat(os.fstat(directory), directory_identity):
+                    raise ValueError('worktree directory changed before link repair')
+                fd = os.open('.git', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=directory)
+                with os.fdopen(fd, 'wb') as link:
+                    link.write(b'gitdir: '+os.fsencode(metadata)+b'\n')
+            finally:
+                os.close(directory)
             metadata = None
             info.update(verify())
             info['repo'] = str(common)
@@ -1476,6 +1501,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
             if blocker := process_blocker(path, process_cwds()):
                 raise ValueError('archive blocked: '+blocker)
             check_hold()
+            check_directory_identity()
             # No branch/HEAD movement. Dirty content is durable before cleaning the checkout.
             git(path, 'restore', '--source=HEAD', '--staged', '--worktree', '--', '.')
             git(path, 'clean', '-fd', '--')
@@ -1487,6 +1513,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
         if auto_only:
             check_automatic_checkout()
         check_hold()
+        check_directory_identity()
         if info['workspace']:
             run(['paseo', 'workspace', 'archive', info['workspace']])
             if auto_only and os.path.lexists(path):
@@ -1650,9 +1677,7 @@ def run_cli(argv, as_json):
     repo = args.repo.resolve()
     if abandoned:
         archive_path = repo
-        repo = archive_repository(archive_path, args.repo_override)
-        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
-        overlay = project_context(repo)['overlay']
+        repo, common, overlay = repository_overlay(archive_repository(archive_path, args.repo_override))
     else:
         repo, common, overlay = repository_overlay(repo)
     mode = worktree_cleanup_mode(overlay)

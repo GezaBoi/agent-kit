@@ -1149,6 +1149,7 @@ class ReleaseTests(unittest.TestCase):
         self.prepare_fixture()
         self.branch('alpha')
         self.add_changelog_entry('Alpha feature.')
+        self.add_changelog_entry('Another alpha feature.')
         self.branch('beta')
         changelog = self.source/'CHANGELOG.md'
         changelog.write_bytes(changelog.read_bytes().replace(b'Alpha feature.', b'Beta feature.'))
@@ -1156,6 +1157,20 @@ class ReleaseTests(unittest.TestCase):
         self.git('checkout', 'main')
         result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
         self.assertIn("lost the changelog entry for branch 'alpha'", result.stderr)
+        self.assertEqual(self.seen(), [])
+
+    def test_prepare_refuses_union_of_conflicting_published_history(self):
+        self.prepare_fixture()
+        for name in ('alpha', 'beta'):
+            self.branch(name, f'{name}.txt')
+            self.add_changelog_entry(f'{name} feature.')
+            changelog = self.source/'CHANGELOG.md'
+            changelog.write_bytes(changelog.read_bytes().replace(b'# 0.9.2', f'# 0.9.2 ({name})'.encode()))
+            self.commit(f'edit published notes on {name}')
+            self.git('checkout', 'main')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'alpha', '--branch', 'beta', code=2)
+        self.assertIn("merge conflict in branch 'beta'", result.stderr)
+        self.assertIn('CHANGELOG.md', result.stderr)
         self.assertEqual(self.seen(), [])
 
     def test_prepare_never_resolves_a_tag_as_an_approved_local_branch(self):
