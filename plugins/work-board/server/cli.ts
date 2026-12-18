@@ -286,9 +286,9 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
-    allowQueueFallback = false,
+    fallbackFlag?: string,
   ): Promise<z.output<Schema>> {
-    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, allowQueueFallback);
+    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, fallbackFlag);
   }
 
   private async runJson<Schema extends z.ZodType>(

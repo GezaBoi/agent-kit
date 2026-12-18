@@ -2495,12 +2495,23 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
     "  printf '\\nagent-kit board: error: unrecognized arguments: --include-outside-check-ins\\n' >&2",
     "  exit 2",
     "fi",
+    'if [ "$4" = "--queue" ]; then',
+    "  printf '\\nagent-kit board: error: unrecognized arguments: --queue\\n' >&2",
+    "  exit 2",
+    "fi",
     'exec "$WORK_BOARD_TEST_CLI" "$@"',
     "",
   ].join("\n"));
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
   const fallbackArgs = (await readFile(f.argvLog, "utf8")).slice(beforeFallback).split("\0");
   assert.equal(fallbackArgs.filter((arg) => arg === "--attention-counts").length, 2);
+  const cli = await BoardCli.forRequest();
+  const legacyList = await cli.listAll();
+  const beforeQueueFallback = (await readFile(f.argvLog, "utf8")).length;
+  assert.deepEqual(await cli.listAll(undefined, true), legacyList);
+  const queueFallbackArgs = (await readFile(f.argvLog, "utf8")).slice(beforeQueueFallback).split("\0");
+  assert.equal(queueFallbackArgs.filter((arg) => arg === "--all").length, 2);
+  assert.equal(queueFallbackArgs.filter((arg) => arg === "--queue").length, 1);
   assert.deepEqual(f.messages, []);
 });
 
