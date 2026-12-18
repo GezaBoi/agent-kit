@@ -46,6 +46,7 @@ class KitTests(unittest.TestCase):
         run('git','-c','user.name=Test','-c','user.email=test@example.test','commit','-m','Initial',cwd=self.origin)
         self.repo=self.base/'clone'; run('git','clone',self.origin,self.repo)
         self.env={**os.environ,'AGENT_KIT_CONFIG_HOME':str(self.base/'config'),'AGENT_KIT_DATA_HOME':str(self.base/'data'),'GIT_CONFIG_NOSYSTEM':'1','HEAVY_STATE_DIR':str(self.base/'heavy-state')}
+        self.env.update(XDG_STATE_HOME=str(self.base/'state'), PASEO_HOME=str(self.base/'paseo'))
         self.env.pop('HEAVY_SCHEDULER', None)
     def cli(self,*args,ok=True):
         return run(sys.executable,ROOT/'sync.py',*args,env=self.env,ok=ok)

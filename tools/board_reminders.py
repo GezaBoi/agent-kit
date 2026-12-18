@@ -1,6 +1,6 @@
 """Send due Board check-ins and owner-question digests to local agents."""
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import time as clock, timedelta
 import fcntl
 from functools import cache
@@ -8,8 +8,6 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import sys
-import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,7 +15,6 @@ from . import board_outside, board_question_check, board_store as store, notific
 from .agent_liveness import agent_directory, paseo_json, raw_record
 
 ORCHESTRATORS = {'orchestrator', 'project orchestrator', 'main orchestrator'}
-WORKER_INTERVAL = 60
 
 
 def settings():
@@ -87,7 +84,7 @@ def lock(directory, name, *, blocking=False):
         except BlockingIOError:
             yield False
         else:
-            yield True
+            yield stream
 
 
 def local_environment():
@@ -330,37 +327,3 @@ def run(directory):
         if not acquired:
             return {'check_ins_queued': 0, 'digests_queued': 0, 'pending': True}
         return deliver_due(directory)
-
-
-def launch():
-    if os.environ.get('AGENT_KIT_BOARD_REMINDER_AUTOSTART') == '0':
-        return
-    subprocess.Popen([sys.executable, '-m', 'tools.board_reminders'], cwd=Path(__file__).resolve().parents[1],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
-
-
-def main():
-    directory = store.board_directory()
-    if not directory.exists():
-        return
-    with ExitStack() as worker:
-        with lock(directory, 'reminder-handoff.lock', blocking=True):
-            if not worker.enter_context(lock(directory, 'reminder-worker.lock')):
-                return
-        while True:
-            if not run(directory)['pending']:
-                # Serialize a last read with the next process's admission. A writer
-                # either reaches this read or its process starts once we release the lock.
-                with lock(directory, 'reminder-handoff.lock', blocking=True):
-                    days, _, _ = settings()
-                    timestamp = store.now()
-                    if not any(needs_worker(data, timestamp, days)
-                               for data in store.discovery(directory, on_error=lambda: None)):
-                        worker.close()
-                        return
-            time.sleep(WORKER_INTERVAL)
-
-
-if __name__ == '__main__':
-    main()
