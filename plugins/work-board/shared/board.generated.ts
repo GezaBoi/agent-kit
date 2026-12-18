@@ -2,6 +2,20 @@
 // Schema SHA-256: ba6794a55fbe65846b06007f7114d338fd33e0bc28805046ec2ab8edbeec54bd
 import { z } from "zod";
 
+const extensionNamespace = new RegExp("^(?:v2\\.|x-)[A-Za-z0-9][A-Za-z0-9_.-]*$(?![\\s\\S])", "u");
+const forbiddenExtensionKey = new RegExp("[tT][oO][kK][eE][nN]|[sS][eE][cC][rR][eE][tT]|[pP][aA][sS][sS][wW][oO][rR][dD]|[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]|[aA][pP][iI][_-]?[kK][eE][yY]|[pP][aA][sS][sS][pP][hH][rR][aA][sS][eE]|[pP][rR][iI][vV][aA][tT][eE][_-]?[kK][eE][yY]|[aA][uU][tT][hH][oO][rR][iI][zZ][aA][tT][iI][oO][nN]", "u");
+
+function isSafeExtensionKey(key: string): boolean {
+  return !forbiddenExtensionKey.test(key);
+}
+
+function hasSafeExtensionKeys(value: unknown): boolean {
+  if (Array.isArray(value)) return value.every(hasSafeExtensionKeys);
+  if (value === null || typeof value !== "object") return true;
+  return Object.entries(value).every(([key, child]) =>
+    isSafeExtensionKey(key) && hasSafeExtensionKeys(child));
+}
+
 export const slugSchema = z.string().regex(new RegExp("^[a-z0-9][a-z0-9_-]{0,99}$", "u"));
 export type Slug = z.output<typeof slugSchema>;
 
@@ -222,7 +236,7 @@ export const questionCheckSchema = z.object({
 });
 export type QuestionCheck = z.output<typeof questionCheckSchema>;
 
-export const extensionsSchema = z.record(z.string().regex(new RegExp("^(?:v2\\.|x-)[A-Za-z0-9][A-Za-z0-9_.-]*$(?![\\s\\S])", "u")).refine((key) => !new RegExp("[tT][oO][kK][eE][nN]|[sS][eE][cC][rR][eE][tT]|[pP][aA][sS][sS][wW][oO][rR][dD]|[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]|[aA][pP][iI][_-]?[kK][eE][yY]|[pP][aA][sS][sS][pP][hH][rR][aA][sS][eE]|[pP][rR][iI][vV][aA][tT][eE][_-]?[kK][eE][yY]|[aA][uU][tT][hH][oO][rR][iI][zZ][aA][tT][iI][oO][nN]", "u").test(key)), z.json());
+export const extensionsSchema = z.record(z.string().regex(extensionNamespace).refine(isSafeExtensionKey), z.unknown().refine(hasSafeExtensionKeys).pipe(z.json()));
 export type Extensions = z.output<typeof extensionsSchema>;
 
 export const boardQuestionSchema = z.object({

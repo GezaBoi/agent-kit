@@ -76,6 +76,21 @@ test("Work Board retains a structured answer attribution", () => {
   assert.deepEqual(question.answer?.by_identity, by_identity);
 });
 
+test("Work Board preserves valid extensions and rejects credential-like keys at any depth", () => {
+  const legacy = { id: "q-old", text: question, choices: [], free_text_allowed: true,
+    asked_by: "example-agent", asked_at: "2026-01-01T00:00:00Z", answer: null };
+  const ext = { "v2.example": [1, { enabled: true }, null], "x-alpha": { note: "Keep me" } };
+  assert.deepEqual(boardQuestion.parse({ ...legacy, ext }).ext, ext);
+  for (const invalid of [
+    { untagged: true },
+    { "v2.AccessToken": "placeholder" },
+    { "x-alpha": [{ api_key: "placeholder" }] },
+    { "x-alpha": { nest: { PassWord: "placeholder" } } },
+  ]) {
+    assert.equal(boardQuestion.safeParse({ ...legacy, ext: invalid }).success, false);
+  }
+});
+
 test("the legacy question identity fallback only permits a missing agent ID", () => {
   const legacy = {
     id: "q-old", text: "Approve?", choices: [], free_text_allowed: true,

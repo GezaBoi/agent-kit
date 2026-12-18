@@ -370,6 +370,7 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
             'version': 2, 'items': {}, 'goals': {}, 'repository': repository}
         if not preserve_repository:
             update_repository(data['repository'], repository)
+        validate_extensions(data)
         yield data
         if before == data:
             return
