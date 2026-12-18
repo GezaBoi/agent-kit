@@ -81,8 +81,8 @@ class Generator:
             return ('z.record(z.string().regex(extensionNamespace).refine(isSafeExtensionKey), '
                     'z.unknown().refine(hasSafeExtensionKeys).pipe(z.json()))')
         expected = {
-            'object': {'properties', 'required', 'allOf'},
-            'array': {'items', 'maxItems'},
+            'object': {'properties', 'required', 'allOf', 'additionalProperties'},
+            'array': {'items', 'minItems', 'maxItems'},
             'string': {'pattern', 'format', 'minLength', 'maxLength'},
             'integer': {'minimum', 'maximum'},
             'boolean': set(),
@@ -91,13 +91,17 @@ class Generator:
         if kind not in expected or keys - {'type'} - expected[kind]:
             raise ValueError(f'Unsupported plugin schema: {schema}')
         if kind == 'object':
+            if schema.get('additionalProperties', False) is not False:
+                raise ValueError(f'Unsupported plugin object properties: {schema}')
             properties, required = self.shape(schema)
             lines = []
             for name, child in properties.items():
                 expression = self.render(child, level + 1)
                 suffix = '' if name in required else '.optional()'
                 lines.append('  ' * (level + 1) + f'{json.dumps(name)}: {expression}{suffix},')
-            return 'z.object({\n' + '\n'.join(lines) + '\n' + '  ' * level + '})'
+            reject_extra = schema.get('additionalProperties') is False
+            constructor = 'z.strictObject' if reject_extra else 'z.object'
+            return constructor + '({\n' + '\n'.join(lines) + '\n' + '  ' * level + '})'
         if kind == 'array':
             rendered = f'z.array({self.render(schema["items"], level)})'
         elif kind == 'integer':
@@ -110,7 +114,7 @@ class Generator:
             rendered = f'z.{kind}()'
         if 'pattern' in schema:
             rendered += f'.regex(new RegExp({json.dumps(schema["pattern"])}, "u"))'
-        for keyword, method in (('maxItems', 'max'), ('minimum', 'min'), ('maximum', 'max')):
+        for keyword, method in (('minItems', 'min'), ('maxItems', 'max'), ('minimum', 'min'), ('maximum', 'max')):
             if keyword in schema:
                 rendered += f'.{method}({schema[keyword]})'
         for keyword, comparison in (('minLength', '>='), ('maxLength', '<=')):

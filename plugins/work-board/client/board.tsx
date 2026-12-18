@@ -1,4 +1,5 @@
 import {
+  useRpc,
   type PluginAgentPanelProps,
   type PluginScreenParams,
   type PluginScreenProps,
@@ -6,11 +7,13 @@ import {
 import { useState, type ReactNode } from "react";
 import { View } from "react-native";
 import { repositoryKey } from "../shared/board";
+import { boardVersionsRpc } from "../shared/versions";
 import { BoardActions } from "./actions";
-import { errorText, useBoardList, useGoalList } from "./data";
+import { boardKey, errorText, useBoardList, useGoalList } from "./data";
 import { reviewWorkspaceFromParams, type ReviewWorkspace } from "./design-review";
 import { successorDeliverable } from "./goal-data";
 import { GoalScreen } from "./goal-screen";
+import { useBoardQuery } from "./query";
 import { goalScreenId } from "./scope";
 import { BoardAppearance, Button, Copy, Page, styles } from "./ui";
 import { useAgentBoardScope } from "./use-agent-board-scope";
@@ -45,6 +48,13 @@ export function BoardScreen(props: ScreenProps) {
   const key = repositoryKey.safeParse(params.repositoryKey).data;
   const workspaceId = key && params.workspaceId?.length <= 256 ? params.workspaceId : undefined;
   const catalog = useBoardList(host.id, { kind: "global" });
+  const loadVersions = useRpc(boardVersionsRpc);
+  const versions = useBoardQuery(host.id, {
+    queryKey: [...boardKey(host.id), "versions"],
+    queryFn: () => loadVersions({}),
+    enabled: !key,
+    staleTime: 60_000,
+  });
   const selected = catalog.data?.repositories.find((repo) => repo.repository_key === key);
   // The poll timestamp advances question ages even when the data is unchanged.
   const now = catalog.dataUpdatedAt;
@@ -61,7 +71,10 @@ export function BoardScreen(props: ScreenProps) {
           ))}
           {key && (selected || workspaceId) && <Button label="Project goals" press={() => openGoals(key, workspaceId)} />}
         </View>
-        {!workspaceId && <Refresh refresh={() => { void catalog.refetch(); }} loading={catalog.isFetching} error={catalog.error} />}
+        {!workspaceId && <Refresh refresh={() => {
+          void catalog.refetch();
+          if (!key) void versions.refetch();
+        }} loading={catalog.isFetching} error={catalog.error} />}
       </View>
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
         compact={layout.compact || width < 720} />
@@ -69,7 +82,8 @@ export function BoardScreen(props: ScreenProps) {
           refreshProject={async () => (await catalog.refetch({ throwOnError: true })).data}
           compact={layout.compact || width < 720} />
         : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
-        : catalog.data ? <Overview hostId={host.id} repositories={catalog.data.repositories} now={now} openProject={selectProject} />
+        : catalog.data ? <Overview hostId={host.id} repositories={catalog.data.repositories}
+          now={now} openProject={selectProject} versions={versions.data} />
         : catalog.isPending && <Copy tone="muted">Loading work board…</Copy>}
     </View>
   </Surface>;

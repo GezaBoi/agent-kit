@@ -17,6 +17,12 @@ _SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
+def leased_push_args(remote, base_ref, base_sha, tip_sha):
+    """Construct the update after the caller has verified ancestry and the destination."""
+    return ("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+            f"--force-with-lease={base_ref}:{base_sha}", "--", remote, f"{tip_sha}:{base_ref}")
+
+
 def _validate_sha(sha: str) -> None:
     if not isinstance(sha, str) or not _SHA.fullmatch(sha):
         raise ValueError("A full lowercase commit SHA is required")
@@ -357,7 +363,7 @@ class GitBackend:
         self.require_commit(expected_sha)
         return True
 
-    def merge(self, tip_sha: str, head_sha: str) -> str:
+    def merge(self, tip_sha: str, head_sha: str, *, message: str = "Merge train") -> str:
         self.require_commit(tip_sha)
         self.require_commit(head_sha)
         result = self._run("merge-tree", "--write-tree", "--no-messages", tip_sha, head_sha)
@@ -371,7 +377,7 @@ class GitBackend:
         if result.returncode == 1:
             raise MergeConflict()
         commit = self._output(
-            "commit-tree", tree, "-p", tip_sha, "-p", head_sha, "-m", "Merge train",
+            "commit-tree", tree, "-p", tip_sha, "-p", head_sha, "-m", message,
         ).decode("ascii", errors="replace")
         _validate_sha(commit)
         return commit
@@ -392,11 +398,7 @@ class GitBackend:
             return False
         base_ref = self._ref(base_ref, push=True)
         url, protocol = self._remote(remote, push=True)
-        result = self._run(
-            "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-            f"--force-with-lease={base_ref}:{base_sha}", "--", url, f"{tip_sha}:{base_ref}",
-            protocol=protocol,
-        )
+        result = self._run(*leased_push_args(url, base_ref, base_sha, tip_sha), protocol=protocol)
         destination = b":" + os.fsencode(base_ref)
         for line in result.stdout.splitlines():
             flag, _, rest = line.partition(b"\t")

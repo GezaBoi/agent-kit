@@ -1,6 +1,6 @@
 # Work Board data contract
 
-The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful `agent-kit board --json` responses. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
+The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful JSON responses from Work Board commands such as `agent-kit board list --json`. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
 
 `board list` returns `items: BoardItem[]` and `board show` returns `item: BoardItem`.
 `board goal list` returns `goals: BoardGoal[]`, with the same `BoardItem` shape in each
@@ -27,6 +27,15 @@ An owner follow-up advances an overdue outside wait by its saved interval and
 sets `last_check_in` to `followed_up` with the actor identity. Choosing Later
 moves the deadline by one day. Both actions keep the wait open and require its
 current deadline and deliverable revision.
+
+Reserved publication and deployment questions use the optional
+`approval_subject` field. Its `kind` selects the exact integration run or deploy
+target contract. The guarded answer transaction binds its delivery receipt to
+that subject and answer via `approval_binding`. Consuming a matching approval
+records an `approval_attempt` on the question in the same transaction. Old
+questions and delivery receipts continue to work without these fields.
+The optional `reconciliation` on an incomplete attempt records the observed
+outcome, note, time and actor through `board reconcile-action`.
 
 ## Reserved fields
 

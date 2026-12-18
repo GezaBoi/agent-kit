@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { filePreviewResult } from "../shared/file-preview";
 import { readFilePreview } from "./file-preview";
+import { boardVersionsRpc } from "../shared/versions";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardItem, boardRepository, boardShowResult, goalRepository, repositoryKey, slug,
@@ -279,7 +280,18 @@ export class BoardCli {
     throw new Error("Set machine.toml work_board.agent_kit or make agent-kit available on the Paseo daemon's PATH.");
   }
 
-  private async run<Schema extends z.ZodType>(
+  private run<Schema extends z.ZodType>(
+    cwd: string,
+    args: string[],
+    schema: Schema,
+    failure: string,
+    payload?: object,
+    allowQueueFallback = false,
+  ): Promise<z.output<Schema>> {
+    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, allowQueueFallback);
+  }
+
+  private async runJson<Schema extends z.ZodType>(
     cwd: string,
     args: string[],
     schema: Schema,
@@ -292,7 +304,7 @@ export class BoardCli {
       try {
         const input = payload ? JSON.stringify(payload) : undefined;
         if (input !== undefined && Buffer.byteLength(input, "utf8") > stdinLimit) throw new Error(failure);
-        const result = exec(this.executable, ["board", ...args, "--json"], {
+        const result = exec(this.executable, args, {
           cwd,
           env: { ...process.env, PATH: this.path, PYTHONDONTWRITEBYTECODE: "1" },
           shell: false,
@@ -315,6 +327,11 @@ export class BoardCli {
         throw new Error(failure);
       }
     });
+  }
+
+  versions() {
+    return this.runJson(homedir(), ["versions", "--json"], boardVersionsRpc.output,
+      "Could not read the local kit versions.");
   }
 
   async listAll(deliverable?: string, queue = false) {

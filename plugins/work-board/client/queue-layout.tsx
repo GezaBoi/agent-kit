@@ -131,13 +131,17 @@ export function QueueCountControl({ label, count, selected, press, projectKey, d
   </Pressable>;
 }
 
-export function QueueDisclosure({ label, expanded, press, children }: { label: string; expanded: boolean; press: () => void; children: ReactNode }) {
+export function QueueDisclosure({ label, expanded, press, children, summary, minimumSize = 44 }: {
+  label: string; expanded: boolean; press: () => void; children: ReactNode; summary?: string; minimumSize?: number;
+}) {
   const colors = useColors();
   return <View style={{ borderBottomWidth: 1, borderColor: colors.border }}>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={press}
-      style={({ pressed }) => ({ ...styles.split, minHeight: 44, paddingHorizontal: 2,
+      accessibilityLabel={summary ? `${label}, ${summary}` : undefined}
+      style={({ pressed }) => ({ ...styles.split, minHeight: minimumSize, minWidth: minimumSize, paddingHorizontal: 2,
         backgroundColor: pressed ? colors.surface2 : "transparent" })}>
-      <Text style={{ flexShrink: 1, color: colors.foreground, fontWeight: "600" }}>{label}</Text>
+      <Text style={{ flexShrink: 1, color: colors.foreground, fontWeight: "600" }}>{label}
+        {summary && <Text style={{ color: colors.foregroundMuted, fontWeight: "400" }}> · {summary}</Text>}</Text>
       <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={16} color={colors.foregroundMuted} />
     </Pressable>
     {expanded && <View style={{ gap: 8, paddingVertical: 8 }}>{children}</View>}
