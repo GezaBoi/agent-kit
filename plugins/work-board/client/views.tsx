@@ -5,6 +5,7 @@ import { About, Disclosure, ProgressLine } from "./board-summary";
 import { deliverableAbout, deliverableHistory, deliverableNextCopy, deliverableProgress, lifecycle } from "./deliverable-data";
 import { ScrollView, Text, View } from "react-native";
 import type { BoardGoal, BoardItem, BoardScope } from "../shared/board";
+import type { WorkBoardVersions } from "../shared/versions";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import {
   activeSince, answerFeedback, hasCurrentWork, laterRows, ownerQuestions, ownerQuestionOrder, overdueThreads,
@@ -18,6 +19,7 @@ import { BoardLinks, itemFileTarget } from "./board-links";
 import { boardLinkLabels } from "../shared/board-links";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
+import { KitVersions, PaseoVersionNotice } from "./versions";
 
 export const statusNames: Record<BoardItem["status"], string> = {
   planned: "Planned", in_progress: "In progress", in_review: "In review",
@@ -352,8 +354,8 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
   </>;
 }
 
-export function Overview({ hostId, repositories, now, openProject }: {
-  hostId: string; repositories: Repository[]; now: number; openProject: (key: string) => void;
+export function Overview({ hostId, repositories, now, openProject, versions }: {
+  hostId: string; repositories: Repository[]; now: number; openProject: (key: string) => void; versions?: WorkBoardVersions;
 }) {
   const { theme } = useAppearance();
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
@@ -403,6 +405,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
       <Copy heading="page">Work board</Copy>
       <Copy tone="muted">{repositories.length} {repositories.length === 1 ? "project" : "projects"} · {active.length} open
         {latest ? ` · Updated ${age(latest.updated_at)}` : ""}</Copy>
+      <PaseoVersionNotice report={versions} />
     </View>
     <View style={styles.section}>
       <GroupTitle title="Questions for you" count={toAnswer.length} />
@@ -433,5 +436,6 @@ export function Overview({ hostId, repositories, now, openProject }: {
     {group("Everything else", other)}
     <Later rows={later} theme={theme} />
     {group("Recently done", recent)}
+    <KitVersions report={versions} />
   </>;
 }

@@ -1974,6 +1974,29 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   }
 });
 
+test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  const repositoryKey = f.target.repositoryKey;
+  const file = join(process.env.XDG_STATE_HOME!, "agent-kit", "board", `${repositoryKey}.json`);
+  const stored = JSON.parse(await readFile(file, "utf8"));
+  const subject = { kind: "deploy", repository_key: repositoryKey, repository: "alpha/beta",
+    repository_id: 42, ref: "refs/heads/main", plan_digest: "b".repeat(64), target: "production",
+    sha: "a".repeat(40) };
+  Object.assign(stored.items.work.questions[0], {
+    approval_subject: subject, choices: ["Approve", "Decline"], text: "Deploy alpha/beta to production?",
+  });
+  await writeFile(file, JSON.stringify(stored));
+
+  const action = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
+  const approved = await f.rpc(boardActionRpc, {
+    ...action, text: "Approve", confirmedRecipients: await f.confirmation(action),
+  });
+  assert.deepEqual(approved.item.questions[0].approval_subject, subject);
+  assert.equal(approved.item.questions[0].answer?.by, "Casey");
+  assert.match(approved.item.delivery_receipts.at(-1)?.approval_binding ?? "", /^[a-f0-9]{64}$/);
+});
+
 test("configured owner precedence drives messages and saved action attribution", async (t) => {
   const f = await fixture(t);
   await writeFile(f.machine, '[work_board]\nsend = true\nowner_name = "Machine Owner"\n');
@@ -2445,6 +2468,25 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
   f.directory.pop();
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  await writeFile(join(f.bin, "agent-kit"), [
+    "#!/bin/sh",
+    "printf '%s\\0' \"$@\" >> \"$WORK_BOARD_TEST_ARGV\"",
+    'case "$4:$5" in',
+    "  --queue:*) printf '\\nagent-kit board: error: unrecognized arguments: --queue\\n' >&2; exit 2 ;;",
+    "  *:--include-outside-check-ins) exit 2 ;;",
+    "esac",
+    'exec "$WORK_BOARD_TEST_CLI" "$@"',
+    "",
+  ].join("\n"));
+  const cli = await BoardCli.forRequest();
+  const legacyList = await cli.listAll();
+  const beforeLegacyRequests = (await readFile(f.argvLog, "utf8")).length;
+  assert.deepEqual(await cli.listAll(undefined, true), legacyList);
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  const legacyArgs = (await readFile(f.argvLog, "utf8")).slice(beforeLegacyRequests).split("\0");
+  assert.equal(legacyArgs.filter((arg) => arg === "--queue").length, 1);
+  assert.equal(legacyArgs.filter((arg) => arg === "--attention-counts").length, 1);
+  assert.ok(!legacyArgs.includes("--include-outside-check-ins"));
   assert.deepEqual(f.messages, []);
 });
 

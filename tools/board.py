@@ -18,7 +18,7 @@ from uuid import uuid4
 from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, preview
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
-from . import design_enrollment
+from . import design_enrollment, reserved_actions
 from .cli import ArgumentParser
 
 KINDS = ('acceptance', 'slice', 'finding')
@@ -507,6 +507,8 @@ def question_answer(item, question, args, stamp, by):
     # Older plugin clients omitted the Other marker for a permitted custom answer.
     other = args.other or (getattr(args, 'payload_stdin', False) and question['free_text_allowed']
                            and bool(choices) and args.text not in choices)
+    if 'approval_subject' in question:
+        reserved_actions.guard_answer(item, question, args, by, other)
     if item['deliverable'] == design_enrollment.ITEM_ID and question['id'] == design_enrollment.QUESTION_ID:
         if other:
             raise ValueError('design enrollment requires an exact Yes or No choice')
@@ -1067,6 +1069,12 @@ def parser():
     close = mutation('resolve', resolve)
     close.add_argument('question_id', type=question_reference)
     main_text(close, '--note', help_text='record how the answer was handled')
+    reconcile = command('reconcile-action')
+    reconcile.add_argument('deliverable', type=slug)
+    reconcile.add_argument('question_id', type=question_reference)
+    reconcile.add_argument('--attempt', type=slug, required=True, help='receipt ID from the recorded attempt')
+    reconcile.add_argument('--outcome', choices=reserved_actions.RECOVERY_OUTCOMES, required=True)
+    reconcile.add_argument('--note', type=nonempty, required=True, help='describe the verified external outcome')
     note = mutation('question-note', question_note)
     note.add_argument('question_id', type=question_reference)
     main_text(note, '--note')
@@ -1602,6 +1610,8 @@ def mutate(args, directory, root, common, repo):
             if plan:
                 receipt = {'id': uuid4().hex, 'kind': args.verb, 'recipients': plan,
                            'question_id': getattr(args, 'question_id', None)}
+                if args.verb == 'answer' and 'approval_subject' in extras['question']:
+                    receipt['approval_binding'] = reserved_actions.answer_binding(extras['question'])
                 if args.verb == 'discuss' and wait_since is not None:
                     receipt['wait_since'] = wait_since
                 item.setdefault('delivery_receipts', []).append(receipt)
@@ -1917,6 +1927,10 @@ def main(argv=None):
                 activities = read_agent_activity(item.get('owner') for item in data['items'].values())
                 result = goal_listing(data, repo, args, timestamp, activities)
                 result['workspace_root'] = str(root)
+            elif args.verb == 'reconcile-action':
+                result = reserved_actions.ApprovalBoard.reconcile(
+                    root, f'{args.deliverable}/{args.question_id}', args.attempt, args.outcome, args.note)
+                args.confirmation = f'Reconciled reserved action {args.question_id}'
             elif args.verb == 'goal':
                 result = mutate_goal(args, directory, root, common, repo)
             elif args.verb in ('list', 'show'):

@@ -1,6 +1,6 @@
 # Work Board data contract
 
-The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful `agent-kit board --json` responses. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
+The draft 2020-12 [schema](../schemas/work-board.schema.json) is the source for board files and successful JSON responses from Work Board commands such as `agent-kit board list --json`. Validate a file against the root. Validate a response against its named result definition. List, show, goal list, and their global and Queue variants retain their existing envelopes. Item mutations use `ItemResult`, goal and step mutations use `GoalResult`, and identity, reminders, lint, stale checks, and attention counts have dedicated results.
 
 `board list` returns `items: BoardItem[]` and `board show` returns `item: BoardItem`.
 `board goal list` returns `goals: BoardGoal[]`, with the same `BoardItem` shape in each
@@ -18,6 +18,15 @@ This is contract version 1. The board file’s existing `version` selects its di
 Writers retain display strings and local IDs. Structured actor references accompany them when available. Legacy labels keep their original text and can project as a `legacy` identity. Questions retain their existing `asker_identity` and `recipient_identity` fields.
 
 Owner waits retain their `for` display label and can carry a `for_identity` reference. Repositories can expose `owner_aliases` for case-insensitive recipient matching. An answered linked wait can project `derived.answered_wait` with its question ID, and the goal can report `answered_wait_count`. A superseded item records its target, reason, timestamp and concrete actor in `superseded`. The item completes through the standard deliverable status.
+
+Reserved publication and deployment questions use the optional
+`approval_subject` field. Its `kind` selects the exact integration run or deploy
+target contract. The guarded answer transaction binds its delivery receipt to
+that subject and answer via `approval_binding`. Consuming a matching approval
+records an `approval_attempt` on the question in the same transaction. Old
+questions and delivery receipts continue to work without these fields.
+The optional `reconciliation` on an incomplete attempt records the observed
+outcome, note, time and actor through `board reconcile-action`.
 
 ## Reserved fields
 
