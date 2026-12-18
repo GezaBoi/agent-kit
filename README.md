@@ -415,6 +415,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `disposable_if_identical` | string array, optional | Exact ignored file paths disposable only when their contents match the main checkout |
 | `gate.steps` | array of tables, optional | Ordered scheduler submissions for `agent-kit gate run` |
 | `integration` | table, optional | Base branch and allowed GitHub reviewers for `agent-kit integrate gate` |
+| `deploy.targets` | table, optional | Full Git refs and command arguments for Work Board-approved deployments |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -1376,11 +1377,82 @@ The runner removes the temporary checkout after the gate and retains the pinned
 objects under `$XDG_STATE_HOME/agent-kit/integration` (default
 `~/.local/state/agent-kit/integration`).
 
-Both commands leave remote refs untouched. A green result covers the recorded
-candidate and gate plan. The gate executes reviewed PR code with the gate
+Gate submission and status leave remote refs untouched. A green result covers
+the recorded candidate and gate plan. The gate executes reviewed PR code with the gate
 account's access, so use a trusted gate host and keep deployment credentials
 under the owner's control. Use the [merge train](docs/merge-train.md) when a
 project needs hosted isolation.
+
+### Publish the tested candidate
+
+```sh
+agent-kit integrate publish RUN_ID --dry-run
+agent-kit integrate publish RUN_ID --request DELIVERABLE
+agent-kit integrate publish RUN_ID --approval DELIVERABLE/q-N --apply
+```
+
+Request on an active Work Board deliverable. Answers route to the Paseo caller
+or, from an ordinary shell, to the deliverable's assigned agent. The request
+records the repository, base ref and SHA, run ID, ordered PR heads, tested
+candidate SHA and plan digests. The project owner chooses **Approve** on that
+question in Work Board. Use the returned `DELIVERABLE/q-N` reference on apply
+or pass it to the dry run to check the approval. A dry run performs read-only
+checks and leaves the board and remote refs untouched.
+
+Apply rebuilds the ordered merges, checks the gate receipt and current plan,
+and verifies that the live base, PR heads and reviews still match. It advances
+the base once to the tested descendant with an exact lease on the old base SHA.
+Reviews and PR heads can change between the final check and the push. The lease
+protects the base, and the push remains pinned to the reviewed commits.
+
+If GitHub rejects the update, check the branch rules or use the merge train.
+The helper stops after the rejected push. It performs no force retry or
+per-PR merge fallback.
+
+## Deploy an approved SHA
+
+Declare a target in the project's canonical, owner-managed overlay. The ref
+must be a full GitHub branch or tag ref. The command uses an argument array and
+runs directly from a clean, detached checkout at the approved commit.
+
+```toml
+[deploy.targets.production]
+ref = "refs/heads/main"
+argv = ["./ops/deploy"]
+```
+
+```sh
+agent-kit deploy production --sha FULL_SHA --dry-run
+agent-kit deploy production --sha FULL_SHA --request DELIVERABLE
+agent-kit deploy production --sha FULL_SHA --approval DELIVERABLE/q-N --apply
+```
+
+The dry run prints the effective command, target, SHA and approval status.
+The request uses the same owner confirmation flow as publication. Apply
+requires the live ref, target, SHA and command plan to match the approval
+exactly. The command runs in the operator's environment and can write to its
+temporary checkout. Apply is unavailable inside a project gate. Keep
+credentials outside agent-writable paths and out of overlay arguments.
+The kit leaves credential management to the operator.
+
+### Approval and recovery
+
+Both helpers require the guarded Work Board answer and its matching receipt
+for the exact typed request. Ordinary CLI answers, `--by` labels and chat
+messages cannot grant this approval. This is a local release-level guard
+against accidental actions. Anyone with the same OS user access can reproduce
+the guarded input or edit local state. A separate owner-account boundary is
+future work after 1.0.
+
+Apply consumes the approval and records a started attempt in one Work Board
+transaction before pushing or running the deploy command. The attempt shows
+the recorded outcome and exit status under that question. An interrupted or
+uncertain attempt keeps the approval consumed. For publication, check the live
+base ref. For deploy, check the target system for effects from the interrupted
+command. Record the observed outcome by resolving the approval question
+(`agent-kit board resolve DELIVERABLE q-N --note "OBSERVED OUTCOME"`) before
+requesting fresh approval for another attempt on that target. The helpers
+never replay an attempt automatically.
 
 ## Verification
 

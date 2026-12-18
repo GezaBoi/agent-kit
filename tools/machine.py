@@ -136,6 +136,32 @@ def integration_config(overlay):
     return settings
 
 
+def deploy_targets(overlay):
+    import subprocess
+
+    if 'deploy' not in overlay:
+        return {}
+    settings = overlay['deploy']
+    if not isinstance(settings, dict) or settings.keys() != {'targets'}:
+        raise ValueError('deploy requires a targets table')
+    targets = settings['targets']
+    if not isinstance(targets, dict) or not targets:
+        raise ValueError('deploy.targets must declare at least one target')
+    for name, target in targets.items():
+        if (not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,99}', name)
+                or not isinstance(target, dict) or target.keys() != {'ref', 'argv'}):
+            raise ValueError('each deploy target needs a slug, ref and argv')
+        ref, argv = target['ref'], target['argv']
+        if (not isinstance(ref, str) or not ref.startswith(('refs/heads/', 'refs/tags/'))
+                or '\0' in ref or subprocess.run(['git', 'check-ref-format', ref],
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
+            raise ValueError('deploy ref must be a full Git branch or tag ref')
+        if (not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or '\0' in arg for arg in argv)
+                or not argv[0].strip()):
+            raise ValueError('deploy argv must be a nonempty array of command arguments')
+    return targets
+
+
 def disposable(data):
     """Extra repository-relative globs; defaults live in the janitor, never here."""
     return janitor_paths(data, 'disposable')

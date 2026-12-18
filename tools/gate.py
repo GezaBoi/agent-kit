@@ -197,7 +197,8 @@ def work(directory, lock):
             try:
                 with Path(step['log']).open('ab') as log:
                     result = subprocess.run(command, cwd=status['checkout'], stdin=subprocess.DEVNULL,
-                                            stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock,))
+                                            stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock,),
+                                            env={**os.environ, 'AGENT_KIT_GATE_ACTIVE': '1'})
                 code = result.returncode if result.returncode >= 0 else 128-result.returncode
                 if binding:
                     try:
@@ -244,6 +245,8 @@ def read_status(identifier):
         raise ValueError('invalid gate ID')
     path = run_root()/identifier/'status.json'
     status = json.loads(path.read_text())
+    if not isinstance(status, dict):
+        raise ValueError('invalid gate status record')
     if status['state'] in ('starting', 'running'):
         pid = status.get('pid')
         if not pid:

@@ -65,10 +65,16 @@ class IntegrationTests(unittest.TestCase):
         self.fake('git', f"""
 args = sys.argv[1:]
 if 'fetch' in args:
-    assert Path.cwd().name == 'candidate.git' and args.count('origin') == 1
+    assert Path.cwd().name in ('candidate.git', 'deploy.git') and args.count('origin') == 1
     args[args.index('origin')] = str(fixture/'remote.git')
-elif 'push' in args or 'ls-remote' in args:
-    raise SystemExit('unexpected integration transport')
+elif 'ls-remote' in args:
+    assert Path.cwd().name == 'repo' and args.count('origin') == 1
+    args[args.index('origin')] = str(fixture/'remote.git')
+elif 'push' in args:
+    assert Path.cwd().name == 'candidate.git' and args[args.index('--')+1] == {URL!r}
+    with (fixture/'pushes').open('a') as log:
+        log.write(json.dumps(args)+'\\n')
+    args[args.index('--')+1] = str(fixture/'remote.git')
 os.execv({GIT!r}, [{GIT!r}, *args])
 """)
         self.fake('gh', """
@@ -111,11 +117,43 @@ else:
         return subprocess.check_output([GIT, *args], cwd=cwd or self.repo, env=self.env, text=True,
                                        stderr=subprocess.PIPE).strip()
 
-    def cli(self, *args, code=0):
-        proc = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'integrate', *map(str, args)],
-                              cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=15)
+    def run_cli(self, *args, code=0, input=None):
+        proc = subprocess.run([sys.executable, str(ROOT/'sync.py'), *map(str, args)],
+                              cwd=self.repo, env=self.env, capture_output=True, text=True, input=input, timeout=25)
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc
+
+    def cli(self, *args, code=0):
+        return self.run_cli('integrate', *args, code=code)
+
+    def deliverable(self):
+        self.run_cli('board', 'add', 'Fixture reserved actions', '--deliverable', 'work')
+
+    def work_item(self):
+        return json.loads(self.run_cli('board', 'show', 'work', '--json').stdout)['item']
+
+    def owner(self):
+        return json.loads(self.run_cli('board', 'list', '--json').stdout)['project_owner']
+
+    def approve(self, reference, choice='Approve'):
+        deliverable, question = reference.split('/')
+        item = self.work_item()
+        payload = {'by': self.owner(), 'text': choice, 'delivery_plan': [
+            {'kind': 'primary', 'agentId': 'requester', 'workspaceId': 'fixture',
+             'title': 'Asker', 'message': choice},
+        ]}
+        result = self.run_cli('board', 'answer', deliverable, question, '--payload-stdin',
+                              '--repository-key', item['repository_key'], '--if-updated-at', item['updated_at'],
+                              '--json', input=json.dumps(payload))
+        return json.loads(result.stdout)
+
+    def configure_deploy(self, command, names=('production',)):
+        text = ''.join(f'\n[deploy.targets.{name}]\nref = "refs/heads/main"\n'
+                       f'argv = {json.dumps([sys.executable, "-c", command])}\n' for name in names)
+        (self.repo/'agent-kit.toml').write_text(text)
+
+    def deploy_cli(self, *args, target='production', sha=None, code=0):
+        return self.run_cli('deploy', target, '--sha', sha or self.base, *args, code=code)
 
     def configure(self, command):
         (self.repo/'agent-kit.toml').write_text(
@@ -195,6 +233,8 @@ else:
                 self.configure(command)
                 result = self.status(json.loads(self.cli('gate', 1).stdout))
                 self.assertEqual((result['gate']['state'], result['gate']['exit_code']), ('failed', code))
+                self.assertIn('requires a completed green',
+                              self.cli('publish', result['run_id'], '--dry-run', code=2).stderr)
                 self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=self.remote), self.base)
 
     def test_conflict_contained_heads_and_duplicate_numbers_stop_before_gate(self):
@@ -230,3 +270,173 @@ else:
         self.git('remote', 'set-url', 'origin', 'https://example.invalid/alpha/beta.git')
         self.assertIn('only one canonical github.com origin', self.cli('gate', 1, code=2).stderr)
         self.assertFalse((self.path/'calls').exists())
+
+    def test_publishes_only_the_ordered_approved_candidate(self):
+        _, review = self.pull(1, 'one', 'one')
+        self.pull(2, 'two', 'two')
+        self.configure('from pathlib import Path\nassert Path("one").exists() and Path("two").exists()')
+        self.deliverable()
+        run = self.status(json.loads(self.cli('gate', 2, 1).stdout))
+        publish = ('publish', run['run_id'])
+        dry = json.loads(self.cli(*publish, '--dry-run').stdout)
+        self.assertEqual(dry['approval_status'], 'required')
+        self.assertEqual(self.work_item()['questions'], [])
+        self.assertIn('requires --approval', self.cli(*publish, '--apply', code=2).stderr)
+        with (self.repo/'agent-kit.toml').open('a') as overlay:
+            overlay.write('\n[deploy.targets.production]\nref = "refs/heads/main"\nargv = ["true"]\n')
+        wrong = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(wrong)
+        self.assertIn('exact action plan', self.cli(*publish, '--approval', wrong, '--apply', code=2).stderr)
+        approval = json.loads(self.cli(*publish, '--request', 'work').stdout)['approval']
+        self.assertIn('current owner approval', self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
+        self.assertIn('through Work Board', self.run_cli('board', 'answer', 'work', approval.split('/')[1],
+                      '--text', 'Approve', code=2).stderr)
+        approved = self.approve(approval)
+        question = approved['question']
+        self.assertEqual(question['approval_subject'], dry['plan'])
+        schema = json.loads((ROOT/'schemas/work-board.schema.json').read_text())
+        Validator(schema).validate(approved, 'ItemResult')
+        self.assertIn('exact action plan', self.deploy_cli('--approval', approval, '--apply', code=2).stderr)
+
+        overlay_file = self.repo/'agent-kit.toml'
+        original_overlay = overlay_file.read_text()
+        overlay_file.write_text(original_overlay.replace('assert Path', 'assert True and Path'))
+        self.assertIn('effective gate plan changed', self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
+        overlay_file.write_text(original_overlay)
+
+        self.fixture_json('reviews', 1, [[review, {**review, 'id': 2, 'state': 'DISMISSED'}]])
+        self.assertIn('lacks a current exact-head approval',
+                      self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
+        self.fixture_json('reviews', 1, [[review]])
+        self.git('update-ref', 'refs/heads/main', self.pulls[2], cwd=self.remote)
+        self.assertIn('live base or PR refs changed', self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
+        self.git('update-ref', 'refs/heads/main', self.base, cwd=self.remote)
+        self.git('config', 'remote.origin.pushurl', 'https://github.com/alpha/other.git')
+        self.assertIn('exact GitHub fetch URL', self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
+        self.git('config', '--unset', 'remote.origin.pushurl')
+        self.assertFalse((self.path/'pushes').exists())
+
+        result = json.loads(self.cli(*publish, '--approval', approval, '--apply').stdout)
+        self.assertEqual(result['attempt']['state'], 'succeeded')
+        self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=self.remote), run['candidate'])
+        self.assertEqual(self.git('log', '-2', '--first-parent', '--format=%s', 'refs/heads/main', cwd=self.remote),
+                         'Merge PR #1\nMerge PR #2')
+        self.assertIn(f'--force-with-lease=refs/heads/main:{self.base}',
+                      json.loads((self.path/'pushes').read_text()))
+        self.assertIn('already been consumed', self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
+        self.assertEqual(len((self.path/'pushes').read_text().splitlines()), 1)
+
+    def test_rejected_publication_attempt_is_spent_without_fallback(self):
+        self.pull(1, 'one', 'one')
+        self.configure('pass')
+        self.deliverable()
+        run = self.status(json.loads(self.cli('gate', 1).stdout))
+        publish = ('publish', run['run_id'])
+        approval = json.loads(self.cli(*publish, '--request', 'work').stdout)['approval']
+        self.approve(approval)
+        hook = self.remote/'hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o700)
+        self.assertIn('use the merge train', self.cli(*publish, '--apply', '--approval', approval, code=2).stderr)
+        self.assertEqual(self.work_item()['questions'][0]['approval_attempt']['state'], 'rejected')
+        self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=self.remote), self.base)
+        self.assertIn('already been consumed', self.cli(*publish, '--apply', '--approval', approval, code=2).stderr)
+        self.assertEqual(len((self.path/'pushes').read_text().splitlines()), 1)
+
+    def test_deploy_requires_exact_unspent_owner_decision_and_receipt(self):
+        self.deliverable()
+        self.pull(1, 'one', 'one')
+        command = ('import os, subprocess\nfrom pathlib import Path\n'
+                   'assert Path("base").read_text() == "base\\n"\n'
+                   f'assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == {self.base!r}\n'
+                   'with (Path(os.environ["FIXTURE"])/"deployed").open("a") as log: log.write("ran\\n")')
+        self.configure_deploy(command, ('production', 'staging'))
+        self.assertEqual(json.loads(self.deploy_cli('--dry-run').stdout)['approval_status'], 'required')
+        self.assertEqual(self.work_item()['questions'], [])
+        self.assertFalse((self.path/'deployed').exists())
+        caller = self.env.pop('PASEO_AGENT_ID')
+        try:
+            approval = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        finally:
+            self.env['PASEO_AGENT_ID'] = caller
+        question = approval.split('/')[1]
+        self.assertIn('through Work Board', self.run_cli('board', 'answer', 'work', question,
+                      '--text', 'Approve', '--by', self.owner(), code=2).stderr)
+        self.assertIn('current owner approval', self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        self.approve(approval)
+        self.assertEqual(json.loads(self.deploy_cli('--dry-run', '--approval', approval).stdout)['approval_status'],
+                         'approved')
+        self.assertIn('exact action plan', self.deploy_cli('--apply', '--approval', approval, target='staging', code=2).stderr)
+        self.assertIn('exact action plan', self.deploy_cli('--apply', '--approval', approval, sha='f'*40, code=2).stderr)
+        self.configure_deploy(command+'\npass')
+        self.assertIn('exact action plan', self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        self.configure_deploy(command)
+        self.git('update-ref', 'refs/heads/main', self.pulls[1], cwd=self.remote)
+        self.assertIn('live deploy ref does not resolve',
+                      self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        self.git('update-ref', 'refs/heads/main', self.base, cwd=self.remote)
+        self.env['AGENT_KIT_GATE_ACTIVE'] = '1'
+        self.assertIn('cannot apply from a project gate',
+                      self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        self.env.pop('AGENT_KIT_GATE_ACTIVE')
+        board_file = (self.path/'state/agent-kit/board'/f'{self.work_item()["repository_key"]}.json')
+        original = board_file.read_text()
+        saved = json.loads(original)
+        saved['items']['work']['delivery_receipts'][0].pop('approval_binding')
+        board_file.write_text(json.dumps(saved))
+        self.assertIn('no matching guarded', self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        board_file.write_text(original)
+        self.assertFalse((self.path/'deployed').exists())
+        result = json.loads(self.deploy_cli('--apply', '--approval', approval).stdout)
+        self.assertEqual(result['attempt']['state'], 'succeeded')
+        self.assertIn('already been consumed', self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        self.assertEqual((self.path/'deployed').read_text().splitlines(), ['ran'])
+        revoked = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(revoked)
+        self.run_cli('board', 'resolve', 'work', revoked.split('/')[1], '--note', 'Approval withdrawn in fixture')
+        self.assertIn('needs a current owner approval', self.deploy_cli('--apply', '--approval', revoked, code=2).stderr)
+
+    def test_deploy_holds_one_target_and_keeps_failed_or_uncertain_attempts(self):
+        self.deliverable()
+        self.configure_deploy('import os, time\nfrom pathlib import Path\n'
+                              'root = Path(os.environ["FIXTURE"])\n'
+                              '(root/"running").touch()\n'
+                              'until = time.monotonic() + 15\n'
+                              'while not (root/"finish").exists() and time.monotonic() < until: time.sleep(.025)\n'
+                              'raise SystemExit(7)')
+        first = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        second = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(first)
+        self.approve(second)
+        command = [sys.executable, str(ROOT/'sync.py'), 'deploy', 'production', '--sha', self.base,
+                   '--apply', '--approval', first]
+        with subprocess.Popen(command, cwd=self.repo, env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as running:
+            try:
+                deadline = time.monotonic()+10
+                while not (self.path/'running').exists() and time.monotonic() < deadline:
+                    time.sleep(.025)
+                self.assertTrue((self.path/'running').exists())
+                self.assertEqual(self.work_item()['questions'][0]['approval_attempt']['state'], 'started')
+                self.assertIn('another attempt is active',
+                              self.deploy_cli('--apply', '--approval', second, code=2).stderr)
+            finally:
+                (self.path/'finish').touch()
+            result, error = running.communicate(timeout=10)
+        self.assertEqual(running.returncode, 7, error)
+        self.assertEqual(json.loads(result)['attempt']['state'], 'failed')
+        self.configure_deploy('import os, signal; os.kill(os.getpid(), signal.SIGTERM)')
+        interrupted = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(interrupted)
+        self.assertIn('interrupted', self.deploy_cli('--apply', '--approval', interrupted, code=2).stderr)
+        self.assertEqual(self.work_item()['questions'][-1]['approval_attempt']['state'], 'uncertain')
+        replacement = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(replacement)
+        self.assertIn('reconcile the earlier attempt',
+                      self.deploy_cli('--apply', '--approval', replacement, code=2).stderr)
+        self.run_cli('board', 'resolve', 'work', interrupted.split('/')[1], '--note', 'Reconciled in fixture')
+        self.configure_deploy('pass')
+        replacement = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(replacement)
+        self.assertEqual(json.loads(self.deploy_cli('--apply', '--approval', replacement).stdout)['attempt']['state'],
+                         'succeeded')

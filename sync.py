@@ -37,7 +37,7 @@ TOOL_COMMANDS = {
     'pr-watch': 'watch pull request checks and review',
     'run-quiet': 'log command output',
 }
-CURRENT_COMMANDS = {'gate', 'integrate', 'sync', 'registry', 'doctor', 'worktrees', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
+CURRENT_COMMANDS = {'gate', 'integrate', 'deploy', 'sync', 'registry', 'doctor', 'worktrees', 'link', 'setup', 'setup-orchestrator', 'release', 'usage', 'impeccable', 'merge-train',
                     '_impeccable-hook', '_impeccable-skill'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
@@ -576,7 +576,8 @@ def command_parser():
         'prune', help='list entries with a missing checkout and common Git directory')
     prune.add_argument('--apply', action='store_true', help='back up the registry and remove listed entries')
     sub.add_parser('gate', help='run or inspect a declared project gate')
-    sub.add_parser('integrate', help='gate or inspect one ordered GitHub PR batch')
+    sub.add_parser('integrate', help='gate, inspect or publish one ordered GitHub PR batch')
+    sub.add_parser('deploy', help='plan or execute a Work Board-approved deployment')
     sub.add_parser('release',help='plan or publish an approved release; release --help for options')
     sub.add_parser('merge-train',help='enable, disable, or inspect the merge-train gate')
     sub.add_parser('pr-size',help='report PR size; pr-size --help for options')
@@ -679,6 +680,9 @@ def main(argv=None):
     if args[:1] == ['integrate']:
         from tools.integration import main as integration_main
         return integration_main(args[1:])
+    if args[:1] == ['deploy']:
+        from tools.deploy import main as deploy_main
+        return deploy_main(args[1:])
     if args[:1] == ['release']:
         from tools.release import main as release_main
         return release_main(args[1:])

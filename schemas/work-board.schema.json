@@ -1178,6 +1178,9 @@
     "DeliveryReceipt": {
       "type": "object",
       "properties": {
+        "approval_binding": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
         "id": {
           "$ref": "#/$defs/Slug"
         },
@@ -2414,9 +2417,182 @@
         "lint_command"
       ]
     },
+    "ApprovalCommit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+    },
+    "ApprovalPull": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "head": {
+          "$ref": "#/$defs/ApprovalCommit"
+        }
+      },
+      "required": [
+        "number",
+        "head"
+      ]
+    },
+    "IntegratePublishSubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "integrate-publish"
+        },
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?![\\s\\S])"
+        },
+        "repository_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ref": {
+          "type": "string",
+          "pattern": "^refs/(?:heads|tags)/"
+        },
+        "plan_digest": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "run_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "base_sha": {
+          "$ref": "#/$defs/ApprovalCommit"
+        },
+        "pulls": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/ApprovalPull"
+          }
+        },
+        "candidate": {
+          "$ref": "#/$defs/ApprovalCommit"
+        },
+        "gate_plan_digest": {
+          "$ref": "#/$defs/RepositoryKey"
+        }
+      },
+      "required": [
+        "kind",
+        "repository_key",
+        "repository",
+        "repository_id",
+        "ref",
+        "plan_digest",
+        "run_id",
+        "base_sha",
+        "pulls",
+        "candidate",
+        "gate_plan_digest"
+      ]
+    },
+    "DeploySubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "deploy"
+        },
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?![\\s\\S])"
+        },
+        "repository_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ref": {
+          "type": "string",
+          "pattern": "^refs/(?:heads|tags)/"
+        },
+        "plan_digest": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "target": {
+          "$ref": "#/$defs/Slug"
+        },
+        "sha": {
+          "$ref": "#/$defs/ApprovalCommit"
+        }
+      },
+      "required": [
+        "kind",
+        "repository_key",
+        "repository",
+        "repository_id",
+        "ref",
+        "plan_digest",
+        "target",
+        "sha"
+      ]
+    },
+    "ApprovalSubject": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IntegratePublishSubject"
+        },
+        {
+          "$ref": "#/$defs/DeploySubject"
+        }
+      ]
+    },
+    "ApprovalAttempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "receipt_id": {
+          "$ref": "#/$defs/Slug"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+          "enum": [
+            "started",
+            "succeeded",
+            "failed",
+            "rejected",
+            "uncertain"
+          ]
+        },
+        "finished_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "exit_code": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "receipt_id",
+        "started_at",
+        "state"
+      ]
+    },
     "QuestionFields": {
       "type": "object",
       "properties": {
+        "approval_subject": {
+          "$ref": "#/$defs/ApprovalSubject"
+        },
+        "approval_attempt": {
+          "$ref": "#/$defs/ApprovalAttempt"
+        },
         "id": {
           "$ref": "#/$defs/Slug"
         },

@@ -2,6 +2,7 @@
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
 - Gate an ordered batch of reviewed GitHub PRs on one pinned integration candidate.
+- Publish a tested integration candidate or run a declared deployment with one exact Work Board owner approval.
 
 # 0.9.17
 
