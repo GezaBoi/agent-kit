@@ -8,6 +8,7 @@ import pwd
 import re
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -26,6 +27,8 @@ DELIVERY = 'reminder-delivery.lock'
 TARGET = 'reminder-target'
 INTERVAL = 60
 STARTUP_TIMEOUT = 5
+STARTUP_READY = b'R'
+STARTUP_ACCEPTED = b'A'
 
 
 def paseo_home(env):
@@ -77,18 +80,24 @@ def spawn(install, inherited=None, generation=None, *, module=MODULE):
     if inherited is None:
         subprocess.Popen(command, **options)
         return
-    reader, writer = os.pipe()
-    with os.fdopen(reader, 'rb', buffering=0) as ready:
-        with os.fdopen(writer, 'wb', buffering=0) as acknowledge:
-            command.extend((str(inherited), generation, str(acknowledge.fileno())))
-            process = subprocess.Popen(command, **options, pass_fds=(inherited, acknowledge.fileno()))
+    parent, child = socket.socketpair()
+    with parent, child:
+        command.extend((str(inherited), generation, str(child.fileno())))
+        process = subprocess.Popen(command, **options, pass_fds=(inherited, child.fileno()))
+        child.close()
         try:
-            readable, _, _ = select.select([ready], [], [], STARTUP_TIMEOUT)
-            if not readable:
-                raise ValueError('the successor Board reminder worker did not become ready in time')
-            if ready.read(1) != b'1':
+            deadline = time.monotonic() + STARTUP_TIMEOUT
+            readable, _, _ = select.select([parent], [], [], STARTUP_TIMEOUT)
+            if readable and parent.recv(1) != STARTUP_READY:
                 raise ValueError('the successor Board reminder worker exited before initializing')
+            if not readable or time.monotonic() >= deadline:
+                raise ValueError('the successor Board reminder worker did not become ready in time')
+            parent.sendall(STARTUP_ACCEPTED)
         except BaseException:
+            # Reject the successor before reaping it. Readiness may arrive
+            # after the deadline and before the kill reaches the child.
+            with suppress(OSError):
+                parent.shutdown(socket.SHUT_WR)
             # Reap the successor while the transfer still owns the worker lock.
             with suppress(ProcessLookupError):
                 process.kill()
@@ -139,18 +148,24 @@ def main():
     home = paseo_home(os.environ)
     with ExitStack() as worker:
         if len(sys.argv) > 1:
-            _, inherited, generation, ready = sys.argv
+            _, inherited, generation, channel = sys.argv
             fd = int(inherited)
             os.set_inheritable(fd, False)
             worker.enter_context(os.fdopen(fd, 'r+'))
             if not os.path.samestat(os.fstat(fd), (directory/WORKER).lstat()):
                 raise ValueError('inherited reminder lock does not belong to this Board')
-            with os.fdopen(int(ready), 'wb', buffering=0) as acknowledge:
-                os.set_inheritable(acknowledge.fileno(), False)
+            with socket.socket(fileno=int(channel)) as startup:
+                startup.set_inheritable(False)
                 if not active(directory, home, generation):
                     return
                 reminders.settings()
-                acknowledge.write(b'1')
+                startup.settimeout(STARTUP_TIMEOUT)
+                try:
+                    startup.sendall(STARTUP_READY)
+                    if startup.recv(1) != STARTUP_ACCEPTED:
+                        return
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    return
         else:
             with reminders.lock(directory, ADMISSION, blocking=True):
                 chosen = target(directory, home)

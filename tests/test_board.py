@@ -1096,6 +1096,93 @@ esac
         with worker.reminders.lock(directory, worker.WORKER) as held:
             self.assertTrue(held)
 
+    def test_reminder_handover_rejects_late_readiness_before_successor_can_deliver(self):
+        import shutil
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools import board_reminder_worker as worker
+
+        self.board('add', 'Fixture reminders')
+        self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue desk', '--check-in', '3d')
+        path = self.state_file().resolve()
+        home = self.env['PASEO_HOME']
+        initializing = self.base/'successor-initializing'
+        resume_startup = self.base/'resume-startup'
+        env = {**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1',
+               'FIXTURE_INITIALIZING': str(initializing), 'FIXTURE_RESUME_STARTUP': str(resume_startup)}
+        processes = []
+
+        def reap_workers():
+            for process in processes:
+                process.wait(timeout=5)
+
+        self.addCleanup(reap_workers)
+        self.addCleanup(self.board, 'reminders', '--stop-for', home, env=env)
+
+        successor = self.base/'successor'
+        shutil.copytree(ROOT/'tools', successor/'tools', ignore=shutil.ignore_patterns('__pycache__'))
+        module = successor/'tools'/'board_reminder_worker.py'
+        module.write_text(module.read_text().removesuffix('    main()\n') + '''
+    original_settings = reminders.settings
+
+    def pause_initialization():
+        Path(os.environ['FIXTURE_INITIALIZING']).touch()
+        while not Path(os.environ['FIXTURE_RESUME_STARTUP']).exists():
+            time.sleep(.025)
+        return original_settings()
+
+    reminders.settings = pause_initialization
+    main()
+''')
+        start_process = subprocess.Popen
+        boundary = {}
+
+        def expire_readiness(readers, _writers, _errors, timeout):
+            deadline = time.monotonic() + timeout
+            while not initializing.exists() and time.monotonic() < deadline:
+                time.sleep(.025)
+            self.assertTrue(initializing.exists())
+            data = json.loads(path.read_text())
+            wait = data['items']['work']['questions'][0]['outside_wait']
+            wait['next_check_in_at'] = '2020-01-01T00:00:00Z'
+            path.write_text(json.dumps(data))
+            boundary.update(channel=readers[0], board=path.read_bytes())
+            return [], [], []
+
+        def intercept_successor(*args, **kwargs):
+            process = start_process(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                processes.append(process)
+            if kwargs.get('cwd') == successor.resolve():
+                kill = process.kill
+
+                def verify_before_kill():
+                    # The deadline has passed. Let the real child finish and
+                    # write readiness before a signal can stop it.
+                    resume_startup.touch()
+                    try:
+                        self.assertEqual(process.wait(timeout=5), 0)
+                        self.assertEqual(boundary['channel'].recv(1), worker.STARTUP_READY)
+                        self.assertEqual(path.read_bytes(), boundary['board'])
+                        self.assertFalse(self.sends.exists())
+                    finally:
+                        kill()
+
+                process.kill = verify_before_kill
+            return process
+
+        with patch.dict(os.environ, env), patch.object(worker.subprocess, 'Popen', side_effect=intercept_successor):
+            worker.refresh(path.parent, ROOT, self.base)
+            selected = worker.target(path.parent, Path(home).resolve())
+            with patch.object(worker, 'select', SimpleNamespace(select=expire_readiness)):
+                with self.assertRaisesRegex(ValueError, 'did not become ready in time'):
+                    worker.refresh(path.parent, successor, self.base)
+            self.assertEqual(worker.target(path.parent, Path(home).resolve()), selected)
+
+        self.assertIn('check in with Venue desk', self.wait_for_sends(1)[0])
+        self.board('reminders')
+        self.assertEqual(len(self.sends.read_text().splitlines()), 1)
+
     def test_aged_owner_waits_send_one_digest_after_quiet_hours(self):
         self.board('add', 'Two approvals')
         for index, description in enumerate(('Approve delivery timing?', 'Approve the printed guide?')):
