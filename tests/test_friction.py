@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -158,14 +159,28 @@ class FrictionTests(unittest.TestCase):
         states={x['id']:x['state'] for x in store.items()}
         self.assertEqual(states,{'system':'open','once':'archived','recurring':'open','approved':'fix-agreed'})
     def test_concurrent_writers_merge_without_losing_events(self):
+        directory = self.base/'state/agent-kit/friction'
+        first_wave = Barrier(8, timeout=10)
+
+        def write(index):
+            if index < first_wave.parties:
+                first_wave.wait()
+            return self.add('--id','same','--occurrence-id',f'run-{index}','--lost-minutes','1')
+
+        self.assertFalse(directory.exists())
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(lambda i:self.add('--id','same','--occurrence-id',f'run-{i}','--lost-minutes','1'),range(24)))
+            list(pool.map(write, range(24)))
+        self.assertEqual((directory/'.directories').read_text().splitlines(),
+                         [json.dumps(str(directory.resolve()))])
         item=self.items()[0]
         self.assertEqual(item['count'],24); self.assertEqual(item['lost_minutes'],24)
-        paths=list((self.base/'state/agent-kit/friction').glob('*.jsonl'))
+        expected = {f'run-{index}' for index in range(24)}
+        self.assertEqual({row['id'] for row in item['occurrences']}, expected)
+        paths=list(directory.glob('*.jsonl'))
         events=[json.loads(x) for x in paths[0].read_text().splitlines()]
         self.assertEqual(len(events),24)
-        self.assertEqual(events[-1]['item']['count'],24)
+        self.assertEqual([event['item']['count'] for event in events], list(range(1, 25)))
+        self.assertEqual({event['item']['occurrences'][-1]['id'] for event in events}, expected)
         self.assertEqual(paths[0].stat().st_mode & 0o777,0o600)
     def test_table_import_preserves_cost_text_history_and_is_idempotent(self):
         table=self.base/'FRICTION.md'

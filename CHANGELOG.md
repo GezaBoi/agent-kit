@@ -1,3 +1,8 @@
+# Unreleased
+
+- Refresh the Work Board reminder worker after sync or release and stop isolated workers when smoke checks finish.
+- Keep each owner question’s review status as the linked wait moves between open questions.
+
 # 0.9.17
 
 - Start plain Work Board owner to-dos with the orchestrator, schedule them for Later, or mark them done from Queue and Waiting on you.

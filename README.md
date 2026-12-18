@@ -199,6 +199,16 @@ exact candidate commit printed in the release plan in a linked worktree.
 The plugin files must be clean. When you supply the ordered `--branch`
 arguments, the helper checks that they resolve to the checked-out candidate.
 
+Run Work Board smoke checks with a fixture `PASEO_HOME` and a separate fixture
+`XDG_STATE_HOME`. After capturing the screenshot, close the fixture clients and
+run the following from the candidate checkout with both fixture variables still
+exported. Continue to record the smoke after the command reports that the worker
+stopped. Keep the fixture directory until that check succeeds.
+
+```sh
+./agent-kit board reminders --stop-for "$PASEO_HOME"
+```
+
 ```sh
 agent-kit release v0.9.3 --record-smoke --screenshot /path/to/screenshot.png \
   --note "Paseo browser verified sidebar, agent and project routing"
@@ -219,6 +229,13 @@ even when an older registry entry points at a linked checkout. Private sync
 continues to materialize every existing worktree under the registry lock,
 including excluded files, and release runs doctor in each. The release operator's
 summary contains the private sync results and the shared adoption reminders.
+Sync selects the machine-local Work Board reminder worker from the synced pin
+when that version supports worker handover. The most recent successful sync
+to a compatible version selects the worker across all projects, including when
+you sync to an older compatible version. Release also refreshes the worker when
+the registry has only shared repositories or is empty. If the upgrade starts
+with the v0.9.17 release driver and has no private sync targets, a manual sync
+to the new release refreshes the worker.
 It sends no routine Paseo prompts. Shared repositories are reported as “adopt
 via your own flow” even when an approved or resumed plan contains them.
 Update shared copies

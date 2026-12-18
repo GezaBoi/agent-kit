@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import board_lint, board_outside, board_question_check, board_reminders, board_stale, preview
+from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, preview
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment
@@ -901,7 +901,10 @@ def parser():
         return cmd
 
     about_options(mutation('about', describe), edit=True)
-    command('reminders').add_argument('--wake', action='store_true', help='start background delivery for pending waits')
+    reminder_mode = command('reminders').add_mutually_exclusive_group()
+    reminder_mode.add_argument('--wake', action='store_true', help='start background delivery for pending waits')
+    reminder_mode.add_argument('--stop-for', metavar='PASEO_HOME', type=Path,
+                               help='stop background delivery for an isolated Paseo home')
     main_text(mutation('start', start), '--next')
     main_text(mutation('next', mark_next), '--next')
     blocker = mutation('block', block)
@@ -1392,7 +1395,7 @@ def reminders_pending(data, timestamp):
 
 def wake_reminders():
     try:
-        board_reminders.launch()
+        board_reminder_worker.launch()
     except OSError:
         print('agent-kit board: reminder worker unavailable. Run board reminders to retry.', file=sys.stderr)
 
@@ -1529,7 +1532,7 @@ def mutate(args, directory, root, common, repo):
                 handoff = extras.get('question') if args.verb == 'outside-answer' and args.handoff else None
                 changed, pending_checks = board_question_check.reconcile(
                     item, datetime.fromisoformat(stamp), board_question_check.timeout(), begin=triggers_check,
-                    confirmed_question=handoff['id'] if handoff else None)
+                    confirmed_question=handoff['id'] if handoff else None, before=before)
                 if changed and note is None:
                     note = 'Checked conflicting owner questions'
             if item['status'] in store.RUNNING:
@@ -1796,13 +1799,19 @@ def main(argv=None):
         directory = store.board_directory()
         timestamp = store.now()
         if args.verb == 'reminders':
-            if args.wake:
+            if args.stop_for is not None:
+                from sync import locations
+                board_reminder_worker.refresh(directory, None, locations()[1], stop_for=args.stop_for)
+                result = {'worker_stopped': True}
+            elif args.wake:
                 wake_reminders()
                 result = {'worker_requested': True}
             else:
                 result = board_reminders.run(directory)
             if args.json:
                 print(json.dumps(result))
+            elif args.stop_for is not None:
+                print('Board reminder worker stopped')
             elif args.wake:
                 print('Board reminder worker requested')
             else:

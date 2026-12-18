@@ -1049,6 +1049,26 @@ esac
                           return_value={'question_reminder_days': 4}):
             self.assertEqual(board_reminders.settings()[0], 4)
 
+    def test_reminder_handover_restarts_previous_install_if_successor_spawn_fails(self):
+        from unittest.mock import patch
+        from tools import board_reminder_worker as worker
+
+        self.board('add', 'Fixture reminders')
+        directory = self.state_file().parent.resolve()
+        home = Path(self.env['PASEO_HOME']).resolve()
+        prior = Path(worker.ROOT)
+        successor = self.base/'install'
+        successor.mkdir()
+        target = {'home': str(home), 'install': str(prior), 'selected': True, 'generation': 'prior'}
+        worker.write_target(directory, target)
+        with patch.dict(os.environ, {**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'}):
+            with patch.object(worker, 'spawn', side_effect=[OSError('fixture spawn failure'), None]) as spawn:
+                with self.assertRaisesRegex(OSError, 'fixture spawn failure'):
+                    worker.refresh(directory, successor, self.base)
+        self.assertEqual(worker.target(directory, home), target)
+        self.assertEqual(spawn.call_args_list[0].args[0], successor.resolve())
+        self.assertEqual(spawn.call_args_list[1].args, (prior,))
+
     def test_aged_owner_waits_send_one_digest_after_quiet_hours(self):
         self.board('add', 'Two approvals')
         for index, description in enumerate(('Approve delivery timing?', 'Approve the printed guide?')):
@@ -2117,6 +2137,43 @@ elif verb == 'logs':
         questions = self.board('show', 'work')['item']['questions']
         self.assertTrue(all('agent_check' not in row for row in questions))
         self.assertEqual(len(self.sends.read_text().splitlines()), 4)
+
+    def test_owner_checks_survive_alternating_linked_questions(self):
+        self.board('add', 'Two decisions')
+        for index in (1, 2):
+            self.board('ask', 'work', f'Decision {index}?')
+            self.board('with-owner', 'work', f'q-{index}')
+
+        def wait_on(index):
+            self.board('waiting', 'work', '--reason', 'Review', '--question', f'q-{index}')
+            return self.board('show', 'work')['item']['questions']
+
+        rows = wait_on(1)
+        self.assertNotIn('agent_check', rows[0])
+        self.assertEqual(rows[1]['agent_check']['reference'], 'q-1')
+        prompt = self.wait_for_sends(1)[0]
+        second_generation = prompt.split('--if-check ')[1].split('`')[0]
+        self.board('confirm', 'work', 'q-2', '--if-check', second_generation)
+
+        rows = wait_on(2)
+        self.assertEqual(rows[0]['agent_check']['reference'], 'q-2')
+        self.assertNotIn('agent_check', rows[1])
+        prompt = self.wait_for_sends(2)[1]
+        first_generation = prompt.split('--if-check ')[1].split('`')[0]
+        self.board('confirm', 'work', 'q-1', '--if-check', first_generation)
+
+        for index in (1, 2, 1, 2):
+            rows = wait_on(index)
+            self.assertNotIn('agent_check', rows[index-1])
+            self.assertEqual(rows[2-index]['agent_check']['state'], 'confirmed')
+            self.assertEqual(rows[2-index]['agent_check']['reference'], f'q-{index}')
+            self.board('check', '--stale')
+        self.assertEqual(len(self.sends.read_text().splitlines()), 2)
+
+        self.board('start', 'work', '--next', 'Update the discussion')
+        wait_on(1)
+        self.wait_for_sends(3)
+        self.assertIn('check changed', self.rejected('confirm', 'work', 'q-2', '--if-check', second_generation))
 
     def test_bad_optional_check_returns_visible_question_and_sweep_recovers(self):
         self.conflicting_questions()

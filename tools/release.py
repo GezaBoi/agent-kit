@@ -819,6 +819,12 @@ def execute(repo, plan, published, state, state_file, skip, rows, controller):
                 raise ReleaseError('rollout worktree identity changed')
             capture(repo, (str(ROOT/'agent-kit'), 'doctor', str(worktree)), action, output=False)
             rows[-1] = (action, 'passed')
+    if all(mode == 'shared' for _, _, mode, _ in plan['targets']):
+        action = 'Refresh Board reminders'
+        rows.append((action, 'failed'))
+        capture(repo, (str(repo/'agent-kit'), '_refresh-published-board-reminders', tag, commit),
+                action, output=False)
+        rows[-1] = (action, 'done')
     return True
 
 
