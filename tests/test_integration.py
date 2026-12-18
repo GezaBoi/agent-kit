@@ -1,4 +1,6 @@
+from contextlib import chdir, redirect_stderr
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,8 +10,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from board_schema_validation import InvalidValue, Validator
+
+from tools import deploy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -473,6 +478,37 @@ else:
         self.approve(replacement)
         self.assertEqual(json.loads(self.deploy_cli('--apply', '--approval', replacement).stdout)['attempt']['state'],
                          'succeeded')
+
+    def test_board_enumeration_failure_leaves_deploy_approval_unspent(self):
+        self.deliverable()
+        marker = self.path/'deployed'
+        self.configure_deploy(f'from pathlib import Path\nPath({str(marker)!r}).touch()')
+        approval = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(approval)
+        directory = (self.path/'state/agent-kit/board').resolve()
+        board_file = directory/f'{self.work_item()["repository_key"]}.json'
+        before = board_file.read_bytes()
+
+        def deny_board_scan(enumerate_directory):
+            def enumerate_path(path='.'):
+                if not isinstance(path, int) and Path(os.fsdecode(path)).resolve() == directory:
+                    raise PermissionError('fixture directory enumeration denied')
+                return enumerate_directory(path)
+            return enumerate_path
+
+        errors = io.StringIO()
+        with (chdir(self.repo), patch.dict(os.environ, self.env, clear=True), redirect_stderr(errors),
+              patch.object(os, 'listdir', deny_board_scan(os.listdir)),
+              patch.object(os, 'scandir', deny_board_scan(os.scandir)), self.assertRaises(SystemExit) as refused):
+            deploy.main(['production', '--sha', self.base, '--approval', approval, '--apply'])
+
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn('cannot enumerate Work Boards', errors.getvalue())
+        self.assertEqual(board_file.read_bytes(), before)
+        self.assertFalse(marker.exists())
+        applied = json.loads(self.deploy_cli('--apply', '--approval', approval).stdout)
+        self.assertEqual(applied['attempt']['state'], 'succeeded')
+        self.assertTrue(marker.exists())
 
     def test_deploy_recovery_spans_clones_and_ignores_supersession(self):
         original = self.repo

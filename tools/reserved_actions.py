@@ -232,9 +232,13 @@ class ApprovalBoard:
 
     def recovery_boards(self, current):
         yield current
-        for path in sorted(self.directory.glob('*.json')):
-            key = path.stem
-            if key == self.key or not store.REPO_KEY.fullmatch(key):
+        try:
+            names = sorted(os.listdir(self.directory))
+        except OSError:
+            raise ValueError('cannot enumerate Work Boards to verify reserved-action recovery') from None
+        for name in names:
+            key = name.removesuffix('.json')
+            if not name.endswith('.json') or key == self.key or not store.REPO_KEY.fullmatch(key):
                 continue
             try:
                 data = store.read_board(self.directory, key)
