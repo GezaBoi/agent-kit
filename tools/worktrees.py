@@ -1112,9 +1112,9 @@ def linked_row(repo, path, *, missing_link=False):
     path = Path(path).resolve()
     for row in worktrees(repo):
         if Path(row['worktree']).resolve() == path:
+            if missing_link and Path(row['worktree']) != path:
+                raise ValueError('registered worktree path is redirected through a symlink')
             if missing_link and path.is_dir() and not os.path.lexists(path/'.git'):
-                if Path(row['worktree']) != path:
-                    raise ValueError('registered worktree path is redirected through a symlink')
                 return row
             common = git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
             expected = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
@@ -1302,6 +1302,8 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
         common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()).resolve()
         info['repo'] = str(common)
         path = Path(original['worktree']).resolve()
+        if abandoned and Path(original['worktree']) != path:
+            raise ValueError('registered worktree path is redirected through a symlink')
         missing = abandoned and path.is_dir() and not os.path.lexists(path/'.git')
         metadata = missing_link_metadata(common, path) if missing else None
         initial_metadata = metadata
@@ -1315,7 +1317,7 @@ def archive_one(repo, original, args, *, base, kit, prs, extra, cwds, overlay,
 
         def inspect():
             check_directory_identity()
-            current = linked_row(common, path, missing_link=metadata is not None)
+            current = linked_row(common, path, missing_link=abandoned)
             if metadata is not None and (os.path.lexists(path/'.git')
                                          or missing_link_metadata(common, path) != metadata):
                 raise ValueError('worktree .git link or metadata changed before archive')
