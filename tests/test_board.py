@@ -625,9 +625,12 @@ esac
         self.agent_record('lead-full', status='running')
         active = onboarding()
         self.assertEqual(active['status'], 'active')
-        self.assertEqual(active['owner_waits'], [{'deliverable': 'review', 'for': 'Alex',
-                                                 'for_identity': {'kind': 'owner', 'name': 'Alex'},
-                                                 'reason': 'Choose reviewers', 'since': active['wait_since']}])
+        wait, = active['owner_waits']
+        self.assertEqual(wait, {'deliverable': 'review', 'for': 'Alex',
+                                'for_identity': {'kind': 'owner', 'name': 'Alex'},
+                                'reason': 'Choose reviewers', 'since': active['wait_since'],
+                                'default_check_in': True, 'interval_seconds': 86400,
+                                'next_check_in_at': (datetime.fromisoformat(wait['since']) + timedelta(days=1)).isoformat()})
         self.assertIn('running', self.rejected('goal', 'done', 'onboarding', '--as-owner'))
         self.board('done', 'work')
         self.assertEqual(onboarding()['status'], 'waiting_on_owner')
