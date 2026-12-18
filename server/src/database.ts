@@ -1,4 +1,4 @@
-import { authMigration, initialMigration } from './migrations.ts';
+import { authMigration, enrollmentMigration, initialMigration } from './migrations.ts';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { boardHasHandle } from './hygiene.ts';
 import { AuthStore } from './auth-store.ts';
@@ -65,6 +65,10 @@ export class BoardStore {
           await db.script(authMigration);
           await db.run('INSERT INTO migrations VALUES (2)');
         }
+        if (!await db.get('SELECT version FROM migrations WHERE version = 3')) {
+          await db.script(enrollmentMigration);
+          await db.run('INSERT INTO migrations VALUES (3)');
+        }
         await db.run('INSERT INTO erasure_key VALUES (1, ?) ON CONFLICT DO NOTHING', randomBytes(32).toString('hex'));
         return String((await db.get('SELECT key FROM erasure_key'))?.key);
       });
@@ -125,10 +129,16 @@ export class BoardStore {
     return this.#engine.transaction(true, async db => {
       await this.#admin(db, org, viewer);
       await this.#active(db, org, person);
+      const old = await db.get('SELECT role FROM org_members WHERE org = ? AND person = ?', org, person);
       await db.run(`
         INSERT INTO org_members VALUES (?, ?, ?) ON CONFLICT (org, person) DO UPDATE SET role = excluded.role
       `, org, person, role);
-      await db.run("INSERT INTO auth_events VALUES (?, ?, 'role_changed', ?)", org, viewer, person);
+      if (old?.role !== role) {
+        await db.run(`
+          INSERT INTO auth_events (org, person, action, target, happened_at, previous_role, resulting_role)
+          VALUES (?, ?, 'role_changed', ?, ?, ?, ?)
+        `, org, viewer, person, Date.now(), old?.role ?? null, role);
+      }
     });
   }
 
@@ -264,6 +274,7 @@ export class BoardStore {
       await db.run('DELETE FROM org_members WHERE org = ? AND person = ?', org, retired);
       await db.run('DELETE FROM auth_sessions WHERE org = ? AND person = ?', org, retired);
       await db.run('DELETE FROM auth_invites WHERE org = ? AND (person = ? OR issuer = ?)', org, retired, retired);
+      await db.run('UPDATE auth_enrollments SET person = ? WHERE org = ? AND person = ?', survivor, org, retired);
       await db.run('UPDATE accounts SET person = ? WHERE org = ? AND person = ?', survivor, org, retired);
       if (old?.name) await db.run('INSERT INTO aliases VALUES (?, ?, ?) ON CONFLICT DO NOTHING', org, retired, old.name);
       await db.run('UPDATE persons SET redirect = ?, name = NULL WHERE org = ? AND (id = ? OR redirect = ?)', survivor, org, retired, retired);
@@ -291,6 +302,7 @@ export class BoardStore {
       }
       await db.run('DELETE FROM auth_sessions WHERE org = ? AND person = ?', org, person.id);
       await db.run('DELETE FROM auth_invites WHERE org = ? AND (person = ? OR issuer = ?)', org, person.id, person.id);
+      await db.run('DELETE FROM auth_enrollments WHERE org = ? AND person = ?', org, person.id);
       await db.run('DELETE FROM accounts WHERE org = ? AND person = ?', org, person.id);
       await db.run(`
         DELETE FROM aliases WHERE org = ? AND person IN (SELECT id FROM persons WHERE org = ? AND (id = ? OR redirect = ?))

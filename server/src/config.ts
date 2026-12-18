@@ -9,6 +9,7 @@ export interface LoginConfig {
   scope: Scope;
   firstProvider: ProviderName;
   firstSubject: string;
+  existingOwner?: string;
   oidc?: ClientConfig & { issuer: URL };
   github?: ClientConfig;
   trustProxy: string[];
@@ -61,8 +62,12 @@ export async function configuration(env: NodeJS.ProcessEnv, flags: string[] = []
   const firstSubject = env.AGENT_KIT_FIRST_OWNER_SUBJECT;
   if ((firstProvider !== 'oidc' && firstProvider !== 'github') || !firstSubject?.trim() || firstSubject.length > 255 ||
       (firstProvider === 'github' && !/^[1-9]\d*$/.test(firstSubject))) throw new Error('first_owner_required');
+  const existingOwner = env.AGENT_KIT_EXISTING_OWNER_ID || undefined;
+  if (existingOwner !== undefined && (!existingOwner.trim() || existingOwner.length > 255)) {
+    throw new Error('invalid_existing_owner');
+  }
   const login: LoginConfig = {
-    origin, scope, firstProvider, firstSubject, trustProxy: readProxyRanges(env.AGENT_KIT_TRUST_PROXY),
+    origin, scope, firstProvider, firstSubject, existingOwner, trustProxy: readProxyRanges(env.AGENT_KIT_TRUST_PROXY),
   };
   const prefix = mode === 'cloudron' ? 'CLOUDRON_OIDC_' : 'AGENT_KIT_OIDC_';
   const issuer = env[prefix + 'ISSUER'];

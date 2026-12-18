@@ -108,7 +108,7 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
           await store.recordFailure(config.scope.org);
           return reply.code(403).send({ error: 'login_failed' });
         }
-        const session = await store.signIn(config.scope, identity, firstOwner, challenge.invite, now());
+        const session = await store.signIn(config.scope, identity, firstOwner, challenge.invite, now(), config.existingOwner);
         if (!session) return reply.code(403).send({ error: 'login_failed' });
         const prior = await viewer(request);
         if (prior) await store.revoke(prior.session);

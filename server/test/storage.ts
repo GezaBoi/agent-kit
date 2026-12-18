@@ -2,17 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 import pg from 'pg';
 import { BoardStore } from '../src/database.ts';
+import type { DatabaseConfig } from '../src/sql.ts';
 
 type Backend = 'sqlite' | 'postgres';
 const postgres = process.env.AGENT_KIT_TEST_POSTGRES_URL;
 export const backends: Backend[] = postgres ? ['sqlite', 'postgres'] : ['sqlite'];
 
-export async function openTestStore(t: TestContext, backend: Backend) {
-  if (backend === 'sqlite') {
-    const store = await BoardStore.open();
-    t.after(() => store.close());
-    return store;
-  }
+export async function testDatabase(t: TestContext, backend: Backend, sqlite = ':memory:'): Promise<DatabaseConfig> {
+  if (backend === 'sqlite') return { sqlite };
   if (!postgres) throw new Error('test PostgreSQL URL required');
   const pool = new pg.Pool({ connectionString: postgres });
   const schema = 'test_' + randomUUID().replaceAll('-', '');
@@ -23,8 +20,11 @@ export async function openTestStore(t: TestContext, backend: Backend) {
   });
   const url = new URL(postgres);
   url.searchParams.set('options', '-c search_path=' + schema);
-  const store = await BoardStore.open({ postgres: url.toString() });
-  // Close the store before the schema cleanup, including on assertion failures.
+  return { postgres: url.toString() };
+}
+
+export async function openTestStore(t: TestContext, backend: Backend) {
+  const store = await BoardStore.open(await testDatabase(t, backend));
   t.after(() => store.close());
   return store;
 }

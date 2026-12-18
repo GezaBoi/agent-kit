@@ -23,6 +23,6 @@ cloudron install --image registry.example.test/work-board:reviewed-version \
   --env AGENT_KIT_FIRST_OWNER_PROVIDER=oidc AGENT_KIT_FIRST_OWNER_SUBJECT=OWNER_SUBJECT
 ```
 
-Replace `OWNER_SUBJECT` with the exact OIDC subject of the approved first owner. Cloudron login alone does not grant application membership. Run the initial import using a synthetic board and the authenticated instructions in the self-hosting guide.
+Replace `OWNER_SUBJECT` with the exact OIDC subject of the approved first owner. Cloudron login alone does not grant application membership. For a pre-login database, supply the existing org, project and owner settings described in the self-hosting guide before the first sign-in. Run the initial import using a synthetic board and the authenticated instructions in the self-hosting guide.
 
 Use Cloudron's app backup and restore workflow for PostgreSQL and app storage. Test restoration into an isolated location before promoting real data. Back up before replacing the image and keep the previous reviewed image available.

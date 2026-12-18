@@ -67,3 +67,19 @@ export const authMigration = `
     org TEXT NOT NULL, person TEXT, action TEXT NOT NULL, target TEXT
   );
 `;
+
+export const enrollmentMigration = `
+  CREATE TABLE auth_enrollments (
+    org TEXT NOT NULL, provider TEXT NOT NULL, instance TEXT NOT NULL, subject TEXT NOT NULL,
+    person TEXT NOT NULL, method TEXT NOT NULL CHECK (method IN ('bootstrap', 'invite')),
+    enrolled_at BIGINT NOT NULL,
+    PRIMARY KEY (org, provider, instance, subject), FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE auth_bootstraps (org TEXT PRIMARY KEY REFERENCES orgs);
+  ALTER TABLE auth_events ADD COLUMN happened_at BIGINT;
+  ALTER TABLE auth_events ADD COLUMN previous_role TEXT;
+  ALTER TABLE auth_events ADD COLUMN resulting_role TEXT;
+  DELETE FROM auth_sessions;
+  DELETE FROM auth_challenges;
+  DELETE FROM auth_invites;
+`;

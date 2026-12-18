@@ -20,7 +20,7 @@ const boardURL = '/orgs/org-alpha/projects/project-beta/boards/machine-alpha';
 const cookies = (value: string | string[] | undefined) => Array.isArray(value) ? value : [value ?? ''];
 const client = { id: 'fixture-client', secret: 'fixture-client-secret' };
 
-async function authorize(app: FastifyInstance, provider: string, subject: string, invite?: string, badPKCE = false) {
+async function authorize(app: FastifyInstance, provider: string, subject: string, invite?: string, failure?: 'pkce' | 'nonce' | 'signature') {
   const start = await app.inject({
     method: invite ? 'POST' : 'GET', url: '/auth/' + provider + '/start',
     headers: { origin }, ...(invite ? { payload: { invite } } : {}),
@@ -29,7 +29,9 @@ async function authorize(app: FastifyInstance, provider: string, subject: string
   const auth = new URL(String(start.headers.location));
   assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
   auth.searchParams.set('mock_subject', subject);
-  if (badPKCE) auth.searchParams.set('code_challenge', digest('non-matching test verifier'));
+  if (failure === 'pkce') auth.searchParams.set('code_challenge', digest('non-matching test verifier'));
+  if (failure === 'nonce') auth.searchParams.set('mock_wrong_nonce', '1');
+  if (failure === 'signature') auth.searchParams.set('mock_wrong_signature', '1');
   const server = await fetch(auth, { redirect: 'manual' });
   assert.equal(server.status, 302);
   const browser = new URL(String(server.headers.get('location')));
@@ -72,7 +74,7 @@ test('OIDC and GitHub verify provider identity, enroll closed, and protect sessi
   const changedState = await authorize(app, 'oidc', 'fixture-owner');
   changedState.browser.searchParams.set('state', 'a'.repeat(43));
   assert.equal((await callback(app, changedState)).statusCode, 403);
-  assert.equal((await callback(app, await authorize(app, 'oidc', 'fixture-owner', undefined, true))).statusCode, 403);
+  assert.equal((await callback(app, await authorize(app, 'oidc', 'fixture-owner', undefined, 'pkce'))).statusCode, 403);
   const firstOwner = await authorize(app, 'oidc', 'fixture-owner');
   const signedIn = await callback(app, firstOwner);
   assert.equal(signedIn.statusCode, 303, signedIn.body);
@@ -112,7 +114,12 @@ test('OIDC and GitHub verify provider identity, enroll closed, and protect sessi
   assert.equal((await app.inject({ ...roleChange, headers: memberHeaders })).statusCode, 403);
   assert.equal((await app.inject({ ...roleChange, headers })).statusCode, 204);
   assert.equal((await app.inject({ ...upload, headers: memberHeaders })).statusCode, 200);
-  assert.equal(inspect.prepare("SELECT count(*) AS total FROM auth_events WHERE action = 'role_changed'").get()?.total, 1);
+  const roleEvent = inspect.prepare(`
+    SELECT happened_at, previous_role, resulting_role FROM auth_events WHERE action = 'role_changed'
+  `).get();
+  assert.ok(Number(roleEvent?.happened_at) > 0);
+  assert.equal(roleEvent?.previous_role, 'member');
+  assert.equal(roleEvent?.resulting_role, 'admin');
   const expired = (await app.inject({
     method: 'POST', url: '/invites', headers, payload: { name: 'expired member' },
   })).json();
@@ -188,4 +195,21 @@ test('unverified accounts need an invite for that same person before login', asy
   assert.equal((await store.auth.session(session, now))?.id, target);
   await store.deletePerson(scope.org, admin.id, target);
   assert.equal(await store.auth.session(session, now), undefined);
+});
+
+test('OIDC rejects incorrect nonce and signature before any owner can sign in', async t => {
+  const store = await BoardStore.open();
+  const mock = await startMock();
+  t.after(async () => { await mock.close(); await store.close(); });
+  const provider = await oidcProvider(new URL(mock.origin), client, true);
+  const login: LoginConfig = {
+    origin: new URL(origin), scope, firstProvider: 'oidc', firstSubject: 'fixture-owner', trustProxy: [],
+  };
+  const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, login, [provider]) });
+  t.after(() => app.close());
+  for (const failure of ['nonce', 'signature'] as const) {
+    const flow = await authorize(app, 'oidc', 'fixture-owner', undefined, failure);
+    assert.equal((await callback(app, flow)).statusCode, 403);
+  }
+  assert.equal((await callback(app, await authorize(app, 'oidc', 'fixture-owner'))).statusCode, 303);
 });

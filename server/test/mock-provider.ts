@@ -11,6 +11,7 @@ interface Pending {
   nonce: string;
   callback: string;
   client: string;
+  wrongSignature: boolean;
 }
 const pair = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...pair.publicKey.export({ format: 'jwk' }), kid: 'mock-key', alg: 'RS256', use: 'sig' };
@@ -29,7 +30,7 @@ export function mockHandler(issuer: () => string) {
         { alg: 'RS256', kid: 'mock-key' },
         { iss: issuer(), sub: pending.subject, aud: pending.client, nonce: pending.nonce, iat: now, exp: now + 120 },
       ].map(value => Buffer.from(JSON.stringify(value)).toString('base64url')).join('.');
-      return encoded + '.' + sign('sha256', Buffer.from(encoded), pair.privateKey).toString('base64url');
+      return encoded + '.' + sign('sha256', Buffer.from(encoded), pair.privateKey).toString('base64url').replace(/^./, first => pending.wrongSignature ? (first === 'A' ? 'B' : 'A') : first);
     }
     if (url.pathname === '/.well-known/openid-configuration') {
       return json({
@@ -45,7 +46,9 @@ export function mockHandler(issuer: () => string) {
       const p = url.searchParams;
       const callback = p.get('redirect_uri')!;
       codes.set(code, {
-        subject: p.get('mock_subject') ?? 'fixture-owner', nonce: p.get('nonce') ?? '',
+        subject: p.get('mock_subject') ?? 'fixture-owner',
+        nonce: p.has('mock_wrong_nonce') ? 'wrong-nonce' : p.get('nonce') ?? '',
+        wrongSignature: p.has('mock_wrong_signature'),
         challenge: p.get('code_challenge') ?? '', callback, client: p.get('client_id') ?? '',
       });
       const redir = new URL(callback);
