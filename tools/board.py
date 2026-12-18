@@ -572,7 +572,8 @@ def discuss(item, args, stamp, by):
         wait = item['owner_wait']
         if (store.question_state(question) != 'with_owner'
                 and (item['claim'] or not wait or wait.get('question_id') != question['id']
-                     or wait['for'].casefold() not in (args.project_owner.casefold(), args.viewer.casefold()))):
+                     or not (store.owner_wait_matches(wait, args.project_repository, args.project_owner)
+                             or store.owner_wait_matches(wait, args.project_repository, args.viewer)))):
             raise ValueError('this question is not waiting for the owner')
         linked = wait if wait and wait.get('question_id') == question['id'] else None
         if store.scheduled_projection(datetime.fromisoformat(stamp), question, linked)['scheduled']:
@@ -1504,6 +1505,7 @@ def mutate(args, directory, root, common, repo):
     if plan and (not expected or not args.if_updated_at):
         raise ValueError('delivery plans require repository and revision guards')
     args.project_owner = repo['project_owner']
+    args.project_repository = repo
     date = getattr(args, 'not_before', None)
     args.schedule = store.not_before_fields(date, root, common) if date is not None else {}
     by, owner, role, label = actor_context(args)

@@ -117,13 +117,22 @@ def state_home():
     return Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state').expanduser()
 
 
-def identity(cwd):
+def identity(cwd, *, deadline=None):
     # Use separate invocations so a newline in a path doesn't split the fields.
-    root = git(cwd, 'rev-parse', '--show-toplevel')
-    common = git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    root = git(cwd, 'rev-parse', '--show-toplevel', timeout=git_probe_timeout(deadline))
+    common = git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir', timeout=git_probe_timeout(deadline))
     if not root or not common:
         raise ValueError('run board from a Git worktree or use board list --all')
     return Path(root).resolve(), Path(common).resolve()
+
+
+def git_probe_timeout(deadline):
+    if deadline is None:
+        return 3
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError('repository lookup deadline exceeded')
+    return min(3, remaining)
 
 
 def repository_key(common):
@@ -519,9 +528,9 @@ def optional_json(path):
     return {}, None
 
 
-def same_repository(path, key):
+def same_repository(path, key, *, deadline=None):
     try:
-        _, common = identity(path)
+        _, common = identity(path, deadline=deadline)
         return repository_key(common) == key
     except (ValueError, OSError, subprocess.TimeoutExpired):
         return False
@@ -790,7 +799,7 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         linked = next((row for row in item['questions'] if row['id'] == reference), None)
         if linked is not None and linked['answer'] is not None:
             status = item['status'] = 'blocked' if item['blockers'] else 'planned'
-            if linked.get('resolution') is not None or (merged_wait and merged_wait(item, owner_wait)):
+            if linked.get('resolution') is not None or (merged_wait and merged_wait(owner_wait)):
                 item['owner_wait'] = None
             else:
                 answered_wait = reference

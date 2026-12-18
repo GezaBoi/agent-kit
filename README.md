@@ -772,6 +772,8 @@ or a known outside person. Use display names for outside people and keep
 contact details out of the Board. A linked answer moves the item to
 **Answered, agent to act**. Resolving the question, starting the work, or
 confirming that its linked PR merged clears the follow-up.
+Include a PR URL or a reference such as `PR #42` in the wait reason when
+that PR completes the work covered by the question.
 
 Close replaced work with `board block DELIVERABLE --superseded-by REPLACEMENT
 --reason "Why it was replaced"` or use `--superseded-by-question q-N` to reference

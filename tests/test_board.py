@@ -293,6 +293,37 @@ printf '{"state":"%s"}' "$BOARD_TEST_PR_STATE"
         self.assertNotIn('answered_wait', merged['derived'])
         self.assertNotIn('answered_wait_count', self.board('goal', 'list', env=merged_env)['goals'][0])
 
+        self.board('start', 'work', '--next', 'Review the next change')
+        self.board('link', 'work', '--pr', json.dumps(
+            {'number': 42, 'url': 'https://github.com/owner/project/pull/42', 'ci': None, 'review': None}))
+        later = self.board('ask', 'work', 'When should the new work begin?')['question']['id']
+        self.board('waiting', 'work', '--question', later, '--reason', 'Choose the start date')
+        self.board('answer', 'work', later, '--text', 'Friday')
+        unrelated = self.board('show', 'work', env=merged_env)['item']
+        self.assertEqual(unrelated['derived']['answered_wait'], later)
+
+    def test_answered_wait_repository_probe_respects_read_budget(self):
+        import shutil
+
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Which approach works?')['question']['id']
+        self.board('waiting', 'work', '--question', question, '--reason', 'Review PR #42')
+        self.board('answer', 'work', question, '--text', 'Proceed')
+        real_git = shutil.which('git', path=self.env['PATH'])
+        shim = self.bin/'git'
+        shim.write_text('''#!/bin/sh
+case "$*" in
+    *--show-toplevel*) exec sleep 4 ;;
+esac
+exec "$BOARD_TEST_REAL_GIT" "$@"
+''')
+        shim.chmod(0o700)
+        started = time.monotonic()
+        item = self.board('list', '--all', cwd=self.base, env={**self.env, 'BOARD_TEST_REAL_GIT': real_git}
+                          )['repositories'][0]['items'][0]
+        self.assertLess(time.monotonic() - started, 2.8)
+        self.assertEqual(item['derived']['answered_wait'], question)
+
     def test_superseded_deliverable_leaves_blocked_rollup_and_can_reopen(self):
         self.board('goal', 'create', 'Delivery', '--id', 'delivery')
         self.board('add', 'Old work', '--deliverable', 'older', '--goal-id', 'delivery')
@@ -843,6 +874,23 @@ esac
         wait['for'] = 'Other'
         path.write_text(json.dumps(data))
         self.assertIn('unknown_wait_recipient', {row['code'] for row in self.board('lint')['findings']})
+
+    def test_owner_alias_linked_question_can_start_discussion(self):
+        overlay = self.repo/'agent-kit.toml'
+        overlay.write_text(overlay.read_text()+'\n[work_board]\nowner_aliases = ["AlphaLogin"]\n')
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Review the approach?')['question']['id']
+        item = self.board('waiting', 'work', '--question', question, '--for', 'AlphaLogin',
+                          '--reason', 'Review the approach')['item']
+        payload = json.dumps({'by': 'Alex', 'delivery_plan': [
+            {'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+             'title': 'Orchestrator', 'message': 'Discuss the approach.'},
+        ]})
+        discussion = self.board('discuss', 'work', question, '--payload-stdin',
+                                '--repository-key', item['repository_key'],
+                                '--if-updated-at', item['updated_at'], input=payload)['question']
+        self.assertEqual(discussion['id'], question)
+        self.assertIsNone(discussion['answer'])
 
     def test_outside_wait_rejects_contact_handles_without_writing(self):
         self.board('add', 'Work', '--deliverable', 'work')
@@ -1743,6 +1791,9 @@ elif verb == 'logs':
         finding, = [row for row in self.board('lint')['findings'] if row['code'] == 'parked_for_owner']
         self.assertEqual(finding['goal_id'], 'example')
         self.assertFalse(any('board ask' in fix for fix in finding['fixes']))
+        self.board('waiting', 'work', '--question', question['id'], '--reason', 'Approve this')
+        self.board('answer', 'work', question['id'], '--text', 'Proceed')
+        self.assertNotIn('parked_for_owner', {row['code'] for row in self.board('lint')['findings']})
 
     def test_lint_does_not_ask_for_existing_owner_question(self):
         self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Owner to approve the plan')

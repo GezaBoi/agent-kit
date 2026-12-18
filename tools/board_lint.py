@@ -42,11 +42,8 @@ class PullRequests:
         self.unavailable = 0
         self.deadline = deadline
 
-    def merged_wait(self, item, wait):
+    def merged_wait(self, wait):
         references = list(pr_references(wait, include_bare=False))
-        if not references and (pr := item['pr']):
-            if match := PR_URL.fullmatch(pr['url']):
-                references = [('github.com/' + match[1].lower(), int(match[2]))]
         return bool(references) and all(self.get(repo, number)[1] == 'MERGED'
                                         for repo, number in references)
 
@@ -54,7 +51,8 @@ class PullRequests:
         if self.deadline is not None and monotonic() >= self.deadline:
             return repository, None
         if self.verified is None:
-            self.verified = self.cwd.is_absolute() and store.same_repository(self.cwd, self.repository_key)
+            self.verified = self.cwd.is_absolute() and store.same_repository(
+                self.cwd, self.repository_key, deadline=self.deadline)
             if self.verified:
                 try:
                     budget = self.deadline - monotonic() if self.deadline is not None else 3
@@ -171,8 +169,15 @@ def goal_findings(goal, items, repository):
     owner_party = r'\b(?:owner|' + re.escape(owner) + r')\b(?!-\w)'
     owner_action = owner_party + r"(?:['’]s)?(?:\s*[:—-]|\s+(?:to|needs? to|must|should)\b)"
     parked = goal['parked']
-    owner_waits = [item for item in active if item['owner_wait']
-                   and store.owner_wait_matches(item['owner_wait'], repository, owner)]
+    owner_waits = []
+    for item in active:
+        wait = item['owner_wait']
+        if not wait or not store.owner_wait_matches(wait, repository, owner):
+            continue
+        reference = wait.get('question_id')
+        if not reference or any(question['id'] == reference and store.question_state(question) in store.OPEN_QUESTIONS
+                                and not board_outside.active(question) for question in item['questions']):
+            owner_waits.append(item)
     pending = [(item['deliverable'], question) for item in active for question in item['questions']
                if (state := store.question_state(question)) in store.OPEN_QUESTIONS
                and not board_outside.active(question)
