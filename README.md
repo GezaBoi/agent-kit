@@ -192,7 +192,7 @@ number from 1 to 120 to override the per-check limit. Each deadline starts when
 its command launches after scheduler admission. On timeout, the worker
 terminates the command's process group and reports its runtime separately
 from the wait for the gate worker to start. The limit and setting are implemented
-by the published gate controller, and an apply resumed from a journal keeps its
+by the selected gate controller, and an apply resumed from a journal keeps its
 original controller. Release records the tested tree in a release
 commit, creates the local tag, then pushes the exact commit to main and the tag in
 one atomic, non-forced push. Origin must support atomic pushes.

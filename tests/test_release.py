@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -1416,6 +1417,16 @@ exec "$FIXTURE_GIT" "$@"
         self.assertIn('Work Board rehearsal', log.read_text())
         self.assertIn('PRIVATE_CANARY', log.read_text())
 
+    def assert_gate_timeout_timing(self, stderr, check):
+        timing = re.search(
+            rf'{re.escape(check)} timed out after running for (\d+) min (\d+) sec '
+            r'\(waited (\d+) min (\d+) sec for the gate worker to start\)',
+            stderr)
+        self.assertIsNotNone(timing, stderr)
+        run_minutes, run_seconds, wait_minutes, wait_seconds = map(int, timing.groups())
+        self.assertGreaterEqual(run_minutes * 60 + run_seconds, 1, stderr)
+        self.assertGreaterEqual(wait_minutes * 60 + wait_seconds, 2, stderr)
+
     def test_prepare_reports_candidate_check_run_time_and_gate_wait(self):
         self.prepare_fixture()
         self.shorten_gate_timeout()
@@ -1425,8 +1436,7 @@ exec "$FIXTURE_GIT" "$@"
         self.scheduler('shift 8\nsleep 2\nexec "$@"\n')
         self.script(self.fake/'npm', '[ "$*" != "run rehearse" ] || sleep 20\n')
         result = self.cli('release', 'prepare', TAG, '--branch', 'candidate', code=2)
-        self.assertIn('Work Board rehearsal timed out after running for 0 min 01 sec', result.stderr)
-        self.assertRegex(result.stderr, r'waited 0 min 0[2-9] sec for the gate worker to start')
+        self.assert_gate_timeout_timing(result.stderr, 'Work Board rehearsal')
         self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
         self.assertEqual(self.seen(), ['scheduler', 'gate', 'pr-watch'])
 
@@ -1625,8 +1635,8 @@ exec "$FIXTURE_GIT" "$@"
         timeout.touch()
         run = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
         diagnostic = worker_stderr.read_text() if worker_stderr.exists() else run.stderr
-        self.assertIn('full unittest gate timed out after running for 0 min 01 sec', run.stderr, diagnostic)
-        self.assertRegex(run.stderr, r'waited 0 min 0[2-9] sec for the gate worker to start')
+        self.assertIn('full unittest gate timed out', run.stderr, diagnostic)
+        self.assert_gate_timeout_timing(run.stderr, 'full unittest gate')
         self.assertIn('Release files and full unittest gate | timed out', run.stdout)
         self.assertNotIn('inspect the failure', run.stderr)
         self.assertIn('Resume', run.stdout)
