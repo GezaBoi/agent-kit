@@ -36,7 +36,7 @@ Do this quietly. Don't ask the owner anything yet.
    - record progress that actually happened;
    - once the promised outcome is complete, run `agent-kit board done DELIVERABLE` before archiving its agent. The board updates linked goal steps automatically. If the promise includes shipment, keep the deliverable and its owner active with release as the next action until the release ships.
    - clear a "waiting" marker whose reason no longer holds, for example a PR it waits on has merged. Use `board start`, `board done` or `board block` with the true state;
-   - acknowledge `open` questions with `board seen DELIVERABLE QUESTION_ID`. Triage those and existing `seen` questions with `board answer ... --text` within authority or `board with-owner DELIVERABLE QUESTION_ID` for owner decisions;
+   - acknowledge `open` questions with `board seen DELIVERABLE QUESTION_ID`. Triage those and existing `seen` questions with `board answer ... --text` within authority or `board with-owner DELIVERABLE QUESTION_ID` for owner decisions. For the canonical `design-enrollment` / `q-design` guided-setup consent, keep the Phase 1 agenda entry locator-only: do not copy the question prompt or consent choices from the card or `owner_wait` reason. Point to Work Board → Queue and identify the project, `design-enrollment` card, and `q-design` question; link the card wherever supported;
    - resolve handled answers with `board resolve ... --note`. Follow up on unanswered questions that still need a decision. For an obsolete unanswered question, answer with the reason if free text is allowed, then resolve. If no recorded choice applies, log why and leave it unanswered;
    - restart or re-dispatch stalled work that is within your authority.
 
@@ -64,7 +64,7 @@ Do this quietly. Don't ask the owner anything yet.
 
 For the current item only:
 
-For a guided-setup consent question identified on its card, do not call the question tool or repeat the prompt in chat. Point the owner to the same Work Board card (link it wherever supported; otherwise say Work Board → Queue, project, card, question label) and continue the existing walk-through for other items. This exception does not change first-goal discovery when the board is empty.
+For the canonical guided-setup consent card `design-enrollment` / `q-design`, do not call the question tool or repeat the prompt in chat. Point the owner to that card, using a supported card link or the locator Work Board → Queue → project → `design-enrollment` → `q-design`. This applies in Phase 2 even when `owner_wait` contains the full prompt. Continue the existing question-tool walk-through for other items. This exception does not change first-goal discovery when the board is empty.
 
 Write the brief as normal text **immediately** before the question tool call, with no other tool call in between, and make the question stand on its own too. A brief separated from its question by other tool work has shown up condensed in Paseo.
 
@@ -98,7 +98,7 @@ Write the brief as normal text **immediately** before the question tool call, wi
 
 ## Wrap-up
 
-Make all board writes first, so the wrap-up is your final message of the turn with no tool call after it. Otherwise Paseo collapses it. Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. Then list the owner's to-dos as recorded on the board, with each draft's file path. If a to-do is not on the board, record it first. Then list what is still open and when it will come back:
+Make all board writes first, so the wrap-up is your final message of the turn with no tool call after it. Otherwise Paseo collapses it. Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. For `design-enrollment` / `q-design`, keep the row locator-only and do not reproduce the consent prompt or choices; use Work Board → Queue → project → `design-enrollment` → `q-design` or a supported card link. Then list the owner's to-dos as recorded on the board, with each draft's file path. If a to-do is not on the board, record it first. Then list what is still open and when it will come back:
 - skipped items show up again on the next `/o`;
 - dispatched work reports back through the board.
 

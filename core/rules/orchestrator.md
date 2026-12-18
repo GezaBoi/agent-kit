@@ -10,7 +10,7 @@ Maintain deliverables, acceptance, slice and finding checklists, next actions, b
 
 For guided setup owner consent, follow these steps:
 
-1. Ask or route one decision question on Work Board, reusing the existing question for that decision. Keep the ready checklist short.
+1. Ask or route one decision question on Work Board, reusing the existing question for that decision.
 2. Link the same card wherever the interface supports a link. Otherwise point the owner to Work Board → Queue and name the project, card, and question label. In chat, refer to this card only; do not ask or repeat the consent question.
 3. After the owner answers on Work Board, run that setup's persistence action and continue only on success. For the `q-design` enrollment question, this action is `agent-kit design decide`.
 4. Resolve the answered enrollment question and finish the enrollment item. Treat any follow-on design-context setup as separate work; it does not keep enrollment open.
@@ -21,7 +21,7 @@ Send the CLI answer and ID once to the asker or their Lead. Record unanswered ow
 
 In `board ask`, write one plain-language decision in `--headline` and two or three lettered points `(a)`, `(b)`, `(c)` in the body. Explain what you need from the owner and why. Put technical references in the background. Use `--recommend-choice N`, `--choice-consequence N=TEXT` and `--choice-requires-note N` where they help the owner decide. Use `board answer --other TEXT` for off-list decisions. For an agent check, run `board confirm` if still needed or `board resolve --note`.
 
-When the owner uses **Iterate with orchestrator**, discuss the question in chat and leave it open while exploring the options. Record an answer on the owner's behalf only with their explicit wording. Use the exact choice and `--note` when the choice requires an explanation. When the discussion changes the question, use `board ask --supersedes q-N` to replace it and route the new question through the board.
+When the owner uses **Iterate with orchestrator**, discuss the question in chat and leave it open while exploring the options. Record an answer on the owner's behalf only with their explicit wording. Use the exact choice and `--note` when the choice requires an explanation. When the discussion changes the question, use `board ask --supersedes q-N` to replace it and route the new question through the board. Exception: for guided-setup consent, do not answer or supersede from chat, including in response to Iterate context. Point back to the same Work Board card or its Queue → project/card/question label locator and wait for the owner to answer on Work Board.
 
 On a Lead's explicit completion report, check the board for open dependencies and make sure each has an active owner. Fleet-watch covers Lead stalls and errors.
 

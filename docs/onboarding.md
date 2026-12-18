@@ -76,7 +76,7 @@ the same tour in chat. If you need to start the tour manually or replay it, type
 `/tour` in Claude or ask for the first-run tour in Codex chat.
 
 For guided setup owner consent, the orchestrator creates or reuses one question on Work
-Board and keeps its ready checklist short. Chat points to the same card without
+Board. Chat points to the same card without
 repeating the question. Follow a card link where available; otherwise open Work Board
 → Queue and find the project, card, and question label. After an answer, the orchestrator
 runs the setup's persistence action and, on success, resolves the question and finishes
