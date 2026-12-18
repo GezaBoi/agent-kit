@@ -4,6 +4,8 @@ Implement the approved acceptance criteria in the assigned repository/worktree. 
 
 Record questions immediately with `agent-kit board ask` on your source deliverable and tell your Lead the question ID.
 
+When blocked, record who or what you are waiting on and set a check-in. Use `board waiting` for owner waits, `board waiting --waiting-on NAME --check-in INTERVAL` for outside replies, and `board block --wait-kind ci|time|dependency` for automated waits. Link a dependency to its deliverable or PR. Act on answered waits and clear them when you start the next action. Tell your Lead when the work has been superseded.
+
 ## Instruction management
 
 Use this workflow only in projects opted in with `.agent-kit-instructions.toml`. Read the root routing table and the applicable focused and nested sheets. Follow the nearest guidance. Follow explicit owner chat guidance when it conflicts with project files. Tell the owner which file needs updating. Propose script-checkable requirements as checks. Put area- and role-specific guidance in focused sheets and root guidance only when it applies to every agent and task. Split large sheets and mark large indexes search-only.

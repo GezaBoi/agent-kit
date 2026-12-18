@@ -19,6 +19,10 @@ Writers retain display strings and local IDs. Structured actor references accomp
 
 Owner waits retain their `for` display label and can carry a `for_identity` reference. Repositories can expose `owner_aliases` for case-insensitive recipient matching. An answered linked wait can project `derived.answered_wait` with its question ID, and the goal can report `answered_wait_count`. A superseded item records its target, reason, timestamp and concrete actor in `superseded`. The item completes through the standard deliverable status.
 
+Typed blockers carry a kind, interval and due date. A dependency names a local deliverable or a PR on the repository origin. Its saved resolution and delivery dates let the reminder worker retry notification after the dependency is satisfied. Legacy text-only blockers project a fallback reason and check-in. Item projections expose `wait_reasons` and `needs_owner`; goals expose their reason and ownership counts.
+
+An outside person entry contains a display name and opaque ID. Contact details have no place in Board records or free text. The outside-answer shape reserves optional `answered_by`, `recorded_by`, and `source` with an opaque `message_ref`. The existing outside-answer command uses the recorded wait to establish the outside person and applies the answer to that wait alone.
+
 ## Reserved fields
 
 - `global_id` is opaque to readers. A future writer assigns a UUID or ULID independently of local slugs and paths. Existing local IDs remain in place. A legacy question’s projected compatibility ID is already in use and remains stable.

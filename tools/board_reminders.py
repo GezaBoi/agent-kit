@@ -4,15 +4,15 @@ from contextlib import contextmanager
 from datetime import time as clock, timedelta
 import fcntl
 from functools import cache
+from itertools import islice
 import os
 from pathlib import Path
 import stat
 import subprocess
-from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import board_outside, board_question_check, board_store as store, notifications
-from .agent_liveness import agent_directory, paseo_json, raw_record
+from . import board_lint, board_outside, board_question_check, board_waits, board_store as store, notifications
+from .agent_liveness import agent_directory, paseo_json, raw_record, read_agent_activity
 
 ORCHESTRATORS = {'orchestrator', 'project orchestrator', 'main orchestrator'}
 
@@ -57,6 +57,8 @@ def unanswered_since(item, question, timestamp):
 
 
 def candidate(item, question, timestamp, days):
+    if (wait := board_waits.owner_check_in(item)) and wait.get('question_id') == question['id']:
+        return None
     return unanswered_since(item, question, timestamp) if days and not question.get('_digest_for') else None
 
 
@@ -69,8 +71,12 @@ def ready(item, question, timestamp, days):
 
 
 def needs_worker(data, timestamp, days):
-    return any(board_outside.pending(item) or (days and any(candidate(item, q, timestamp, days)
-               for q in item['questions'])) for item in data['items'].values())
+    items = data['items'].values()
+    if any(any(board_waits.pending(item)) or (days and any(candidate(item, q, timestamp, days)
+           for q in item['questions'])) for item in items):
+        return True
+    activities = read_agent_activity((item.get('owner') for item in items), include_missing=True)
+    return any(orphan_notice(item, activities) for item in items)
 
 
 @contextmanager
@@ -142,62 +148,121 @@ def send(recipient, message, cwd):
         return 'unconfirmed'
 
 
+def project_orchestrator(repo, inspect):
+    """Fall back only to a unique, verified orchestrator in the same checkout."""
+    candidates = []
+    records = list(islice(agent_directory().glob('*/*.json'), 257))
+    if len(records) > 256:
+        return None
+    for path in records:
+        record = raw_record(path, path.stem) or {}
+        labels = record.get('labels')
+        if not isinstance(labels, dict) or store.text(labels.get('role')).casefold() not in ORCHESTRATORS:
+            continue
+        if candidate := inspect(path.stem):
+            cwd = candidate.get('cwd') or record.get('cwd')
+            if (isinstance(cwd, str) and Path(cwd).is_absolute() and not notifications.archived(candidate)
+                    and store.same_repository(Path(cwd), repo['repository_key'])):
+                candidates.append(path.stem)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def orphan_notice(item, activities):
+    issue = board_waits.ownership_issue(item, activities)
+    if not issue:
+        return None
+    owner = item.get('owner') or ''
+    activity = activities.get(owner) or {}
+    key = f"{owner}/{issue}/{activity.get('last_activity_at') or ''}"
+    return key if item.get('_orphan_notice') != key else None
+
+
+def notify_orphan(directory, repo, path, item, key, recipient):
+    if not recipient:
+        return False
+    root, common = path
+    slug = item['deliverable']
+    saved = store.read_board(directory, repo['repository_key'])
+    current = saved['items'].get(slug) if saved else None
+    if not current or current.get('owner') != item.get('owner') or current['status'] == 'done':
+        return False
+    if send(recipient, f'Work Board {slug} needs an owner. Assign an active agent to resume it.', root) != 'queued':
+        return False
+    with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
+        current = data['items'].get(slug)
+        if current and current.get('owner') == item.get('owner'):
+            current['_orphan_notice'] = key
+    return True
+
+
 def location(repo):
     root, common = store.identity(Path(repo['cwd']))
     return (root, common) if store.repository_key(common) == repo['repository_key'] else (None, None)
 
 
-def find_target(data, deliverable, identifier):
-    item = data['items'].get(deliverable)
-    if not item or item['status'] == 'done':
-        return item, None
-    if identifier is None:
-        return item, item
-    return item, next((row for row in item['questions'] if row['id'] == identifier), None)
-
-
-def check_in(directory, repo, path, deliverable, identifier, owner, seen):
-    root, common = path
-    due = board_outside.date(seen['next_check_in_at'])
-    owner = notifications.agent_id(owner)
-    has_owner = bool(owner and store.AGENT_ID.fullmatch(owner))
-    record = inspect_local(owner) if has_owner else None
-    status = 'no_agent' if not has_owner or notifications.archived(record) else 'unconfirmed'
-    token = uuid4().hex
-    with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
-        item, target = find_target(data, deliverable, identifier)
-        wait = board_outside.active(target) if target else None
-        timestamp = store.now()
-        if wait != seen or timestamp < due or notifications.agent_id(item.get('owner')) != owner:
-            return None
-        if has_owner and record is None:
-            wait['last_check_in'] = {'at': store.iso(timestamp), 'status': 'unconfirmed'}
-            return 'unconfirmed'
-        interval = timedelta(seconds=wait['interval_seconds'])
-        wait['next_check_in_at'] = store.iso(due + interval * ((timestamp - due) // interval + 1))
-        wait['last_check_in'] = {'at': store.iso(timestamp), 'status': status}
-        wait['_attempt'] = token
-    if status == 'no_agent':
-        return status
-    saved = store.read_board(directory, repo['repository_key'])
-    item, target = find_target(saved, deliverable, identifier) if saved else (None, None)
-    current = board_outside.active(target) if target else None
-    if not current or current.get('_attempt') != token:
+def reminder_row(item, kind, seen):
+    if not item:
         return None
-    same_owner = notifications.agent_id(item.get('owner')) == owner
-    if same_owner:
-        question = ' '+identifier if identifier else ''
-        status = send(owner, f'Work Board {deliverable}{question}: check in with {seen["person"]}. '
-                      'Record their reply on the Board or report the current status.', root)
+    return next((row for row_kind, row in board_waits.pending(item)
+                 if row_kind == kind and row == seen), None)
+
+
+def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merged):
+    root, common = path
+    timestamp = store.now()
+    stamp = store.iso(timestamp)
     with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
-        _, target = find_target(data, deliverable, identifier)
-        wait = board_outside.active(target) if target else None
-        if wait and wait.get('_attempt') == token:
-            if same_owner:
-                wait['last_check_in']['status'] = status
+        item = data['items'].get(deliverable)
+        row = reminder_row(item, kind, seen)
+        if row is None:
+            return None
+        target = data['items'].get(row.get('depends_on'))
+        completed = (target and target['status'] == 'done') or pr_merged
+        due = board_waits.check_in_at(row, item)
+        if completed and not row.get('resolved_at'):
+            row['resolved_at'] = stamp
+            if item['status'] == 'blocked' and all(entry.get('resolved_at') for entry in item['blockers']):
+                item.update(status='planned', updated_at=stamp, _status_at=stamp)
+            if goal := data['goals'].get(store.goal_id(item)):
+                goal['updated_at'] = stamp
+            store.record_activity(item, 'Dependency ready · ' + board_waits.blocker_subject(row), stamp, None)
+        elif due is None or timestamp < due:
+            return None
+        row['next_check_in_at'] = store.iso(timestamp + timedelta(minutes=15))
+        return item.get('owner'), dict(row)
+
+
+def deliver_check_in(directory, repo, path, deliverable, kind, seen, merged, route):
+    reserved = update_for_check_in(directory, repo, path, deliverable, kind, seen, merged)
+    if reserved is None:
+        return False
+    owner, reservation = reserved
+    recipient = route(owner, reservation.get('watcher'))
+    if not recipient:
+        return False
+    row = reservation
+    subject = row['for'] if kind == 'owner' else board_waits.blocker_subject(row)
+    if row.get('resolved_at'):
+        message = f'Work Board {deliverable} is ready after {subject} completed.'
+    else:
+        message = f'Work Board {deliverable} is due for a check-in on {subject}. Review the wait and update the Board.'
+    root, common = path
+    saved = store.read_board(directory, repo['repository_key'])
+    item = saved['items'].get(deliverable) if saved else None
+    if not reminder_row(item, kind, row) or item.get('owner') != owner:
+        return False
+    if send(recipient, message, root) != 'queued':
+        return False
+    now = store.now()
+    with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
+        current = reminder_row(data['items'].get(deliverable), kind, row)
+        if current:
+            if current.get('resolved_at'):
+                current['notified_at'] = store.iso(now)
             else:
-                target['outside_wait'] = seen
-    return status
+                interval = current.get('interval_seconds', board_waits.DEFAULT_CHECK_IN)
+                current['next_check_in_at'] = store.iso(now + timedelta(seconds=interval))
+    return True
 
 
 def reserve_digest(directory, repo, path, rows, timestamp, days):
@@ -251,11 +316,23 @@ def deliver_due(directory):
     pending = False
     digests = defaultdict(dict)
     check_ins = 0
+    outside_due = 0
     locate = cache(lambda key, cwd: location({'repository_key': key, 'cwd': cwd}))
     inspect = cache(inspect_local)
     labels = cache(local_agent_labels)
     local_server = cache(lambda: paseo_json(['status', '--json'], env=local_environment()).get('serverId'))
+    def route(owner, watcher):
+        candidate = notifications.agent_id(owner)
+        if recipient := orchestrator(candidate, inspect, labels, local_server):
+            return recipient
+        for identifier in (candidate, notifications.agent_id(watcher)):
+            if (record := inspect(identifier)) and not notifications.archived(record):
+                return identifier
+        return None
+
     for data in store.discovery(directory, on_error=lambda: None):
+        outside_due += sum(timestamp >= board_outside.date(wait['next_check_in_at'])
+                           for item in data['items'].values() for _, wait in board_outside.pending(item))
         if not needs_worker(data, timestamp, days):
             continue
         repo = data['repository']
@@ -273,12 +350,23 @@ def deliver_due(directory):
                 zone = ZoneInfo(project.get('owner_timezone', timezone))
             except (OSError, ValueError, AttributeError, ZoneInfoNotFoundError, TypeError):
                 pass
+        prs = board_lint.PullRequests(root, repo['repository_key'])
+        fallback = cache(lambda: project_orchestrator(repo, inspect))
+        activities = read_agent_activity((item.get('owner') for item in data['items'].values()), include_missing=True)
         for item in data['items'].values():
             deliverable = item['deliverable']
-            for identifier, wait in board_outside.pending(item):
-                if timestamp >= board_outside.date(wait['next_check_in_at']):
-                    status = check_in(directory, repo, (root, common), deliverable, identifier, item['owner'], wait)
-                    check_ins += status == 'queued'
+            if notice := orphan_notice(item, activities):
+                recipient = orchestrator(notifications.agent_id(item.get('owner')), inspect, labels, local_server)
+                check_ins += notify_orphan(directory, repo, (root, common), item, notice, recipient or fallback())
+            for kind, row in board_waits.pending(item):
+                due = board_waits.check_in_at(row, item)
+                target = data['items'].get(row.get('depends_on'))
+                completed = target and target['status'] == 'done' and not row.get('resolved_at')
+                merged = bool(row.get('pr_number') and row.get('kind') == 'dependency'
+                              and not row.get('resolved_at') and prs.get(None, row['pr_number'])[1] == 'MERGED')
+                if completed or merged or (due and timestamp >= due):
+                    check_ins += deliver_check_in(directory, repo, (root, common), deliverable, kind, row, merged,
+                                                  lambda owner, watcher: route(owner, watcher) or fallback())
             if not days or (hours and not zone) or quiet(timestamp, hours, zone):
                 continue
             due = [(deliverable, q['id'], item['owner'], since) for q in item['questions']
@@ -317,7 +405,8 @@ def deliver_due(directory):
             sent += status == 'queued'
         for repo, path, skipped in releases:
             release_digest(directory, repo, path, skipped)
-    return {'check_ins_queued': check_ins, 'digests_queued': sent, 'pending': pending}
+    return {'check_ins_queued': check_ins, 'digests_queued': sent, 'pending': pending,
+            **({'outside_check_ins_due': outside_due} if outside_due else {})}
 
 
 def run(directory):

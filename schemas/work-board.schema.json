@@ -524,6 +524,15 @@
         },
         "by_identity": {
           "$ref": "#/$defs/IdentityRef"
+        },
+        "answered_by": {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        "recorded_by": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "source": {
+          "$ref": "#/$defs/RelayedAnswerSource"
         }
       },
       "propertyNames": {
@@ -535,6 +544,14 @@
         "by",
         "at"
       ]
+    },
+    "RelayedAnswerSource": {
+      "type": "object",
+      "properties": {
+        "channel": {"type": "string"},
+        "message_ref": {"type": "string"}
+      },
+      "required": ["channel", "message_ref"]
     },
     "BoardAnswer": {
       "type": "object",
@@ -923,6 +940,9 @@
         "for_identity": {
           "$ref": "#/$defs/IdentityRef"
         },
+        "interval_seconds": {"type": "integer", "minimum": 60},
+        "next_check_in_at": {"$ref": "#/$defs/Timestamp"},
+        "default_check_in": {"type": "boolean"},
         "reason": {
           "type": "string"
         },
@@ -967,6 +987,16 @@
         "since": {
           "$ref": "#/$defs/Timestamp"
         },
+        "id": {"type": "string"},
+        "kind": {"$ref": "#/$defs/WaitKind"},
+        "watcher": {"type": "string"},
+        "depends_on": {"$ref": "#/$defs/Slug"},
+        "pr_number": {"type": "integer", "minimum": 1},
+        "interval_seconds": {"type": "integer", "minimum": 60},
+        "next_check_in_at": {"$ref": "#/$defs/Timestamp"},
+        "default_check_in": {"type": "boolean"},
+        "resolved_at": {"$ref": "#/$defs/Timestamp"},
+        "notified_at": {"$ref": "#/$defs/Timestamp"},
         "global_id": {
           "$ref": "#/$defs/GlobalId"
         },
@@ -1314,6 +1344,13 @@
         "answered_wait": {
           "$ref": "#/$defs/Slug"
         },
+        "wait_reasons": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/WaitReason"}
+        },
+        "needs_owner": {
+          "enum": ["unassigned", "archived", "closed", "stopped", "unknown"]
+        },
         "outside_only": {
           "type": "boolean"
         },
@@ -1341,6 +1378,9 @@
     "StoredItem": {
       "type": "object",
       "properties": {
+        "_orphan_notice": {
+          "type": "string"
+        },
         "owner_wait": {
           "anyOf": [
             {
@@ -1670,6 +1710,11 @@
           "type": "integer",
           "minimum": 1
         },
+        "waiting_reasons": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/WaitReasonCount"}
+        },
+        "needs_owner_count": {"type": "integer", "minimum": 1},
         "activation_at": {
           "anyOf": [
             {
@@ -1755,6 +1800,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "outside_people": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/OutsidePerson"}
         },
         "global_id": {
           "$ref": "#/$defs/GlobalId"
@@ -2086,6 +2135,7 @@
           "type": "integer",
           "minimum": 0
         },
+        "outside_check_ins_due": {"type": "integer", "minimum": 1},
         "digests_queued": {
           "type": "integer",
           "minimum": 0
@@ -2430,12 +2480,21 @@
         "lint_command"
       ]
     },
+    "OutsidePerson": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "id": {"type": "string"}
+      },
+      "required": ["name", "id"]
+    },
     "QuestionFields": {
       "type": "object",
       "properties": {
         "id": {
           "$ref": "#/$defs/Slug"
         },
+        "outside_person_request": {"type": "string"},
         "text": {
           "type": "string"
         },
@@ -2866,6 +2925,28 @@
         "parked"
       ]
     },
+    "WaitKind": {
+      "enum": ["owner", "outside", "ci", "time", "dependency", "legacy"]
+    },
+    "WaitReason": {
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "#/$defs/WaitKind"},
+        "subject": {"type": "string"},
+        "since": {"$ref": "#/$defs/Timestamp"},
+        "next_check_in_at": {"$ref": "#/$defs/Timestamp"}
+      },
+      "required": ["kind", "subject", "since", "next_check_in_at"]
+    },
+    "WaitReasonCount": {
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "#/$defs/WaitKind"},
+        "subject": {"type": "string"},
+        "count": {"type": "integer", "minimum": 1}
+      },
+      "required": ["kind", "subject", "count"]
+    },
     "WaitFields": {
       "type": "object",
       "properties": {
@@ -2875,6 +2956,9 @@
         "for_identity": {
           "$ref": "#/$defs/IdentityRef"
         },
+        "interval_seconds": {"type": "integer", "minimum": 60},
+        "next_check_in_at": {"$ref": "#/$defs/Timestamp"},
+        "default_check_in": {"type": "boolean"},
         "reason": {
           "type": "string"
         },
@@ -2931,6 +3015,7 @@
         "person": {
           "type": "string"
         },
+        "person_id": {"type": "string"},
         "reason": {
           "type": "string"
         },

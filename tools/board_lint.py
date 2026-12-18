@@ -161,10 +161,22 @@ def owner_action_terms(text):
 def goal_findings(goal, items, repository):
     owner = repository['project_owner']
     steps = store.project_steps(goal['steps'], items)
-    if store.goal_done_at(goal, items, steps):
-        return
     identifier = goal['id']
     create = f'agent-kit board add "<deliverable title>" --deliverable "<slug>" --goal-id {identifier}'
+    for step in goal['steps']:
+        if step.get('completed_at') and 'deliverable' not in step:
+            continue
+        target = next((item for item in items if item['deliverable'] == step.get('deliverable')), None)
+        if target is None:
+            yield dict(code='unlinked_goal_step' if 'deliverable' not in step else 'dangling_goal_step',
+                       step_id=step['id'], message='This step needs a link to a deliverable in its goal.',
+                       fixes=[f'agent-kit board goal step link {identifier} {step["id"]} DELIVERABLE'])
+        elif target['status'] == 'done' and not step['completed_at']:
+            yield dict(code='goal_step_deliverable_done', step_id=step['id'],
+                       message='The linked deliverable is done. The goal now projects this step as complete.',
+                       fixes=['agent-kit board goal list'])
+    if store.goal_done_at(goal, items, steps):
+        return
     active = [item for item in items if item['status'] != 'done']
     owner_party = r'\b(?:owner|' + re.escape(owner) + r')\b(?!-\w)'
     owner_action = owner_party + r"(?:['’]s)?(?:\s*[:—-]|\s+(?:to|needs? to|must|should)\b)"
@@ -215,7 +227,7 @@ def lint_repository(data, repository, cwd, timestamp):
     findings = []
     prs = PullRequests(cwd, repository['repository_key'])
     goals = data['goals']
-    outside = store.outside_recipients(data['items'].values())
+    outside = store.outside_recipients(data['items'].values(), data.get('repository', {}).get('outside_people', []))
     for deliverable, item in sorted(data['items'].items()):
         identifier = store.goal_id(item)
         if identifier not in goals:
@@ -230,6 +242,20 @@ def lint_repository(data, repository, cwd, timestamp):
                                  fixes=[f'agent-kit board show {deliverable}']))
         for finding in wait_findings(item, timestamp, prs):
             findings.append(dict(finding, deliverable=deliverable, goal_id=identifier))
+        if item['status'] != 'done':
+            for blocker in item['blockers']:
+                if blocker.get('resolved_at'):
+                    continue
+                if blocker.get('kind', 'legacy') == 'legacy':
+                    findings.append(dict(code='untyped_blocker', deliverable=deliverable, goal_id=identifier,
+                                         message='Record the blocker as an owner, outside person, CI, time or dependency wait.',
+                                         fixes=[f'agent-kit board show {deliverable}']))
+            waits = [*item['blockers'], item['owner_wait']]
+            if any(row and not row.get('resolved_at') and
+                   (row.get('default_check_in') or not row.get('next_check_in_at')) for row in waits):
+                findings.append(dict(code='default_wait_check_in', deliverable=deliverable, goal_id=identifier,
+                                     message='Using the default check-in. Record an explicit interval if needed.',
+                                     fixes=[f'agent-kit board show {deliverable}']))
         wait = item['owner_wait']
         if (item['status'] != 'done' and wait
                 and store.wait_recipient_identity(wait['for'], repository, outside) is None):

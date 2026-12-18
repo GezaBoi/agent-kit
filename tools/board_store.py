@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .agent_liveness import LIVE_STATUSES
-from . import board_outside
+from . import board_outside, board_waits
 from .board_types import EXTENSION_FORBIDDEN_PATTERN, EXTENSION_NAMESPACE_PATTERN
 from .machine import config_dir, project_overlay
 
@@ -198,8 +198,8 @@ def owner_wait_matches(wait, repository, viewer):
     return wait['for'].casefold() == viewer.casefold()
 
 
-def outside_recipients(items):
-    names = {}
+def outside_recipients(items, people=()):
+    names = {row['name'].casefold(): row['name'] for row in people}
     for item in items:
         for row in (item, *item['questions']):
             for entry in ((row.get('outside_wait') or {}), *row.get('outside_answers', [])):
@@ -213,10 +213,12 @@ def wait_recipient_identity(name, repository, outside):
     if owner_recipient(name, repository):
         return repository.get('project_owner_identity') or {'kind': 'owner', 'name': repository['project_owner']}
     if known := outside.get(name.casefold()):
-        key = repository['repository_key']
-        identifier = str(uuid5(NAMESPACE_URL, f'agent-kit:outside:{key}:{known.casefold()}'))
-        return {'kind': 'person', 'name': known, 'id': identifier}
+        return {'kind': 'person', 'name': known, 'id': outside_person_id(known, repository['repository_key'])}
     return None
+
+
+def outside_person_id(name, key):
+    return str(uuid5(NAMESPACE_URL, f'agent-kit:outside:{key}:{name.casefold()}'))
 
 
 def not_before_fields(value, root, common):
@@ -750,10 +752,11 @@ def visible_owner_wait(item, repository, viewer, *, synthesized):
 
 
 def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
-                 repository_matches=same_repository, merged_wait=None):
+                 repository_matches=same_repository, merged_wait=None, agent_activity=None):
     from .board_question_check import project as project_question_check
     from .preview import link_lines, migrate_question_preview, project_question_preview, project_review_url
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
+    item['blockers'] = [row for row in item['blockers'] if not row.get('resolved_at')]
     item.setdefault('delivery_receipts', [])
     if isinstance(item.get('owner'), str) and 'owner_identity' not in item:
         item['owner_identity'] = owner_identity(item['owner'])
@@ -835,6 +838,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     }
     if answered_wait:
         item['derived']['answered_wait'] = answered_wait
+    if issue := board_waits.ownership_issue(item, agent_activity or {}):
+        item['derived']['needs_owner'] = issue
     if milestone := lifecycle_evidence(saved):
         item['derived']['lifecycle'] = milestone
     owner_name = repository['project_owner']
@@ -856,6 +861,20 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
             question['preview'] = display
     item['owner_waits'] = goal_waits(item, repository['project_owner'])
     item['waiting_on_others'] = board_outside.projection(item)
+    if item['status'] != 'done':
+        reasons = board_waits.block_reasons(item['blockers'])
+        for owner_wait in item['owner_waits']:
+            since = owner_wait['since']
+            owner = repository['project_owner']
+            kind = 'owner' if owner_wait_matches(owner_wait, repository, owner) else 'outside'
+            check_in = board_waits.check_in_at(owner_wait, item)
+            reasons.append({'kind': kind, 'subject': owner if kind == 'owner' else owner_wait['for'], 'since': since,
+                            'next_check_in_at': iso(check_in)})
+        for outside_wait in item['waiting_on_others']:
+            reasons.append({'kind': 'outside', 'subject': outside_wait['person'], 'since': outside_wait['since'],
+                            'next_check_in_at': outside_wait['next_check_in_at']})
+        if reasons:
+            item['derived']['wait_reasons'] = reasons
     for row in [item, *item['questions']]:
         if item['status'] != 'done' and (outside := board_outside.active(row)):
             outside.pop('_attempt', None)
@@ -959,7 +978,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     items = sorted(items, key=lambda row: row['deliverable'])
     repository_matches = repository_matches or cache(same_repository)
     deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches,
-                                 merged_wait=merged_wait)
+                                 merged_wait=merged_wait, agent_activity=agent_activity)
                     for item in items]
     waits = [wait for item in deliverables for wait in item['owner_waits']]
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
@@ -999,11 +1018,21 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
                               if (activity := activities.get(item.get('owner'))) and activity['last_activity_at'])])
         idle_hours = max(0, (timestamp - last_activity) // timedelta(hours=1))
     answered_count = sum(bool(item['derived'].get('answered_wait')) for item in open_items)
+    needs_owner = sum(bool(item['derived'].get('needs_owner')) for item in open_items) if not goal['parked'] and not done_at else 0
+    waiting = {}
+    if not goal['parked'] and not done_at:
+        for item in open_items:
+            subjects = {(reason['kind'], reason['subject']) for reason in item['derived'].get('wait_reasons', [])}
+            for kind, subject in sorted(subjects):
+                waiting[kind, subject] = waiting.get((kind, subject), 0) + 1
     return {**goal, 'status': status, 'done_at': done_at, 'steps': steps,
             'remaining_steps': remaining, 'scheduled_only': status == 'scheduled',
             'activation_at': activation, 'idle_hours': idle_hours,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
             'outside_only': outside_only,
+            **({'needs_owner_count': needs_owner} if needs_owner else {}),
+            **({'waiting_reasons': [{'kind': kind, 'subject': subject, 'count': count}
+                                    for (kind, subject), count in waiting.items()]} if waiting else {}),
             **({'answered_wait_count': answered_count} if answered_count and not goal['parked'] and not done_at else {}),
             'live_running_status': live_running,
             'wait_since': waits[0]['since'] if waits else None}

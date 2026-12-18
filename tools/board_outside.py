@@ -37,12 +37,13 @@ def active(row):
     return None
 
 
-def start(row, person, seconds, reason, stamp):
-    from .board_store import iso
+def start(row, person, seconds, reason, stamp, repository_key):
+    from .board_store import iso, outside_person_id
 
     if not valid_person_name(person):
         raise ValueError('outside person requires a display name without contact details')
-    row['outside_wait'] = {'person': person, 'reason': reason, 'since': stamp, 'interval_seconds': seconds,
+    row['outside_wait'] = {'person': person, 'person_id': outside_person_id(person, repository_key),
+                           'reason': reason, 'since': stamp, 'interval_seconds': seconds,
                            'next_check_in_at': iso(datetime.fromisoformat(stamp) + timedelta(seconds=seconds))}
     if 'id' in row:
         row['recipient_identity'] = {'kind': 'outside', 'name': person}
@@ -50,8 +51,14 @@ def start(row, person, seconds, reason, stamp):
         row.pop(field, None)
 
 
-def answer(row, wait, text, by, stamp):
-    row.setdefault('outside_answers', []).append({'person': wait['person'], 'text': text, 'by': by, 'at': stamp})
+def answer(row, wait, text, by, stamp, identity, repository_key):
+    from .board_store import outside_person_id
+
+    person = wait['person']
+    identifier = wait.get('person_id') or outside_person_id(person, repository_key)
+    row.setdefault('outside_answers', []).append({'person': person, 'text': text, 'by': by, 'at': stamp,
+                                                 'answered_by': {'kind': 'person', 'name': person, 'id': identifier},
+                                                 'recorded_by': identity})
     del row['outside_wait']
 
 

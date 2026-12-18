@@ -1,5 +1,6 @@
 # Unreleased
 
+- Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.
 - Match Work Board owner waits against configured aliases, mark superseded deliverables as complete, and show answered owner waits as agent follow-up until resolved or their linked PR merges.
 
 # 0.9.18

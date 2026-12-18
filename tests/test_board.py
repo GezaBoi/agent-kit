@@ -833,7 +833,7 @@ esac
         self.board('waiting', 'open', '--for', 'Alex', '--reason', 'Verify result')
         self.board('add', 'Waiting on vendor', '--deliverable', 'vendor')
         self.board('waiting', 'vendor', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Check availability')
-        self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability')
+        self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability', '--check-in', '1d')
         self.board('add', 'Done', '--deliverable', 'finished')
         self.board('ask', 'finished', 'Obsolete question')
         self.board('with-owner', 'finished', 'q-1')
@@ -1155,7 +1155,7 @@ esac
         self.assertEqual(closed['withdrawal']['reason'], 'Unneeded')
         self.assertEqual(self.board('show', 'work')['item']['waiting_on_others'], [])
 
-    def test_due_outside_check_in_sends_one_queued_prompt_to_assigned_agent(self):
+    def test_due_outside_check_in_becomes_owner_todo_without_sending(self):
         self.board('add', 'Venue review')
         self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue coordinator', '--check-in', '3d')
         path = self.state_file()
@@ -1164,21 +1164,71 @@ esac
         wait['next_check_in_at'] = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         path.write_text(json.dumps(data))
 
-        self.board('reminders', env={**self.env, 'BOARD_TEST_PROBE_FAILURE': '1'})
+        self.assertEqual(self.board('reminders')['outside_check_ins_due'], 1)
         self.assertFalse(self.sends.exists())
         pending = self.board('show', 'work')['item']['waiting_on_others'][0]
         self.assertEqual(pending['next_check_in_at'], wait['next_check_in_at'])
-        self.assertEqual(pending['last_check_in']['status'], 'unconfirmed')
-        self.board('reminders')
+        self.assertNotIn('last_check_in', pending)
+        counts = self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories']
+        self.assertEqual(counts[0]['count'], 1)
+        answer = self.board('outside-answer', 'work', 'q-1', '--text', 'Confirmed')['question']
+        self.assertEqual(answer['outside_answers'][0]['answered_by']['id'], pending['person_id'])
+        self.assertEqual(answer['outside_answers'][0]['recorded_by']['id'], 'lead-full')
+        self.assertNotIn('outside_check_ins_due', self.board('reminders'))
+
+    def test_dependency_completes_and_queues_once(self):
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        agents.mkdir(parents=True)
+        (agents/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'idle',
+                                                        'labels': {'role': 'Lead'}}))
+        (agents/'project-orchestrator.json').write_text(json.dumps({'id': 'project-orchestrator', 'status': 'idle',
+                                                                   'labels': {'role': 'Orchestrator'}}))
+        self.board('add', 'Dependent', '--deliverable', 'dependent')
+        self.board('add', 'Dependency', '--deliverable', 'dependency')
+        self.board('block', 'dependent', '--wait-kind', 'dependency', '--depends-on', 'dependency',
+                   '--reason', 'Wait for setup')
+        self.assertIn('cycle', self.rejected('block', 'dependency', '--wait-kind', 'dependency',
+                                             '--depends-on', 'dependent', '--reason', 'Wait for result'))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.board('done', 'dependency')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
         sends = self.wait_for_sends(1)
-        self.assertIn('lead-full\t', sends[0])
-        self.assertIn('Venue coordinator', sends[0])
-        self.assertIn('q-1', sends[0])
-        self.board('reminders')
+        self.assertIn('project-orchestrator\t', sends[0])
+        self.assertIn('dependent is ready after dependency completed', sends[0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.assertEqual(len(self.sends.read_text().splitlines()), 1)
-        updated = self.board('show', 'work')['item']['waiting_on_others'][0]
-        self.assertEqual(updated['last_check_in']['status'], 'queued')
-        self.assertGreater(datetime.fromisoformat(updated['next_check_in_at']), datetime.now(timezone.utc))
+        updated = self.board('show', 'dependent')['item']
+        self.assertEqual(updated['status'], 'planned')
+        self.assertEqual(updated['blockers'], [])
+
+    def test_outside_person_creation_requires_owner_confirmation(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        request = self.board('person-request', 'work', '--name', 'Partner')['question']
+        self.assertIn('requires a recorded Create answer', self.rejected('person-confirm', 'work', request['id']))
+        self.board('with-owner', 'work', request['id'])
+        self.board('answer', 'work', request['id'], '--text', 'Create', '--by', 'Alex')
+        self.board('person-confirm', 'work', request['id'])
+        self.board('person-confirm', 'work', request['id'])
+        repository = json.loads(self.state_file().read_text())['repository']
+        person, = repository['outside_people']
+        self.assertEqual(person['name'], 'Partner')
+        self.assertIn('requires --check-in', self.rejected('waiting', 'work', '--for', 'partner',
+                                                          '--reason', 'Verify'))
+        item = self.board('waiting', 'work', '--for', 'partner', '--reason', 'Verify', '--check-in', '1d')['item']
+        self.assertEqual(item['waiting_on_others'][0]['person_id'], person['id'])
+
+    def test_closed_owner_and_legacy_blocker_are_visible_in_goal_rollup(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('block', 'work', '--text', 'Wait for rollout')
+        rows = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        rows.mkdir(parents=True)
+        (rows/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'closed'}))
+        projected = self.board('show', 'work')['item']
+        self.assertEqual(projected['derived']['needs_owner'], 'closed')
+        self.assertEqual(projected['derived']['wait_reasons'][0]['kind'], 'legacy')
+        goal = self.board('goal', 'list')['goals'][0]
+        self.assertEqual(goal['needs_owner_count'], 1)
+        self.assertEqual(goal['waiting_reasons'][0]['count'], 1)
 
     def test_question_digest_defaults_to_three_days(self):
         from unittest.mock import patch
@@ -1245,7 +1295,7 @@ esac
         from tools import board_reminder_worker as worker
 
         self.board('add', 'Fixture reminders')
-        self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue desk', '--check-in', '3d')
+        self.board('block', 'work', '--wait-kind', 'time', '--reason', 'Confirm entrance hours', '--check-in', '3d')
         path = self.state_file().resolve()
         home = self.env['PASEO_HOME']
         initializing = self.base/'successor-initializing'
@@ -1285,7 +1335,7 @@ esac
                 time.sleep(.025)
             self.assertTrue(initializing.exists())
             data = json.loads(path.read_text())
-            wait = data['items']['work']['questions'][0]['outside_wait']
+            wait = data['items']['work']['blockers'][0]
             wait['next_check_in_at'] = '2020-01-01T00:00:00Z'
             path.write_text(json.dumps(data))
             boundary.update(channel=readers[0], board=path.read_bytes())
@@ -1321,7 +1371,7 @@ esac
                     worker.refresh(path.parent, successor, self.base)
             self.assertEqual(worker.target(path.parent, Path(home).resolve()), selected)
 
-        self.assertIn('check in with Venue desk', self.wait_for_sends(1)[0])
+        self.assertIn('due for a check-in on time', self.wait_for_sends(1)[0])
         self.board('reminders')
         self.assertEqual(len(self.sends.read_text().splitlines()), 1)
 
@@ -1501,9 +1551,10 @@ esac
         ])
         self.assertEqual(self.board('show', 'work')['item']['status'], 'waiting_on_owner')
         self.board('waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Choose scope')
-        vendor = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')['item']['owner_wait']
-        self.assertEqual([wait for wait in release()['owner_waits'] if 'question_id' not in wait],
-                         [{'deliverable': 'work', **vendor}])
+        outside = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope',
+                             '--check-in', '1d')['item']['waiting_on_others']
+        self.assertEqual(outside[0]['person'], 'Vendor')
+        self.assertFalse(any('question_id' not in wait for wait in release()['owner_waits']))
 
     def test_stale_alias_and_legacy_checks_never_write(self):
         empty = json.loads(self.run_cmd(CLI, 'board', 'check', '--stale').stdout)

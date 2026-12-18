@@ -88,6 +88,12 @@ const statusNames = {
 
 export function goalStatusLabel(goal: BoardGoal): string {
   if (readyToClose(goal)) return "Ready to close";
+  const reasons = (goal.waiting_reasons ?? []).map(({ subject, count }) => `${count} waiting on ${subject}`);
+  if (goal.needs_owner_count) {
+    const count = goal.needs_owner_count;
+    reasons.push(`${count} ${count === 1 ? "needs" : "need"} an owner`);
+  }
+  if (reasons.length) return reasons.join(" · ");
   if (goal.answered_wait_count && goal.status === "idle") {
     return `${goal.answered_wait_count} answered, agent to act`;
   }

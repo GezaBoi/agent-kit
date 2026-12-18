@@ -768,7 +768,10 @@ When `gh` cannot verify a PR, lint still performs the local checks.
 
 Configure `[work_board].owner_aliases` in the project overlay as a list of
 alternate owner names. `board waiting --for NAME` accepts the owner, an alias,
-or a known outside person. Use display names for outside people and keep
+or a known outside person. Use `board person-request DELIVERABLE --name NAME`,
+route the resulting question with `board with-owner`, and run
+`board person-confirm DELIVERABLE QUESTION_ID` after the owner chooses **Create**.
+Use display names for outside people and keep
 contact details out of the Board. A linked answer moves the item to
 **Answered, agent to act**. Resolving the question, starting the work, or
 confirming that its linked PR merged clears the follow-up.
@@ -779,6 +782,16 @@ Close replaced work with `board block DELIVERABLE --superseded-by REPLACEMENT
 --reason "Why it was replaced"` or use `--superseded-by-question q-N` to reference
 a recorded decision on the item. The Board retains the reason and reference
 and rolls the item up as completed work.
+
+Record outside waits with `board waiting DELIVERABLE --waiting-on NAME
+--check-in 1d --reason "What you need"`. Once due, Queue asks the owner to
+follow up. Record CI or time waits with `board block DELIVERABLE --wait-kind ci
+--reason "What needs to finish" --check-in 4h` (use `time` for a time-based wait).
+Use `--wait-kind dependency --depends-on OTHER_DELIVERABLE` for another item
+or `--wait-kind dependency --pr N` for a PR on the repository’s GitHub origin.
+Completed dependencies put the item back in the ready state and queue an
+orchestrator check-in. When an interval is omitted, the Board uses 24 hours
+and reports the default in lint.
 
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.

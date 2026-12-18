@@ -111,6 +111,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   const index = card ? available.indexOf(card) : 0;
   const laterRows = projection.later.filter(({ project: rowProject }) => projectMatches(rowProject.key));
   const outsideRows = projection.outside.filter(({ project: rowProject }) => projectMatches(rowProject.key));
+  const outsideDue = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) <= Date.now());
+  const outsideUpcoming = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) > Date.now());
   const connection = queueConnectionState(online, board, live);
   const pager: QueuePager = {
     index, size: available.length, disabled: pending,
@@ -318,16 +320,20 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
             : board.isFetching || approvals.isFetching ? "Checking this approval…"
             : "This approval is unavailable"}</Copy>
           <Button label="Show all requests" quiet press={() => select()} />
-        </Card> : <QueueEmpty connection={connection}
+        </Card> : outsideDue.length ? null : <QueueEmpty connection={connection}
           label={skippedCount ? "You’ve reached the end of Queue" : projection.checking.some(({ repo }) => projectMatches(repo.repository_key))
             ? "No decisions ready while agents check these questions" : "Nothing needs you"} />}
+      {tab === "waiting" && outsideDue.length > 0 && <View style={styles.stack}>
+        <Copy heading="section">Outside check-ins</Copy>
+        {outsideDue.map((row) => <OutsideRow key={row.key} row={row} compact={compact} />)}
+      </View>}
       {tab === "waiting" && skippedCount > 0 && <View style={styles.row}>
         <Button label={`Revisit skipped (${skippedCount})`} quiet disabled={pending}
           press={() => { select(); setSkipped(new Set()); }} />
       </View>}
-      {tab === "waiting" && outsideRows.length > 0 && <QueueDisclosure label={`Waiting on others (${outsideRows.length})`}
+      {tab === "waiting" && outsideUpcoming.length > 0 && <QueueDisclosure label={`Waiting on others (${outsideUpcoming.length})`}
         expanded={showOutside} press={() => setShowOutside(!showOutside)}>
-        {outsideRows.map((row) => <OutsideRow key={row.key} row={row} compact={compact} />)}
+        {outsideUpcoming.map((row) => <OutsideRow key={row.key} row={row} compact={compact} />)}
       </QueueDisclosure>}
       {tab === "waiting" && projection.checking.some(({ repo }) => projectMatches(repo.repository_key)) && <QueueDisclosure
         label="Being checked" expanded={showChecking} press={() => setShowChecking(!showChecking)}>
@@ -367,10 +373,8 @@ function OutsideRow({ row, compact }: { row: QueueOutside; compact: boolean }) {
           : <Copy heading="item"><BoardLinks text={content.headline} target={target} /></Copy>}
       </View>
       <View style={compact ? styles.stack : { flex: 1, minWidth: 0, gap: 4 }}>
-        <Copy>{wait.person}</Copy>
-        <Copy tone={due ? "warning" : "muted"}>{due ? "Check-in due" : `Check-in ${next}`}</Copy>
-        {wait.last_check_in?.status === "no_agent" && <Copy tone="warning">No agent for the last check-in</Copy>}
-        {wait.last_check_in?.status === "unconfirmed" && <Copy tone="warning">Last check-in delivery unconfirmed</Copy>}
+        <Copy>{due ? `Follow up with ${wait.person}` : wait.person}</Copy>
+        <Copy tone={due ? "warning" : "muted"}>{due ? `Due ${next}` : `Check-in ${next}`}</Copy>
       </View>
     </View>
     {question ? <>
