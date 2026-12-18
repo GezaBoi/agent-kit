@@ -118,9 +118,9 @@ else: raise SystemExit(0)
             {'id': identifier, 'cwd': str(path), 'lastStatus': status, 'lastActivityAt': seen,
              'title': identifier, 'labels': labels, **({'workspaceId': workspace} if workspace else {})}))
 
-    def cli(self, *args, ok=True):
+    def cli(self, *args, ok=True, cwd=None):
         result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'worktrees', *map(str, args)],
-                                env=self.env, capture_output=True, text=True)
+                                env=self.env, cwd=cwd, capture_output=True, text=True)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr+'\n'+result.stdout)
         return result
@@ -136,8 +136,9 @@ else: raise SystemExit(0)
         rows.append({'headRefName': path.name, 'headRefOid': sha or git(path, 'rev-parse', 'HEAD'), 'state': state})
         self.prs.write_text(json.dumps(rows))
 
-    def abandon(self, path, *args, ok=True):
-        return self.cli('archive', path, '--abandoned', '--reason', 'superseded', '--audit-log', self.audit, *args, ok=ok)
+    def abandon(self, path, *args, ok=True, cwd=None):
+        return self.cli('archive', path, '--abandoned', '--reason', 'superseded', '--audit-log', self.audit,
+                        *args, ok=ok, cwd=cwd)
 
     def board(self, *args):
         result = subprocess.run([sys.executable, str(ROOT/'sync.py'), 'board', *args], cwd=self.repo,
@@ -1259,6 +1260,34 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
         self.assertIn('redirected through a symlink', result.stdout+result.stderr)
         self.assertEqual((unrelated/'notes.txt').read_text(), 'preserve unrelated files')
         self.assertFalse((unrelated/'.git').exists())
+
+    def test_missing_link_archive_requires_repo_when_registrations_disagree(self):
+        tree = self.worktree('reused')
+        (tree/'.git').unlink()
+        tree.rename(self.base/'old-checkout')
+        beta = self.base/'beta'
+        git(self.base, 'clone', '-q', str(self.repo), str(beta))
+        git(beta, 'worktree', 'add', '--detach', str(tree), 'HEAD')
+        (tree/'notes.txt').write_text('keep the second checkout')
+        (tree/'.git').unlink()
+        registry = self.base/'config'/'repos.toml'
+        registry.parent.mkdir()
+        registry.write_text(f'[repos.{json.dumps(str(beta/".git"))}]\n'
+                            f'repo = {json.dumps(str(beta))}\nmode = "shared"\n')
+        (beta/'agent-kit.toml').write_text('project = "beta"\n')
+        repositories = (self.repo, beta)
+        registrations = [git(repo, 'worktree', 'list', '--porcelain') for repo in repositories]
+
+        rejected = self.abandon(tree, '--json', cwd=self.repo, ok=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('multiple repositories register this worktree path; pass --repo', rejected.stdout)
+        self.assertFalse((tree/'.git').exists())
+        self.assertFalse(self.audit.exists())
+        self.assertEqual((tree/'notes.txt').read_text(), 'keep the second checkout')
+        for repo, registration in zip(repositories, registrations):
+            self.assertEqual(git(repo, 'worktree', 'list', '--porcelain'), registration)
+            self.assertEqual(git(repo, 'for-each-ref', 'refs/agent-kit/abandoned'), '')
+        self.abandon(tree, '--repo', beta, '--dry-run', cwd=self.repo)
 
     def test_abandoned_refuses_blockers_and_unknown_ignored_unless_discarded(self):
         busy=self.worktree('busy'); self.agent('busy',busy,status='running')

@@ -1154,24 +1154,30 @@ def archive_repository(path, explicit):
         return explicit.resolve()
     if os.path.lexists(path/'.git'):
         return path
+    matches = {}
     here = Path.cwd()
-    if git(here, 'rev-parse', '--git-common-dir', check=False).returncode == 0:
+    current = git(here, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
+    if current.returncode == 0:
         if any(Path(row['worktree']).resolve() == path for row in worktrees(here)):
-            return here
+            matches[Path(current.stdout.strip()).resolve()] = here
     from sync import load_registry
-    matches = []
     for common, entry in load_registry().items():
+        common = Path(common).resolve()
+        if common in matches:
+            continue
         root = Path(entry['repo'])
         if not root.is_dir():
             continue
         actual = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
-        if actual.returncode or Path(actual.stdout.strip()).resolve() != Path(common).resolve():
+        if actual.returncode or Path(actual.stdout.strip()).resolve() != common:
             continue
         if any(Path(row['worktree']).resolve() == path for row in worktrees(root)):
-            matches.append(root)
-    if len(matches) != 1:
+            matches[common] = root
+    if len(matches) > 1:
+        raise ValueError('multiple repositories register this worktree path; pass --repo REPOSITORY')
+    if not matches:
         raise ValueError('cannot identify the repository for the missing .git link; pass --repo REPOSITORY')
-    return matches[0]
+    return next(iter(matches.values()))
 
 
 def audit_path(value=None):
