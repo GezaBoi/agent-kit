@@ -216,22 +216,26 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         {!progress.total && <Copy tone="muted">No steps recorded.</Copy>}
         {progress.groups.map(({ state, steps }) => {
           const label = `${state} · ${steps.length}`;
-          const rows = steps.map(({ step, item }) => <View key={step.id} style={{ ...styles.stack, padding: 8,
-            borderBottomWidth: 1, borderColor: colors.border, backgroundColor: step.id === focusStep ? colors.surface2 : undefined }}>
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-              {(state === "Done" || state === "Not started") &&
-                <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                  <Copy tone={state === "Done" ? "success" : "muted"}>{state === "Done" ? "✓" : "○"}</Copy>
-                </View>}
-              <View style={{ ...styles.stack, flex: 1 }}>
-                {(!item || !repeatsBoardText(boardLinkLabels(item.title), step.text)) &&
-                  <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>}
-                {step.phase && <Copy tone="muted">{step.phase}</Copy>}
-                {item && <View style={styles.row}><Button quiet label={boardLinkLabels(item.title)}
-                  accessibilityLabel={`Open deliverable ${boardLinkLabels(item.title)}`} press={() => openItem(item.deliverable)} /></View>}
+          const rows = steps.map(({ step, item }) => {
+            const title = item ? boardLinkLabels(item.title) : "";
+            const showStep = !item || !repeatsBoardText(title, step.text);
+            const sharedLabel = Boolean(item) && showStep && title.trim() === boardLinkLabels(step.text).trim();
+            return <View key={step.id} style={{ ...styles.stack, padding: 8,
+              borderBottomWidth: 1, borderColor: colors.border, backgroundColor: step.id === focusStep ? colors.surface2 : undefined }}>
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                {(state === "Done" || state === "Not started") &&
+                  <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                    <Copy tone={state === "Done" ? "success" : "muted"}>{state === "Done" ? "✓" : "○"}</Copy>
+                  </View>}
+                <View style={{ ...styles.stack, flex: 1 }}>
+                  {showStep && <Copy><BoardLinks text={step.text} target={goalFiles} documentLabels={sharedLabel} /></Copy>}
+                  {step.phase && <Copy tone="muted">{step.phase}</Copy>}
+                  {item && <View style={styles.row}><Button quiet label={sharedLabel ? "Open deliverable ›" : title}
+                    accessibilityLabel={`Open deliverable ${title}`} press={() => openItem(item.deliverable)} /></View>}
+                </View>
               </View>
-            </View>
-          </View>);
+            </View>;
+          });
           return state === "Done" || state === "Not started"
             ? <Disclosure key={state} label={label} initiallyExpanded={steps.some(({ step }) => step.id === focusStep)}>{rows}</Disclosure>
             : <View key={state} style={styles.stack}>
