@@ -177,7 +177,7 @@ def actor_context(args):
     if by:
         args.actor_identity = ({'kind': 'agent', 'id': caller_id} if by == caller_id
                                else store.owner_identity(by))
-    if not by and args.verb in ('answer', 'claim', 'resume'):
+    if not by and args.verb in ('answer', 'claim', 'resume', 'outside-check-in'):
         by = args.project_owner
         args.actor_identity = {'kind': 'owner', 'name': by}
     return by, owner_id, role, deliverable
@@ -641,6 +641,21 @@ def person_confirm(item, args, stamp, by):
     people.append({'name': person, 'id': store.outside_person_id(person, args.preview_repository)})
     question['resolution'] = {'note': 'Outside person registered with the owner’s approval', 'at': stamp}
     return 'Created outside person', {'question': question}
+
+
+def outside_check_in(item, args, stamp, by):
+    target = unanswered_question(item, args.question) if args.question else item
+    wait = board_outside.active(target)
+    if not wait or wait['next_check_in_at'] != args.if_check_in_at:
+        raise ValueError('outside check-in changed; refresh the board before acting')
+    if board_outside.date(wait['next_check_in_at']) > board_outside.date(stamp):
+        raise ValueError('outside check-in is not due')
+    interval = board_waits.DEFAULT_CHECK_IN if args.later else wait['interval_seconds']
+    wait['next_check_in_at'] = board_waits.deadline(stamp, interval)
+    if args.later:
+        return 'Postponed outside check-in by one day', {}
+    wait['last_check_in'] = {'at': stamp, 'status': 'followed_up', 'by': args.actor_identity}
+    return 'Recorded outside check-in', {}
 
 
 def outside_answer(item, args, stamp, by):
@@ -1143,6 +1158,11 @@ def parser():
     main_text(outside_reply, '--text', fallback='question_id',
               help_text='reply text, required for a standalone reply that looks like a question ID')
     outside_reply.add_argument('--handoff', action='store_true', help='send the question or wait back to the owner')
+    check_in = mutation('outside-check-in', outside_check_in)
+    check_in.add_argument('--question', type=question_reference, metavar='QUESTION_ID')
+    check_in.add_argument('--if-check-in-at', required=True, help='require the current outside check-in date')
+    check_in.add_argument('--if-updated-at', required=True, help='require the current deliverable revision')
+    check_in.add_argument('--later', action='store_true', help='postpone for one day without recording a follow-up')
     confirm = mutation('confirm', confirm_question)
     confirm.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     for action in (close, confirm):

@@ -448,7 +448,14 @@
           "enum": [
             "queued",
             "unconfirmed",
-            "no_agent"
+            "no_agent",
+            "followed_up"
+          ]
+        },
+        "by": {
+          "anyOf": [
+            {"$ref": "#/$defs/AgentIdentity"},
+            {"$ref": "#/$defs/OwnerIdentity"}
           ]
         }
       },

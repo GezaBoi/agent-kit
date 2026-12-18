@@ -158,6 +158,7 @@ export function queueAttention(
   cards: readonly ActiveQueueCard[],
   later: ReturnType<typeof projectQueue>["later"],
   outside: readonly QueueOutside[] = [],
+  now = Date.now(),
 ) {
   const byWorkspace = new Map<string, number>();
   const byKey = new Map(repositories.map((repo) => [repo.repository_key, repo]));
@@ -199,8 +200,16 @@ export function queueAttention(
     if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
   }
   for (const { project } of later) count(project, "later");
-  for (const { project } of outside) count(project, "outside");
-  return { waiting: cards.length, later: later.length, projects: [...projects.values()],
+  let dueOutside = 0;
+  for (const { project, repo, item, wait } of outside) {
+    count(project, "outside");
+    if (Date.parse(wait.next_check_in_at) > now) continue;
+    count(project, "waiting");
+    dueOutside++;
+    const workspace = byCheckout.get(checkoutKey(repo.repository_key, item.worktree));
+    if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
+  }
+  return { waiting: cards.length + dueOutside, later: later.length, projects: [...projects.values()],
     projectForCard, byWorkspace };
 }
 
@@ -220,13 +229,14 @@ type QueueModel = {
   projection: ReturnType<typeof projectQueue>;
   boardCards: readonly QueueCard[];
   attention: ReturnType<typeof queueAttention>;
+  nextOutsideAt: number;
 };
 
 const boardProjections = new WeakMap<BoardList, ReturnType<typeof projectQueue>>();
 const sourceModels = new WeakMap<BoardList, WeakMap<LiveDirectory, QueueModel>>();
 
 // All rows on a host receive the same immutable query response and live snapshot.
-export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirectory, online = true): QueueModel {
+export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirectory, online = true, now = Date.now()): QueueModel {
   if (!online) live = offlineLive;
   let byLive = sourceModels.get(board);
   if (!byLive) {
@@ -234,7 +244,7 @@ export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirect
     sourceModels.set(board, byLive);
   }
   const cached = byLive.get(live);
-  if (cached) return cached;
+  if (cached && now < cached.nextOutsideAt) return cached;
   let projection = boardProjections.get(board);
   if (!projection) {
     projection = projectQueue(board.repositories);
@@ -242,8 +252,10 @@ export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirect
   }
   const boardCards = projection.cards;
   const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards),
-    projection.later, projection.outside);
-  const model = { projection, boardCards, attention };
+    projection.later, projection.outside, now);
+  const nextOutsideAt = projection.outside.map(({ wait }) => Date.parse(wait.next_check_in_at))
+    .find((at) => at > now) ?? Infinity;
+  const model = { projection, boardCards, attention, nextOutsideAt };
   byLive.set(live, model);
   return model;
 }

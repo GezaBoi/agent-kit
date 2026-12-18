@@ -49,7 +49,9 @@ export function deliverableProgress(item: BoardItem) {
     : answeredWait ? "Answered, agent to act"
     : item.derived.needs_owner ? "Needs an owner"
     : item.derived.scheduled_only ? "Scheduled" : undefined;
-  const label = item.superseded ? "Superseded" : attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
+  const label = item.superseded ? "Superseded"
+    : attention === "Waiting on others" && outside ? `Waiting on ${outside.person}`
+    : attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
   const block = [...item.blockers].sort((a, b) => Date.parse(b.since) - Date.parse(a.since))[0];
   const outsideReason = outside && { text: outside.reason, since: outside.since, person: outside.person };
   const reason = item.superseded ? { text: item.superseded.reason, since: item.superseded.at }

@@ -1180,11 +1180,33 @@ esac
 
         self.assertEqual(self.board('reminders')['outside_check_ins_due'], 1)
         self.assertFalse(self.sends.exists())
-        pending = self.board('show', 'work')['item']['waiting_on_others'][0]
+        item = self.board('show', 'work')['item']
+        pending = item['waiting_on_others'][0]
         self.assertEqual(pending['next_check_in_at'], wait['next_check_in_at'])
         self.assertNotIn('last_check_in', pending)
         counts = self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories']
         self.assertEqual(counts[0]['count'], 1)
+        flags = ('work', '--question', 'q-1', '--if-check-in-at', pending['next_check_in_at'],
+                 '--if-updated-at', item['updated_at'])
+        self.assertIn('deliverable changed', self.rejected('outside-check-in', *flags[:-1], 'stale'))
+        self.assertIn('outside check-in changed', self.rejected('outside-check-in', 'work', '--question', 'q-1',
+                      '--if-check-in-at', 'stale', '--if-updated-at', item['updated_at']))
+        postponed = self.board('outside-check-in', *flags, '--later')['item']
+        next_check = postponed['waiting_on_others'][0]
+        self.assertNotIn('last_check_in', next_check)
+        self.assertEqual(datetime.fromisoformat(next_check['next_check_in_at']) - datetime.fromisoformat(postponed['updated_at']),
+                         timedelta(days=1))
+        self.assertEqual(self.board('list', '--all', '--attention-counts', cwd=self.base)['repositories'][0]['count'], 0)
+        data = json.loads(path.read_text())
+        data['items']['work']['questions'][0]['outside_wait']['next_check_in_at'] = pending['next_check_in_at']
+        path.write_text(json.dumps(data))
+        item = self.board('outside-check-in', *flags[:-1], postponed['updated_at'])['item']
+        wait = item['waiting_on_others'][0]
+        self.assertEqual(wait['last_check_in']['by'], {'kind': 'agent', 'id': 'lead-full'})
+        self.assertEqual(wait['last_check_in']['status'], 'followed_up')
+        self.assertEqual(datetime.fromisoformat(wait['next_check_in_at']) - datetime.fromisoformat(item['updated_at']),
+                         timedelta(days=3))
+        self.assertFalse(self.sends.exists())
         answer = self.board('outside-answer', 'work', 'q-1', '--text', 'Confirmed')['question']
         self.assertEqual(answer['outside_answers'][0]['answered_by']['id'], pending['person_id'])
         self.assertEqual(answer['outside_answers'][0]['recorded_by']['id'], 'lead-full')

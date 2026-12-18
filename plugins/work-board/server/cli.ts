@@ -467,6 +467,11 @@ export class BoardCli {
 
   queueAction(cwd: string, action: RpcInput<typeof boardQueueActionRpc>) {
     const guard = ["--repository-key", action.repositoryKey, "--if-updated-at", action.revision];
+    if (action.kind === "outside-check-in") {
+      return this.run(cwd, ["outside-check-in", action.deliverable, ...guard, "--if-check-in-at", action.checkInAt,
+        ...(action.questionId ? ["--question", action.questionId] : []), ...(action.later ? ["--later"] : [])],
+      itemResult, "Could not update the outside check-in. Refresh Queue and check the card.");
+    }
     const target = action.kind === "defer-question" ? ["--question", action.questionId]
       : ["--if-owner-wait-since", action.waitSince];
     const args = action.kind === "done" ? ["done"] : ["defer", "--not-before", action.notBefore];

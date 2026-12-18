@@ -23,6 +23,11 @@ Typed blockers carry a kind, interval and due date. A dependency names a local d
 
 An outside person entry contains a display name and opaque ID. Contact details have no place in Board records or free text. The outside-answer shape reserves optional `answered_by`, `recorded_by`, and `source` with an opaque `message_ref`. The existing outside-answer command uses the recorded wait to establish the outside person and applies the answer to that wait alone.
 
+An owner follow-up advances an overdue outside wait by its saved interval and
+sets `last_check_in` to `followed_up` with the actor identity. Choosing Later
+moves the deadline by one day. Both actions keep the wait open and require its
+current deadline and deliverable revision.
+
 ## Reserved fields
 
 - `global_id` is opaque to readers. A future writer assigns a UUID or ULID independently of local slugs and paths. Existing local IDs remain in place. A legacy question’s projected compatibility ID is already in use and remains stable.

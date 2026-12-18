@@ -940,7 +940,9 @@ accept minutes (`m`), hours (`h`), days (`d`), or weeks
 (`w`). The Board records the person, reason, start, interval and next check-in
 in `outside_wait` as `person`, `reason`, `since`, `interval_seconds`, and
 `next_check_in_at`. The item’s `waiting_on_others` lists active outside waits
-with an optional `question_id`. The Queue shows them in **Waiting on others**.
+with an optional `question_id`. Upcoming waits appear in **Waiting on others**.
+Overdue check-ins count in **Waiting on you**. Use **Followed up** to record the
+check-in and restart its interval, or **Later** to postpone it for one day.
 When all remaining work is waiting outside, `derived.outside_only` is true
 and the stale sweep skips the deliverable.
 

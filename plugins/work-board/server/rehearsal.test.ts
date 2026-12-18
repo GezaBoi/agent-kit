@@ -309,7 +309,7 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   f.cli(f.repo, "waiting", "work", "--waiting-on", "Release lead", "--check-in", "1d", "--reason", "Confirm the guide can ship");
   const waiting = deliverableProgress(await read());
   assert.equal(waiting.reason?.text, "Confirm the guide can ship");
-  assert.equal(waiting.label, "Waiting on others");
+  assert.equal(waiting.label, "Waiting on Release lead");
   f.cli(f.repo, "block", "work", "--text", "The sample fails to install");
   const blocked = deliverableProgress(await read());
   assert.equal(blocked.label, "Blocked");
