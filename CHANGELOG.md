@@ -1,3 +1,8 @@
+# Unreleased
+
+- Merge parallel release notes during preparation and flag branches that need the latest release merged in.
+- Archive a linked worktree with a missing Git link using a recovery ref, while preserving other worktree registrations.
+
 # 0.9.17
 
 - Start plain Work Board owner to-dos with the orchestrator, schedule them for Later, or mark them done from Queue and Waiting on you.

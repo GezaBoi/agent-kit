@@ -1167,6 +1167,53 @@ print('p1\\0\\nfcwd\\0n'+cwd+'\\0')
         git(self.repo,'merge-base','--is-ancestor',head,refs[0])
         self.assertIn(refs[0],out)
 
+    def test_abandoned_does_not_prune_other_broken_worktrees(self):
+        selected = self.worktree('alpha')
+        broken = self.worktree('beta', detached=True)
+        head = self.commit(broken)
+        git(self.repo, 'update-ref', 'refs/agent-kit/abandoned/beta-retained', head)
+        metadata = self.marker(broken).parent
+        before = (metadata/'HEAD').read_bytes()
+        (broken/'.git').unlink()
+        git(self.repo, 'config', 'gc.worktreePruneExpire', 'now')
+
+        self.abandon(selected)
+
+        self.assertFalse(selected.exists())
+        self.assertIn(str(broken), git(self.repo, 'worktree', 'list', '--porcelain'))
+        self.assertEqual((metadata/'HEAD').read_bytes(), before)
+        self.assertEqual(git(self.repo, 'rev-parse', 'refs/agent-kit/abandoned/beta-retained'), head)
+
+    def test_abandoned_recovers_missing_git_link_and_discards_verified_untracked_output(self):
+        from generate import section
+        tree = self.worktree('missing-link', detached=True)
+        head = self.commit(tree)
+        metadata = self.marker(tree).parent
+        output = tree/'CLAUDE.local.md'
+        output.write_text(section('', 'synced instructions'))
+        self.record_sync(tree, [output.name], mode='private')
+        (self.repo/'.git/info/exclude').write_text('')
+        self.assertIn('?? CLAUDE.local.md', git(tree, 'status', '--porcelain'))
+        (tree/'notes.txt').write_text('user notes')
+        (tree/'.git').unlink()
+
+        registry = self.base/'config'/'repos.toml'
+        registry.parent.mkdir()
+        registry.write_text(f'[repos.{json.dumps(str(self.repo/".git"))}]\n'
+                            f'repo = {json.dumps(str(self.repo))}\nmode = "private"\n')
+        preview = self.abandon(tree, '--dry-run', '--json')
+        self.assertEqual(json.loads(preview.stdout)['worktrees'][0]['action'], 'would-archive')
+        self.assertFalse((tree/'.git').exists())
+        self.assertEqual(git(self.repo, 'for-each-ref', 'refs/agent-kit/abandoned'), '')
+        result = self.abandon(tree, '--repo', self.repo, '--json')
+        row = json.loads(result.stdout)['worktrees'][0]
+        self.assertEqual(row['action'], 'archived')
+        self.assertFalse(tree.exists())
+        self.assertFalse(metadata.exists())
+        self.assertEqual(git(self.repo, 'rev-parse', row['recorded_head_ref']), head)
+        self.assertEqual(git(self.repo, 'show', row['recovery_ref']+':notes.txt'), 'user notes')
+        self.assertNotIn(output.name, git(self.repo, 'ls-tree', '--name-only', row['recovery_ref']))
+
     def test_abandoned_refuses_blockers_and_unknown_ignored_unless_discarded(self):
         busy=self.worktree('busy'); self.agent('busy',busy,status='running')
         self.assertNotEqual(self.abandon(busy,ok=False).returncode,0)
