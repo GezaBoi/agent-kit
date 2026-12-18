@@ -1377,6 +1377,8 @@ staged, unstaged and unignored new files. It selects directly changed tests
 and tests for explicitly mapped paths. Unmapped paths, shared changes and
 deleted tests trigger full discovery. Add `--list` to see the selected modules.
 
+The CLI docs checker validates command and flag names, leaving required positional arguments to the CLI parser.
+
 Tests build tagged release fixtures and scratch clones in a private temporary
 directory outside repositories. They check shared drift/idempotence, private
 cleanliness/exclusions, plain worktrees and Husky chaining, release tampering,
