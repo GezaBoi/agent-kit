@@ -85,6 +85,8 @@ local data.
 Doctor checks the installed Paseo CLI and macOS desktop app against Work
 Board's declared minimums when their versions are available. An older version
 adds an upgrade hint to doctor without changing its exit status.
+Work Board's All deliverables view shows the same compatibility notice and
+offers an expandable Kit versions list for registered projects.
 
 Run `agent-kit registry prune` to preview entries whose checkout and common Git
 directory are both gone. A surviving common directory can serve other worktrees.

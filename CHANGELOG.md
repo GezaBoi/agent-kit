@@ -1,6 +1,7 @@
 # Unreleased
 
-- Report installed Paseo versions below Work Board’s minimum in doctor, compare registered project kit versions with the machine install, and check documented CLI examples in the test gate.
+- Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.
+- Check documented CLI examples in the test gate.
 
 # 0.9.17
 
