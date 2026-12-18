@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { deliverRecordedAnswer, messageIdentity } from "./answer-delivery";
-import { durableQueue } from "./local-daemon";
-import type { BoardCli } from "./cli";
+import { connectLocalDaemon, durableQueue } from "./local-daemon";
+import { BoardCli } from "./cli";
 import type { Daemon } from "./scope";
 
 test("local answer replay uses the same durable Paseo message ID and different answer revisions do not collide", async () => {
@@ -34,4 +37,54 @@ test("local answer replay uses the same durable Paseo message ID and different a
   assert.equal(durableQueue("0.21.5"), false);
   assert.equal(durableQueue("0.21.6"), true);
   assert.equal(durableQueue("0.21.6-beta"), false);
+});
+
+const fixtureAgent = process.env.AGENT_KIT_ANSWER_FIXTURE_AGENT;
+const fixtureReceipts = process.env.AGENT_KIT_ANSWER_FIXTURE_RECEIPTS;
+
+test("isolated Paseo delivers a replayed answer once across connections", {
+  skip: !fixtureAgent || !fixtureReceipts, timeout: 20_000,
+}, async () => {
+  assert.ok(fixtureAgent && fixtureReceipts && process.env.PASEO_HOME);
+  const cli = await BoardCli.forRequest();
+  const revision = randomUUID();
+  const answer = "Fixture answer " + revision;
+  const marker = "Fixture next revision " + revision;
+  const id = (value: string) => messageIdentity("fixture", "deliverable", "question", value);
+
+  async function send(messages: [string, string][]) {
+    const daemon = await connectLocalDaemon();
+    try {
+      assert.equal(daemon.durable, true);
+      const handle = daemon.paseo.agents.ref(fixtureAgent!);
+      const result = await handle.refresh();
+      assert.ok(result?.agent.workspaceId);
+      assert.equal(result.agent.provider, "board-answer-fixture");
+      const repository = (await cli.checkoutIdentities([result.agent.cwd])).get(result.agent.cwd);
+      assert.ok(repository);
+      const recipient = { handle, agentId: result.agent.id, workspaceId: result.agent.workspaceId };
+      for (const [message, messageId] of messages) {
+        assert.equal(await deliverRecordedAnswer(daemon.paseo, cli, repository.repositoryKey, recipient, message, messageId),
+          "accepted");
+      }
+    } finally {
+      await daemon.close();
+    }
+  }
+
+  async function receipts(expected: string) {
+    for (let attempt = 0; attempt < 75; attempt++) {
+      const rows = (await readFile(fixtureReceipts!, "utf8")).split("\n");
+      if (rows.some(row => row.includes(expected))) return rows;
+      await delay(100);
+    }
+    assert.fail("The isolated provider never received " + expected);
+  }
+
+  await send([[answer, id(revision)]]);
+  await receipts(answer);
+  await send([[answer, id(revision)], [marker, id(revision + "-next")]]);
+  const rows = await receipts(marker);
+  assert.equal(rows.filter(row => row.includes(answer)).length, 1);
+  assert.equal(rows.filter(row => row.includes(marker)).length, 1);
 });
