@@ -1,6 +1,7 @@
 # Unreleased
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
+- Gate an ordered batch of reviewed GitHub PRs on one pinned integration candidate.
 
 # 0.9.17
 

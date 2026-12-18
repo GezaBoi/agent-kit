@@ -115,6 +115,27 @@ def gate_steps(data):
     return steps
 
 
+def integration_config(overlay):
+    from .merge_train_approval import LOGIN
+    import subprocess
+
+    if 'integration' not in overlay:
+        return None
+    settings = overlay['integration']
+    if not isinstance(settings, dict) or set(settings) != {'base', 'approvers'}:
+        raise ValueError('integration requires base and approvers')
+    base, approvers = settings['base'], settings['approvers']
+    if (not isinstance(base, str) or not base or base.startswith(('-', 'refs/'))
+            or subprocess.run(['git', 'check-ref-format', f'refs/heads/{base}'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
+        raise ValueError('integration.base must name a branch')
+    if (not isinstance(approvers, list) or not approvers
+            or any(not isinstance(login, str) or not LOGIN.fullmatch(login) for login in approvers)
+            or len({login.lower() for login in approvers}) != len(approvers)):
+        raise ValueError('integration.approvers must contain distinct GitHub logins')
+    return settings
+
+
 def disposable(data):
     """Extra repository-relative globs; defaults live in the janitor, never here."""
     return janitor_paths(data, 'disposable')

@@ -357,7 +357,7 @@ class GitBackend:
         self.require_commit(expected_sha)
         return True
 
-    def merge(self, tip_sha: str, head_sha: str) -> str:
+    def merge(self, tip_sha: str, head_sha: str, *, message: str = "Merge train") -> str:
         self.require_commit(tip_sha)
         self.require_commit(head_sha)
         result = self._run("merge-tree", "--write-tree", "--no-messages", tip_sha, head_sha)
@@ -371,7 +371,7 @@ class GitBackend:
         if result.returncode == 1:
             raise MergeConflict()
         commit = self._output(
-            "commit-tree", tree, "-p", tip_sha, "-p", head_sha, "-m", "Merge train",
+            "commit-tree", tree, "-p", tip_sha, "-p", head_sha, "-m", message,
         ).decode("ascii", errors="replace")
         _validate_sha(commit)
         return commit

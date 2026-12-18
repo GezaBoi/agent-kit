@@ -414,6 +414,7 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `preserve` | string array, optional | Ignored paths/globs treated as data even when a disposal rule matches |
 | `disposable_if_identical` | string array, optional | Exact ignored file paths disposable only when their contents match the main checkout |
 | `gate.steps` | array of tables, optional | Ordered scheduler submissions for `agent-kit gate run` |
+| `integration` | table, optional | Base branch and allowed GitHub reviewers for `agent-kit integrate gate` |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -1344,6 +1345,42 @@ The checkout can run one gate at a time. Leave its worktree available until
 the callback. A host shutdown or forced worker death may interrupt the gate.
 Use the notification receipt for recovery through `heavy status` and
 `heavy notify-redeliver` when a completion report is orphaned.
+
+## Gate an ordered PR batch
+
+Configure the project overlay and its `[[gate.steps]]` before submitting a batch.
+
+```toml
+[integration]
+base = "main"
+approvers = ["reviewer-login"]
+```
+
+```sh
+agent-kit integrate gate 17 23 19
+agent-kit integrate status RUN_ID
+```
+
+The command uses the operator's Git and GitHub CLI authentication against one
+canonical `github.com` origin. Each PR must be open, ready for review, target
+the configured branch, and carry a current approval for its exact head from a
+configured reviewer who did not author it. Blocking reviews, changed heads,
+conflicts, and heads already contained in an earlier merge stop the batch.
+
+The runner builds one merge commit per PR in argument order, then runs the gate
+on the final detached checkout. Each step executes on that checkout even when
+ordinary gate runs can share results. A tracked change or a checkout switch
+fails the gate. Use the integration run ID from the submission or callback to
+see the base and head SHAs, attributable merge commits, final tip and gate logs.
+The runner removes the temporary checkout after the gate and retains the pinned
+objects under `$XDG_STATE_HOME/agent-kit/integration` (default
+`~/.local/state/agent-kit/integration`).
+
+Both commands leave remote refs untouched. A green result covers the recorded
+candidate and gate plan. The gate executes reviewed PR code with the gate
+account's access, so use a trusted gate host and keep deployment credentials
+under the owner's control. Use the [merge train](docs/merge-train.md) when a
+project needs hosted isolation.
 
 ## Verification
 
