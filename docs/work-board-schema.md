@@ -23,6 +23,8 @@ target contract. The guarded answer transaction binds its delivery receipt to
 that subject and answer via `approval_binding`. Consuming a matching approval
 records an `approval_attempt` on the question in the same transaction. Old
 questions and delivery receipts continue to work without these fields.
+The optional `reconciliation` on an incomplete attempt records the observed
+outcome, note, time and actor through `board reconcile-action`.
 
 ## Reserved fields
 

@@ -11,16 +11,35 @@ import tomllib
 
 from . import board_store, gate, reserved_actions
 from .integration import canonical_remote, live_refs, repository_context, state_directory
-from .machine import deploy_targets, project_overlay_path
+from .machine import deploy_targets, project_overlay_path, registry_path
 from .merge_train_approval import SHA
 from .merge_train_routing import checked_repository
+from .registry_paths import checkout_identity, configured_worktree, registered_root
 from .release import git, ref
 
 
+def canonical_overlay(common):
+    registry = registry_path()
+    entries = tomllib.loads(registry.read_text()).get('repos', {}) if registry.exists() else {}
+    entry = entries.get(str(common), {})
+    registered = entry.get('repo')
+    if registered is not None and (not isinstance(registered, str) or not Path(registered).is_absolute()):
+        raise ValueError('deployment needs a valid registered project checkout')
+    primary = registered_root(common, registered or common)
+    if checkout_identity(primary) != (primary, common):
+        raise ValueError('deployment requires a verified primary or registered checkout')
+    if entry.get('mode') != 'private':
+        for candidate in (registered, configured_worktree(common)):
+            identity = checkout_identity(candidate) if candidate else None
+            if identity and identity[1] == common and identity[0] != primary:
+                raise ValueError('deployment has ambiguous authoritative checkouts')
+        if registered and checkout_identity(registered) != (primary, common):
+            raise ValueError('deployment registry does not identify the authoritative checkout')
+    return project_overlay_path(primary, common, entry=entry, primary_only=True)
+
+
 def plan(root, common, target, sha):
-    # Read the canonical project overlay, never a copy in the candidate checkout.
-    primary = common.parent if common.name == '.git' else root
-    config = project_overlay_path(primary, common, primary_only=True)
+    config = canonical_overlay(common)
     settings = deploy_targets(tomllib.loads(config.read_text()) if config.exists() else {})
     if target not in settings:
         raise ValueError(f'unknown deploy target: {target}')

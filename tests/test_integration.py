@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -68,12 +69,14 @@ if 'fetch' in args:
     assert Path.cwd().name in ('candidate.git', 'deploy.git') and args.count('origin') == 1
     args[args.index('origin')] = str(fixture/'remote.git')
 elif 'ls-remote' in args:
-    assert Path.cwd().name == 'repo' and args.count('origin') == 1
+    assert Path.cwd().is_relative_to(fixture.resolve()) and args.count('origin') == 1
     args[args.index('origin')] = str(fixture/'remote.git')
 elif 'push' in args:
     assert Path.cwd().name == 'candidate.git' and args[args.index('--')+1] == {URL!r}
     with (fixture/'pushes').open('a') as log:
         log.write(json.dumps(args)+'\\n')
+    if (fixture/'interrupt-publish').exists():
+        raise SystemExit(128)
     args[args.index('--')+1] = str(fixture/'remote.git')
 os.execv({GIT!r}, [{GIT!r}, *args])
 """)
@@ -117,9 +120,9 @@ else:
         return subprocess.check_output([GIT, *args], cwd=cwd or self.repo, env=self.env, text=True,
                                        stderr=subprocess.PIPE).strip()
 
-    def run_cli(self, *args, code=0, input=None):
+    def run_cli(self, *args, code=0, input=None, cwd=None):
         proc = subprocess.run([sys.executable, str(ROOT/'sync.py'), *map(str, args)],
-                              cwd=self.repo, env=self.env, capture_output=True, text=True, input=input, timeout=25)
+                              cwd=cwd or self.repo, env=self.env, capture_output=True, text=True, input=input, timeout=25)
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc
 
@@ -152,8 +155,30 @@ else:
                        f'argv = {json.dumps([sys.executable, "-c", command])}\n' for name in names)
         (self.repo/'agent-kit.toml').write_text(text)
 
-    def deploy_cli(self, *args, target='production', sha=None, code=0):
-        return self.run_cli('deploy', target, '--sha', sha or self.base, *args, code=code)
+    def deploy_cli(self, *args, target='production', sha=None, code=0, cwd=None):
+        return self.run_cli('deploy', target, '--sha', sha or self.base, *args, code=code, cwd=cwd)
+
+    def reconcile(self, reference, *, code=0, receipt=None):
+        deliverable, question = reference.split('/')
+        if receipt is None:
+            row = next(row for row in self.work_item()['questions'] if row['id'] == question)
+            receipt = row['approval_attempt']['receipt_id']
+        return self.run_cli('board', 'reconcile-action', deliverable, question, '--attempt', receipt,
+                            '--outcome', 'no-effect', '--note', 'Checked the target in the fixture',
+                            '--json', code=code)
+
+    def second_checkout(self):
+        root = self.path/'second'
+        self.git('clone', '--quiet', '--branch', 'main', str(self.remote), str(root), cwd=self.path)
+        self.git('remote', 'set-url', 'origin', URL, cwd=root)
+        return root
+
+    def register(self, git_dir, root, mode='shared'):
+        config = Path(self.env['AGENT_KIT_CONFIG_HOME'])
+        config.mkdir(exist_ok=True)
+        table = json.dumps(str(git_dir.resolve()))
+        (config/'repos.toml').write_text(f'[repos.{table}]\nmode = "{mode}"\nrepo = {json.dumps(str(root))}\n')
+        return config
 
     def configure(self, command):
         (self.repo/'agent-kit.toml').write_text(
@@ -420,6 +445,7 @@ else:
                 self.assertEqual(self.work_item()['questions'][0]['approval_attempt']['state'], 'started')
                 self.assertIn('another attempt is active',
                               self.deploy_cli('--apply', '--approval', second, code=2).stderr)
+                self.assertIn('another attempt is active', self.reconcile(first, code=2).stderr)
             finally:
                 (self.path/'finish').touch()
             result, error = running.communicate(timeout=10)
@@ -432,11 +458,129 @@ else:
         self.assertEqual(self.work_item()['questions'][-1]['approval_attempt']['state'], 'uncertain')
         replacement = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
         self.approve(replacement)
-        self.assertIn('reconcile the earlier attempt',
+        self.assertIn('reconcile the earlier attempt explicitly',
                       self.deploy_cli('--apply', '--approval', replacement, code=2).stderr)
         self.run_cli('board', 'resolve', 'work', interrupted.split('/')[1], '--note', 'Reconciled in fixture')
+        self.assertIn('reconcile the earlier attempt explicitly',
+                      self.deploy_cli('--apply', '--approval', replacement, code=2).stderr)
+        self.assertIn('exact reserved-action attempt', self.reconcile(interrupted, receipt='other', code=2).stderr)
+        recovered = json.loads(self.reconcile(interrupted).stdout)['question']['approval_attempt']
+        self.assertEqual(recovered['reconciliation']['outcome'], 'no-effect')
+        self.assertIn('after the earlier attempt was reconciled',
+                      self.deploy_cli('--apply', '--approval', replacement, code=2).stderr)
         self.configure_deploy('pass')
         replacement = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
         self.approve(replacement)
         self.assertEqual(json.loads(self.deploy_cli('--apply', '--approval', replacement).stdout)['attempt']['state'],
                          'succeeded')
+
+    def test_deploy_recovery_spans_clones_and_ignores_supersession(self):
+        original = self.repo
+        self.deliverable()
+        self.configure_deploy('import os, signal; os.kill(os.getpid(), signal.SIGTERM)')
+        prior = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(prior)
+        self.deploy_cli('--apply', '--approval', prior, code=2)
+        self.run_cli('board', 'ask', 'work', 'Superseding fixture text', '--supersedes', prior.split('/')[1])
+
+        self.repo = self.second_checkout()
+        self.deliverable()
+        self.configure_deploy('pass')
+        approval = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(approval)
+        self.assertIn('reconcile the earlier attempt explicitly',
+                      self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        self.assertIn('exact reserved-action attempt', self.reconcile(prior, receipt='other', code=2).stderr)
+        second = self.repo
+        self.repo = original
+        self.reconcile(prior)
+        self.repo = second
+        self.assertIn('after the earlier attempt was reconciled',
+                      self.deploy_cli('--apply', '--approval', approval, code=2).stderr)
+        fresh = json.loads(self.deploy_cli('--request', 'work').stdout)['approval']
+        self.approve(fresh)
+        other_key = hashlib.sha256(os.fsencode((original/'.git').resolve())).hexdigest()
+        other_board = self.path/'state/agent-kit/board'/f'{other_key}.json'
+        intact = other_board.read_text()
+        other_board.write_text('broken board')
+        self.assertIn('cannot read another Work Board', self.deploy_cli('--apply', '--approval', fresh, code=2).stderr)
+        other_board.write_text(intact)
+        ambiguous = json.loads(intact)
+        ambiguous['items']['work']['questions'][0]['approval_attempt']['reconciliation']['at'] = (
+            self.work_item()['questions'][-1]['answer']['at'])
+        other_board.write_text(json.dumps(ambiguous))
+        self.assertIn('after the earlier attempt was reconciled',
+                      self.deploy_cli('--apply', '--approval', fresh, code=2).stderr)
+        other_board.write_text(intact)
+        self.assertEqual(json.loads(self.deploy_cli('--apply', '--approval', fresh).stdout)['attempt']['state'],
+                         'succeeded')
+
+    def test_publish_recovery_spans_clones_and_ignores_followup(self):
+        original = self.repo
+        self.pull(1, 'one', 'one')
+        self.configure('pass')
+        self.deliverable()
+        initial = self.status(json.loads(self.cli('gate', 1).stdout))
+        publish = ('publish', initial['run_id'])
+        prior = json.loads(self.cli(*publish, '--request', 'work').stdout)['approval']
+        self.approve(prior)
+        (self.path/'interrupt-publish').touch()
+        self.assertIn('outcome is uncertain', self.cli(*publish, '--apply', '--approval', prior, code=2).stderr)
+        (self.path/'interrupt-publish').unlink()
+        self.run_cli('board', 'ask', 'work', 'Follow-up fixture text', '--follow-up', prior.split('/')[1])
+
+        self.repo = self.second_checkout()
+        self.deliverable()
+        self.configure('pass')
+        candidate = self.status(json.loads(self.cli('gate', 1).stdout))
+        publish = ('publish', candidate['run_id'])
+        approval = json.loads(self.cli(*publish, '--request', 'work').stdout)['approval']
+        self.approve(approval)
+        self.assertIn('reconcile the earlier attempt explicitly',
+                      self.cli(*publish, '--apply', '--approval', approval, code=2).stderr)
+        second = self.repo
+        self.repo = original
+        self.reconcile(prior)
+        self.repo = second
+        self.assertIn('after the earlier attempt was reconciled',
+                      self.cli(*publish, '--apply', '--approval', approval, code=2).stderr)
+        fresh = json.loads(self.cli(*publish, '--request', 'work').stdout)['approval']
+        self.approve(fresh)
+        self.assertEqual(json.loads(self.cli(*publish, '--apply', '--approval', fresh).stdout)['attempt']['state'],
+                         'succeeded')
+        self.assertEqual(len((self.path/'pushes').read_text().splitlines()), 2)
+
+    def test_deploy_overlay_uses_authoritative_checkout_with_separate_git_dir(self):
+        primary = self.path/'separate'
+        git_dir = self.path/'metadata.git'
+        linked = self.path/'separate-linked'
+        self.git('clone', '--quiet', '--branch', 'main', '--separate-git-dir', str(git_dir),
+                 str(self.remote), str(primary), cwd=self.path)
+        self.git('remote', 'set-url', 'origin', URL, cwd=primary)
+        self.git('worktree', 'add', '--detach', str(linked), 'main', cwd=primary)
+        self.register(git_dir, primary)
+        primary_overlay = '[deploy.targets.production]\nref = "refs/heads/main"\nargv = ["true"]\n'
+        (primary/'agent-kit.toml').write_text(primary_overlay)
+        (linked/'agent-kit.toml').write_text(primary_overlay.replace('true', 'false'))
+        self.assertEqual(json.loads(self.deploy_cli('--dry-run', cwd=linked).stdout)['argv'], ['true'])
+
+    def test_deploy_bare_backed_overlay_requires_verified_registration_and_prefers_private(self):
+        bare = self.path/'bare.git'
+        primary = self.path/'bare-primary'
+        linked = self.path/'bare-linked'
+        self.git('clone', '--quiet', '--bare', str(self.remote), str(bare), cwd=self.path)
+        self.git('config', '--local', 'remote.origin.url', URL, cwd=bare)
+        for checkout in (primary, linked):
+            self.git('worktree', 'add', '--detach', str(checkout), 'main', cwd=bare)
+        primary_overlay = '[deploy.targets.production]\nref = "refs/heads/main"\nargv = ["true"]\n'
+        (primary/'agent-kit.toml').write_text(primary_overlay)
+        (linked/'agent-kit.toml').write_text(primary_overlay.replace('true', 'false'))
+        self.assertIn('verified primary or registered checkout', self.deploy_cli('--dry-run', cwd=linked, code=2).stderr)
+        self.register(bare, primary)
+        self.assertEqual(json.loads(self.deploy_cli('--dry-run', cwd=linked).stdout)['argv'], ['true'])
+        config = self.register(bare, primary, mode='private')
+        overlays = config/'overlays'
+        overlays.mkdir()
+        key = hashlib.sha256(os.fsencode(bare.resolve())).hexdigest()[:24]
+        (overlays/f'{key}.toml').write_text(primary_overlay.replace('true', 'printf'))
+        self.assertEqual(json.loads(self.deploy_cli('--dry-run', cwd=linked).stdout)['argv'], ['printf'])

@@ -1411,9 +1411,11 @@ per-PR merge fallback.
 
 ## Deploy an approved SHA
 
-Declare a target in the project's canonical, owner-managed overlay. The ref
-must be a full GitHub branch or tag ref. The command uses an argument array and
-runs directly from a clean, detached checkout at the approved commit.
+Declare a target in the project's canonical, owner-managed overlay. A registered
+private overlay takes precedence. A bare repository requires a verified
+authoritative worktree, such as the registered checkout. The ref must be a full
+GitHub branch or tag ref. The command uses an argument array and runs directly
+from a clean, detached checkout at the approved commit.
 
 ```toml
 [deploy.targets.production]
@@ -1449,10 +1451,22 @@ transaction before pushing or running the deploy command. The attempt shows
 the recorded outcome and exit status under that question. An interrupted or
 uncertain attempt keeps the approval consumed. For publication, check the live
 base ref. For deploy, check the target system for effects from the interrupted
-command. Record the observed outcome by resolving the approval question
-(`agent-kit board resolve DELIVERABLE q-N --note "OBSERVED OUTCOME"`) before
-requesting fresh approval for another attempt on that target. The helpers
-never replay an attempt automatically.
+command. In the original clone, use `agent-kit board show DELIVERABLE --json`
+to find the question's `approval_attempt.receipt_id`. Record what you observed
+on that exact attempt.
+
+```sh
+agent-kit board reconcile-action DELIVERABLE q-N --attempt RECEIPT_ID \
+  --outcome no-effect --note "Verified the target and observed no change"
+```
+
+Choose `completed`, `no-effect` or `partial-effect` based on what you observed.
+Reconciliation requires the target execution lock. Generic question closure
+has no effect on recovery. Once reconciliation is recorded, request and obtain
+a fresh guarded owner approval. An earlier approval remains unusable even if
+it was still unspent. Other local clones using the same private Work Board
+state enforce the outstanding reconciliation for that GitHub repository and
+target. The helpers never replay an attempt automatically.
 
 ## Verification
 

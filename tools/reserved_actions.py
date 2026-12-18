@@ -9,10 +9,12 @@ import stat
 from contextlib import contextmanager
 
 from . import board_store as store, design_enrollment
-from .merge_train_approval import SHA
+from .merge_train_approval import SHA, parse_utc
 
 
 CHOICES = ('Approve', 'Decline')
+RECOVERY_OUTCOMES = ('completed', 'no-effect', 'partial-effect')
+NEEDS_RECOVERY = ('started', 'uncertain')
 MAX_INTEGRATION_PRS = 16
 HEX_DIGEST = re.compile(r'[a-f0-9]{64}')
 REPOSITORY = re.compile(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+')
@@ -97,6 +99,26 @@ def target_key(subject):
     return [subject['kind'], subject['repository_id'], target]
 
 
+def approval_time(value):
+    try:
+        time = parse_utc(value)
+        if store.iso(time) == value:
+            return time
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError('reserved action has an ambiguous timestamp')
+
+
+def attempt_time(attempt):
+    started = approval_time(attempt.get('started_at'))
+    if 'finished_at' not in attempt:
+        return started
+    finished = approval_time(attempt['finished_at'])
+    if finished < started:
+        raise ValueError('reserved action finished before its recorded start')
+    return finished
+
+
 class ApprovalBoard:
     def __init__(self, cwd, subject):
         self.root, self.common, self.repository = store.context(cwd)
@@ -130,7 +152,8 @@ class ApprovalBoard:
             self.record(data, item, stamp, actor, f'Requested approval {identifier}')
         return f'{deliverable}/{identifier}'
 
-    def find(self, data, reference):
+    @staticmethod
+    def find(data, reference):
         deliverable, _, identifier = reference.partition('/')
         if not (store.SLUG.fullmatch(deliverable) and store.SLUG.fullmatch(identifier)):
             raise ValueError('approval must be a Work Board DELIVERABLE/q-N reference')
@@ -199,21 +222,64 @@ class ApprovalBoard:
             raise ValueError('the project owner or repository changed; request fresh approval')
         with store.transaction(self.directory, self.repository, self.root, self.common) as data:
             item, question, receipt = self.verified(data, reference)
-            key = target_key(self.subject)
-            for other_item in data['items'].values():
-                for prior in other_item['questions']:
-                    attempt = prior.get('approval_attempt')
-                    if (not attempt or attempt['state'] not in ('started', 'uncertain')
-                            or target_key(prior['approval_subject']) != key):
-                        continue
-                    reconciled = (prior.get('resolution') or {}).get('at', '')
-                    if not attempt['started_at'] < reconciled < question['asked_at']:
-                        raise ValueError('reconcile the earlier attempt on Work Board, then request fresh approval')
-            stamp = store.iso(store.now())
+            now = store.now()
+            self.check_recovery(data, question, now)
+            stamp = store.iso(now)
             attempt = {'receipt_id': receipt, 'started_at': stamp, 'state': 'started'}
             question['approval_attempt'] = attempt
             self.record(data, item, stamp, self.owner, f'Started reserved action {question["id"]}')
         return attempt
+
+    def recovery_boards(self, current):
+        yield current
+        for path in sorted(self.directory.glob('*.json')):
+            key = path.stem
+            if key == self.key or not store.REPO_KEY.fullmatch(key):
+                continue
+            try:
+                data = store.read_board(self.directory, key)
+            except (OSError, ValueError, RecursionError):
+                raise ValueError('cannot read another Work Board to verify reserved-action recovery') from None
+            if data is None:
+                raise ValueError('another Work Board disappeared while checking reserved-action recovery')
+            yield data
+
+    def check_recovery(self, current, question, now):
+        target = target_key(self.subject)
+        asked = approval_time(question.get('asked_at'))
+        approved = approval_time(question['answer'].get('at'))
+        if not asked < approved < now:
+            raise ValueError('approval timestamps are ambiguous; request a fresh guarded approval')
+        # All starts and explicit reconciliations share this target's lease.
+        # Atomic board reads therefore suffice even when another checkout has a different board key.
+        try:
+            for data in self.recovery_boards(current):
+                for item in data['items'].values():
+                    for prior in item['questions']:
+                        attempt = prior.get('approval_attempt')
+                        if attempt is None:
+                            continue
+                        state = attempt['state']
+                        if state in ('succeeded', 'failed', 'rejected'):
+                            continue
+                        if state not in NEEDS_RECOVERY:
+                            raise ValueError('unrecognized reserved-action attempt state')
+                        subject = prior['approval_subject']
+                        validate_subject(subject, data['repository']['repository_key'])
+                        if target_key(subject) == target:
+                            self.require_reconciled(attempt, asked, approved)
+        except (AttributeError, KeyError, TypeError):
+            raise ValueError('cannot read reserved-action recovery evidence on Work Board') from None
+
+    @staticmethod
+    def require_reconciled(attempt, asked, approved):
+        recovery = attempt.get('reconciliation') or {}
+        if recovery.get('outcome') not in RECOVERY_OUTCOMES or not store.text(recovery.get('note')):
+            raise ValueError('reconcile the earlier attempt explicitly, then request fresh approval')
+        last_attempt = attempt_time(attempt)
+        observed = approval_time(recovery.get('at'))
+        if not last_attempt < observed < asked < approved:
+            raise ValueError('request and obtain fresh approval after the earlier attempt was reconciled')
 
     def finish(self, reference, attempt, state, exit_code=None):
         with store.transaction(self.directory, self.repository, self.root, self.common) as data:
@@ -227,3 +293,28 @@ class ApprovalBoard:
             question['approval_attempt'] = finished
             self.record(data, item, stamp, self.owner, f'Reserved action {question["id"]} {state}')
         return finished
+
+    @classmethod
+    def reconcile(cls, cwd, reference, receipt, outcome, note):
+        root, _, repository = store.context(cwd)
+        directory = store.board_directory()
+        _, question = cls.find(store.read_board(directory, repository['repository_key']), reference)
+        subject = question.get('approval_subject')
+        board = cls(root, subject)
+        with board.lock(), store.transaction(directory, board.repository, root, board.common) as data:
+            item, question = board.find(data, reference)
+            attempt = question.get('approval_attempt') or {}
+            if question.get('approval_subject') != subject or attempt.get('receipt_id') != receipt:
+                raise ValueError('the question does not contain that exact reserved-action attempt')
+            if attempt.get('state') not in NEEDS_RECOVERY or 'reconciliation' in attempt:
+                raise ValueError('the reserved-action attempt does not require reconciliation')
+            now = store.now()
+            if not attempt_time(attempt) < now:
+                raise ValueError('the attempt timestamp is ambiguous; verify the system clock')
+            actor = os.environ.get('PASEO_AGENT_ID') or board.owner
+            stamp = store.iso(now)
+            attempt['reconciliation'] = {'outcome': outcome, 'note': note, 'at': stamp, 'by': actor}
+            board.record(data, item, stamp, actor, f'Reconciled reserved action {question["id"]}')
+        projected = store.project_item(item, board.repository, now, board.owner)
+        return {'item': projected, 'question': next(row for row in projected['questions']
+                                                    if row['id'] == question['id'])}

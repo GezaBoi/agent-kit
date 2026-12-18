@@ -1052,6 +1052,12 @@ def parser():
     close = mutation('resolve', resolve)
     close.add_argument('question_id', type=question_reference)
     main_text(close, '--note', help_text='record how the answer was handled')
+    reconcile = command('reconcile-action')
+    reconcile.add_argument('deliverable', type=slug)
+    reconcile.add_argument('question_id', type=question_reference)
+    reconcile.add_argument('--attempt', type=slug, required=True, help='receipt ID from the recorded attempt')
+    reconcile.add_argument('--outcome', choices=reserved_actions.RECOVERY_OUTCOMES, required=True)
+    reconcile.add_argument('--note', type=nonempty, required=True, help='describe the verified external outcome')
     note = mutation('question-note', question_note)
     note.add_argument('question_id', type=question_reference)
     main_text(note, '--note')
@@ -1860,6 +1866,10 @@ def main(argv=None):
                 activities = read_agent_activity(item.get('owner') for item in data['items'].values())
                 result = goal_listing(data, repo, args, timestamp, activities)
                 result['workspace_root'] = str(root)
+            elif args.verb == 'reconcile-action':
+                result = reserved_actions.ApprovalBoard.reconcile(
+                    root, f'{args.deliverable}/{args.question_id}', args.attempt, args.outcome, args.note)
+                args.confirmation = f'Reconciled reserved action {args.question_id}'
             elif args.verb == 'goal':
                 result = mutate_goal(args, directory, root, common, repo)
             elif args.verb in ('list', 'show'):

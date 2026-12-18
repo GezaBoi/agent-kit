@@ -2576,12 +2576,45 @@
         },
         "exit_code": {
           "type": "integer"
+        },
+        "reconciliation": {
+          "$ref": "#/$defs/ApprovalReconciliation"
         }
       },
       "required": [
         "receipt_id",
         "started_at",
         "state"
+      ]
+    },
+    "ApprovalReconciliation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "outcome": {
+          "enum": [
+            "completed",
+            "no-effect",
+            "partial-effect"
+          ]
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "outcome",
+        "note",
+        "at",
+        "by"
       ]
     },
     "QuestionFields": {
