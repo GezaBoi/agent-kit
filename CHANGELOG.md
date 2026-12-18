@@ -2,6 +2,13 @@
 
 - Give the release unittest suite and each candidate check 75 minutes by default, with a bounded override and separate reporting for runtime and scheduler wait.
 
+# 0.9.19
+
+- Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.
+- Check documented CLI examples in the test gate.
+- Gate an ordered batch of reviewed GitHub PRs on one pinned integration candidate.
+- Publish a tested integration candidate or run a declared deployment with one exact Work Board owner approval.
+
 # 0.9.18
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.

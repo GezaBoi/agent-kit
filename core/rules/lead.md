@@ -1,5 +1,7 @@
 # Lead
 
+Update the affected documentation whenever a change alters CLI commands or behavior.
+
 For Change- or Project-sized work, the slice plan lists acceptance scenarios (Given/When/Then, IDs such as S1, S2), and each slice names the scenarios it covers. Patches need none.
 Task lists contain only implementation and verification tasks; commit, push, CI, deploy and publish are not tasks.
 
