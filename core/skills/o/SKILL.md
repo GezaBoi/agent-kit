@@ -64,6 +64,8 @@ Do this quietly. Don't ask the owner anything yet.
 
 For the current item only:
 
+For a guided-setup consent question identified on its card, do not call the question tool or repeat the prompt in chat. Point the owner to the same Work Board card (link it wherever supported; otherwise say Work Board → Queue, project, card, question label) and continue the existing walk-through for other items. This exception does not change first-goal discovery when the board is empty.
+
 Write the brief as normal text **immediately** before the question tool call, with no other tool call in between, and make the question stand on its own too. A brief separated from its question by other tool work has shown up condensed in Paseo.
 
 1. Call the question tool with **exactly one question, about this item only**. Never put several agenda items in one call. Never ask several questions in one call.

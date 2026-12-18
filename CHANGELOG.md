@@ -1,3 +1,7 @@
+# Unreleased
+
+- Route guided-setup consent through one Work Board question, with chat linking to the card and `/o` skipping duplicate prompts for those cards.
+
 # 0.9.17
 
 - Start plain Work Board owner to-dos with the orchestrator, schedule them for Later, or mark them done from Queue and Waiting on you.
