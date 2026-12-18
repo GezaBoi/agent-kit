@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.18
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.
 - Merge parallel release notes during preparation and flag branches that need the latest release merged in.
