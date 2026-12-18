@@ -46,3 +46,24 @@ export const initialMigration = `
   );
 
 `;
+
+export const authMigration = `
+  CREATE TABLE auth_challenges (
+    state TEXT PRIMARY KEY, browser TEXT NOT NULL, provider TEXT NOT NULL,
+    verifier TEXT NOT NULL, nonce TEXT NOT NULL, invite TEXT, expires BIGINT NOT NULL
+  );
+  CREATE TABLE auth_invites (
+    digest TEXT PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, person TEXT NOT NULL, issuer TEXT NOT NULL,
+    expires BIGINT NOT NULL, FOREIGN KEY (org, project) REFERENCES projects,
+    FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE auth_sessions (
+    digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, org TEXT NOT NULL, person TEXT NOT NULL,
+    provider TEXT NOT NULL, instance TEXT NOT NULL, subject TEXT NOT NULL,
+    idle BIGINT NOT NULL, expires BIGINT NOT NULL,
+    FOREIGN KEY (org, person) REFERENCES persons
+  );
+  CREATE TABLE auth_events (
+    org TEXT NOT NULL, person TEXT, action TEXT NOT NULL, target TEXT
+  );
+`;

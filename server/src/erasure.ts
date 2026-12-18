@@ -7,10 +7,11 @@ const twins: Readonly<Record<string, readonly string[]>> = {
   for_identity: ['for', 'person'], recipient_identity: ['for', 'person'], approved_by_identity: ['approved_by'],
   answered_by_identity: ['answered_by'], recorded_by_identity: ['recorded_by'],
 };
-const structural = new Set([
-  'id', 'deliverable', 'global_id', 'origin', 'project_ref', 'host', 'kind', 'repository_key',
-  'repository', 'role', 'status', 'version', 'schema_version', '_goal_id', 'follow_up_to', 'supersedes',
+const displayFields = new Set([
+  'name', 'owner', 'project_owner', 'by', 'for', 'person', 'raw', 'asked_by', 'answered_by',
+  'recorded_by', 'approved_by', 'completed_by', 'agent',
 ]);
+const structuralObjects = new Set(['origin', 'project_ref']);
 const deleted = 'deleted person';
 
 export interface Erasures {
@@ -18,8 +19,8 @@ export interface Erasures {
   label(label: string): boolean;
 }
 
-export function maskErased(value: Json, erased: Erasures, extension = false): Json {
-  if (typeof value === 'string') return erased.label(value) ? deleted : value;
+export function maskErased(value: Json, erased: Erasures, extension = false, display = false): Json {
+  if (typeof value === 'string') return (extension || display) && erased.label(value) ? deleted : value;
   if (Array.isArray(value)) return value.map(child => maskErased(child, erased, extension));
   if (!object(value)) return value;
   const output: JsonObject = Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
@@ -29,7 +30,8 @@ export function maskErased(value: Json, erased: Erasures, extension = false): Js
         : child]];
     }
     if (extension && erased.label(key)) return [];
-    return [[key, !extension && structural.has(key) ? child : maskErased(child, erased, extension || key === 'ext')]];
+    return [[key, !extension && structuralObjects.has(key) ? child :
+      maskErased(child, erased, extension || key === 'ext', displayFields.has(key))]];
   }));
   function personDeleted(reference: Json): boolean {
     return object(reference) && (

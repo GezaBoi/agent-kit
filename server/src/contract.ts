@@ -47,7 +47,11 @@ export function unsafeField(value: unknown, handles: ReadonlySet<string>, inExte
     (inExtension && extensionSecret.test(key)) || unsafeField(child, handles, inExtension || key === 'ext'));
 }
 
+export function foldLabel(value: string): string {
+  return value.normalize('NFC').toLowerCase();
+}
+
 export function hasHandle(value: string, handles: ReadonlySet<string>): boolean {
-  const folded = value.toLowerCase();
-  return [...handles].some(handle => folded.includes(handle.toLowerCase()));
+  const folded = foldLabel(value);
+  return [...handles].some(handle => folded.includes(foldLabel(handle)));
 }

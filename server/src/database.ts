@@ -1,9 +1,11 @@
-import { initialMigration } from './migrations.ts';
+import { authMigration, initialMigration } from './migrations.ts';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { boardHasHandle } from './hygiene.ts';
+import { AuthStore } from './auth-store.ts';
 import { openEngine } from './sql.ts';
 import type { DatabaseConfig, Engine, Sql } from './sql.ts';
 import { BoardConflict, compose, decompose, mergeShapes } from './board.ts';
-import { isBoard, normalize, unsafeField } from './contract.ts';
+import { foldLabel, isBoard, normalize, unsafeField } from './contract.ts';
 import type { JsonObject } from './contract.ts';
 import { maskErased } from './erasure.ts';
 import { recipientPerson, resolveIdentity } from './identity.ts';
@@ -41,10 +43,12 @@ const access = `
 
 export class BoardStore {
   #engine: Engine;
+  readonly auth: AuthStore;
   #erasureKey: string;
 
   private constructor(engine: Engine, key: string) {
     this.#engine = engine;
+    this.auth = new AuthStore(engine);
     this.#erasureKey = key;
   }
 
@@ -56,6 +60,10 @@ export class BoardStore {
         if (!await db.get('SELECT version FROM migrations WHERE version = 1')) {
           await db.script(initialMigration);
           await db.run('INSERT INTO migrations VALUES (1)');
+        }
+        if (!await db.get('SELECT version FROM migrations WHERE version = 2')) {
+          await db.script(authMigration);
+          await db.run('INSERT INTO migrations VALUES (2)');
         }
         await db.run('INSERT INTO erasure_key VALUES (1, ?) ON CONFLICT DO NOTHING', randomBytes(32).toString('hex'));
         return String((await db.get('SELECT key FROM erasure_key'))?.key);
@@ -120,6 +128,7 @@ export class BoardStore {
       await db.run(`
         INSERT INTO org_members VALUES (?, ?, ?) ON CONFLICT (org, person) DO UPDATE SET role = excluded.role
       `, org, person, role);
+      await db.run("INSERT INTO auth_events VALUES (?, ?, 'role_changed', ?)", org, viewer, person);
     });
   }
 
@@ -174,15 +183,17 @@ export class BoardStore {
   }
 
   async #legacy(db: Sql, org: string, label: string): Promise<Person | undefined> {
-    const matches = await db.all(`
-      SELECT id FROM persons WHERE org = ? AND lower(name) = lower(?)
-      UNION SELECT person FROM aliases WHERE org = ? AND lower(label) = lower(?)
-      UNION SELECT person FROM accounts WHERE org = ? AND lower(handle) = lower(?) AND verified = 1
-      UNION SELECT person FROM erased_labels WHERE org = ? AND digest = ?
-    `, org, label, org, label, org, label, org, this.#labelDigest(org, label));
+    const rows = await db.all(`
+      SELECT id, name AS label FROM persons WHERE org = ? AND name IS NOT NULL
+      UNION SELECT person, label FROM aliases WHERE org = ?
+      UNION SELECT person, handle FROM accounts WHERE org = ? AND verified = 1
+      UNION SELECT person, NULL FROM erased_labels WHERE org = ? AND digest = ?
+    `, org, org, org, org, this.#labelDigest(org, label));
+    const folded = foldLabel(label);
     const canonical = new Map<string, Person>();
-    for (const { id } of matches) {
-      const person = await this.#canonical(db, org, String(id));
+    for (const row of rows) {
+      if (row.label !== null && foldLabel(String(row.label)) !== folded) continue;
+      const person = await this.#canonical(db, org, String(row.id));
       if (person) canonical.set(person.id, person);
     }
     return canonical.size === 1 ? canonical.values().next().value : undefined;
@@ -219,13 +230,7 @@ export class BoardStore {
       await this.#admin(db, org, viewer);
       await this.#active(db, org, person);
       if (!account.type || !account.instance || !account.handle.trim()) throw new StoreError('invalid_account');
-      const boards = await db.all('SELECT shape FROM board_sources WHERE org = ?', org);
-      const records = await db.all('SELECT payload FROM board_records WHERE org = ?', org);
-      const handle = new Set([account.handle]);
-      if ([...boards.map(row => row.shape), ...records.map(row => row.payload)]
-        .some(value => unsafeField(JSON.parse(String(value)), handle))) {
-        throw new StoreError('unsafe_board');
-      }
+      if (await boardHasHandle(db, org, account.handle)) throw new StoreError('unsafe_board');
       await db.run('INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?)', org, person, account.type, account.instance, account.handle, Number(account.verified));
     });
   }
@@ -257,6 +262,8 @@ export class BoardStore {
       await db.run('UPDATE projects SET owner = ? WHERE org = ? AND owner = ?', survivor, org, retired);
       await db.run('DELETE FROM project_members WHERE org = ? AND person = ?', org, retired);
       await db.run('DELETE FROM org_members WHERE org = ? AND person = ?', org, retired);
+      await db.run('DELETE FROM auth_sessions WHERE org = ? AND person = ?', org, retired);
+      await db.run('DELETE FROM auth_invites WHERE org = ? AND (person = ? OR issuer = ?)', org, retired, retired);
       await db.run('UPDATE accounts SET person = ? WHERE org = ? AND person = ?', survivor, org, retired);
       if (old?.name) await db.run('INSERT INTO aliases VALUES (?, ?, ?) ON CONFLICT DO NOTHING', org, retired, old.name);
       await db.run('UPDATE persons SET redirect = ?, name = NULL WHERE org = ? AND (id = ? OR redirect = ?)', survivor, org, retired, retired);
@@ -282,6 +289,8 @@ export class BoardStore {
       for (const name of names) {
         await db.run('INSERT INTO erased_labels VALUES (?, ?, ?) ON CONFLICT DO NOTHING', org, this.#labelDigest(org, name), person.id);
       }
+      await db.run('DELETE FROM auth_sessions WHERE org = ? AND person = ?', org, person.id);
+      await db.run('DELETE FROM auth_invites WHERE org = ? AND (person = ? OR issuer = ?)', org, person.id, person.id);
       await db.run('DELETE FROM accounts WHERE org = ? AND person = ?', org, person.id);
       await db.run(`
         DELETE FROM aliases WHERE org = ? AND person IN (SELECT id FROM persons WHERE org = ? AND (id = ? OR redirect = ?))
@@ -293,7 +302,7 @@ export class BoardStore {
   }
 
   #labelDigest(org: string, label: string) {
-    return createHmac('sha256', this.#erasureKey).update(JSON.stringify([org, label.toLowerCase()])).digest('hex');
+    return createHmac('sha256', this.#erasureKey).update(JSON.stringify([org, foldLabel(label)])).digest('hex');
   }
 
   async #mask(db: Sql, org: string, board: JsonObject): Promise<JsonObject> {
@@ -320,6 +329,9 @@ export class BoardStore {
     for (const row of sources) {
       const shape = JSON.parse(String(row.shape));
       shape.envelope = await this.#mask(db, org, shape.envelope);
+      const projectRecords = await db.all('SELECT key, payload FROM board_records WHERE org = ? AND project = ?', org, row.project);
+      const byId = new Map(projectRecords.map(record => [String(record.key), JSON.parse(String(record.payload))]));
+      if (!isBoard(compose(normalize(shape), byId))) throw new StoreError('invalid_erasure');
       await db.run('UPDATE board_sources SET shape = ? WHERE org = ? AND project = ? AND source = ?', normalize(shape), org, row.project, row.source);
     }
   }

@@ -1,0 +1,24 @@
+services:
+  board:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    environment:
+      AGENT_KIT_PUBLIC_ORIGIN: "${AGENT_KIT_PUBLIC_ORIGIN:?Set the public HTTPS origin}"
+      AGENT_KIT_FIRST_OWNER_PROVIDER: "${AGENT_KIT_FIRST_OWNER_PROVIDER:?Set oidc or github}"
+      AGENT_KIT_FIRST_OWNER_SUBJECT: "${AGENT_KIT_FIRST_OWNER_SUBJECT:?Set the verified provider subject}"
+      AGENT_KIT_OIDC_ISSUER: "${AGENT_KIT_OIDC_ISSUER:-}"
+      AGENT_KIT_OIDC_CLIENT_ID: "${AGENT_KIT_OIDC_CLIENT_ID:-}"
+      AGENT_KIT_OIDC_CLIENT_SECRET: "${AGENT_KIT_OIDC_CLIENT_SECRET:-}"
+      AGENT_KIT_GITHUB_CLIENT_ID: "${AGENT_KIT_GITHUB_CLIENT_ID:-}"
+      AGENT_KIT_GITHUB_CLIENT_SECRET: "${AGENT_KIT_GITHUB_CLIENT_SECRET:-}"
+      AGENT_KIT_TRUST_PROXY: "${AGENT_KIT_TRUST_PROXY:-}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - board-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  board-data:

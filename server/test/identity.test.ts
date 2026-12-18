@@ -65,3 +65,17 @@ test(backend + ': data access checks project membership even for org administrat
   await assert.rejects(store.resolve(beta, admin, reference), { code: 'not_found' });
 });
 }
+
+for (const backend of backends) {
+  test(backend + ': Unicode aliases normalize consistently and ambiguous labels stay unresolved', async t => {
+    const store = await openTestStore(t, backend);
+    const scope = { org: 'org-alpha', project: 'project-beta' };
+    const owner = await store.createOrganization(scope.org, 'owner');
+    await store.createProject(scope, owner, owner);
+    const member = await store.createPerson(scope.org, owner, 'member');
+    await store.addAlias(scope.org, owner, member, 'Équipe');
+    assert.equal((await store.resolve(scope, owner, 'E\u0301QUIPE')).kind, 'person');
+    await store.addAlias(scope.org, owner, owner, 'équipe');
+    assert.equal((await store.resolve(scope, owner, 'ÉQUIPE')).kind, 'unresolved');
+  });
+}

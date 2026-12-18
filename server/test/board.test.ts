@@ -119,3 +119,58 @@ test('SQLite file persists across reopen and transfers to PostgreSQL by board ex
     assert.equal(await postgres.exportBoard(scope, viewer, 'machine-alpha'), exported);
   }
 });
+
+for (const backend of backends) {
+  test(backend + ': erasure traverses repository metadata and preserves constrained states', async t => {
+    const store = await openTestStore(t, backend);
+    await setup(store);
+    const person = await store.createPerson(scope.org, viewer, 'building', 'person-building');
+    const board = fixture('kit');
+    const repository = board.repository as JsonObject;
+    repository.project_owner = 'display copy';
+    repository.project_owner_identity = { kind: 'person', id: person, name: 'display copy' };
+    item(board)._lifecycle = { at: '2026-01-02T03:04:05Z', agent: null, text: 'Updated', stage: 'building' };
+    await store.importBoard(scope, viewer, 'first', board);
+    await store.deletePerson(scope.org, viewer, person);
+    const scrubbed = JSON.parse(await store.exportBoard(scope, viewer, 'first'));
+    assert.equal(scrubbed.repository.project_owner, 'deleted person');
+    assert.deepEqual(scrubbed.repository.project_owner_identity, { id: person, kind: 'person' });
+    assert.equal(scrubbed.items['deliverable-beta']._lifecycle.stage, 'building');
+    assert.deepEqual(await store.importBoard(scope, viewer, 'first', board), { added: 0 });
+  });
+
+  test(backend + ': adding a contact later checks existing source identifiers', async t => {
+    const store = await openTestStore(t, backend);
+    await setup(store);
+    const person = await store.createPerson(scope.org, viewer, 'member');
+    await store.importBoard(scope, viewer, 'fixture-contact-source', fixture());
+    await assert.rejects(store.addAccount(scope.org, viewer, person, {
+      type: 'example', instance: 'test', handle: 'fixture-contact', verified: true,
+    }), { code: 'unsafe_board' });
+  });
+}
+
+for (const backend of backends) {
+  test(backend + ': legacy q-N labels are source and item scoped without inventing exported IDs', async t => {
+    const store = await openTestStore(t, backend);
+    await setup(store);
+    const board = fixture('orchestrator');
+    const first = item(board);
+    for (const record of [first, first.owner_wait, (first.questions as JsonObject[])[0],
+      (first.questions as JsonObject[])[0].answer] as JsonObject[]) {
+      delete record.global_id;
+      delete record.origin;
+    }
+    const second = structuredClone(first);
+    second.deliverable = 'second-deliverable';
+    (board.items as JsonObject)['second-deliverable'] = second;
+    const question = (second.questions as JsonObject[])[0];
+    question.asked_by = 'unknown legacy name';
+    assert.deepEqual(await store.importBoard(scope, viewer, 'legacy-source', board), { added: 8 });
+    assert.deepEqual(await store.importBoard(scope, viewer, 'legacy-source', board), { added: 0 });
+    assert.equal(await store.exportBoard(scope, viewer, 'legacy-source'), normalize(board));
+    assert.deepEqual(await store.resolve(scope, viewer, 'unknown legacy name'), {
+      kind: 'unresolved', label: 'needs identity', reference: 'unknown legacy name',
+    });
+  });
+}

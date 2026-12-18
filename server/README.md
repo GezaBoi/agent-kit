@@ -12,4 +12,6 @@ The fixture project is `org-alpha/project-beta`. Send a JSON object with `fixtur
 
 Run `npm test`, `npm run typecheck` and `npm run drift` in this directory. `npm run test:gate` runs the SQLite and PostgreSQL proof matrix and the SQLite-to-PostgreSQL transfer. It uses a disposable PostgreSQL container unless a dedicated fixture URL is supplied. Run the tests through the kit scheduler in a kit workspace.
 
+For a packaged server, follow the [self-hosting guide](self-hosting.md) or the [Cloudron guide](cloudron.md).
+
 The server is available from a Git checkout. GitHub source archives, kit release snapshots and synced projects omit `server/`.

@@ -1176,7 +1176,9 @@ exec "$FIXTURE_GIT" "$@"
                                       'work-board ci --ignore-scripts --no-audit --no-fund',
                                       'work-board run rehearse', 'work-board run typecheck',
                                       'dev-insights ci --ignore-scripts --no-audit --no-fund',
-                                      'dev-insights test', 'dev-insights run typecheck'])
+                                      'dev-insights test', 'dev-insights run typecheck',
+                                      'server ci --ignore-scripts --no-audit --no-fund',
+                                      'server run test:gate', 'server run typecheck', 'server run drift'])
 
     def test_prepare_unions_three_parallel_changelogs_in_a_temporary_worktree(self):
         self.prepare_fixture()
