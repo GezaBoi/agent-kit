@@ -1582,7 +1582,7 @@ def mutate(args, directory, root, common, repo):
                 outside = {} if store.owner_recipient(recipient, repo) else store.outside_recipients(items.values())
                 args.wait_identity = store.wait_recipient_identity(recipient, repo, outside)
                 if args.wait_identity is None:
-                    names = [args.project_owner, *repo['owner_aliases'], *sorted(outside.values())]
+                    names = [args.project_owner, *repo.get('owner_aliases', ()), *sorted(outside.values())]
                     raise ValueError('unknown wait recipient. Valid names: ' + ', '.join(names)
                                      + '. Ask the project owner to confirm creating an outside person.')
             before = deepcopy(item)

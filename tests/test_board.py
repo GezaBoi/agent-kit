@@ -616,6 +616,7 @@ esac
         active = onboarding()
         self.assertEqual(active['status'], 'active')
         self.assertEqual(active['owner_waits'], [{'deliverable': 'review', 'for': 'Alex',
+                                                 'for_identity': {'kind': 'owner', 'name': 'Alex'},
                                                  'reason': 'Choose reviewers', 'since': active['wait_since']}])
         self.assertIn('running', self.rejected('goal', 'done', 'onboarding', '--as-owner'))
         self.board('done', 'work')

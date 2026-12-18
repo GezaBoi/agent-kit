@@ -249,13 +249,14 @@ def context(cwd, *, configured_owner=configured_owner_name):
     overlay = project_overlay(identity=(root, common))
     canonical = common.parent if common.name == '.git' else root
     owner = overlay_owner_name(overlay) or configured_owner() or DEFAULT_OWNER
+    aliases = overlay_owner_aliases(overlay)
     return root, common, {
         'repository_key': repository_key(common),
         'project': text(overlay.get('project')) or canonical.name,
         'cwd': str(canonical),
         'project_owner': owner,
         'project_owner_identity': {'kind': 'owner', 'name': owner},
-        'owner_aliases': overlay_owner_aliases(overlay),
+        **({'owner_aliases': aliases} if aliases else {}),
     }
 
 
@@ -365,7 +366,7 @@ def update_repository(repository, current):
     identity = repository.get('project_owner_identity')
     same_owner = repository.get('project_owner') == current['project_owner']
     repository.update(current)
-    if not repository.get('owner_aliases'):
+    if not current.get('owner_aliases'):
         repository.pop('owner_aliases', None)
     if identity is not None and same_owner:
         repository['project_owner_identity'] = identity
@@ -483,7 +484,7 @@ def discovery(directory, *, configured_owner=None, on_error=None):
                         update_repository(repository, {
                             'project_owner': owner,
                             'project_owner_identity': {'kind': 'owner', 'name': owner},
-                            'owner_aliases': aliases,
+                            **({'owner_aliases': aliases} if aliases else {}),
                         })
                 yield data
 
