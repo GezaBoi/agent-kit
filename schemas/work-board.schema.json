@@ -920,6 +920,9 @@
         "for": {
           "type": "string"
         },
+        "for_identity": {
+          "$ref": "#/$defs/IdentityRef"
+        },
         "reason": {
           "type": "string"
         },
@@ -1308,6 +1311,9 @@
         "owner_wait_suppressed": {
           "type": "boolean"
         },
+        "answered_wait": {
+          "$ref": "#/$defs/Slug"
+        },
         "outside_only": {
           "type": "boolean"
         },
@@ -1660,6 +1666,10 @@
         "outside_only": {
           "type": "boolean"
         },
+        "answered_wait_count": {
+          "type": "integer",
+          "minimum": 1
+        },
         "activation_at": {
           "anyOf": [
             {
@@ -1739,6 +1749,12 @@
         },
         "project_owner": {
           "type": "string"
+        },
+        "owner_aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "global_id": {
           "$ref": "#/$defs/GlobalId"
@@ -2550,11 +2566,35 @@
         "answer"
       ]
     },
+    "Superseded": {
+      "type": "object",
+      "properties": {
+        "target_kind": {
+          "enum": ["deliverable", "question"]
+        },
+        "target": {
+          "$ref": "#/$defs/Slug"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "$ref": "#/$defs/IdentityRef"
+        }
+      },
+      "required": ["target_kind", "target", "reason", "at", "by"]
+    },
     "ItemFields": {
       "type": "object",
       "properties": {
         "deliverable": {
           "$ref": "#/$defs/Slug"
+        },
+        "superseded": {
+          "$ref": "#/$defs/Superseded"
         },
         "title": {
           "type": "string"
@@ -2831,6 +2871,9 @@
       "properties": {
         "for": {
           "type": "string"
+        },
+        "for_identity": {
+          "$ref": "#/$defs/IdentityRef"
         },
         "reason": {
           "type": "string"

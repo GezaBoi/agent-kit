@@ -169,6 +169,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         <Chip>{repo.project}</Chip>
         {(goal.status !== "waiting_on_owner" || !asks.length) &&
           <Chip tone={readyToClose(goal) || goal.status === "done" ? "success" : "muted"}>{status}</Chip>}
+        {Boolean(goal.answered_wait_count) && goal.status !== "idle" &&
+          <Chip>{goal.answered_wait_count} answered, agent to act</Chip>}
       </View>
       <Copy heading="page"><BoardLinks text={goal.title} target={goalFiles} /></Copy>
       <About points={goal.about} title={goal.title} target={goalFiles} />

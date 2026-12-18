@@ -766,6 +766,18 @@ Legacy reasons can reference a GitHub PR URL, `PR PR_NUMBER` or standalone `#PR_
 Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
 
+Configure `[work_board].owner_aliases` in the project overlay as a list of
+alternate owner names. `board waiting --for NAME` accepts the owner, an alias,
+or a known outside person. Use display names for outside people and keep
+contact details out of the Board. A linked answer moves the item to
+**Answered, agent to act**. Resolving the question, starting the work, or
+confirming that its linked PR merged clears the follow-up.
+
+Close replaced work with `board block DELIVERABLE --superseded-by REPLACEMENT
+--reason "Why it was replaced"` or use `--superseded-by-question q-N` to reference
+a recorded decision on the item. The Board retains the reason and reference
+and rolls the item up as completed work.
+
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.
 A date alone starts at local midnight. Set `[work_board].owner_timezone` to

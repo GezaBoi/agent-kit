@@ -1,3 +1,7 @@
+# Unreleased
+
+- Match Work Board owner waits against configured aliases, mark superseded deliverables as complete, and show answered owner waits as agent follow-up until resolved or their linked PR merges.
+
 # 0.9.18
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.

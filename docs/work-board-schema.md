@@ -17,6 +17,8 @@ This is contract version 1. The board file’s existing `version` selects its di
 
 Writers retain display strings and local IDs. Structured actor references accompany them when available. Legacy labels keep their original text and can project as a `legacy` identity. Questions retain their existing `asker_identity` and `recipient_identity` fields.
 
+Owner waits retain their `for` display label and can carry a `for_identity` reference. Repositories can expose `owner_aliases` for case-insensitive recipient matching. An answered linked wait can project `derived.answered_wait` with its question ID, and the goal can report `answered_wait_count`. A superseded item records its target, reason, timestamp and concrete actor in `superseded`. The item completes through the standard deliverable status.
+
 ## Reserved fields
 
 - `global_id` is opaque to readers. A future writer assigns a UUID or ULID independently of local slugs and paths. Existing local IDs remain in place. A legacy question’s projected compatibility ID is already in use and remains stable.

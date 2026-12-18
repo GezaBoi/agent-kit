@@ -32,6 +32,7 @@ export function deliverableProgress(item: BoardItem) {
   const requests = ownerRequests(item);
   const outside = item.waiting_on_others?.[0] ?? item.outside_wait;
   const blocked = item.status === "blocked" || item.blockers.length > 0;
+  const answeredWait = item.derived.answered_wait ? item.owner_wait : undefined;
   let stage: Stage | undefined;
   if (item.status === "done") stage = "Done";
   else if (evidence) stage = stages[evidence.stage];
@@ -42,11 +43,15 @@ export function deliverableProgress(item: BoardItem) {
   const attention = stage === "Done" ? undefined
     : requests.length ? "Needs you"
     : blocked ? "Blocked" : outside ? "Waiting on others" : wait ? "Waiting"
+    : answeredWait ? "Answered, agent to act"
     : item.derived.scheduled_only ? "Scheduled" : undefined;
-  const label = attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
+  const label = item.superseded ? "Superseded" : attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
   const block = [...item.blockers].sort((a, b) => Date.parse(b.since) - Date.parse(a.since))[0];
   const outsideReason = outside && { text: outside.reason, since: outside.since, person: outside.person };
-  const reason = attention === "Blocked" ? block ?? outsideReason
+  const reason = item.superseded ? { text: item.superseded.reason, since: item.superseded.at }
+    : attention === "Answered, agent to act" && answeredWait
+      ? { text: answeredWait.reason, since: answeredWait.since }
+    : attention === "Blocked" ? block ?? outsideReason
     : attention === "Waiting on others" ? outsideReason
       : wait && (attention === "Waiting" || requests.some(({ question }) => !question))
         ? { text: wait.reason, since: activeSince(wait.since, wait.derived?.activation_at), person: wait.for } : undefined;

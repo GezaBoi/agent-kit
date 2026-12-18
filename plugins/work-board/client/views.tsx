@@ -30,6 +30,8 @@ export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_ke
 }
 
 export function statusLabel(item: BoardItem) {
+  if (item.superseded) return "Superseded";
+  if (item.derived.answered_wait && !item.blockers.length) return "Answered, agent to act";
   return item.status === "waiting_on_owner" && item.owner_wait?.derived?.scheduled ? "Later" : statusNames[item.status];
 }
 
@@ -216,8 +218,13 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
       <Copy tone="muted">{repo.project}</Copy>
       <Copy heading="page"><BoardLinks text={item.title} target={files} /></Copy>
       {progress.reason && <Card highlighted>
-        <Copy heading="item">{"person" in progress.reason ? `Waiting on ${progress.reason.person}` : "Blocker"}</Copy>
+        <Copy heading="item">{"person" in progress.reason ? `Waiting on ${progress.reason.person}`
+          : item.superseded ? "Why it was superseded"
+          : progress.attention === "Answered, agent to act" ? "Answered request" : "Blocker"}</Copy>
         <Copy><BoardLinks text={progress.reason.text} target={files} /></Copy>
+        {item.superseded && <Copy tone="muted">
+          Replaced by {item.superseded.target_kind} {item.superseded.target}
+        </Copy>}
         <Copy tone="muted">Since {new Date(progress.reason.since).toLocaleString(undefined, {
           month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
         })}</Copy>

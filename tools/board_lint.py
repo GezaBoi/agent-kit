@@ -17,7 +17,7 @@ ORIGIN = re.compile(r'(?:(?:https|ssh)://(?:[^/@\s]+@)?github\.com/|git@github\.
                     + REPO_PATH + r')(?:\.git)?/?', re.I)
 
 
-def pr_references(wait):
+def pr_references(wait, *, include_bare=True):
     if 'pr_number' in wait:
         yield None, wait['pr_number']
         return
@@ -27,32 +27,45 @@ def pr_references(wait):
     reason = PR_URL.sub('', reason)
     for match in PR_NUMBER.finditer(reason):
         yield None, int(match[1])
-    for match in BARE_NUMBER.finditer(PR_NUMBER.sub('', reason)):
-        yield None, int(match[1])
+    if include_bare:
+        for match in BARE_NUMBER.finditer(PR_NUMBER.sub('', reason)):
+            yield None, int(match[1])
 
 
 class PullRequests:
-    def __init__(self, cwd, repository_key):
+    def __init__(self, cwd, repository_key, *, deadline=None):
         self.cwd = Path(cwd)
         self.repository_key = repository_key
         self.cache = {}
         self.verified = None
         self.origin = None
         self.unavailable = 0
-        self.deadline = None
+        self.deadline = deadline
+
+    def merged_wait(self, item, wait):
+        references = list(pr_references(wait, include_bare=False))
+        if not references and (pr := item['pr']):
+            if match := PR_URL.fullmatch(pr['url']):
+                references = [('github.com/' + match[1].lower(), int(match[2]))]
+        return bool(references) and all(self.get(repo, number)[1] == 'MERGED'
+                                        for repo, number in references)
 
     def get(self, repository, number):
+        if self.deadline is not None and monotonic() >= self.deadline:
+            return repository, None
         if self.verified is None:
             self.verified = self.cwd.is_absolute() and store.same_repository(self.cwd, self.repository_key)
             if self.verified:
                 try:
-                    remote = store.git(self.cwd, 'remote', 'get-url', 'origin') or ''
+                    budget = self.deadline - monotonic() if self.deadline is not None else 3
+                    remote = store.git(self.cwd, 'remote', 'get-url', 'origin', timeout=max(0.01, budget)) or ''
                 except (OSError, subprocess.TimeoutExpired):
                     remote = ''
                 match = ORIGIN.fullmatch(remote)
                 if match:
                     self.origin = 'github.com/' + match[1].removesuffix('.git').lower()
-            self.deadline = monotonic() + 6
+            if self.deadline is None:
+                self.deadline = monotonic() + 6
         repository = repository or self.origin
         key = repository, number
         if key not in self.cache:
@@ -147,7 +160,8 @@ def owner_action_terms(text):
     return tuple(re.findall(r'\w+', text))
 
 
-def goal_findings(goal, items, owner):
+def goal_findings(goal, items, repository):
+    owner = repository['project_owner']
     steps = store.project_steps(goal['steps'], items)
     if store.goal_done_at(goal, items, steps):
         return
@@ -158,7 +172,7 @@ def goal_findings(goal, items, owner):
     owner_action = owner_party + r"(?:['’]s)?(?:\s*[:—-]|\s+(?:to|needs? to|must|should)\b)"
     parked = goal['parked']
     owner_waits = [item for item in active if item['owner_wait']
-                   and item['owner_wait']['for'].casefold() == owner.casefold()]
+                   and store.owner_wait_matches(item['owner_wait'], repository, owner)]
     pending = [(item['deliverable'], question) for item in active for question in item['questions']
                if (state := store.question_state(question)) in store.OPEN_QUESTIONS
                and not board_outside.active(question)
@@ -196,6 +210,7 @@ def lint_repository(data, repository, cwd, timestamp):
     findings = []
     prs = PullRequests(cwd, repository['repository_key'])
     goals = data['goals']
+    outside = store.outside_recipients(data['items'].values())
     for deliverable, item in sorted(data['items'].items()):
         identifier = store.goal_id(item)
         if identifier not in goals:
@@ -203,11 +218,22 @@ def lint_repository(data, repository, cwd, timestamp):
                                  deliverable=deliverable, goal_id=identifier,
                                  message='Deliverable needs a saved goal link.',
                                  fixes=[f'agent-kit board goal attach OPEN_GOAL_ID {deliverable}']))
+        if item['status'] == 'blocked' and any(re.search(r'\b(?:superseded|parked)\b', row['text'], re.I)
+                                               for row in item['blockers']):
+            findings.append(dict(code='supersession_recorded_as_blocker', deliverable=deliverable, goal_id=identifier,
+                                 message='Blocker mentions supersession or parked work. Verify its disposition.',
+                                 fixes=[f'agent-kit board show {deliverable}']))
         for finding in wait_findings(item, timestamp, prs):
             findings.append(dict(finding, deliverable=deliverable, goal_id=identifier))
+        wait = item['owner_wait']
+        if (item['status'] != 'done' and wait
+                and store.wait_recipient_identity(wait['for'], repository, outside) is None):
+            findings.append(dict(code='unknown_wait_recipient', deliverable=deliverable, goal_id=identifier,
+                                 message='Wait recipient matches no project owner, owner alias or outside person.',
+                                 fixes=[f'agent-kit board show {deliverable}']))
     for members, items in store.goal_groups(data, synthesize=False):
         goal = store.combined_goal(members, items)
-        for finding in goal_findings(goal, items, repository['project_owner']):
+        for finding in goal_findings(goal, items, repository):
             findings.append(dict(finding, goal_id=goal['id']))
     return {**repository, 'findings': findings, 'unavailable_pr_checks': prs.unavailable}
 
@@ -216,7 +242,7 @@ def report(directory, all_repositories, timestamp):
     if all_repositories:
         return {'repositories': [
             lint_repository(store.migrate(data), data['repository'], data['repository']['cwd'], timestamp)
-            for data in store.discovery(directory)]}
+            for data in store.discovery(directory, configured_owner=store.configured_owner_name)]}
     root, _, repository = store.context(Path.cwd())
     data = store.read_board(directory, repository['repository_key'])
     return lint_repository(store.migrate(data) if data else {'items': {}, 'goals': {}},

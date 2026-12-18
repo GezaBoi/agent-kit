@@ -343,6 +343,8 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "add", "Waiting", "--deliverable", "waiting", "--goal-id", "release");
   f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
+  f.cli(f.repo, "waiting", "external", "--waiting-on", "Vendor", "--check-in", "1d", "--reason", "Review");
+  f.cli(f.repo, "outside-answer", "external", "--text", "Reviewed");
   f.cli(f.repo, "waiting", "external", "--for", "Vendor", "--reason", "Sign");
   f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
   f.cli(f.foreign, "with-owner", "work", "q-rate");
@@ -2361,6 +2363,9 @@ test("the configured machine owner sees their waits in project goals and workspa
   const f = await fixture(t);
   const owner = "Machine Owner";
   await writeFile(f.machine, `[work_board]\nowner_name = "${owner}"\n`);
+  const aliasOverlay = `[orchestrator]\nowner = "Casey"\n[work_board]\nowner_aliases = ["${owner}"]\n`;
+  await writeFile(join(f.repo, "agent-kit.toml"), aliasOverlay);
+  await writeFile(join(f.linked, "agent-kit.toml"), aliasOverlay);
   f.cli(f.linked, "waiting", "work", "--for", owner, "--reason", "Verify result");
 
   const { item } = await f.rpc(boardShowRpc, f.target);

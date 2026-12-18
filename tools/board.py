@@ -202,6 +202,8 @@ def add(args, owner, role, root, stamp, deliverable):
 def transition(item, status, stamp):
     item.update(status=status, owner_wait=None, done_at=stamp if status == 'done' else None,
                 _status_at=stamp)
+    if status != 'done':
+        item.pop('superseded', None)
 
 
 def require_active(item):
@@ -223,6 +225,13 @@ def mark_next(item, args, stamp, by):
 
 def block(item, args, stamp, by):
     require_active(item)
+    if args.superseded_by or args.superseded_by_question:
+        done(item, args, stamp, by)
+        item['superseded'] = {'target_kind': 'deliverable' if args.superseded_by else 'question',
+                              'target': args.superseded_by or args.superseded_by_question,
+                              'reason': args.text, 'at': stamp,
+                              'by': args.actor_identity or {'kind': 'owner', 'name': args.project_owner}}
+        return 'Superseded: ' + args.text, {}
     transition(item, 'blocked', stamp)
     item['blockers'].append({'text': args.text, 'severity': args.severity, 'since': stamp})
     return 'Blocked: '+args.text, {}
@@ -265,7 +274,8 @@ def waiting(item, args, stamp, by):
                                                                      'question': args.question})
         question['preview'] = {'port': urlsplit(args.design_url).port or 443}
     transition(item, 'waiting_on_owner', stamp)
-    item['owner_wait'] = {'for': args.recipient or args.project_owner, 'reason': args.reason,
+    item['owner_wait'] = {'for': args.recipient or args.project_owner, 'for_identity': args.wait_identity,
+                          'reason': args.reason,
                           'since': stamp, **args.schedule}
     if args.question:
         item['owner_wait']['question_id'] = args.question
@@ -922,6 +932,9 @@ def parser():
     blocker = mutation('block', block)
     main_text(blocker, '--reason', '--text', dest='text')
     blocker.add_argument('--severity', type=nonempty, default='normal')
+    supersession = blocker.add_mutually_exclusive_group()
+    supersession.add_argument('--superseded-by', type=slug, metavar='DELIVERABLE')
+    supersession.add_argument('--superseded-by-question', type=question_reference, metavar='QUESTION_ID')
     wait = mutation('waiting', waiting)
     wait.add_argument('--for', dest='recipient', type=nonempty)
     main_text(wait, '--reason', required=False)
@@ -1106,7 +1119,10 @@ def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
     viewer = args.viewer or repo['project_owner']
     queue = getattr(args, 'queue', False)
-    projected = (store.project_item(item, repo, timestamp, viewer, discover_design=args.all and not queue)
+    merged_wait = None if queue else board_lint.PullRequests(repo['cwd'], repo['repository_key'],
+                                                            deadline=args.pr_read_deadline).merged_wait
+    projected = (store.project_item(item, repo, timestamp, viewer, discover_design=args.all and not queue,
+                                    merged_wait=merged_wait)
                  for item in sorted(matches, key=lambda row: row['deliverable']))
     return {**repo, 'items': list(queue_items(projected, timestamp) if queue else projected)}
 
@@ -1339,9 +1355,11 @@ def mutate_goal(args, directory, root, common, repo):
 def goal_listing(data, repo, args, timestamp, activities, repository_matches=None):
     goals = []
     viewer = args.viewer or repo['project_owner']
+    merged_wait = None if args.verb == 'check' else board_lint.PullRequests(
+        repo['cwd'], repo['repository_key'], deadline=args.pr_read_deadline).merged_wait
     for members, items in store.goal_groups(data):
         projected = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, viewer, activities,
-                                       repository_matches=repository_matches)
+                                       repository_matches=repository_matches, merged_wait=merged_wait)
         if args.verb == 'check':
             stale = store.stale_goal(projected, timestamp, args.days)
             if stale is None:
@@ -1540,6 +1558,31 @@ def mutate(args, directory, root, common, repo):
             if goal is None:
                 raise ValueError('deliverable has no saved goal; use board goal attach first')
             guard_workflow_question(data, item, args)
+            if args.verb == 'block':
+                if args.superseded_by:
+                    replacement = locate(items, args.superseded_by)
+                    if replacement is item:
+                        raise ValueError('a deliverable cannot supersede itself')
+                    target = replacement
+                    seen = {deliverable}
+                    while ((record := target.get('superseded')) and record['target_kind'] == 'deliverable'
+                           and (next_slug := record['target']) in items):
+                        if next_slug in seen:
+                            raise ValueError('superseding deliverable would create a cycle')
+                        seen.add(next_slug)
+                        target = items[next_slug]
+                elif args.superseded_by_question:
+                    question = find(item['questions'], args.superseded_by_question, 'question')
+                    if question['answer'] is None:
+                        raise ValueError('the superseding decision must have a recorded answer')
+            if args.verb == 'waiting' and not args.waiting_on:
+                recipient = args.recipient or args.project_owner
+                outside = {} if store.owner_recipient(recipient, repo) else store.outside_recipients(items.values())
+                args.wait_identity = store.wait_recipient_identity(recipient, repo, outside)
+                if args.wait_identity is None:
+                    names = [args.project_owner, *repo['owner_aliases'], *sorted(outside.values())]
+                    raise ValueError('unknown wait recipient. Valid names: ' + ', '.join(names)
+                                     + '. Ask the project owner to confirm creating an outside person.')
             before = deepcopy(item)
             note, extras = args.handler(item, args, stamp, by)
             triggers_check = args.verb in ('ask', 'waiting', 'answer', 'with-owner', 'withdraw', 'outside-answer')
@@ -1614,6 +1657,10 @@ def display_state(row, state):
 
 
 def display_status(item):
+    if item.get('superseded'):
+        return 'superseded'
+    if item['derived'].get('answered_wait'):
+        return 'answered, agent to act'
     wait = item['owner_wait'] if item['status'] == 'waiting_on_owner' else None
     return display_state(wait, item['status'])
 
@@ -1709,6 +1756,8 @@ def emit(result, as_json, *, show_history=False, brief=False, confirmation=None)
             status += f" ({goal['idle_hours']}h)"
             if goal['parked']:
                 status += f" · {goal['parked']['reason']}"
+        if count := goal.get('answered_wait_count'):
+            status += f' · {count} answered, agent to act'
         print(f"{goal['id']}\t{status}\t{goal['title']}")
         if confirmation:
             print(confirmation)
@@ -1836,6 +1885,7 @@ def main(argv=None):
             board_lint.emit(board_lint.report(directory, args.all, timestamp), args.json)
             return 0
         configured_owner = cache(store.configured_owner_name)
+        args.pr_read_deadline = time.monotonic() + 0.75
         args.viewer = getattr(args, 'viewer', None) or configured_owner()
         reading_goals = args.verb == 'goal' and args.goal == 'list'
         checking_stale = args.verb == 'check' and args.check == 'stale'
@@ -1884,7 +1934,9 @@ def main(argv=None):
                     items = store.refresh_local_designs(directory, repo, root, common, items,
                                                         lambda key: key == deliverable)
                     item = locate(items, deliverable)
-                    result = {'item': store.project_item(item, repo, timestamp, args.viewer)}
+                    merged_wait = board_lint.PullRequests(repo['cwd'], repo['repository_key'],
+                                                          deadline=args.pr_read_deadline).merged_wait
+                    result = {'item': store.project_item(item, repo, timestamp, args.viewer, merged_wait=merged_wait)}
             else:
                 result = mutate(args, directory, root, common, repo)
         brief = getattr(args, 'brief', False)
