@@ -153,7 +153,8 @@ def snapshot(source, version):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', version): raise ValueError('version must be a tag name')
     # Resolve tags, never arbitrary branch tips. Archive contains no Git metadata.
     commit = git(source, 'rev-parse', '--verify', f'refs/tags/{version}^{{commit}}')
-    raw = subprocess.run(['git','-C',str(source),'archive',commit],check=True,capture_output=True).stdout
+    raw = subprocess.run(['git', '-C', str(source), 'archive', commit],
+                         check=True, capture_output=True, env=git_checkout_env()).stdout
     with tempfile.TemporaryDirectory(prefix='agent-kit-archive-') as tmp:
         temp = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
@@ -266,14 +267,22 @@ def install_hooks(repo, common, kit, python):
     effective = git(repo,'config','--get','core.hooksPath',check=False)
     if effective and effective != current: raise ValueError('worktree/global hooksPath override: reconcile before sync')
     if destination.exists() and not meta.exists(): raise ValueError('unmanaged hook dispatcher directory')
+    prior = Path(previous)
+    if prior.is_absolute():
+        prior_directories = [prior]
+    else:
+        # The dispatcher is common to all worktrees. Relative hooks still run
+        # from their own checkout when Git calls the dispatcher.
+        prior_directories = [tree/prior for tree in existing_worktrees(repo)
+                             if checkout_identity(tree) == (tree, common)]
     destination.mkdir(exist_ok=True)
     metadata = {'previous':previous, 'kit':str(kit), 'config':str(locations()[0]), 'data':str(locations()[1])}
     atomic(meta,json.dumps(metadata)+'\n')
     import shlex
     for hook in HOOKS:
-        prior = Path(previous)/hook
-        if not prior.is_absolute(): prior = repo/prior
-        if hook != 'post-checkout' and not (prior.is_file() and os.access(prior,os.X_OK)):
+        if hook != 'post-checkout' and not any(
+                (directory/hook).is_file() and os.access(directory/hook, os.X_OK)
+                for directory in prior_directories):
             (destination/hook).unlink(missing_ok=True)
             continue
         script = '#!/bin/sh\nexec ' + shlex.join([python, '-EsB', str(kit/'sync.py'), '_hook', str(meta), hook]) + ' "$@"\n'

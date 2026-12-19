@@ -593,6 +593,28 @@ class KitTests(unittest.TestCase):
         for repo in (self.repo, second):
             self.assertFalse((repo/'AGENTS.override.md').exists())
             self.assertFalse((repo/'CLAUDE.local.md').exists())
+    def test_private_linked_sync_preserves_relative_hooks_in_each_worktree(self):
+        linked = self.base/'.paseo/worktrees/example-project/relative-hooks'
+        linked.parent.mkdir(parents=True)
+        run('git', 'worktree', 'add', '--detach', linked, cwd=self.repo)
+        run('git', 'config', 'core.hooksPath', '.husky/_', cwd=self.repo)
+        for repo, hook, expected in ((self.repo, 'pre-commit', 'main hook'),
+                                     (linked, 'pre-push', 'linked hook')):
+            path = repo/'.husky/_'/hook
+            path.parent.mkdir(parents=True)
+            path.write_text(f'#!/bin/sh\necho "{expected}"\n')
+            path.chmod(0o700)
+
+        self.sync('private')
+        before = run('git', 'hook', 'run', '--ignore-missing', 'pre-commit', cwd=self.repo, env=self.env)
+        self.assertIn('main hook', before.stdout + before.stderr)
+        self.sync('private', linked)
+
+        for repo, hook, expected in ((self.repo, 'pre-commit', 'main hook'),
+                                     (linked, 'pre-push', 'linked hook')):
+            result = run('git', 'hook', 'run', '--ignore-missing', hook, cwd=repo, env=self.env)
+            self.assertIn(expected, result.stdout + result.stderr)
+        self.assertFalse((self.repo/'.git/agent-kit-hooks/pre-rebase').exists())
     def test_private_sync_accepts_target_with_prunable_sibling(self):
         stale=self.base/'stale-tmp'; good=self.base/'good-two'
         run('git','worktree','add','-b','stale',stale,cwd=self.repo)
