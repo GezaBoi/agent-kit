@@ -1198,6 +1198,9 @@
     "DeliveryReceipt": {
       "type": "object",
       "properties": {
+        "retry_of": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
         "approval_binding": {
           "$ref": "#/$defs/RepositoryKey"
         },

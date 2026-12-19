@@ -61,6 +61,7 @@ def add_parser(verbs):
     internal.add_argument('--sequence', type=int)
     internal.add_argument('--event')
     internal.add_argument('--previous')
+    internal.add_argument('--durable', action='store_true')
     internal.add_argument('--deliverable')
     internal.add_argument('--outcome')
     internal.add_argument('--origin')
@@ -547,6 +548,7 @@ def _event_action(args, directory, path, binding):
             or binding['source'] != args.source):
         raise ValueError('answer link changed or is disabled')
     if args.operation == 'resend':
+        from .board_server_answer import FeedbackWithdrawn, authorize_feedback, original_receipt_id
         from .board_store import context, transaction
         if not all(isinstance(value, str) and _ACCOUNT.fullmatch(value) for value in (args.event, args.previous)):
             raise ValueError('invalid resend receipt')
@@ -558,11 +560,20 @@ def _event_action(args, directory, path, binding):
                 original = next((row for row in receipts if row['id'] == args.previous and row['kind'] == 'answer'), None)
                 if not original or not original.get('question_id'):
                     raise ValueError('missing original answer delivery receipt')
+                if not any(recipient['status'] == 'unconfirmed' for recipient in original['recipients']):
+                    raise FeedbackWithdrawn('the original delivery is no longer uncertain')
                 question = next((row for row in item['questions'] if row['id'] == original['question_id']), None)
-                if not question or not question.get('answer') or question.get('resolution'):
-                    raise ValueError('answer is no longer available to send')
+                if not question or question.get('resolution'):
+                    raise FeedbackWithdrawn('question is no longer available to send')
+                event = original_receipt_id(original, receipts)
+                note = next((note for note in question.get('feedback_notes', ())
+                             if note.get('source', {}).get('message_ref') == event), None)
+                if note:
+                    authorize_feedback(binding, board, args.deliverable, question['id'], note.get('pins', []))
+                elif not question.get('answer'):
+                    raise FeedbackWithdrawn('answer is no longer available to send')
                 receipts.append({
-                    **original, 'id': args.event, 'recipients': [
+                    **original, 'id': args.event, 'retry_of': args.previous, 'recipients': [
                         {**recipient, 'status': 'pending'} for recipient in original['recipients']
                     ],
                 })
@@ -579,7 +590,15 @@ def _event_action(args, directory, path, binding):
     if args.operation == 'reserve':
         if not isinstance(args.event, str) or not _ACCOUNT.fullmatch(args.event):
             raise ValueError('invalid delivery attempt ID')
-        path = directory / (args.event + '.attempt')
+        legacy = directory / (args.event + '.attempt')
+        identified = directory / (args.event + '.durable-attempt')
+        if legacy.exists():
+            print('{"reserved":false}')
+            return
+        if identified.exists():
+            print(json.dumps({'reserved': args.durable}))
+            return
+        path = identified if args.durable else legacy
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         except FileExistsError:

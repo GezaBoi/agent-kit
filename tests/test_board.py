@@ -183,7 +183,6 @@ esac
         raster.write_bytes(b64decode(
             'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII='))
         (design / 'design.json').write_text(json.dumps({'mockups': {'decision': ['layout.png']}}))
-        local = self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']
         path = self.state_file()
         stored = json.loads(path.read_text())['items']['work']
         question = stored['questions'][0]
@@ -205,7 +204,7 @@ esac
         pins = [{'kind': 'raster', 'attachment_hash': hash_on_server, 'x': 0.25, 'y': 0.75}]
         event = 'c' * 64
         payload = {
-            'by': 'Alex', 'text': 'Yes',
+            'by': 'Alex',
             'remote': {'source': source, 'actor': actor, 'version': version, 'event': event},
             'feedback': {'comment': 'Increase the spacing', 'pins': pins},
             'delivery_plan': [{'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
@@ -214,7 +213,7 @@ esac
         command = ('answer', 'work', 'decision', '--payload-stdin', '--repository-key', path.stem,
                    '--if-updated-at', stored['updated_at'])
         applied = self.board(*command, input=json.dumps(payload))
-        self.assertEqual(applied['question']['answer'], local)
+        self.assertIsNone(applied['question']['answer'])
         note, = applied['question']['feedback_notes']
         self.assertEqual(note['pins'], pins)
         self.assertEqual(note['source'], {'channel': 'work-board-server', 'message_ref': event})
@@ -222,9 +221,34 @@ esac
         self.assertEqual(replay['receipt_id'], applied['receipt_id'])
         self.assertEqual(len(replay['item']['delivery_receipts']), 1)
         self.assertEqual(replay['item']['questions'][0]['feedback_notes'], [note])
+        reserve = ('server', 'internal', 'reserve', '--source', source, '--event', event)
+        self.assertTrue(self.board(*reserve)['reserved'])
+        self.assertFalse(self.board(*reserve, '--durable')['reserved'])
+        self.board('delivery', 'work', event, 'project-orchestrator', 'unconfirmed', '--repository-key', path.stem)
+        retry = 'd' * 64
+        resend = ('server', 'internal', 'resend', '--source', source, '--deliverable', 'work',
+                  '--event', retry, '--previous', event)
+        self.assertTrue(self.board(*resend)['recorded'])
+        self.assertTrue(self.board(*resend)['recorded'])
+        reserve_retry = ('server', 'internal', 'reserve', '--source', source, '--event', retry)
+        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
+        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
+        self.assertFalse(self.board(*reserve_retry)['reserved'])
+        receipts = self.board('show', 'work')['item']['delivery_receipts']
+        self.assertEqual([receipt['id'] for receipt in receipts], [event, retry])
+        self.assertEqual(receipts[1]['retry_of'], event)
+        self.board('delivery', 'work', retry, 'project-orchestrator', 'not_sent', '--repository-key', path.stem)
+        local = self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']
+        revision = self.board('show', 'work')['item']['updated_at']
+        next_command = (*command[:-1], revision)
+        payload['text'] = 'Yes'
+        payload['remote']['event'] = 'e' * 64
+        self.assertEqual(self.board(*next_command, input=json.dumps(payload))['question']['answer'], local)
         raster.unlink()
-        payload['remote']['event'] = 'd' * 64
-        self.assertIn('mock-up', self.rejected(*command, input=json.dumps(payload)))
+        payload['remote']['event'] = 'f' * 64
+        withdrawal = self.run_cmd(CLI, 'board', *next_command, '--json', input=json.dumps(payload), ok=False)
+        self.assertEqual(withdrawal.returncode, 3)
+        self.assertIn('mock-up', withdrawal.stderr)
 
     def test_main_text_accepts_both_positions_and_named_forms(self):
         self.board('add', 'Work', '--deliverable', 'work')

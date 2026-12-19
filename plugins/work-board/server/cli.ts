@@ -32,6 +32,7 @@ type CheckoutIdentity = {
   isMainWorktree: boolean | null;
 };
 class UnknownQueueFlag extends Error {}
+export class MirrorFeedbackWithdrawn extends Error {}
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
 const configResult = z.object({
@@ -322,6 +323,10 @@ export class BoardCli {
         return schema.parse(JSON.parse(stdout));
       } catch (error) {
         const rejected = error as { code?: unknown; stderr?: unknown };
+        if (rejected.code === 3 && args[0] === "board" &&
+            (args[1] === "answer" || (args[1] === "server" && args[3] === "resend"))) {
+          throw new MirrorFeedbackWithdrawn("The mock-up feedback was withdrawn.");
+        }
         if (allowQueueFallback && rejected.code === 2 && typeof rejected.stderr === "string"
           && rejected.stderr.trimEnd().endsWith("\nagent-kit board: error: unrecognized arguments: --queue")) {
           throw new UnknownQueueFlag();
@@ -383,8 +388,9 @@ export class BoardCli {
     };
   }
 
-  reserveMirrorAttempt(link: MirrorLink, event: string) {
-    return this.run(link.checkout, ["server", "internal", "reserve", "--source", link.source, "--event", event],
+  reserveMirrorAttempt(link: MirrorLink, event: string, durable: boolean) {
+    return this.run(link.checkout, ["server", "internal", "reserve", "--source", link.source, "--event", event,
+      ...(durable ? ["--durable"] : [])],
       z.object({ reserved: z.boolean() }), "Could not reserve the Work Board answer delivery.");
   }
 

@@ -821,11 +821,13 @@ def load_plugin_payload(args):
 
 
 def record_delivery(item, args):
-    receipt = find(item.get('delivery_receipts', []), args.receipt_id, 'delivery receipt')
+    receipts = item.get('delivery_receipts', [])
+    receipt = find(receipts, args.receipt_id, 'delivery receipt')
+    original = board_server_answer.original_receipt_id(receipt, receipts)
     remote_answer = receipt['kind'] == 'answer' and any(
         question['id'] == receipt.get('question_id') and (
             (question.get('answer') or {}).get('source', {}).get('channel') == 'work-board-server'
-            or any(note.get('source', {}).get('message_ref') == receipt['id']
+            or any(note.get('source', {}).get('message_ref') == original
                    for note in question.get('feedback_notes', ())))
         for question in item['questions']
     )
@@ -2017,6 +2019,9 @@ def main(argv=None):
             emit(result, args.json or checking_stale, show_history=args.verb == 'show', brief=brief,
                  confirmation=getattr(args, 'confirmation', None))
         return 0
+    except board_server_answer.FeedbackWithdrawn as exc:
+        print(f'agent-kit board: {exc}', file=sys.stderr)
+        return 3
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'agent-kit board: {exc}', file=sys.stderr)
         return 2

@@ -43,7 +43,10 @@ export const mirrorEvent = z.object({
   note: z.string().max(4000).nullable().optional(),
   other: z.boolean().optional(),
   retryOf: z.number().int().positive().optional(),
-  feedback: z.object({ comment: z.string().min(1).max(4000), pins: z.array(feedbackPinSchema).max(10) }).optional(),
+  feedback: z.object({
+    comment: z.string().refine(value => [...value].length >= 1 && [...value].length <= 4000),
+    pins: z.array(feedbackPinSchema).max(10),
+  }).optional(),
 });
 export const mirrorEvents = z.object({
   events: z.array(mirrorEvent).max(50),

@@ -23,7 +23,7 @@ import {
 import { choiceNeedsNote, discussionContext, ownerWaitDiscussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
 import { boardVersionsRpc } from "../shared/versions";
-import { BoardCli } from "./cli";
+import { BoardCli, MirrorFeedbackWithdrawn } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
@@ -574,7 +574,8 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
         await cli.mutate(prepared.location.cwd, action, [{ ...recipient, message }], ownerName, {
           event: eventId, source: link.source, actor: expectedActor, version: event.questionVersion,
         }, event.feedback);
-      } catch {
+      } catch (error) {
+        if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
         const latest = (await cli.show(prepared.location.cwd, deliverable.data)).item;
         const fresh = latest.questions.find(row => row.id === questionId.data);
         if (!fresh || fresh.resolution) return "withdrawn" as const;
@@ -590,13 +591,18 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
     if (recipient.status === "accepted") return "delivered" as const;
     if (recipient.status === "unconfirmed") return "uncertain" as const;
     if (recipient.status === "not_sent") return "blocked" as const;
-    const reserved = durable || (await cli.reserveMirrorAttempt(link, eventId)).reserved;
+    const { reserved } = await cli.reserveMirrorAttempt(link, eventId, durable);
     const outcome = reserved ? await deliverRecordedAnswer(paseo, cli, link.key,
       { ...recipient, handle: paseo.agents.ref(recipient.agentId) }, recipient.message, durable ? eventId : undefined)
       : "unconfirmed";
-    if (outcome === "unconfirmed" && durable) throw new Error("Work Board delivery will resume with the same message ID.");
+    if (outcome === "unconfirmed" && durable && reserved) {
+      throw new Error("Work Board delivery will resume with the same message ID.");
+    }
     await cli.recordDelivery(link.checkout, target, eventId, recipient.agentId, outcome);
     return outcome === "accepted" ? "delivered" as const : outcome === "not_sent" ? "blocked" as const : "uncertain" as const;
+  } catch (error) {
+    if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
+    throw error;
   } finally {
     await daemon.close();
   }

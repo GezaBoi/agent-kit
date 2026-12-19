@@ -6,6 +6,20 @@ import re
 
 _FINGERPRINT = re.compile(r'[a-f0-9]{64}\Z')
 
+class FeedbackWithdrawn(ValueError):
+    pass
+
+
+def original_receipt_id(receipt, receipts):
+    by_id = {row['id']: row for row in receipts}
+    visited = set()
+    while previous := receipt.get('retry_of'):
+        if previous in visited or previous not in by_id:
+            raise ValueError('invalid delivery retry history')
+        visited.add(previous)
+        receipt = by_id[previous]
+    return receipt['id']
+
 
 def version(question):
     detail = question.get('choice_details') or []
@@ -68,15 +82,14 @@ def feedback(value):
 def authorize_feedback(binding, board, deliverable, question, pins):
     from .board_server_mockup import collect, mode_for
     try:
-        _, current = collect(board, mode_for(binding))
+        _, current = collect(board, mode_for(binding), deliverable=deliverable, question=question)
     except (OSError, ValueError):
-        raise ValueError('server feedback targets a mock-up that is no longer available') from None
-    original = {ref['input_hash'] for ref in current
-                if ref['deliverable'] == deliverable and ref['question'] == question}
+        raise FeedbackWithdrawn('server feedback targets a mock-up that is no longer available') from None
+    original = {ref['input_hash'] for ref in current}
     published = {ref['hash'] for ref in binding.get('mockup_refs', ())
                  if ref['deliverable'] == deliverable and ref['question'] == question and ref['input_hash'] in original}
     if not published or any(pin['attachment_hash'] not in published for pin in pins):
-        raise ValueError('server feedback targets a mock-up that is no longer attached')
+        raise FeedbackWithdrawn('server feedback targets a mock-up that is no longer attached')
 
 
 def provenance(remote, question):

@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import type { MirrorEvent, MirrorLink } from "../shared/mirror";
+import { mirrorEvent, type MirrorEvent, type MirrorLink } from "../shared/mirror";
 import type { BoardCli } from "./cli";
 import { mirrorEventSessions } from "./mirror-events";
+
+test("feedback events validate comment length in Unicode code points", () => {
+  const event = (comment: string) => ({ sequence: 1, status: "pending", feedback: { comment, pins: [] } });
+  assert.equal(mirrorEvent.safeParse(event("😀".repeat(4000))).success, true);
+  assert.equal(mirrorEvent.safeParse(event("😀".repeat(4001))).success, false);
+});
 
 test("answer streams multiplex by origin and resume feedback from the acknowledged cursor", async t => {
   const link = (label: string, origin: string, receives = true): MirrorLink => ({

@@ -67,7 +67,7 @@ def mode_for(binding):
     return binding.get('mockup_mode', 'static') if mode == 'auto' else mode
 
 
-def _files(item, repository_key, mode):
+def _files(item, repository_key, mode, only_question):
     design = item.get('design')
     if not isinstance(design, dict) or design.get('source') != 'linked' or not SLUG.fullmatch(design.get('slug') or ''):
         return
@@ -96,7 +96,7 @@ def _files(item, repository_key, mode):
             raise ValueError('invalid linked mock-up manifest')
         questions = {question['id'] for question in item.get('questions', ())}
         for question, paths in sections.items():
-            if question not in questions:
+            if question not in questions or (only_question is not None and question != only_question):
                 continue
             if not isinstance(paths, list) or not 1 <= len(paths) <= 8:
                 raise ValueError('each question must declare between one and eight mock-ups')
@@ -108,20 +108,22 @@ def _files(item, repository_key, mode):
                 yield question, RASTER_TYPES[PurePosixPath(path).suffix.lower()], contents
 
 
-def collect(board, mode='static'):
+def collect(board, mode='static', *, deliverable=None, question=None):
     key = board['repository']['repository_key']
     objects = {}
     references = []
     size = 0
     for item in board['items'].values():
-        for question, mime, data in _files(item, key, mode):
+        if deliverable is not None and item['deliverable'] != deliverable:
+            continue
+        for question_id, mime, data in _files(item, key, mode, question):
             asset = hashlib.sha256(data).hexdigest()
             if asset not in objects:
                 size += len(data)
                 if size > SNAPSHOT_LIMIT:
                     raise ValueError('mock-up files exceed the snapshot upload limit')
                 objects[asset] = mime, data
-            references.append({'deliverable': item['deliverable'], 'question': question, 'input_hash': asset})
+            references.append({'deliverable': item['deliverable'], 'question': question_id, 'input_hash': asset})
             if len(references) > 500:
                 raise ValueError('too many mock-up references in the Work Board')
     return objects, references
