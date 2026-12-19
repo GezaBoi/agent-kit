@@ -400,6 +400,9 @@ def ask(item, args, stamp, by):
     question = new_question(identifier, args.text, agent_id(by), stamp, args.project_owner,
                             choices=list(dict.fromkeys(args.choice)),
                             free_text_allowed=args.free_text or not args.choice, **args.schedule)
+    if args.with_owner:
+        require_active(item)
+        question.update(seen_at=stamp, with_owner_at=stamp)
     if headline := getattr(args, 'headline', None):
         question['headline'] = headline
     if blocks := getattr(args, 'blocks', None):
@@ -456,7 +459,8 @@ def ask(item, args, stamp, by):
         extras['preview'] = share
     warn_duplicate_question(item, question)
     item['questions'].append(question)
-    return 'Asked '+identifier+': '+args.text, extras
+    verb = 'Routed to owner ' if args.with_owner else 'Asked '
+    return verb+identifier+': '+args.text, extras
 
 
 def triage_question(item, args, stamp, by):
@@ -1019,7 +1023,10 @@ def parser():
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--headline', type=one_line, help='short question separate from the full text')
     question.add_argument('--blocks', type=one_line, help='what work is blocked until this question is answered')
-    question.add_argument('--waiting-on', type=one_line, metavar='PERSON')
+    audience = question.add_mutually_exclusive_group()
+    audience.add_argument('--waiting-on', type=one_line, metavar='PERSON')
+    audience.add_argument('--with-owner', action='store_true',
+                          help='route to the project owner without a separate triage step')
     question.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
     question.set_defaults(_outside_parser=question)
     question.add_argument('--recommend-choice', type=positive_int, metavar='N',

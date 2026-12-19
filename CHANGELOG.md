@@ -1,3 +1,7 @@
+# Unreleased
+
+- Route a new Work Board question directly to the owner with `board ask --with-owner`.
+
 # 0.9.19
 
 - Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.

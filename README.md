@@ -966,6 +966,13 @@ After a successful CLI answer, send the asker or their Lead the question ID
 and decision once.
 Confirming an answer, claim or resume in Paseo also attempts delivery.
 
+To file a decision directly in **Waiting on you**, use
+`agent-kit board ask DELIVERABLE "QUESTION" --with-owner`. The question is
+routed without changing the deliverable's status. If it has a future
+`--not-before` date, it appears in **Later** until activation. Plain
+`board ask` files a question for triage. To route an existing question, run
+`agent-kit board with-owner DELIVERABLE q-N`.
+
 In `board list --json` and `board show --json`, each question projects a
 `state` of `open`, `seen`, `with_owner`, `answered` or `resolved` alongside
 `asked_by`, `asked_at`, `answer`, and the optional ISO timestamps `seen_at`
