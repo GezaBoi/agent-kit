@@ -1,6 +1,7 @@
 """Work-board contract tests through the public runner with isolated local state."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -113,6 +114,59 @@ esac
         wait['for'] = name
         wait.pop('for_identity', None)
         path.write_text(json.dumps(data))
+
+    def test_server_answer_records_provenance_and_preserves_a_winning_local_answer(self):
+        source = '11111111-1111-4111-8111-111111111111'
+        actor = 'person-alpha'
+        for deliverable in ('remote', 'local'):
+            self.board('add', 'Work', '--deliverable', deliverable)
+            self.board('ask', deliverable, 'Proceed?', '--id', 'decision', '--choice', 'Yes', '--choice', 'No')
+            self.board('with-owner', deliverable, 'decision')
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        binding = path.parent.parent/'board-server'
+        binding.mkdir(mode=0o700)
+        config = binding/path.name
+        config.write_text(json.dumps({
+            'origin': 'https://board.example.test', 'org': 'org-alpha', 'project': 'project-beta',
+            'machine': 'machine-alpha', 'source': source, 'server_person': actor,
+            'account': 'a' * 64, 'storage': 'file', 'revision': 1,
+        }))
+        config.chmod(0o600)
+
+        def submission(deliverable, event):
+            stored_item = stored['items'][deliverable]
+            question = stored_item['questions'][0]
+            identity = ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')
+            parts = [question.get(key) for key in identity]
+            parts.append([choice.get('requires_note') is True for choice in question.get('choice_details', [])])
+            version = hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+            payload = json.dumps({
+                'by': 'Alex', 'text': 'Yes',
+                'remote': {'source': source, 'actor': actor, 'version': version, 'event': event},
+                'delivery_plan': [{'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+                                   'title': 'Orchestrator', 'message': 'Proceed.'}],
+            })
+            command = ('answer', deliverable, 'decision', '--payload-stdin', '--repository-key', path.stem,
+                       '--if-updated-at', stored_item['updated_at'])
+            return command, payload
+
+        command, payload = submission('remote', 'b' * 64)
+        accepted = self.board(*command, input=payload)
+        answer = accepted['question']['answer']
+        self.assertEqual(answer['answered_by'], {'kind': 'person', 'id': actor})
+        self.assertEqual(answer['recorded_by'], {'kind': 'agent', 'id': source})
+        self.assertEqual(answer['source'], {'channel': 'work-board-server', 'message_ref': 'b' * 64})
+        replay = self.board(*command, input=payload)
+        self.assertEqual(replay['receipt_id'], accepted['receipt_id'])
+        self.assertEqual(len(replay['item']['delivery_receipts']), 1)
+
+        command, payload = submission('local', 'c' * 64)
+        local = self.board('answer', 'local', 'decision', '--text', 'No')['question']['answer']
+        self.assertIn('deliverable changed', self.rejected(*command, input=payload))
+        retained = self.board('show', 'local')['item']['questions'][0]['answer']
+        self.assertEqual(retained, local)
+        self.assertNotIn('source', retained)
 
     def test_main_text_accepts_both_positions_and_named_forms(self):
         self.board('add', 'Work', '--deliverable', 'work')
