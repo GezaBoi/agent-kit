@@ -163,22 +163,53 @@ def _save(path, binding):
         Path(temporary).unlink(missing_ok=True)
 
 
-def _outside(value):
-    disclosures = set()
-    stack = [value]
+def _outside_entries(value):
+    disclosures = {}
+    entry_fields = {'outside_wait': 'outside wait', 'outside_answers': 'outside answer',
+                    'waiting_on_others': 'outside wait'}
+
+    def add(identity, label, field):
+        display = ''.join(char for char in label if char.isprintable())[:120] if isinstance(label, str) else ''
+        if re.search(r'akm_[A-Za-z0-9_-]{43}', display):
+            display = ''
+        disclosures.setdefault(_fingerprint(identity), set()).add((display, field))
+
+    stack = [(value, 'outside-person identity')]
     while stack:
-        child = stack.pop()
+        child, field = stack.pop()
         if isinstance(child, list):
-            stack.extend(child)
+            stack.extend((entry, field) for entry in child)
         elif isinstance(child, dict):
             if child.get('kind') == 'outside':
-                disclosures.add(_fingerprint(child.get('id') or child.get('name')))
-            for record in [child.get('outside_wait'), *(child.get('outside_answers') or [])]:
+                add(child.get('id') or child.get('name'), child.get('name'), field)
+            records = [('outside wait', child.get('outside_wait'))]
+            records.extend(('outside answer', record) for record in (child.get('outside_answers') or []))
+            for record_field, record in records:
                 if isinstance(record, dict):
                     reference = record.get('for_identity') or record.get('recipient_identity') or {}
-                    disclosures.add(_fingerprint(reference.get('id') or record.get('person') or reference.get('name')))
-            stack.extend(child.values())
-    return sorted(disclosures)
+                    name = record.get('person') or reference.get('name')
+                    add(reference.get('id') or name, name, record_field)
+            stack.extend((entry, entry_fields.get(key, field)) for key, entry in child.items())
+    return {key: sorted(labels) for key, labels in sorted(disclosures.items())}
+
+
+def _disclosure(entries, binding):
+    known = binding.get('outside_confirmed')
+    if not isinstance(known, list):
+        known = []
+    return [(key, labels) for key, labels in entries.items() if key not in known]
+
+
+def _disclosure_labels(entries):
+    return [
+        ', '.join(dict.fromkeys(f'{name} ({field})' if name else field.capitalize() for name, field in labels))
+        for _, labels in entries
+    ]
+
+
+def _disclosure_fingerprint(entries, binding):
+    destination = [binding[key] for key in ('origin', 'org', 'project', 'source')]
+    return _fingerprint([destination, entries]) if entries else None
 
 
 def _confirm(prompt):
@@ -262,11 +293,14 @@ def _link(args, directory, path, root, board):
     _check_destination(args.org, args.project, args.machine)
     if args.server_person and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', args.server_person):
         raise ValueError('invalid server person ID')
-    outside = _outside(board)
+    entries = _outside_entries(board)
     questions = sum(len(item.get('questions', ())) for item in board['items'].values())
     print(f'{origin} / {args.org} / {args.project}')
     print(f"{len(board['items'])} deliverables, {len(board.get('goals', {}))} goals, {questions} questions.")
-    print('Outside-person entries detected.' if outside else 'No structured outside-person entries detected.')
+    if entries:
+        print('Outside-person entries: ' + '; '.join(_disclosure_labels(entries.items())))
+    else:
+        print('No structured outside-person entries detected.')
     print('Future pushes send the complete board, including names in free text or extensions and local paths.')
     if not _confirm('Link this Work Board?'):
         return
@@ -280,7 +314,7 @@ def _link(args, directory, path, root, board):
         raise ValueError('invalid server token')
     storage = 'keychain' if sys.platform == 'darwin' and not args.credential_file else 'file'
     binding = {'origin': origin, 'org': args.org, 'project': args.project, 'source': str(uuid4()),
-               'machine': args.machine.strip(), 'revision': 0, 'outside_confirmed': outside, 'storage': storage,
+               'machine': args.machine.strip(), 'revision': 0, 'outside_confirmed': list(entries), 'storage': storage,
                'checkout': str(root), 'server_person': args.server_person,
                'test_loopback': args.test_loopback}
     binding['account'] = _account(binding, token)
@@ -310,22 +344,23 @@ def _unlink(args, directory, path, binding):
 
 
 
-def _status(binding):
+def _status(binding, board=None):
     if not binding:
         return {'linked': False}
+    pending = binding.get('pending_disclosure')
+    entries = _disclosure(_outside_entries(board), binding) if pending and board is not None else []
+    reviewed = bool(entries and _disclosure_fingerprint(entries, binding) == pending)
     return {'linked': True, 'origin': binding['origin'], 'org': binding['org'], 'project': binding['project'],
             'last_pushed': binding.get('last_pushed'), 'pending_since': binding.get('pending_since'),
-            'reason': binding.get('pending_reason'), 'disclosure': binding.get('pending_disclosure')}
+            'reason': binding.get('pending_reason'), 'disclosure': pending if reviewed else None,
+            'disclosure_entries': _disclosure_labels(entries) if reviewed else []}
 
 
 def _push(directory, path, binding, board, *, automatic=False, approved=None):
     snapshot = _fingerprint(board)
-    outside = _outside(board)
-    known = binding.get('outside_confirmed')
-    if not isinstance(known, list):
-        known = []
-    newly_disclosed = sorted(set(outside) - set(known))
-    disclosure = _fingerprint(newly_disclosed) if newly_disclosed else None
+    entries = _outside_entries(board)
+    newly_disclosed = _disclosure(entries, binding)
+    disclosure = _disclosure_fingerprint(newly_disclosed, binding)
     if approved and approved != disclosure:
         raise ValueError('outside-person disclosure changed. Review the current board before approving.')
     if automatic and not approved and snapshot == binding.get('last_snapshot'):
@@ -342,12 +377,13 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
         if automatic:
             _save(path, binding)
             return
-        if not _confirm('New outside-person entries detected. Push the complete board?'):
+        print('New outside-person entries: ' + '; '.join(_disclosure_labels(newly_disclosed)))
+        if not _confirm(f"Send the complete board to {urlsplit(binding['origin']).netloc}?"):
             _save(path, binding)
             return
     binding.pop('pending_disclosure', None)
     if disclosure:
-        binding['outside_confirmed'] = sorted(set(known) | set(outside))
+        binding['outside_confirmed'] = list(entries)
     try:
         result = _request(directory, binding, 'PUT', {
             'board': board, 'machine': binding['machine'], 'revision': binding['revision'],
@@ -359,7 +395,7 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
             raise
         return
     binding.update(revision=result['revision'], last_pushed=result['lastPushed'], last_snapshot=snapshot,
-                   outside_confirmed=outside)
+                   outside_confirmed=list(entries))
     for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
         binding.pop(field, None)
     _save(path, binding)
@@ -533,7 +569,8 @@ def run(args, board_directory):
                 _link(args, directory, path, common.parent if common.name == '.git' else root, board_export.read(board_directory, key))
             elif action == 'status':
                 if args.json:
-                    print(json.dumps(_status(binding)))
+                    board = board_export.read(board_directory, key) if binding and binding.get('pending_disclosure') else None
+                    print(json.dumps(_status(binding, board)))
                 elif not binding:
                     print('Work Board is not linked.')
                 else:
@@ -547,14 +584,16 @@ def run(args, board_directory):
                         raise ValueError('this Work Board is not linked')
                     _event_action(args, directory, path, binding)
                     return
+                board = None
                 if binding:
                     reason = binding.get('pending_reason')
                     if args.operation == 'approve' and not args.disclosure:
                         raise ValueError('approval requires the reviewed disclosure fingerprint')
                     if reason not in ('conflict', 'credential') or args.operation == 'approve':
-                        _push(directory, path, binding, board_export.read(board_directory, key), automatic=True,
+                        board = board_export.read(board_directory, key)
+                        _push(directory, path, binding, board, automatic=True,
                               approved=args.disclosure if args.operation == 'approve' else None)
-                print(json.dumps(_status(binding)))
+                print(json.dumps(_status(binding, board)))
             elif not binding:
                 raise ValueError('this Work Board is not linked')
             elif action == 'unlink':

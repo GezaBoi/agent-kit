@@ -100,6 +100,22 @@ def main():
             if line.strip() == 'conflict':
                 assert 'revision conflict' in command(second, env, 'server', 'push', succeeds=False)
             elif line.strip() == 'revoked':
+                command(first, env, 'waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d',
+                        '--reason', 'Confirm availability')
+                paused = json.loads(command(first, env, 'server', 'internal', 'push', '--json'))
+                assert paused['reason'] == 'disclosure' and paused['origin'] == a['origin']
+                assert paused['disclosure_entries'] == ['Vendor (outside wait)']
+                assert json.loads(command(first, env, 'server', 'status', '--json')) == paused
+                command(first, env, 'waiting', 'work', '--waiting-on', 'Partner', '--check-in', '1d',
+                        '--reason', 'Confirm availability')
+                obsolete = json.loads(command(first, env, 'server', 'status', '--json'))
+                assert obsolete['disclosure'] is None and not obsolete['disclosure_entries']
+                assert 'disclosure changed' in command(first, env, 'server', 'internal', 'approve',
+                                                       '--disclosure', paused['disclosure'], succeeds=False)
+                latest = json.loads(command(first, env, 'server', 'internal', 'push', '--json'))
+                approved = json.loads(command(first, env, 'server', 'internal', 'approve', '--json',
+                                              '--disclosure', latest['disclosure']))
+                assert approved['reason'] == 'credential'
                 assert 'rejected the credential' in command(first, env, 'server', 'push', succeeds=False)
                 command(first, env, 'server', 'unlink', '--keep-remote')
                 assert 'not linked' in command(first, env, 'server', 'status')

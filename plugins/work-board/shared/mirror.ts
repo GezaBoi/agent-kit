@@ -7,7 +7,7 @@ export const mirrorStatus = z.discriminatedUnion("linked", [
   z.object({ linked: z.literal(false) }),
   z.object({ linked: z.literal(true), origin: z.string(), org: z.string(), project: z.string(),
     last_pushed: z.string().nullable(), pending_since: z.string().nullable(),
-    reason: z.string().nullable(), disclosure: fingerprint.nullable() }),
+    reason: z.string().nullable(), disclosure: fingerprint.nullable(), disclosure_entries: z.array(z.string()).optional() }),
 ]);
 
 export const mirrorStatusRpc = defineRpc({
