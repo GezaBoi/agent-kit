@@ -62,7 +62,7 @@ for (const image of document.querySelectorAll('[data-pin-image]')) {
 const pinRasterHash = createHash('sha256').update(pinRaster).digest('base64');
 
 function page(reply: FastifyReply, title: string, content: string, options: { tokenCopy?: boolean; images?: boolean } = {}) {
-  return reply.header('Content-Security-Policy',
+  return reply.header('Referrer-Policy', 'same-origin').header('Content-Security-Policy',
     "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" +
     (options.tokenCopy ? `; script-src 'sha256-${copyTokenHash}'` : '') +
     (options.images ? `; img-src 'self'; script-src 'sha256-${pinRasterHash}'` : ''))

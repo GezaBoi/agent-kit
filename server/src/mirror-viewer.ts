@@ -153,6 +153,7 @@ window.addEventListener('message', event => {
       ? String((request.query as Record<string, unknown>).deliverable) : '';
     const question = typeof (request.query as Record<string, unknown>)?.question === 'string'
       ? String((request.query as Record<string, unknown>).question) : '';
+    reply.header('Referrer-Policy', 'same-origin');
     return document(reply, 'Mock-up preview',
       `<h1>Mock-up preview</h1><iframe title="Mock-up viewer" src="${escape(target)}" width="100%" height="630"></iframe>
       <form method="post" action="${action}"><input type="hidden" name="csrf" value="${escape(person.csrf)}">

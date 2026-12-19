@@ -78,6 +78,7 @@ for (const backend of backends) {
       assert.equal((await app.inject({ url: wrapper, headers: { ...member, 'sec-fetch-site': 'cross-site' } })).statusCode, 404);
       const page = await app.inject({ url: wrapper, headers: member });
       assert.equal(page.statusCode, 200, page.body);
+      assert.equal(page.headers['referrer-policy'], 'same-origin');
       const launch = page.body.match(/launch:"([\w-]{43})"/)?.[1];
       assert.ok(launch);
       const viewerHeaders = { host: viewer.host, origin: viewer.origin };
@@ -100,6 +101,7 @@ for (const backend of backends) {
       assert.equal(interactive, mode === 'interactive');
       const preview = await app.inject({ url: screens.main, headers: viewerHeaders });
       assert.equal(preview.statusCode, 200, preview.body);
+      assert.equal(preview.headers['referrer-policy'], 'no-referrer');
       assert.match(String(preview.headers['content-security-policy']), /sandbox allow-scripts;.*connect-src 'none'/);
       assert.doesNotMatch(String(preview.headers['content-security-policy']), /allow-same-origin/);
       assert.match(preview.body, /<main>Review<\/main>/);
