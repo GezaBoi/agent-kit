@@ -21,7 +21,7 @@ def command(repo, env, *args, succeeds=True):
     return result.stdout if succeeds else result.stdout + result.stderr
 
 
-def link(repo, env, origin, project, secret):
+def link(repo, env, origin, project, secret, disclosures):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(repo)
@@ -51,6 +51,8 @@ def link(repo, env, origin, project, secret):
             raise TimeoutError('fixture link did not complete')
         if expected or b'Linked.' not in pending:
             raise AssertionError('fixture link did not complete')
+        for label in disclosures:
+            assert label.encode('utf-8') in pending, f'link did not disclose {label}'
     finally:
         os.close(fd)
         _, status = os.waitpid(pid, 0)
@@ -62,7 +64,20 @@ def repo_at(base, name):
     repo = base / name
     repo.mkdir()
     subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+    (repo / 'agent-kit.toml').write_text('[orchestrator]\nowner = "Fixture owner"\n')
     return repo
+
+
+def outside_request(repo, env, name):
+    caller = {**env, 'PASEO_AGENT_ID': 'fixture-agent', 'PASEO_HOME': str(repo / '.paseo-test')}
+    result = command(repo, caller, 'person-request', 'work', '--name', name, '--json')
+    return json.loads(result)['question']['id']
+
+
+def register_outside_person(repo, env, question):
+    command(repo, env, 'with-owner', 'work', question)
+    command(repo, env, 'answer', 'work', question, '--text', 'Create', '--by', 'Fixture owner')
+    command(repo, env, 'person-confirm', 'work', question)
 
 
 def main():
@@ -77,6 +92,8 @@ def main():
         second = repo_at(base, 'second')
         command(first, env, 'add', 'First fixture', '--deliverable', 'work')
         command(second, env, 'add', 'Second fixture', '--deliverable', 'work')
+        register_outside_person(first, env, outside_request(first, env, 'Shipping coordinator'))
+        outside_request(first, env, 'Design liaison')
         command(first, env, 'ask', 'work', 'Review the layout?', '--id', 'layout', '--free-text', '--by', 'fixture-agent')
         command(first, env, 'link', 'work', '--design', 'layout')
         design = first / 'design' / 'layout'
@@ -87,7 +104,8 @@ def main():
         }))
         assert 'not linked' in command(first, env, 'server', 'push', succeeds=False)
         for repo, config in ((first, a), (second, b)):
-            link(repo, env, config['origin'], config['project'], config['token'])
+            disclosures = ('Shipping coordinator (outside person registry)', 'Design liaison (outside person request)')
+            link(repo, env, config['origin'], config['project'], config['token'], disclosures if repo == first else ())
             assert 'No push recorded' in command(repo, env, 'server', 'status')
             if repo == first:
                 paused = json.loads(command(repo, env, 'server', 'internal', 'push', '--json'))
@@ -127,6 +145,17 @@ def main():
                 assert paused['reason'] == 'disclosure' and paused['origin'] == a['origin']
                 assert paused['disclosure_entries'] == ['Vendor (outside wait)']
                 assert json.loads(command(first, env, 'server', 'status', '--json')) == paused
+                request = outside_request(first, env, 'Review partner')
+                requested = json.loads(command(first, env, 'server', 'internal', 'push', '--json'))
+                assert requested['reason'] == 'disclosure'
+                assert set(requested['disclosure_entries']) == {
+                    'Vendor (outside wait)', 'Review partner (outside person request)',
+                }
+                register_outside_person(first, env, request)
+                obsolete = json.loads(command(first, env, 'server', 'status', '--json'))
+                assert obsolete['disclosure'] is None
+                assert 'disclosure changed' in command(first, env, 'server', 'internal', 'approve',
+                                                       '--disclosure', requested['disclosure'], succeeds=False)
                 command(first, env, 'waiting', 'work', '--waiting-on', 'Partner', '--check-in', '1d',
                         '--reason', 'Confirm availability')
                 obsolete = json.loads(command(first, env, 'server', 'status', '--json'))
@@ -134,6 +163,10 @@ def main():
                 assert 'disclosure changed' in command(first, env, 'server', 'internal', 'approve',
                                                        '--disclosure', paused['disclosure'], succeeds=False)
                 latest = json.loads(command(first, env, 'server', 'internal', 'push', '--json'))
+                assert set(latest['disclosure_entries']) == {
+                    'Partner (outside wait)', 'Review partner (outside person request)',
+                    'Review partner (outside person registry)',
+                }
                 approved = json.loads(command(first, env, 'server', 'internal', 'approve', '--json',
                                               '--disclosure', latest['disclosure']))
                 assert approved['reason'] == 'credential'

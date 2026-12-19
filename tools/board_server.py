@@ -179,6 +179,12 @@ def _outside_entries(value):
             display = ''
         disclosures.setdefault(_fingerprint([identity, display]), set()).add((display, field))
 
+    repository = value.get('repository')
+    if isinstance(repository, dict) and isinstance(repository.get('outside_people'), list):
+        for person in repository['outside_people']:
+            if isinstance(person, dict) and isinstance(name := person.get('name'), str):
+                add(['registry', person.get('id') or name], name, 'outside person registry')
+
     stack = [(value, 'outside-person identity')]
     while stack:
         child, field = stack.pop()
@@ -187,6 +193,8 @@ def _outside_entries(value):
         elif isinstance(child, dict):
             if child.get('kind') == 'outside':
                 add(child.get('id') or child.get('name'), child.get('name'), field)
+            if isinstance(name := child.get('outside_person_request'), str):
+                add(['request', name], name, 'outside person request')
             records = [('outside wait', child.get('outside_wait'))]
             records.extend(('outside answer', record) for record in (child.get('outside_answers') or []))
             for record_field, record in records:
