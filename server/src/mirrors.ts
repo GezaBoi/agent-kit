@@ -2,6 +2,7 @@ import { decompose } from './board.ts';
 import { isBoard, normalize, object, unsafeField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
+import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { StoreError } from './store-error.ts';
@@ -13,8 +14,11 @@ const sourcePattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 type MirrorScope = Scope & { source: string };
 export type MirrorViewer = { token: string } | { person: string };
-export type MirrorInput = { revision?: unknown; machine?: unknown; board?: unknown };
-type BoardPolicy = (db: Sql, org: string, board: JsonObject) => Promise<JsonObject>;
+export type MirrorInput = { revision?: unknown; machine?: unknown; board?: unknown; attachments?: unknown };
+type BoardPolicy = (db: Sql, org: string, board: JsonObject) => Promise<{
+  board: JsonObject;
+  maskedDeliverables: ReadonlySet<string>;
+}>;
 
 export class RevisionConflict extends Error {
   readonly revision: number;
@@ -119,15 +123,17 @@ export class Mirrors {
           containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
       }
-      const board = await this.#registryPolicy(db, scope.org, input.board);
+      const { board, maskedDeliverables } = await this.#registryPolicy(db, scope.org, input.board);
       if (!isBoard(board)) throw new StoreError('invalid_erasure');
       const records = decompose(board, scope.source).records.size;
       if (records > mirrorRecordLimit) throw new StoreError('mirror_record_limit');
 
       const payload = normalize(board);
-      const lastPushed = new Date(this.#now()).toISOString();
+      const now = this.#now();
+      const lastPushed = new Date(now).toISOString();
       const scopeKeys = keys(scope);
-      if (old && old.board === payload && old.machine === machine) {
+      const identical = old && old.board === payload && old.machine === machine;
+      if (identical && !await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables)) {
         await db.run('UPDATE mirror_sources SET last_pushed = ? WHERE org = ? AND project = ? AND source = ?',
           lastPushed, ...scopeKeys);
         return { revision: Number(old.revision), lastPushed, records };
@@ -139,6 +145,7 @@ export class Mirrors {
         ON CONFLICT (org, project, source) DO UPDATE SET revision = excluded.revision,
           machine = excluded.machine, last_pushed = excluded.last_pushed, board = excluded.board
       `, ...scopeKeys, grant, revision, machine, lastPushed, payload);
+      if (!identical) await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables);
       await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
         ...scopeKeys, revision, 'pushed', records, lastPushed);
       return { revision, lastPushed, records };
@@ -195,7 +202,15 @@ export class Mirrors {
         const sources = disagreements.get(key);
         return sources ? [{ ...recordLabel(board, path), sources: [String(row.machine), ...[...sources].sort()] }] : [];
       });
-      return { ...metadata(row, this.#now()), board, conflicts, conflictDetails };
+      const attachments = 'person' in viewer ? (await db.all(`
+        SELECT r.deliverable, r.question, r.hash, a.mime FROM mirror_asset_refs r
+        JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
+        WHERE r.org = ? AND r.project = ? AND r.source = ? ORDER BY r.deliverable, r.question, r.hash
+      `, ...keys(scope))).map(asset => ({
+        deliverable: String(asset.deliverable), question: String(asset.question), hash: String(asset.hash),
+        bundle: asset.mime === 'application/vnd.agent-kit.mockup+json',
+      })) : [];
+      return { ...metadata(row, this.#now()), board, conflicts, conflictDetails, attachments };
     });
   }
 
@@ -215,6 +230,9 @@ export class Mirrors {
         WHERE org = ? AND project = ? AND source = ?
       `, revision + 1, ...scopeKeys);
       await this.#withdraw(db, scope);
+      await db.run('DELETE FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?', ...scopeKeys);
+      await db.run('DELETE FROM mirror_asset_staging WHERE org = ? AND project = ? AND source = ?', ...scopeKeys);
+      await collectMirrorAssets(db, scope, this.#now());
       await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
         ...scopeKeys, revision + 1, 'removed', 0, new Date(this.#now()).toISOString());
     });
@@ -223,8 +241,14 @@ export class Mirrors {
   async scrub(db: Sql, org: string) {
     const rows = await db.all('SELECT project, source, board FROM mirror_sources WHERE org = ? AND board IS NOT NULL', org);
     for (const row of rows) {
-      const board = await this.#registryPolicy(db, org, JSON.parse(String(row.board)));
+      const { board, maskedDeliverables } = await this.#registryPolicy(db, org, JSON.parse(String(row.board)));
       if (!isBoard(board)) throw new StoreError('invalid_erasure');
+      if (maskedDeliverables.size) {
+        const refs = await db.all('SELECT deliverable, hash FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?',
+          org, row.project, row.source);
+        const hashes = refs.filter(ref => maskedDeliverables.has(String(ref.deliverable))).map(ref => String(ref.hash));
+        if (hashes.length) await eraseMirrorAssets(db, { org, project: String(row.project) }, hashes, this.#now());
+      }
       await db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
         normalize(board), org, row.project, row.source);
     }

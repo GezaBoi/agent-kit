@@ -60,3 +60,50 @@ Paseo 0.21.6 and later use durable message IDs to deduplicate retried answer
 delivery. On older daemons, an interrupted send can leave delivery uncertain.
 The owner can explicitly choose **Send again**, which records a new delivery
 attempt. An uncertain attempt may have already reached the agent.
+
+## Share mock-ups and collect feedback
+
+Link a deliverable to a local design with `agent-kit board link work --design layout`.
+In the deliverable's checkout, declare the files to publish in
+`design/layout/design.json`. The keys under `mockups` are question IDs.
+
+```json
+{
+  "mockups": {
+    "layout-question": [
+      "layout.png",
+      {
+        "files": ["index.html", "screen.css", "screen.js"],
+        "screens": { "main": "index.html" }
+      }
+    ]
+  }
+}
+```
+
+Files must be regular files relative to that design directory. Images must
+be PNG, JPEG or WebP. HTML bundles use declared local HTML, CSS, JavaScript,
+raster images and Web fonts. The server validates the bundle and rewrites
+its local resource references. For script-driven states in static mode,
+include a pre-rendered HTML or raster fixture.
+
+The owner reviews the destination and newly disclosed material before the
+first upload. Attachments are published with the snapshot and follow project
+access. The owner can send a comment, place a pin, or leave feedback with
+an answer. The plugin applies it to the original question and sends it
+through the same durable delivery path. A pin identifies the published
+attachment and position. HTML pins also include the screen and viewport,
+and an element path when the viewer could identify one.
+
+With a dedicated viewer origin, new links use interactive HTML by default.
+The owner can choose `--mockups static` to remove author scripts or
+`--mockups off` to leave mock-up files on the machine. To change the policy
+for an existing link, run `agent-kit board server mockups static` or
+`agent-kit board server mockups interactive`. Interactive mode requires
+a fresh disclosure when switching from static. A policy change reaches
+the server when the next snapshot succeeds.
+
+Interactive JavaScript runs in an opaque sandbox on a separate site.
+It can navigate its own frame, which can expose already-published mock-up
+data, the viewer's IP address and the time of viewing. Use static mode
+when the project needs to prevent that disclosure.

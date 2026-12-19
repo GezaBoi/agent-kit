@@ -34,6 +34,17 @@ class BoardSchemaTest(test_board.BoardTest):
         with self.assertRaises(InvalidValue):
             validator.validate({**relayed, 'source': {'channel': 'work-board-server'}}, 'BoardAnswer')
 
+    def test_feedback_pins_retain_normalized_positions_and_html_screen_context(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        validator = Validator(json.loads(path.read_text()))
+        raster = {'kind': 'raster', 'attachment_hash': 'a' * 64, 'x': 0.125, 'y': 1}
+        html = {**raster, 'kind': 'html', 'screen': 'home', 'viewport_width': 390, 'viewport_height': 844}
+        validator.validate(raster, 'FeedbackPin')
+        validator.validate({**html, 'element_path': 'main > h1'}, 'FeedbackPin')
+        for invalid in ({**raster, 'x': -0.01}, {**raster, 'y': True}, {**html, 'screen': ''}, {**html, 'clip_hash': 'b' * 64}):
+            with self.assertRaises(InvalidValue):
+                validator.validate(invalid, 'FeedbackPin')
+
     def checked(self, definition, *args, **kwargs):
         result = self.board(*args, **kwargs)
         self.validator.validate(result, definition)

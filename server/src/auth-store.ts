@@ -222,8 +222,11 @@ export class AuthStore {
   }
 
   session(value: string, now: number) {
-    return this.#engine.transaction(true, async db => {
-      const key = digest(value);
+    return this.sessionByDigest(digest(value), now, true);
+  }
+
+  sessionByDigest(key: string, now: number, renew = false) {
+    return this.#engine.transaction(renew, async db => {
       const row = await db.get(`
         SELECT session.org, session.person, csrf, expires
         FROM auth_sessions AS session
@@ -237,7 +240,7 @@ export class AuthStore {
         WHERE session.digest = ? AND idle > ? AND expires > ? AND person.deleted = 0 AND person.redirect IS NULL
       `, key, now, now);
       if (!row) return undefined;
-      await db.run('UPDATE auth_sessions SET idle = ? WHERE digest = ?', Math.min(now + sessionIdle, Number(row.expires)), key);
+      if (renew) await db.run('UPDATE auth_sessions SET idle = ? WHERE digest = ?', Math.min(now + sessionIdle, Number(row.expires)), key);
       return { id: String(row.person), org: String(row.org), session: key, csrf: String(row.csrf) };
     });
   }

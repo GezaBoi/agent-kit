@@ -48,6 +48,8 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
   }
 
   return {
+    origin: config.origin,
+    mockupOrigin: config.mockupOrigin,
     viewer,
     mutation: (request: FastifyRequest, identity: SignedIn) => validCSRF(request, identity, origin),
     formMutation: (request: FastifyRequest, identity: SignedIn, csrf: unknown) =>

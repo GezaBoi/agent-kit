@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { object } from './contract.ts';
+import { isFeedbackPin, object } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
+import { readMirrorBundle } from './mirror-bundle.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { StoreError } from './store-error.ts';
@@ -32,7 +33,41 @@ function storedQuestion(board: JsonObject, deliverable: string, id: string) {
   const item = object(board.items) && Object.hasOwn(board.items, deliverable) ? board.items[deliverable] : undefined;
   if (!object(item) || !Array.isArray(item.questions)) return;
   const question = item.questions.find(q => object(q) && q.id === id);
-  if (object(question) && !question.answer && !question.resolution) return question;
+  if (object(question) && !question.resolution) return question;
+}
+
+async function feedbackPayload(db: Sql, scope: AnswerScope, deliverable: string, question: string,
+  feedback: { comment?: unknown; pins?: unknown }) {
+  const comment = typeof feedback.comment === 'string' ? feedback.comment.trim() : '';
+  const pins = feedback.pins ?? [];
+  if (!comment || [...comment].length > 4000 || comment.includes('\0') || containsMirrorSecret.test(comment) ||
+      !Array.isArray(pins) || pins.length > 10 || !pins.every(isFeedbackPin)) throw new StoreError('invalid_mockup_feedback');
+  const rows = await db.all(`
+    SELECT r.hash, a.mime FROM mirror_asset_refs r
+    JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
+    WHERE r.org = ? AND r.project = ? AND r.source = ? AND r.deliverable = ? AND r.question = ?
+  `, ...scopeArgs(scope), deliverable, question);
+  if (!rows.length) throw new StoreError('invalid_mockup_feedback');
+  const assets = new Map(rows.map(row => [row.hash, row.mime]));
+  const screens = new Map<string, Set<string>>();
+  for (const pin of pins) {
+    const mime = assets.get(pin.attachment_hash);
+    if (pin.kind === 'raster') {
+      if (mime !== 'image/webp') throw new StoreError('invalid_mockup_feedback');
+      continue;
+    }
+    if (mime !== 'application/vnd.agent-kit.mockup+json') throw new StoreError('invalid_mockup_feedback');
+    let names = screens.get(pin.attachment_hash);
+    if (!names) {
+      const bundle = await db.get('SELECT bytes FROM mirror_assets WHERE org = ? AND project = ? AND hash = ?',
+        scope.org, scope.project, pin.attachment_hash);
+      if (!(bundle?.bytes instanceof Uint8Array)) throw new StoreError('invalid_mockup_feedback');
+      names = new Set(Object.keys(readMirrorBundle(Buffer.from(bundle.bytes)).screens));
+      screens.set(pin.attachment_hash, names);
+    }
+    if (!names.has(pin.screen)) throw new StoreError('invalid_mockup_feedback');
+  }
+  return { comment, pins };
 }
 
 function choiceNotes(question: JsonObject): Json[] {
@@ -69,6 +104,7 @@ function event(row: Row) {
     sequence: Number(row.sequence), deliverable: String(row.deliverable), question: String(row.question),
     questionVersion: String(row.question_version), actor: String(row.actor), text: row.text, note: row.note,
     other: row.other === 1, createdAt: String(row.created_at), status: String(row.status),
+    ...(typeof row.feedback === 'string' ? { feedback: JSON.parse(row.feedback) } : {}),
     retryOf: row.retry_of === null ? undefined : Number(row.retry_of),
   };
 }
@@ -92,7 +128,7 @@ export class MirrorEvents {
   }
 
   async submit(scope: AnswerScope, actor: string, deliverable: string, id: string,
-    text: unknown, note: unknown, other: unknown) {
+    text: unknown, note: unknown, other: unknown, feedback?: { comment?: unknown; pins?: unknown }) {
     const sequence = await this.#engine.transaction(true, async db => {
       await requireMirrorOwner(db, scope.org, actor);
       const source = await sourceRow(db, scope);
@@ -101,24 +137,28 @@ export class MirrorEvents {
         WHERE g.org = ? AND p.project = ? AND g.id = ? AND g.revoked = 0 AND p.receive_answers = 1
       `, scope.org, scope.project, source.grant_id)) throw new StoreError('answer_delivery_disabled');
       const question = storedQuestion(JSON.parse(String(source.board)), deliverable, id);
-      if (!question) throw new StoreError('question_closed');
+      const withChoice = typeof text === 'string' && !!text.trim();
+      if (!question || (withChoice && question.answer)) throw new StoreError('question_closed');
+      if (!withChoice && !feedback) throw new StoreError('invalid_answer');
       const version = questionVersion(question);
-      if (await db.get(`
+      if (withChoice && await db.get(`
         SELECT sequence FROM mirror_answer_events
         WHERE org = ? AND project = ? AND source = ? AND deliverable = ? AND question = ?
-          AND (status = 'pending' OR (question_version = ? AND status IN ('delivered', 'uncertain')))
+          AND entry_kind = 'answer' AND (status = 'pending' OR (question_version = ? AND status IN ('delivered', 'uncertain')))
       `, ...scopeArgs(scope), deliverable, id, version)) throw new StoreError('answer_pending');
-      const { choice, reason, writeIn } = cleanAnswer(text, note, other, question);
+      const answer = withChoice ? cleanAnswer(text, note, other, question) : null;
+      const comment = feedback ? await feedbackPayload(db, scope, deliverable, id, feedback) : null;
       const row = await db.get('SELECT max(sequence) AS latest FROM mirror_answer_events WHERE org = ? AND project = ?',
         scope.org, scope.project);
       const sequence = Number(row?.latest ?? 0) + 1;
       const at = new Date().toISOString();
       await db.run(`
         INSERT INTO mirror_answer_events (org, project, sequence, source, deliverable, question, question_version,
-          actor, text, note, other, created_at, status, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+          actor, text, note, other, created_at, status, updated_at, feedback, entry_kind)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
       `, scope.org, scope.project, sequence, scope.source, deliverable, id, version, actor,
-        choice, reason || null, Number(writeIn), at, at);
+        answer?.choice ?? null, answer?.reason || null, Number(answer?.writeIn ?? false), at, at,
+        comment ? JSON.stringify(comment) : null, withChoice ? 'answer' : 'feedback');
       return sequence;
     });
     this.wake();
@@ -135,22 +175,23 @@ export class MirrorEvents {
       `, scope.org, scope.project, source.grant_id)) throw new StoreError('answer_delivery_disabled');
       const old = await db.get(`
         SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence = ?
-          AND status = 'uncertain' AND actor = ? AND text IS NOT NULL
+          AND status = 'uncertain' AND actor = ? AND (text IS NOT NULL OR feedback IS NOT NULL)
       `, ...scopeArgs(scope), previous, actor);
       if (!old) throw new StoreError('answer_not_retryable');
       if (await db.get(`
         SELECT 1 FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ?
-          AND deliverable = ? AND question = ? AND sequence > ?
-      `, ...scopeArgs(scope), old.deliverable, old.question, previous)) return;
+          AND deliverable = ? AND question = ? AND (retry_of = ? OR (entry_kind = 'answer' AND ? = 'answer'))
+          AND sequence > ?
+      `, ...scopeArgs(scope), old.deliverable, old.question, previous, old.entry_kind, previous)) return;
       const row = await db.get('SELECT max(sequence) AS latest FROM mirror_answer_events WHERE org = ? AND project = ?',
         scope.org, scope.project);
       const at = new Date().toISOString();
       await db.run(`
         INSERT INTO mirror_answer_events (org, project, sequence, source, deliverable, question, question_version,
-          actor, text, note, other, created_at, status, updated_at, retry_of)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+          actor, text, note, other, created_at, status, updated_at, retry_of, feedback, entry_kind)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
       `, scope.org, scope.project, Number(row?.latest ?? 0) + 1, scope.source, old.deliverable, old.question,
-        old.question_version, actor, old.text, old.note, old.other, at, at, previous);
+        old.question_version, actor, old.text, old.note, old.other, at, at, previous, old.feedback, old.entry_kind);
     });
     this.wake();
   }
@@ -178,7 +219,9 @@ export class MirrorEvents {
         WHERE p.org = ? AND p.project = ? AND g.id = ? AND g.revoked = 0 AND p.receive_answers = 1
       `, scope.org, scope.project, row.grant_id);
       const statuses = await db.all(`
-        SELECT sequence, deliverable, question, status, actor FROM mirror_answer_events
+        SELECT sequence, deliverable, question, status, actor, entry_kind = 'answer' AS has_answer,
+          (entry_kind = 'feedback' OR feedback IS NOT NULL) AS has_feedback
+        FROM mirror_answer_events
         WHERE org = ? AND project = ? AND source = ? ORDER BY sequence DESC LIMIT 100
       `, ...scopeArgs(scope));
       return { enabled: !!enabled, statuses };
@@ -222,14 +265,14 @@ export class MirrorEvents {
 
   async withdraw(db: Sql, scope: AnswerScope) {
     await db.run(`
-      UPDATE mirror_answer_events SET status = 'withdrawn', text = NULL, note = NULL, updated_at = ?
+      UPDATE mirror_answer_events SET status = 'withdrawn', text = NULL, note = NULL, feedback = NULL, updated_at = ?
       WHERE org = ? AND project = ? AND source = ? AND ${pending}
     `, new Date().toISOString(), ...scopeArgs(scope));
   }
 
   async erase(db: Sql, org: string, actor: string) {
     await db.run(`
-      UPDATE mirror_answer_events SET text = NULL, note = NULL, updated_at = ?,
+      UPDATE mirror_answer_events SET text = NULL, note = NULL, feedback = NULL, updated_at = ?,
         status = CASE WHEN ${pending} THEN 'withdrawn' ELSE status END
       WHERE org = ? AND actor IN (SELECT id FROM persons WHERE org = ? AND (id = ? OR redirect = ?))
     `, new Date().toISOString(), org, org, actor, actor);

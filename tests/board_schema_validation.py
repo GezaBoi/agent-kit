@@ -10,6 +10,7 @@ TYPES = {
     'string': lambda value: isinstance(value, str),
     'integer': lambda value: type(value) is int or (type(value) is float
                                                   and math.isfinite(value) and value.is_integer()),
+    'number': lambda value: type(value) is int or (type(value) is float and math.isfinite(value)),
     'boolean': lambda value: type(value) is bool,
     'null': lambda value: value is None,
 }

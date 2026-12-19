@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import type { StoredBoard } from './board.generated.ts';
+import type { FeedbackPin, StoredBoard } from './board.generated.ts';
 
 export type Json = null | boolean | number | string | Json[] | JsonObject;
 export interface JsonObject { [key: string]: Json }
@@ -26,6 +26,11 @@ ajv.addFormat('date-time', value => {
     Number(zoneHour) < 24 && Number(zoneMinute) < 60;
 });
 const validate = ajv.compile<StoredBoard>(schema);
+const validatePin = ajv.compile<FeedbackPin>({ $defs: schema.$defs, $ref: '#/$defs/FeedbackPin' });
+
+export function isFeedbackPin(value: unknown): value is FeedbackPin {
+  return validatePin(value);
+}
 
 export function isBoard(value: unknown): value is StoredBoard & JsonObject {
   return validate(value);

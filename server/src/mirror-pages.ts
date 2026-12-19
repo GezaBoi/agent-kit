@@ -18,6 +18,7 @@ li { padding: .8rem 0; border-top: 1px solid GrayText; }
 label { display: block; margin-block: .5rem; }
 button, input, select, textarea { font: inherit; max-inline-size: 100%; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mockup { display: block; max-width: 100%; max-height: 28rem; object-fit: contain; }
 button { margin-block: .4rem; min-block-size: 2.75rem; }
 fieldset { margin-block: 1rem; }
 code { user-select: all; }
@@ -44,15 +45,32 @@ button.addEventListener('click', async () => {
 button.hidden = false;
 `;
 const copyTokenHash = createHash('sha256').update(copyToken).digest('base64');
+const pinRaster = `
+for (const image of document.querySelectorAll('[data-pin-image]')) {
+  const form = document.getElementById(image.dataset.pinForm);
+  image.addEventListener('click', event => {
+    const bounds = image.querySelector('img').getBoundingClientRect();
+    const coordinate = value => Math.max(0, Math.min(1, value)).toFixed(4);
+    form.elements.asset.value = image.dataset.pinImage;
+    form.elements.x.value = event.detail ? coordinate((event.clientX - bounds.left) / bounds.width) : '0.5';
+    form.elements.y.value = event.detail ? coordinate((event.clientY - bounds.top) / bounds.height) : '0.5';
+    form.elements.asset.closest('details').open = true;
+    form.elements.comment.focus();
+  });
+}
+`;
+const pinRasterHash = createHash('sha256').update(pinRaster).digest('base64');
 
-function page(reply: FastifyReply, title: string, content: string, showTokenCopy = false) {
+function page(reply: FastifyReply, title: string, content: string, options: { tokenCopy?: boolean; images?: boolean } = {}) {
   return reply.header('Content-Security-Policy',
     "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" +
-    (showTokenCopy ? `; script-src 'sha256-${copyTokenHash}'` : ''))
+    (options.tokenCopy ? `; script-src 'sha256-${copyTokenHash}'` : '') +
+    (options.images ? `; img-src 'self'; script-src 'sha256-${pinRasterHash}'` : ''))
     .type('text/html').send(`<!doctype html><html lang="en"><meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${escape(title)}</title><link rel="stylesheet" href="/mirrors.css">
-      <main>${content}</main>${showTokenCopy ? `<script>${copyToken}</script>` : ''}</html>`);
+      <main>${content}</main>${options.tokenCopy ? `<script>${copyToken}</script>` : ''}
+      ${options.images ? `<script>${pinRaster}</script>` : ''}</html>`);
 }
 
 const csrfField = (csrf: string) => `<input type="hidden" name="csrf" value="${escape(csrf)}">`;
@@ -131,7 +149,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     return page(reply.code(201), 'Machine token created', `<h1>Machine token created</h1>
       <p>Copy this token now. This is the only time it appears.</p><p><code id="machine-token">${escape(created.token)}</code></p>
       <button type="button" id="copy-token" hidden>Copy</button><span id="copy-status" role="status"></span>
-      <p>Paste it when the Work Board CLI prompts for the server token.</p>${back}`, true);
+      <p>Paste it when the Work Board CLI prompts for the server token.</p>${back}`, { tokenCopy: true });
   });
 
   app.post<{ Params: { grant: string }; Body: Form }>('/mirrors/tokens/:grant/revoke', async (request, reply) => {
@@ -150,13 +168,17 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       if (error instanceof StoreError && error.code === 'forbidden') return undefined;
       throw error;
     });
-    const { board, machine, lastPushed, conflictDetails } = mirror;
+    const { board, machine, lastPushed, conflictDetails, attachments } = mirror;
     const deliverables = Object.values(object(board.items) ? board.items : {}).filter(object);
     const goals = Object.values(object(board.goals) ? board.goals : {}).filter(object);
     const action = '/mirrors/' + encodeURIComponent(request.params.project) + '/' + encodeURIComponent(request.params.source);
-    const answers = deliverables.flatMap(item => Array.isArray(item.questions)
-      ? item.questions.filter(object).map(question => {
-        const last = answerAccess?.statuses.find(row => row.deliverable === item.deliverable && row.question === question.id);
+    const answers = deliverables.flatMap((item, itemIndex) => Array.isArray(item.questions)
+      ? item.questions.filter(object).map((question, questionIndex) => {
+        const assets = attachments.filter(asset => asset.deliverable === item.deliverable && asset.question === question.id);
+        const rasters = assets.filter(asset => !asset.bundle);
+        const statuses = answerAccess?.statuses.filter(row => row.deliverable === item.deliverable && row.question === question.id);
+        const last = statuses?.find(row => row.has_answer);
+        const recentFeedback = statuses?.find(row => row.has_feedback);
         const outcomes: Record<string, string> = {
           pending: 'Awaiting local delivery', delivered: 'Delivered to agent', answered_locally: 'Not applied: answered locally',
           withdrawn: 'Not applied: withdrawn', blocked: 'Not applied: delivery blocked', uncertain: 'Delivery uncertain',
@@ -171,17 +193,44 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
           '<label>Write an answer <textarea name="other" maxlength="4000"></textarea></label>' : '';
         const open = answerAccess?.enabled && !question.answer && !question.resolution &&
           last?.status !== 'pending' && last?.status !== 'uncertain' && last?.status !== 'delivered' && (choice || custom);
-        const resend = answerAccess?.enabled && last?.status === 'uncertain' && last.actor === viewer.id ?
+        const resend = [last, recentFeedback].filter((state, index, entries) => state && entries.indexOf(state) === index)
+          .map(state => answerAccess?.enabled && state?.status === 'uncertain' && state.actor === viewer.id ?
           `<details><summary>Send again</summary><p>The first message may have reached the agent.</p>
             <form method="post" action="${action}/resend">${csrfField(viewer.csrf)}
-              <input type="hidden" name="sequence" value="${Number(last.sequence)}"><button>Send again</button>
-            </form></details>` : '';
-        const form = open ? `<form method="post" action="${action}/answer">
+              <input type="hidden" name="sequence" value="${Number(state.sequence)}"><button>Send again</button>
+            </form></details>` : '').join('');
+        const canComment = !!answerAccess?.enabled && !question.resolution && assets.length > 0;
+        const formId = `feedback-${itemIndex}-${questionIndex}`;
+        const pinFields = rasters.length ? `<details><summary>Pin feedback to an image</summary>
+            <label>Mock-up <select name="asset"><option value="">No pin</option>
+              ${rasters.map((asset, index) => `<option value="${escape(asset.hash)}">Mock-up ${index + 1}</option>`).join('')}
+            </select></label>
+            <label>Horizontal position <input type="number" name="x" min="0" max="1" step="any"></label>
+            <label>Vertical position <input type="number" name="y" min="0" max="1" step="any"></label>
+          </details>` : '';
+        const comment = canComment ? `<label>Mock-up feedback <textarea name="comment" maxlength="4000"></textarea></label>
+          ${pinFields}` : '';
+        const form = open || canComment ? `<form id="${formId}" method="post" action="${action}/answer">
           ${csrfField(viewer.csrf)}<input type="hidden" name="deliverable" value="${escape(String(item.deliverable))}">
           <input type="hidden" name="question" value="${escape(String(question.id))}">
-          ${choice}${custom}<button>Send answer</button></form>` : '';
-        return `<li><strong>${escape(String(question.text ?? 'Question'))}</strong>
-          ${last ? `<p>${escape(outcomes[String(last.status)] ?? String(last.status))}</p>` : ''}${form}${resend}</li>`;
+          ${open ? choice + custom : ''}${comment}<button>${canComment ? 'Send to agent' : 'Send answer'}</button></form>` : '';
+        const bundleLinks = assets.filter(asset => asset.bundle).map((asset, index) => {
+          const query = new URLSearchParams({ deliverable: asset.deliverable, question: asset.question });
+          const href = action + '/preview/' + encodeURIComponent(asset.hash) + '?' + query;
+          return `<p><a href="${escape(href)}">View HTML mock-up ${index + 1}</a></p>`;
+        }).join('');
+        const images = rasters.map((asset, index) => {
+          const href = action + '/assets/' + encodeURIComponent(asset.hash);
+          const label = `Mock-up ${index + 1}`;
+          const image = `<img class="mockup" loading="lazy" src="${href}" alt="${label}">`;
+          return `<p>${canComment ? `<button type="button" aria-label="Pin to ${label.toLowerCase()}"
+            data-pin-form="${formId}" data-pin-image="${escape(asset.hash)}">${image}</button>` : image}
+            <a href="${href}" target="_blank" rel="noopener">Open ${label.toLowerCase()} at full size</a></p>`;
+        }).join('');
+        return `<li><strong>${escape(String(question.text ?? 'Question'))}</strong>${bundleLinks}${images}
+          ${last ? `<p>${escape(outcomes[String(last.status)] ?? String(last.status))}</p>` : ''}
+          ${recentFeedback && recentFeedback !== last ? `<p>Feedback · ${escape(outcomes[String(recentFeedback.status)])}</p>` : ''}
+          ${form}${resend}</li>`;
       }) : []);
     const show = (rows: typeof deliverables, heading: string) => rows.length ? `<section><h2>${heading}</h2><ul>${
       rows.map(row => `<li><strong>${escape(String(row.title ?? 'Untitled'))}</strong>${
@@ -196,17 +245,24 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       ${answers.length ? `<section><h2>Questions</h2><ul>${answers.join('')}</ul></section>` : ''}
       ${show(goals, 'Goals')}${show(deliverables, 'Deliverables')}
       ${!goals.length && !deliverables.length ? '<p>This Work Board is empty.</p>' : ''}
-      <details><summary>Stored Work Board</summary><pre>${escape(JSON.stringify(board, null, 2))}</pre></details>`);
+      <details><summary>Stored Work Board</summary><pre>${escape(JSON.stringify(board, null, 2))}</pre></details>`,
+      { images: attachments.length > 0 });
   });
 
   app.post<{ Params: Source; Body: Form }>('/mirrors/:project/:source/answer',
     { bodyLimit: 48_000, config: { rateLimit: { max: 15, timeWindow: '1 minute' } } }, async (request, reply) => {
       const viewer = await form(request, reply);
       if (!viewer) return;
-      const { choice, deliverable, question, note, other } = request.body;
+      const { choice, deliverable, question, note, other, comment, asset, x, y, html_pin: htmlPin } = request.body;
       if (!deliverable || !question || (!!choice && !!other?.trim())) throw new StoreError('invalid_answer');
+      if (asset && (!comment?.trim() || !x?.trim() || !y?.trim())) throw new StoreError('invalid_mockup_feedback');
+      const pins = asset ? [{ kind: 'raster', attachment_hash: asset, x: Number(x), y: Number(y) }] : [];
+      if (htmlPin) {
+        if (asset || !comment?.trim()) throw new StoreError('invalid_mockup_feedback');
+        try { pins.push(JSON.parse(htmlPin)); } catch { throw new StoreError('invalid_mockup_feedback'); }
+      }
       await store.mirrorEvents.submit({ org: viewer.org, ...request.params }, viewer.id, deliverable, question,
-        other?.trim() || choice, note, !!other?.trim());
+        other?.trim() || choice, note, !!other?.trim(), comment?.trim() ? { comment, pins } : undefined);
       return reply.code(303).redirect('/mirrors/' + encodeURIComponent(request.params.project) + '/' +
         encodeURIComponent(request.params.source));
     });

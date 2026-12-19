@@ -20,7 +20,7 @@ import {
   allGoalListResultSchema, allListResultSchema, attentionResultSchema, itemResultSchema,
 } from "../shared/board.generated";
 
-import { mirrorBindings, mirrorEvents, mirrorStatus, type MirrorLink } from "../shared/mirror";
+import { mirrorBindings, mirrorEvents, mirrorStatus, type MirrorEvent, type MirrorLink } from "../shared/mirror";
 
 const exec = promisify(execFile);
 const itemResult = itemResultSchema.extend({ item: boardItem });
@@ -533,7 +533,8 @@ export class BoardCli {
   }
 
   mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan, ownerName: string,
-    remote?: { event: string; source: string; actor: string; version: string }) {
+    remote?: { event: string; source: string; actor: string; version: string },
+    feedback?: MirrorEvent["feedback"]) {
     const guard = [
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision,
       "--payload-stdin",
@@ -543,7 +544,8 @@ export class BoardCli {
     if (kind === "answer") {
       return this.run(
         cwd, [kind, action.deliverable, action.questionId, ...guard],
-        plannedResult, failure, { text: action.text, note: action.note, by: ownerName, other: action.other, delivery_plan: plan, remote },
+        plannedResult, failure, { text: action.text || undefined, note: action.note, by: ownerName, other: action.other,
+          delivery_plan: plan, remote, feedback },
       );
     }
     const args = [kind, action.deliverable, ...guard];

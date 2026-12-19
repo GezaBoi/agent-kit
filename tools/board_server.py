@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 import warnings
 
-from . import board_export, board_server_secret
+from . import board_export, board_server_mockup, board_server_secret
 from .board_store import ensure_private, git, identity, repository_key
 
 _LIMIT = 2 * 1024 * 1024
@@ -47,9 +47,13 @@ def add_parser(verbs):
     link.add_argument('--machine', required=True, help='label displayed on the mirror')
     link.add_argument('--credential-file', action='store_true', help='store the token in a private state file')
     link.add_argument('--server-person', help='verified server person ID for receiving the local owner’s answers')
+    link.add_argument('--mockups', choices=('auto', 'static', 'interactive', 'off'), default='auto',
+                      help='include declared design files after confirmation (auto uses a dedicated viewer when available)')
     link.add_argument('--test-loopback', action='store_true', help=argparse.SUPPRESS)
     status = actions.add_parser('status', help='show the local binding', allow_abbrev=False)
     status.add_argument('--json', action='store_true')
+    mockups = actions.add_parser('mockups', help='change the linked project’s mock-up policy', allow_abbrev=False)
+    mockups.add_argument('mode', choices=('auto', 'static', 'interactive', 'off'))
     internal = actions.add_parser('internal', allow_abbrev=False, help=argparse.SUPPRESS)
     internal.add_argument('operation', choices=('scan', 'push', 'approve', 'events', 'ack', 'stream', 'reserve', 'receipt', 'resend'))
     internal.add_argument('--disclosure')
@@ -169,10 +173,10 @@ def _outside_entries(value):
                     'waiting_on_others': 'outside wait'}
 
     def add(identity, label, field):
-        display = ''.join(char for char in label if char.isprintable())[:120] if isinstance(label, str) else ''
+        display = label if isinstance(label, str) else ''
         if re.search(r'akm_[A-Za-z0-9_-]{43}', display):
             display = ''
-        disclosures.setdefault(_fingerprint(identity), set()).add((display, field))
+        disclosures.setdefault(_fingerprint([identity, display]), set()).add((display, field))
 
     stack = [(value, 'outside-person identity')]
     while stack:
@@ -189,7 +193,11 @@ def _outside_entries(value):
                     reference = record.get('for_identity') or record.get('recipient_identity') or {}
                     name = record.get('person') or reference.get('name')
                     add(reference.get('id') or name, name, record_field)
-            stack.extend((entry, entry_fields.get(key, field)) for key, entry in child.items())
+            for key, entry in child.items():
+                occurrence = entry_fields.get(key, field)
+                if occurrence == 'outside-person identity' and key.endswith('_identity'):
+                    occurrence = key.removesuffix('_identity').replace('_', ' ') + ' identity'
+                stack.append((entry, occurrence))
     return {key: sorted(labels) for key, labels in sorted(disclosures.items())}
 
 
@@ -240,11 +248,14 @@ def _mirror_path(binding):
     return '/orgs/{org}/projects/{project}/mirrors/{source}'.format(**binding)
 
 
-def _response(directory, binding, method, target, body=None):
+def _response(directory, binding, method, target, body=None, *, content_type=None):
     connection = _connection(binding)
     headers = {'Authorization': 'Bearer ' + _token(directory, binding)}
     payload = None
-    if body is not None:
+    if content_type:
+        headers['Content-Type'] = content_type
+        payload = body
+    elif body is not None:
         headers['Content-Type'] = 'application/json'
         payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode('utf-8')
         if len(payload) > _LIMIT:
@@ -302,6 +313,10 @@ def _link(args, directory, path, root, board):
     else:
         print('No structured outside-person entries detected.')
     print('Future pushes send the complete board, including names in free text or extensions and local paths.')
+    if args.mockups != 'off':
+        print('The first upload of linked mock-ups asks separately because files can contain private information.')
+    if args.mockups in ('auto', 'interactive'):
+        print('Interactive mock-ups can navigate their own frame and expose mock-up data, viewer IP and timing.')
     if not _confirm('Link this Work Board?'):
         return
     try:
@@ -315,6 +330,7 @@ def _link(args, directory, path, root, board):
     storage = 'keychain' if sys.platform == 'darwin' and not args.credential_file else 'file'
     binding = {'origin': origin, 'org': args.org, 'project': args.project, 'source': str(uuid4()),
                'machine': args.machine.strip(), 'revision': 0, 'outside_confirmed': list(entries), 'storage': storage,
+               'mockups': args.mockups,
                'checkout': str(root), 'server_person': args.server_person,
                'test_loopback': args.test_loopback}
     binding['account'] = _account(binding, token)
@@ -344,25 +360,106 @@ def _unlink(args, directory, path, binding):
 
 
 
+def _mockups(binding, board):
+    mode = board_server_mockup.mode_for(binding)
+    return board_server_mockup.collect(board, mode) if mode in ('static', 'interactive') else ({}, [])
+
+
+def _mockup_mode(directory, binding, objects):
+    if binding.get('mockups', 'auto') != 'auto' or binding.get('mockup_mode'):
+        return False
+    if not any(mime == 'application/vnd.agent-kit.mockup+json' for mime, _ in objects.values()):
+        return False
+    status, payload = _response(directory, binding, 'GET', _mirror_path(binding) + '/mockup-mode')
+    if status != 200:
+        reason = 'offline' if status >= 500 or status == 429 else 'refused'
+        raise MirrorRequestError(f'server refused the mock-up mode request (HTTP {status})', reason)
+    try:
+        mode = json.loads(payload)['mode']
+        if mode not in ('static', 'interactive'):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ValueError('server returned an invalid mock-up mode') from None
+    binding['mockup_mode'] = mode
+    if mode == 'interactive':
+        binding.pop('mockups_confirmed', None)
+    return mode == 'interactive'
+
+
+def _review(binding, entries, references):
+    outside = _disclosure(entries, binding)
+    pending_assets = references if not binding.get('mockups_confirmed') else []
+    labels = _disclosure_labels(outside)
+    labels.extend(f"Mock-up for {ref['deliverable']} / {ref['question']}" for ref in pending_assets)
+    fingerprint = _disclosure_fingerprint([outside, pending_assets], binding) if labels else None
+    return outside, pending_assets, labels, fingerprint
+
+
+def _upload_mockups(directory, binding, assets, refs):
+    if not assets:
+        return []
+    target = _mirror_path(binding) + '/assets/'
+    status, data = _response(directory, binding, 'POST', target + 'lookup', {'hashes': list(assets)})
+    if status != 200:
+        raise MirrorRequestError('server refused the mock-up lookup', 'offline' if status >= 500 or status == 429 else 'refused')
+    found = json.loads(data)
+    if not isinstance(found, dict):
+        raise ValueError('server returned an invalid mock-up receipt')
+    for digest, (mime, contents) in assets.items():
+        if digest not in found:
+            path = (_mirror_path(binding) + '/bundles/' + board_server_mockup.mode_for(binding) + '/' + digest
+                    if mime == 'application/vnd.agent-kit.mockup+json' else target + digest)
+            status, data = _response(directory, binding, 'PUT', path, contents, content_type=mime)
+            if status != 201:
+                raise MirrorRequestError('server refused the mock-up upload', 'offline' if status >= 500 or status == 429 else 'refused')
+            receipt = json.loads(data)
+            found[digest] = receipt.get('hash') if isinstance(receipt, dict) else None
+        if not isinstance(found[digest], str) or not _ACCOUNT.fullmatch(found[digest]):
+            raise ValueError('server returned an invalid mock-up receipt')
+    return [
+        {'deliverable': ref['deliverable'], 'question': ref['question'], 'hash': found[ref['input_hash']]}
+        for ref in refs
+    ]
+
+
 def _status(binding, board=None):
     if not binding:
         return {'linked': False}
     pending = binding.get('pending_disclosure')
-    entries = _disclosure(_outside_entries(board), binding) if pending and board is not None else []
-    reviewed = bool(entries and _disclosure_fingerprint(entries, binding) == pending)
+    if pending and board is not None:
+        _, refs = _mockups(binding, board)
+        outside, assets, entries, fingerprint = _review(binding, _outside_entries(board), refs)
+        reviewed = bool(entries and fingerprint == pending)
+    else:
+        assets, outside, entries, reviewed = [], [], [], False
     return {'linked': True, 'origin': binding['origin'], 'org': binding['org'], 'project': binding['project'],
             'last_pushed': binding.get('last_pushed'), 'pending_since': binding.get('pending_since'),
             'reason': binding.get('pending_reason'), 'disclosure': pending if reviewed else None,
-            'disclosure_entries': _disclosure_labels(entries) if reviewed else []}
+            'disclosure_entries': entries if reviewed else [],
+            'disclosure_includes_mockups': reviewed and bool(assets),
+            'disclosure_includes_people': reviewed and bool(outside),
+            'disclosure_interactive': reviewed and bool(assets) and board_server_mockup.mode_for(binding) == 'interactive'}
 
 
 def _push(directory, path, binding, board, *, automatic=False, approved=None):
-    snapshot = _fingerprint(board)
+    objects, references = _mockups(binding, board)
+    try:
+        if _mockup_mode(directory, binding, objects):
+            objects, references = _mockups(binding, board)
+    except ValueError as exc:
+        from .board_store import iso, now
+        if 'pending_since' not in binding:
+            binding['pending_since'] = iso(now())
+        binding['pending_reason'] = getattr(exc, 'reason', 'refused')
+        _save(path, binding)
+        if not automatic:
+            raise
+        return
+    snapshot = _fingerprint([board, references]) if references else _fingerprint(board)
     entries = _outside_entries(board)
-    newly_disclosed = _disclosure(entries, binding)
-    disclosure = _disclosure_fingerprint(newly_disclosed, binding)
+    _, pending_assets, disclosure_labels, disclosure = _review(binding, entries, references)
     if approved and approved != disclosure:
-        raise ValueError('outside-person disclosure changed. Review the current board before approving.')
+        raise ValueError('server disclosure changed. Review the current board before approving.')
     if automatic and not approved and snapshot == binding.get('last_snapshot'):
         if binding.get('pending_since'):
             for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
@@ -377,16 +474,24 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
         if automatic:
             _save(path, binding)
             return
-        print('New outside-person entries: ' + '; '.join(_disclosure_labels(newly_disclosed)))
+        print('New entries to disclose: ' + '; '.join(disclosure_labels))
+        if pending_assets:
+            print('Mock-up files can contain private information.')
+            if board_server_mockup.mode_for(binding) == 'interactive':
+                print('Interactive mock-ups can navigate their own frame and expose mock-up data, viewer IP and timing.')
         if not _confirm(f"Send the complete board to {urlsplit(binding['origin']).netloc}?"):
             _save(path, binding)
             return
     binding.pop('pending_disclosure', None)
     if disclosure:
         binding['outside_confirmed'] = list(entries)
+    if pending_assets:
+        binding['mockups_confirmed'] = True
     try:
+        attachments = _upload_mockups(directory, binding, objects, references)
         result = _request(directory, binding, 'PUT', {
             'board': board, 'machine': binding['machine'], 'revision': binding['revision'],
+            'attachments': attachments,
         })
     except ValueError as exc:
         binding['pending_reason'] = getattr(exc, 'reason', 'refused')
@@ -395,7 +500,8 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
             raise
         return
     binding.update(revision=result['revision'], last_pushed=result['lastPushed'], last_snapshot=snapshot,
-                   outside_confirmed=list(entries))
+                   outside_confirmed=list(entries),
+                   mockup_refs=[{**ref, 'hash': asset['hash']} for ref, asset in zip(references, attachments)])
     for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
         binding.pop(field, None)
     _save(path, binding)
@@ -598,6 +704,15 @@ def run(args, board_directory):
                 raise ValueError('this Work Board is not linked')
             elif action == 'unlink':
                 _unlink(args, directory, path, binding)
+            elif action == 'mockups':
+                previous = board_server_mockup.mode_for(binding)
+                binding['mockups'] = args.mode
+                binding.pop('mockup_mode', None)
+                if previous == 'off' or (previous != 'interactive' and args.mode == 'interactive'):
+                    binding.pop('mockups_confirmed', None)
+                binding.pop('pending_disclosure', None)
+                _save(path, binding)
+                _push(directory, path, binding, board_export.read(board_directory, key))
             else:
                 _push(directory, path, binding, board_export.read(board_directory, key))
     except (EOFError, KeyboardInterrupt):

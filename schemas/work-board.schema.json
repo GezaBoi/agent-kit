@@ -2650,6 +2650,136 @@
         "by"
       ]
     },
+    "RasterFeedbackPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "raster"
+        },
+        "attachment_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "kind",
+        "attachment_hash",
+        "x",
+        "y"
+      ]
+    },
+    "HtmlFeedbackPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "html"
+        },
+        "attachment_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "screen": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "viewport_width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "viewport_height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "element_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "kind",
+        "attachment_hash",
+        "x",
+        "y",
+        "screen",
+        "viewport_width",
+        "viewport_height"
+      ]
+    },
+    "FeedbackPin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RasterFeedbackPin"
+        },
+        {
+          "$ref": "#/$defs/HtmlFeedbackPin"
+        }
+      ]
+    },
+    "FeedbackNote": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "answered_by": {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        "recorded_by": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "source": {
+          "$ref": "#/$defs/RelayedAnswerSource"
+        },
+        "pins": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "$ref": "#/$defs/FeedbackPin"
+          }
+        }
+      },
+      "required": [
+        "text",
+        "recorded_at",
+        "answered_by",
+        "recorded_by",
+        "source"
+      ]
+    },
     "QuestionFields": {
       "type": "object",
       "properties": {
@@ -2669,6 +2799,12 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "feedback_notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FeedbackNote"
           }
         },
         "free_text_allowed": {

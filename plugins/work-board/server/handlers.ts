@@ -27,7 +27,7 @@ import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
-import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveFeedbackRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
 import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 import { deliverRecordedAnswer, messageIdentity } from "./answer-delivery";
@@ -518,7 +518,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
 export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, expectedActor: string) {
   const deliverable = slug.safeParse(event.deliverable);
   const questionId = slug.safeParse(event.question);
-  if (!deliverable.success || !questionId.success || !event.text || !event.questionVersion ||
+  if (!deliverable.success || !questionId.success || (!event.text && !event.feedback) || !event.questionVersion ||
       event.actor !== expectedActor) return "blocked" as const;
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const cli = await BoardCli.forRequest(legacySend);
@@ -537,37 +537,49 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
       const current = await readTarget(paseo, cli, target);
       const question = current.item.questions.find(row => row.id === questionId.data);
       if (!question || question.resolution) return "withdrawn" as const;
-      if (question.answer) return "answered_locally" as const;
+      if (question.answer && !event.feedback) return "answered_locally" as const;
       if (question.outside_wait || question.agent_check?.state === "checking") return "blocked" as const;
       const ownerName = (await cli.list(current.location.cwd, deliverable.data)).project_owner;
+      const choice = question.answer ? "" : event.text ?? "";
       const action: Action = {
         ...target, revision: current.item.updated_at, kind: "answer", questionId: questionId.data,
-        text: event.text, note: event.note || undefined,
-        other: event.other && question.choices.length ? true : undefined, confirmedRecipients: [],
+        text: choice, note: choice && event.note || undefined,
+        other: choice && event.other && question.choices.length ? true : undefined, confirmedRecipients: [],
       };
       let prepared;
       try {
-        prepared = await prepare(paseo, cli, action);
+        prepared = choice ? await prepare(paseo, cli, action) : {
+          ...current, routes: [{ kind: "primary" as const,
+            ...await resolveFeedbackRecipient(paseo, cli, current.item, question.asked_by) }],
+        };
       } catch {
         const latest = (await cli.show(current.location.cwd, deliverable.data)).item;
         const fresh = latest.questions.find(row => row.id === questionId.data);
         if (!fresh || fresh.resolution) return "withdrawn" as const;
-        if (fresh.answer) return "answered_locally" as const;
+        if (fresh.answer && !event.feedback) return "answered_locally" as const;
         if (latest.updated_at !== current.item.updated_at) throw new Error("Work Board changed while resolving the recipient.");
         return "blocked" as const;
       }
       const { handle: _handle, ...recipient } = prepared.routes[0];
-      const message = messages(prepared.item, action, ownerName).primary;
+      const answerMessage = choice ? messages(prepared.item, action, ownerName).primary : "";
+      const feedbackMessage = event.feedback ? [
+        `Mock-up feedback — ${deliverable.data}, ${question.id}: ${quote(event.feedback.comment)}`,
+        ...(question.answer && event.text ? ["The board already has a local answer; only the feedback was recorded."] : []),
+        ...event.feedback.pins.map(pin => `Pin ${pin.attachment_hash} (${pin.x}, ${pin.y})` +
+          (pin.kind === "html" ? ` on ${quote(pin.screen)} at ${pin.viewport_width}×${pin.viewport_height}` +
+            (pin.element_path ? ` · ${quote(pin.element_path)}` : "") : "")),
+      ].join("\n") : "";
+      const message = [answerMessage, feedbackMessage].filter(Boolean).join("\n\n");
       try {
         await cli.mutate(prepared.location.cwd, action, [{ ...recipient, message }], ownerName, {
           event: eventId, source: link.source, actor: expectedActor, version: event.questionVersion,
-        });
+        }, event.feedback);
       } catch {
         const latest = (await cli.show(prepared.location.cwd, deliverable.data)).item;
         const fresh = latest.questions.find(row => row.id === questionId.data);
         if (!fresh || fresh.resolution) return "withdrawn" as const;
         saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
-        if (!saved && fresh.answer) return "answered_locally" as const;
+        if (!saved && fresh.answer && !event.feedback) return "answered_locally" as const;
         if (!saved && latest.updated_at !== prepared.item.updated_at) throw new Error("Work Board changed before the answer was saved.");
         if (!saved) return "blocked" as const;
       }

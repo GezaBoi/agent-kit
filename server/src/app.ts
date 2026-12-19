@@ -5,6 +5,7 @@ import type { FastifyRequest } from 'fastify';
 import { BoardConflict } from './board.ts';
 import { registerMirrorPages } from './mirror-pages.ts';
 import { registerMirrorRoutes } from './mirror-routes.ts';
+import { registerMirrorViewer } from './mirror-viewer.ts';
 import { RevisionConflict } from './mirrors.ts';
 import { StoreError } from './database.ts';
 import type { BoardStore, Scope } from './database.ts';
@@ -39,6 +40,13 @@ export async function createApp(options: AppOptions) {
     reply.header('Referrer-Policy', 'no-referrer');
     if (options.auth) reply.header('Strict-Transport-Security', 'max-age=31536000');
   });
+  if (options.auth?.mockupOrigin) {
+    const viewerHost = options.auth.mockupOrigin.host;
+    app.addHook('onRequest', async (request, reply) => {
+      if (request.host !== viewerHost) return;
+      if (!request.url.startsWith('/mockup-viewer/')) return reply.code(404).send({ error: 'not_found' });
+    });
+  }
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof RevisionConflict) {
       return reply.code(409).send({ error: error.message, revision: error.revision });
@@ -47,6 +55,7 @@ export async function createApp(options: AppOptions) {
     if (error instanceof StoreError) {
       const statuses: Record<string, number> = {
         not_found: 404, forbidden: 403, invalid_token: 401, mirror_retired: 410, mirror_record_limit: 413,
+        mockup_size_limit: 413, mockup_busy: 429,
       };
       const status = statuses[error.code] ?? 400;
       return reply.code(status).send({ error: error.code });
@@ -62,6 +71,7 @@ export async function createApp(options: AppOptions) {
     options.auth.register(app);
     registerMirrorRoutes(app, options.store, options.auth);
     registerMirrorPages(app, options.store, options.auth);
+    registerMirrorViewer(app, options.store, options.auth);
   }
   app.get('/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }));
   const route = '/orgs/:org/projects/:project/boards/:source';

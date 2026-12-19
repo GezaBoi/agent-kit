@@ -46,13 +46,15 @@ for (const backend of backends) {
       try {
         const { value } = await lines.next();
         assert.ok(value, failure);
-        const sources = JSON.parse(value);
+        const { sources, attachment } = JSON.parse(value);
         const a = { ...first.scope, source: sources[first.scope.project] };
         const b = { ...second.scope, source: sources[second.scope.project] };
         const aRead = await firstStore.mirrors.read(a, { token: first.grant.token });
         const bRead = await secondStore.mirrors.read(b, { token: second.grant.token });
         assert.equal(aRead.revision, 2);
         assert.equal(bRead.revision, 1);
+        const asset = await firstStore.mirrorAssets.read(a, first.person, attachment);
+        assert.equal(asset.mime, 'application/vnd.agent-kit.mockup+json');
         assert.match(JSON.stringify(aRead.board), /Changed in first project/);
         assert.doesNotMatch(JSON.stringify(bRead.board), /Changed in first project/);
         await assert.rejects(firstStore.mirrors.read(a, { token: second.grant.token }), /invalid_token/);

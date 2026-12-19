@@ -1,13 +1,16 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { repositoryKey } from "./board";
+import { feedbackPinSchema } from "./board.generated";
 
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/u);
 export const mirrorStatus = z.discriminatedUnion("linked", [
   z.object({ linked: z.literal(false) }),
   z.object({ linked: z.literal(true), origin: z.string(), org: z.string(), project: z.string(),
     last_pushed: z.string().nullable(), pending_since: z.string().nullable(),
-    reason: z.string().nullable(), disclosure: fingerprint.nullable(), disclosure_entries: z.array(z.string()).optional() }),
+    reason: z.string().nullable(), disclosure: fingerprint.nullable(), disclosure_entries: z.array(z.string()).optional(),
+    disclosure_includes_mockups: z.boolean().optional(), disclosure_includes_people: z.boolean().optional(),
+    disclosure_interactive: z.boolean().optional() }),
 ]);
 
 export const mirrorStatusRpc = defineRpc({
@@ -40,6 +43,7 @@ export const mirrorEvent = z.object({
   note: z.string().max(4000).nullable().optional(),
   other: z.boolean().optional(),
   retryOf: z.number().int().positive().optional(),
+  feedback: z.object({ comment: z.string().min(1).max(4000), pins: z.array(feedbackPinSchema).max(10) }).optional(),
 });
 export const mirrorEvents = z.object({
   events: z.array(mirrorEvent).max(50),

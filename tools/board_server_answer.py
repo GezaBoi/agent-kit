@@ -1,6 +1,7 @@
 """Validate the provenance of a relayed Work Board answer under the board lock."""
 import hashlib
 import json
+import math
 import re
 
 _FINGERPRINT = re.compile(r'[a-f0-9]{64}\Z')
@@ -33,6 +34,49 @@ def authorize(remote, directory, repository_key):
     if (not binding or binding['source'] != remote['source']
             or binding.get('server_person') != remote['actor']):
         raise ValueError('server answer identity or source is not linked to the local owner')
+    return binding
+
+
+def feedback(value):
+    if not isinstance(value, dict) or set(value) != {'comment', 'pins'}:
+        raise ValueError('invalid server mock-up feedback')
+    comment, pins = value['comment'], value['pins']
+    if (not isinstance(comment, str) or not comment.strip() or len(comment) > 4000 or '\0' in comment
+            or not isinstance(pins, list) or len(pins) > 10):
+        raise ValueError('invalid server mock-up feedback')
+    for pin in pins:
+        if (not isinstance(pin, dict) or not {'kind', 'attachment_hash', 'x', 'y'} <= set(pin)
+                or not isinstance(pin['attachment_hash'], str)
+                or not _FINGERPRINT.fullmatch(pin['attachment_hash'])
+                or any(type(pin[axis]) not in (int, float) or not 0 <= pin[axis] <= 1 or not math.isfinite(pin[axis])
+                       for axis in ('x', 'y'))):
+            raise ValueError('invalid server mock-up pin')
+        extras = set(pin) - {'kind', 'attachment_hash', 'x', 'y'}
+        if pin['kind'] == 'raster' and not extras:
+            continue
+        if (pin['kind'] != 'html' or not {'screen', 'viewport_width', 'viewport_height'} <= extras
+                or extras - {'screen', 'viewport_width', 'viewport_height', 'element_path'}
+                or not isinstance(pin['screen'], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', pin['screen'])
+                or any(type(pin[field]) is not int or not 1 <= pin[field] <= 8192
+                       for field in ('viewport_width', 'viewport_height'))
+                or ('element_path' in pin and (not isinstance(pin['element_path'], str)
+                                                or not 1 <= len(pin['element_path']) <= 512))):
+            raise ValueError('invalid server HTML mock-up pin')
+    return value
+
+
+def authorize_feedback(binding, board, deliverable, question, pins):
+    from .board_server_mockup import collect, mode_for
+    try:
+        _, current = collect(board, mode_for(binding))
+    except (OSError, ValueError):
+        raise ValueError('server feedback targets a mock-up that is no longer available') from None
+    original = {ref['input_hash'] for ref in current
+                if ref['deliverable'] == deliverable and ref['question'] == question}
+    published = {ref['hash'] for ref in binding.get('mockup_refs', ())
+                 if ref['deliverable'] == deliverable and ref['question'] == question and ref['input_hash'] in original}
+    if not published or any(pin['attachment_hash'] not in published for pin in pins):
+        raise ValueError('server feedback targets a mock-up that is no longer attached')
 
 
 def provenance(remote, question):

@@ -126,3 +126,39 @@ export const mirrorAnswersMigration = `
   CREATE UNIQUE INDEX mirror_one_pending_answer ON mirror_answer_events
     (org, project, source, deliverable, question) WHERE status = 'pending';
 `;
+
+export const mirrorAssetsMigration = `
+  ALTER TABLE mirror_answer_events ADD COLUMN feedback TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'answer' CHECK (entry_kind IN ('answer', 'feedback'));
+  DROP INDEX mirror_one_pending_answer;
+  CREATE UNIQUE INDEX mirror_one_pending_answer ON mirror_answer_events
+    (org, project, source, deliverable, question) WHERE status = 'pending' AND entry_kind = 'answer';
+  CREATE TABLE mirror_assets (
+    org TEXT NOT NULL, project TEXT NOT NULL, hash TEXT NOT NULL, mime TEXT NOT NULL,
+    bytes BYTEA NOT NULL, size INTEGER NOT NULL,
+    PRIMARY KEY (org, project, hash), FOREIGN KEY (org, project) REFERENCES projects
+  );
+  CREATE TABLE mirror_asset_inputs (
+    org TEXT NOT NULL, project TEXT NOT NULL, input_hash TEXT NOT NULL, hash TEXT NOT NULL,
+    PRIMARY KEY (org, project, input_hash),
+    FOREIGN KEY (org, project, hash) REFERENCES mirror_assets ON DELETE CASCADE
+  );
+  CREATE TABLE mirror_asset_staging (
+    org TEXT NOT NULL, project TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL,
+    grant_id TEXT NOT NULL, expires BIGINT NOT NULL,
+    PRIMARY KEY (org, project, hash, source, grant_id),
+    FOREIGN KEY (org, project, hash) REFERENCES mirror_assets,
+    FOREIGN KEY (org, grant_id, project) REFERENCES mirror_grant_projects
+  );
+  CREATE TABLE mirror_asset_refs (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL,
+    deliverable TEXT NOT NULL, question TEXT NOT NULL, hash TEXT NOT NULL,
+    PRIMARY KEY (org, project, source, deliverable, question, hash),
+    FOREIGN KEY (org, project, source) REFERENCES mirror_sources,
+    FOREIGN KEY (org, project, hash) REFERENCES mirror_assets
+  );
+  CREATE TABLE mirror_asset_erasures (
+    org TEXT NOT NULL, project TEXT NOT NULL, hash TEXT NOT NULL, erased_at TEXT NOT NULL,
+    PRIMARY KEY (org, project, hash), FOREIGN KEY (org, project) REFERENCES projects
+  );
+`;

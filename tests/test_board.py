@@ -1,5 +1,6 @@
 """Work-board contract tests through the public runner with isolated local state."""
 from concurrent.futures import ThreadPoolExecutor
+from base64 import b64decode
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -167,6 +168,63 @@ esac
         retained = self.board('show', 'local')['item']['questions'][0]['answer']
         self.assertEqual(retained, local)
         self.assertNotIn('source', retained)
+
+    def test_server_mockup_feedback_is_idempotent_and_preserves_a_local_answer(self):
+        source = '11111111-1111-4111-8111-111111111111'
+        actor = 'person-alpha'
+        hash_on_server = 'b' * 64
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('ask', 'work', 'Proceed?', '--id', 'decision', '--choice', 'Yes', '--choice', 'No')
+        self.board('with-owner', 'work', 'decision')
+        self.board('link', 'work', '--design', 'layout')
+        design = self.repo / 'design' / 'layout'
+        design.mkdir(parents=True)
+        raster = design / 'layout.png'
+        raster.write_bytes(b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII='))
+        (design / 'design.json').write_text(json.dumps({'mockups': {'decision': ['layout.png']}}))
+        local = self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']
+        path = self.state_file()
+        stored = json.loads(path.read_text())['items']['work']
+        question = stored['questions'][0]
+        fields = ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')
+        parts = [question.get(key) for key in fields]
+        parts.append([choice.get('requires_note') is True for choice in question.get('choice_details', [])])
+        version = hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        binding = path.parent.parent / 'board-server'
+        binding.mkdir(mode=0o700)
+        config = binding / path.name
+        config.write_text(json.dumps({
+            'origin': 'https://board.example.test', 'org': 'org-alpha', 'project': 'project-beta',
+            'machine': 'machine-alpha', 'source': source, 'server_person': actor,
+            'account': 'a' * 64, 'storage': 'file', 'revision': 1, 'mockups': 'static',
+            'mockup_refs': [{'deliverable': 'work', 'question': 'decision', 'hash': hash_on_server,
+                             'input_hash': hashlib.sha256(raster.read_bytes()).hexdigest()}],
+        }))
+        config.chmod(0o600)
+        pins = [{'kind': 'raster', 'attachment_hash': hash_on_server, 'x': 0.25, 'y': 0.75}]
+        event = 'c' * 64
+        payload = {
+            'by': 'Alex', 'text': 'Yes',
+            'remote': {'source': source, 'actor': actor, 'version': version, 'event': event},
+            'feedback': {'comment': 'Increase the spacing', 'pins': pins},
+            'delivery_plan': [{'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+                               'title': 'Orchestrator', 'message': 'Increase the spacing.'}],
+        }
+        command = ('answer', 'work', 'decision', '--payload-stdin', '--repository-key', path.stem,
+                   '--if-updated-at', stored['updated_at'])
+        applied = self.board(*command, input=json.dumps(payload))
+        self.assertEqual(applied['question']['answer'], local)
+        note, = applied['question']['feedback_notes']
+        self.assertEqual(note['pins'], pins)
+        self.assertEqual(note['source'], {'channel': 'work-board-server', 'message_ref': event})
+        replay = self.board(*command, input=json.dumps(payload))
+        self.assertEqual(replay['receipt_id'], applied['receipt_id'])
+        self.assertEqual(len(replay['item']['delivery_receipts']), 1)
+        self.assertEqual(replay['item']['questions'][0]['feedback_notes'], [note])
+        raster.unlink()
+        payload['remote']['event'] = 'd' * 64
+        self.assertIn('mock-up', self.rejected(*command, input=json.dumps(payload)))
 
     def test_main_text_accepts_both_positions_and_named_forms(self):
         self.board('add', 'Work', '--deliverable', 'work')

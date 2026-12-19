@@ -47,10 +47,15 @@ export function MirrorStatus({ hostId, repositoryKey }: { hostId: string; reposi
   const entries = mirror.disclosure_entries ?? [];
   const destination = new URL(mirror.origin).host;
   const timestamp = new Date(mirror.pending_since);
-  return <View style={styles.section}>
+  return <View style={[styles.section, { marginBottom: 16 }]}>
     <Copy tone="warning">Server copy {lagSince(timestamp)} behind</Copy>
     <Copy tone="muted">Changes pending since {timestamp.toLocaleString()} · {destination}</Copy>
-    {mirror.reason && <Copy>{reasons[mirror.reason] ?? reasons.refused}</Copy>}
+    {mirror.reason && <Copy>{mirror.reason === "disclosure" && mirror.disclosure_includes_mockups
+      ? "The first mock-up upload needs your approval. Files can contain private information."
+      : reasons[mirror.reason] ?? reasons.refused}</Copy>}
+    {mirror.disclosure_interactive && <Copy>
+      Interactive mock-ups can navigate away and expose mock-up data, the viewer’s IP address and viewing time.
+    </Copy>}
     {disclosure && entries.length > 0 && (deferred === disclosure
       ? <View style={styles.row}>
         <Copy>Publishing remains paused.</Copy>
@@ -58,6 +63,7 @@ export function MirrorStatus({ hostId, repositoryKey }: { hostId: string; reposi
       </View>
       : <>
         <Disclosure key={disclosure} label={`Show ${entries.length} new ${entries.length === 1 ? "entry" : "entries"}`}
+          expandedLabel={`Hide ${entries.length} new ${entries.length === 1 ? "entry" : "entries"}`}
           initiallyExpanded={entries.length <= 3}>
           <View role="list" style={styles.stack}>
             {entries.map((entry, index) => <View role="listitem" key={index}><Copy>{entry}</Copy></View>)}

@@ -131,8 +131,10 @@ export function QueueCountControl({ label, count, selected, press, projectKey, d
   </Pressable>;
 }
 
-export function QueueDisclosure({ label, expanded, press, children, summary, minimumSize = 44 }: {
+export function QueueDisclosure({ label, expanded, press, children, summary, minimumSize = 44,
+  expandedIcon = "ChevronDown" }: {
   label: string; expanded: boolean; press: () => void; children: ReactNode; summary?: string; minimumSize?: number;
+  expandedIcon?: "ChevronDown" | "ChevronUp";
 }) {
   const colors = useColors();
   return <View style={{ borderBottomWidth: 1, borderColor: colors.border }}>
@@ -142,7 +144,7 @@ export function QueueDisclosure({ label, expanded, press, children, summary, min
         backgroundColor: pressed ? colors.surface2 : "transparent" })}>
       <Text style={{ flexShrink: 1, color: colors.foreground, fontWeight: "600" }}>{label}
         {summary && <Text style={{ color: colors.foregroundMuted, fontWeight: "400" }}> · {summary}</Text>}</Text>
-      <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={16} color={colors.foregroundMuted} />
+      <Icon name={expanded ? expandedIcon : "ChevronRight"} size={16} color={colors.foregroundMuted} />
     </Pressable>
     {expanded && <View style={{ gap: 8, paddingVertical: 8 }}>{children}</View>}
   </View>;

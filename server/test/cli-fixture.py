@@ -77,17 +77,38 @@ def main():
         second = repo_at(base, 'second')
         command(first, env, 'add', 'First fixture', '--deliverable', 'work')
         command(second, env, 'add', 'Second fixture', '--deliverable', 'work')
+        command(first, env, 'ask', 'work', 'Review the layout?', '--id', 'layout', '--free-text', '--by', 'fixture-agent')
+        command(first, env, 'link', 'work', '--design', 'layout')
+        design = first / 'design' / 'layout'
+        design.mkdir(parents=True)
+        (design / 'index.html').write_text('<main>Layout draft</main>')
+        (design / 'design.json').write_text(json.dumps({
+            'mockups': {'layout': [{'files': ['index.html'], 'screens': {'main': 'index.html'}}]},
+        }))
         assert 'not linked' in command(first, env, 'server', 'push', succeeds=False)
         for repo, config in ((first, a), (second, b)):
             link(repo, env, config['origin'], config['project'], config['token'])
             assert 'No push recorded' in command(repo, env, 'server', 'status')
-            assert 'revision 1' in command(repo, env, 'server', 'push')
+            if repo == first:
+                paused = json.loads(command(repo, env, 'server', 'internal', 'push', '--json'))
+                assert paused['reason'] == 'disclosure' and paused['disclosure_includes_mockups']
+                assert paused['disclosure_entries'] == ['Mock-up for work / layout']
+                assert not paused['disclosure_interactive']
+                approved = json.loads(command(repo, env, 'server', 'internal', 'approve', '--json',
+                                              '--disclosure', paused['disclosure']))
+                assert not approved['reason']
+            else:
+                assert 'revision 1' in command(repo, env, 'server', 'push')
             assert 'revision 1' in command(repo, env, 'server', 'push')
 
         command(first, env, 'next', 'work', '--next', 'Changed in first project')
         assert 'revision 2' in command(first, env, 'server', 'push')
         state = base / 'state' / 'agent-kit' / 'board-server'
         bindings = [json.loads(path.read_text()) for path in state.glob('*.json')]
+        local = next(binding for binding in bindings if binding['project'] == a['project'])
+        assert local['mockup_mode'] == 'static'
+        published = local['mockup_refs']
+        assert len(published) == 1 and published[0]['question'] == 'layout'
         sources = {binding['project']: binding['source'] for binding in bindings}
         scanned = json.loads(command(first, env, 'server', 'internal', 'scan', '--json'))['links']
         assert {row['checkout']: row['source'] for row in scanned} == {
@@ -95,7 +116,7 @@ def main():
         }
         for path in state.glob('*.secret'):
             assert path.stat().st_mode & 0o777 == 0o600
-        print(json.dumps(sources), flush=True)
+        print(json.dumps({'sources': sources, 'attachment': published[0]['hash']}), flush=True)
         for line in sys.stdin:
             if line.strip() == 'conflict':
                 assert 'revision conflict' in command(second, env, 'server', 'push', succeeds=False)
