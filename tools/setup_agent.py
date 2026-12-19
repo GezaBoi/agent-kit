@@ -755,7 +755,7 @@ class BuiltinSteps:
                     raise ValueError
             except (OSError, ValueError, subprocess.SubprocessError):
                 return {'ok': False, 'stop': 'Project sync did not confirm completion. Run agent-kit doctor locally.',
-                        'recovery': 'If registered, repair with agent-kit sync in the existing mode. Otherwise reconcile the reported conflict and replan.'}
+                        'recovery': 'If registered, run agent-kit sync with the path of each affected checkout in the existing mode. Otherwise reconcile the reported conflict and replan.'}
             return {'project': index, 'mode': 'private'}
 
         return Step(summary, 'ready', {

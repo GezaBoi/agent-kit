@@ -399,7 +399,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(repair_plan['project-register/1']['state'], 'blocked')
         self.assertEqual(repair_plan['project-workspace/1']['state'], 'blocked')
         conflict.unlink()
-        self.cli('sync', str(self.project))
+        self.cli('sync', str(linked))
         repaired = self.agent_plan(interview)
         self.assertEqual(repaired['project-register/1']['state'], 'complete')
         self.assertEqual(repaired['project-workspace/1']['state'], 'ready')

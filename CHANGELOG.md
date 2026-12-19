@@ -1,3 +1,7 @@
+# Unreleased
+
+- Keep manual sync writes in the requested Git checkout, including temporary and Paseo-linked worktrees. Keep doctor read-only when launched from a vendored kit.
+
 # 0.9.20
 
 - Add the Work Board server with verified sign-in and board import and export.
