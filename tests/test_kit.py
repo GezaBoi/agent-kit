@@ -425,13 +425,17 @@ class KitTests(unittest.TestCase):
                     worktree = self.base/'compact-worktree'
                     run('git', 'worktree', 'add', '-b', 'compact', worktree, cwd=repo, env=self.env)
                     self.cli('doctor', worktree)
+                    worktree_guide = worktree/generate.GUIDE
+                    compact_worktree_guide = worktree_guide.read_bytes()
                 for inline_config in (explicit_inline, overlay):
                     self.cli('sync', repo, '--source', self.source, '--overlay', inline_config)
                     self.assertFalse(guide.exists())
                     self.assertEqual({name: (repo/name).read_text() for name in entrypoints}, inline)
                     self.cli('doctor', repo)
                 if mode == 'private':
-                    self.assertFalse((worktree/generate.GUIDE).exists())
+                    self.assertEqual(worktree_guide.read_bytes(), compact_worktree_guide)
+                    self.cli('sync', worktree, '--source', self.source)
+                    self.assertFalse(worktree_guide.exists())
                     self.cli('doctor', worktree)
 
     def test_compact_offline_generation_links_long_safety(self):
