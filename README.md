@@ -72,9 +72,10 @@ commands before real adoption. Later syncs reuse the chosen mode, pin and overla
 The machine-local registry is `~/.config/agent-kit/repos.toml`, keyed by the
 absolute common Git directory (so all worktrees share one choice). Mode, tag,
 installed release location and the registered checkout are recorded there.
-A sync or enrollment started in a temporary directory or Paseo-managed worktree
-uses the durable main checkout. If Git cannot verify that checkout, run setup
-or sync from a durable main checkout directly.
+`agent-kit sync PATH` writes checkout files only to the Git worktree containing
+`PATH`. For a temporary or Paseo-managed linked worktree, the registry records
+the durable main checkout. If Git cannot verify that durable checkout, sync
+stops. Guided enrollment previews its target before writing.
 
 Run `agent-kit versions` to compare each registered project's kit version with
 the machine install. Private projects show their registered pin and shared
@@ -92,8 +93,8 @@ Run `agent-kit registry prune` to preview entries whose checkout and common Git
 directory are both gone. A surviving common directory can serve other worktrees.
 `agent-kit registry prune --apply` writes a timestamped backup alongside
 `repos.toml` before removing the listed entries. Doctor points to prune for a
-missing registered checkout and to sync from the main checkout when its shared
-overlay is missing.
+missing registered checkout and checks the overlay and managed files of the
+requested checkout.
 `XDG_CONFIG_HOME/agent-kit` and `XDG_DATA_HOME/agent-kit` are respected
 (defaults: `~/.config/agent-kit` and `~/.local/share/agent-kit`).
 `AGENT_KIT_CONFIG_HOME` and `AGENT_KIT_DATA_HOME` take precedence and name the
@@ -244,9 +245,9 @@ release runs `paseo plugin reload work-board`.
 After publication, release checks and syncs registered private repositories,
 then runs `doctor` in each existing worktree. It resolves each repository to
 Git's primary worktree (the first record from `git worktree list --porcelain -z`),
-even when an older registry entry points at a linked checkout. Private sync
-continues to materialize every existing worktree under the registry lock,
-including excluded files, and release runs doctor in each. The release operator's
+even when an older registry entry points at a linked checkout. Release rollout
+verifies each private worktree before materializing its excluded files under the
+registry lock. The release operator's
 summary contains the private sync results and the shared adoption reminders.
 Sync selects the machine-local Work Board reminder worker from the synced pin
 when that version supports worker handover. The most recent successful sync
@@ -356,9 +357,10 @@ outputs and release manifest.
 repository**, because sync sets local `core.hooksPath` and installs a dispatcher.
 Claude Code auto-mode may classify this as Unauthorized Persistence; route the
 installation to the human/orchestrator rather than asking implementation agents
-to bypass that classifier. Sync materializes **all existing worktrees** of the
-repository and prints a summary of successes and conflicts. A conflict is preserved
-and reported with nonzero exit status; other eligible worktrees are still set up.
+to bypass that classifier. A manual sync materializes the named checkout.
+Run sync with the path of each other existing worktree you want to update.
+Guided private enrollment and release rollout cover existing worktrees and
+report conflicts.
 **New worktrees need no follow-up action**: the installed hook materializes them
 when Git creates them. Use a stable `python3` on PATH (or set `AGENT_KIT_PYTHON`
 to a stable absolute entry point) when syncing. Existing private installations

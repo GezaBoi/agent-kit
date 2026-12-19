@@ -2,6 +2,7 @@
 
 - Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.
 - Route a new Work Board question directly to the owner with `board ask --with-owner`.
+- Keep manual sync writes in the requested Git checkout, including temporary and Paseo-linked worktrees. Keep doctor read-only when launched from a vendored kit.
 
 # 0.9.20
 

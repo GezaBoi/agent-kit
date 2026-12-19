@@ -53,15 +53,26 @@ class KitTests(unittest.TestCase):
     def sync(self,mode,repo=None):
         return self.cli('sync',repo or self.repo,'--mode',mode,'--version',TAG,'--source',self.source)
 
-    def test_temporary_linked_sync_registers_main_checkout(self):
+    def test_temporary_linked_sync_writes_only_to_target(self):
         with tempfile.TemporaryDirectory() as scratch:
             linked = Path(scratch)/'linked'
             run('git', 'worktree', 'add', '-b', 'linked', linked, cwd=self.repo)
-            self.sync('shared', linked)
+            # Hook environments may still point at the primary checkout.
+            self.env.update(GIT_DIR=str(self.repo/'.git'), GIT_WORK_TREE=str(self.repo))
+            result = self.sync('shared', linked)
             registry = json.loads(self.cli('status').stdout)
-            self.assertEqual(registry[str(self.repo.resolve()/'.git')]['repo'], str(self.repo.resolve()))
-            self.assertTrue((self.repo/'agent-kit.toml').exists())
-            self.assertFalse((linked/'agent-kit.toml').exists())
+            main, common = identity(self.repo)
+            self.assertEqual(registry[str(common)]['repo'], str(main))
+            self.assertTrue(result.stdout.startswith(f'{linked.resolve()}: shared '))
+            self.assertTrue((linked/'agent-kit.toml').exists())
+            self.assertTrue((linked/'.agent-kit/MANIFEST.json').exists())
+            self.assertTrue(state_path(common, linked.resolve()).exists())
+            self.assertFalse(state_path(common, main).exists())
+            self.assertEqual(run('git', 'status', '--porcelain', cwd=main).stdout, '')
+            # Even when doctor is launched from vendored code, it writes no bytecode there.
+            doctor = run(linked/'.agent-kit/agent-kit', 'doctor', linked, cwd=main, env=self.env)
+            self.assertEqual(json.loads(doctor.stdout)['repo'], str(linked.resolve()))
+            self.assertFalse(list((linked/'.agent-kit').rglob('__pycache__')))
 
     def test_paseo_linked_sync_registers_main_checkout(self):
         linked = self.base/'.paseo/worktrees/example-project/linked'
@@ -160,7 +171,7 @@ class KitTests(unittest.TestCase):
                 self.assertEqual(bool(hook_warnings), state != 'executable')
         (self.repo/'agent-kit.toml').unlink()
         report = json.loads(self.cli('doctor', self.repo, ok=False).stdout)
-        self.assertTrue(any('sync from the main checkout' in error for error in report['errors']))
+        self.assertTrue(any('intended checkout path' in error for error in report['errors']))
 
     def test_doctor_warns_about_older_paseo_without_failing(self):
         self.sync('private')
@@ -270,7 +281,8 @@ class KitTests(unittest.TestCase):
                 run('git', 'add', '.', cwd=repo)
                 run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
                     'commit', '-m', 'Vendor shared instructions', cwd=repo)
-                tree = self.base/(provider+'-worktree')
+                tree = self.base/'.paseo/worktrees'/provider/'adoption'
+                tree.parent.mkdir(parents=True)
                 run('git', 'worktree', 'add', '--detach', tree, cwd=repo)
 
                 doctor = run(stable, 'doctor', tree, cwd=repo, env=self.env, ok=False)
@@ -312,13 +324,26 @@ class KitTests(unittest.TestCase):
                 instructions = tree/'AGENTS.md'
                 instructions.write_text(instructions.read_text()+'\nAdditional project rules.\n')
                 guide_digest = hashlib.sha256(guide.read_bytes()).hexdigest()
-                self.cli(*args)
+                canonical_tree, common = identity(tree)
+                main_receipt = state_path(common, repo.resolve())
+                main_state = json.loads(main_receipt.read_text())
+                main_state['hash'] = 'stale-main-receipt'
+                main_receipt.write_text(json.dumps(main_state))
+                main_manifest = repo/'.agent-kit/MANIFEST.json'
+                main_mtime = main_manifest.stat().st_mtime_ns
+                result = self.cli(*args)
+                self.assertTrue(result.stdout.startswith(f'{canonical_tree}: shared v-next '))
+                self.assertEqual(run('git', 'status', '--porcelain', cwd=repo).stdout, '')
+                self.assertEqual(main_manifest.stat().st_mtime_ns, main_mtime)
+                self.assertEqual(json.loads(main_receipt.read_text()), main_state)
+                installed = next((self.base/'data').glob('v-next-*'))
+                self.assertEqual((tree/'.agent-kit/MANIFEST.json').stat().st_mtime_ns,
+                                 (installed/'MANIFEST.json').stat().st_mtime_ns)
                 self.assertIn('Upgrade fixture rule.', skill.read_text())
                 self.assertIn(f'{orchestrator}-orchestrator', instructions.read_text())
                 self.assertIn('Additional project rules.', instructions.read_text())
                 self.assertNotIn('Upgrade fixture rule.', (repo/skill_name).read_text())
                 self.assertFalse(guide.exists())
-                canonical_tree, common = identity(tree)
                 receipt = state_path(common, canonical_tree)
                 self.assertEqual(json.loads(receipt.read_text())['removed_guide'], guide_digest)
                 self.cli(*args)
@@ -400,13 +425,17 @@ class KitTests(unittest.TestCase):
                     worktree = self.base/'compact-worktree'
                     run('git', 'worktree', 'add', '-b', 'compact', worktree, cwd=repo, env=self.env)
                     self.cli('doctor', worktree)
+                    worktree_guide = worktree/generate.GUIDE
+                    compact_worktree_guide = worktree_guide.read_bytes()
                 for inline_config in (explicit_inline, overlay):
                     self.cli('sync', repo, '--source', self.source, '--overlay', inline_config)
                     self.assertFalse(guide.exists())
                     self.assertEqual({name: (repo/name).read_text() for name in entrypoints}, inline)
                     self.cli('doctor', repo)
                 if mode == 'private':
-                    self.assertFalse((worktree/generate.GUIDE).exists())
+                    self.assertEqual(worktree_guide.read_bytes(), compact_worktree_guide)
+                    self.cli('sync', worktree, '--source', self.source)
+                    self.assertFalse(worktree_guide.exists())
                     self.cli('doctor', worktree)
 
     def test_compact_offline_generation_links_long_safety(self):
@@ -556,22 +585,65 @@ class KitTests(unittest.TestCase):
         run('git','worktree','add','-b','hooked',worktree,cwd=self.repo,env=self.env)
         self.assertIn('Project rules stay here.',(worktree/'AGENTS.override.md').read_text())
         self.cli('doctor',worktree)
-    def test_private_install_materializes_all_existing_worktrees(self):
+    def test_private_sync_materializes_only_the_named_checkout(self):
         first=self.base/'existing one'; second=self.base/'existing-two'
         run('git','worktree','add','-b','first',first,cwd=self.repo)
         run('git','worktree','add','-b','second',second,cwd=self.repo)
-        result=self.sync('private')
+        result=self.sync('private', first)
         self.assertIn('one-time human/orchestrator',result.stdout)
-        self.assertIn('private_worktrees',result.stdout)
+        self.cli('doctor', first)
         for repo in (self.repo,first,second):
-            self.cli('doctor',repo)
             self.assertEqual(run('git','status','--porcelain',cwd=repo).stdout,'')
-    def test_private_install_skips_prunable_worktrees(self):
+        for repo in (self.repo, second):
+            self.assertFalse((repo/'AGENTS.override.md').exists())
+            self.assertFalse((repo/'CLAUDE.local.md').exists())
+    def test_private_linked_sync_preserves_relative_hooks_in_each_worktree(self):
+        linked = self.base/'.paseo/worktrees/example-project/relative-hooks'
+        linked.parent.mkdir(parents=True)
+        run('git', 'worktree', 'add', '--detach', linked, cwd=self.repo)
+        run('git', 'config', 'core.hooksPath', '.husky/_', cwd=self.repo)
+        for repo, hook, expected in ((self.repo, 'pre-commit', 'main hook'),
+                                     (linked, 'pre-push', 'linked hook')):
+            path = repo/'.husky/_'/hook
+            path.parent.mkdir(parents=True)
+            path.write_text(f'#!/bin/sh\necho "{expected}"\n')
+            path.chmod(0o700)
+
+        self.sync('private')
+        before = run('git', 'hook', 'run', '--ignore-missing', 'pre-commit', cwd=self.repo, env=self.env)
+        self.assertIn('main hook', before.stdout + before.stderr)
+        self.sync('private', linked)
+
+        for repo, hook, expected in ((self.repo, 'pre-commit', 'main hook'),
+                                     (linked, 'pre-push', 'linked hook')):
+            result = run('git', 'hook', 'run', '--ignore-missing', hook, cwd=repo, env=self.env)
+            self.assertIn(expected, result.stdout + result.stderr)
+        self.assertFalse((self.repo/'.git/agent-kit-hooks/pre-rebase').exists())
+    def test_receive_hook_discovery_uses_the_git_directory(self):
+        linked = self.base/'receive-hook-sibling'
+        run('git', 'worktree', 'add', '--detach', linked, cwd=self.repo)
+        run('git', 'config', 'core.hooksPath', '.husky/_', cwd=self.repo)
+        sibling_hook = linked/'.husky/_/push-to-checkout'
+        sibling_hook.parent.mkdir(parents=True)
+        sibling_hook.write_text('#!/bin/sh\nexit 0\n')
+        sibling_hook.chmod(0o700)
+
+        self.sync('private')
+        common = self.repo/'.git'
+        dispatcher = common/'agent-kit-hooks/push-to-checkout'
+        self.assertFalse(dispatcher.exists())
+
+        receive_hook = common/'.husky/_/push-to-checkout'
+        receive_hook.parent.mkdir(parents=True)
+        shutil.copy2(sibling_hook, receive_hook)
+        self.sync('private', linked)
+        self.assertTrue(os.access(dispatcher, os.X_OK))
+    def test_private_sync_accepts_target_with_prunable_sibling(self):
         stale=self.base/'stale-tmp'; good=self.base/'good-two'
         run('git','worktree','add','-b','stale',stale,cwd=self.repo)
         run('git','worktree','add','-b','good2',good,cwd=self.repo)
         (stale/'.git').unlink()  # e.g. macOS tmp cleanup removed the gitdir file
-        result=self.sync('private')
+        result=self.sync('private', good)
         self.assertNotIn(str(stale.resolve()),result.stdout)
         self.cli('doctor',good)
     def test_existing_worktree_conflict_is_preserved_and_reported(self):
@@ -579,9 +651,11 @@ class KitTests(unittest.TestCase):
         run('git','worktree','add','-b','bad',bad,cwd=self.repo)
         run('git','worktree','add','-b','good',good,cwd=self.repo)
         (bad/'AGENTS.override.md').write_text('Owner local instructions')
-        result=self.sync_failure('private')
-        self.assertEqual(result.returncode,2); self.assertIn('failed',result.stdout)
+        result=self.cli('sync', bad, '--mode', 'private', '--source', self.source, ok=False)
+        self.assertEqual(result.returncode,2); self.assertIn('unmanaged or modified output',result.stderr)
         self.assertEqual((bad/'AGENTS.override.md').read_text(),'Owner local instructions')
+        self.assertFalse((good/'AGENTS.override.md').exists())
+        self.sync('private', good)
         self.cli('doctor',good)
     def test_private_global_hook_override_fails_before_outputs(self):
         global_config=self.base/'gitconfig'; global_config.write_text('[core]\n hooksPath = /unused/example-hooks\n')
