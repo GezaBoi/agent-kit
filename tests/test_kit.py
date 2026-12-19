@@ -615,6 +615,25 @@ class KitTests(unittest.TestCase):
             result = run('git', 'hook', 'run', '--ignore-missing', hook, cwd=repo, env=self.env)
             self.assertIn(expected, result.stdout + result.stderr)
         self.assertFalse((self.repo/'.git/agent-kit-hooks/pre-rebase').exists())
+    def test_receive_hook_discovery_uses_the_git_directory(self):
+        linked = self.base/'receive-hook-sibling'
+        run('git', 'worktree', 'add', '--detach', linked, cwd=self.repo)
+        run('git', 'config', 'core.hooksPath', '.husky/_', cwd=self.repo)
+        sibling_hook = linked/'.husky/_/push-to-checkout'
+        sibling_hook.parent.mkdir(parents=True)
+        sibling_hook.write_text('#!/bin/sh\nexit 0\n')
+        sibling_hook.chmod(0o700)
+
+        self.sync('private')
+        common = self.repo/'.git'
+        dispatcher = common/'agent-kit-hooks/push-to-checkout'
+        self.assertFalse(dispatcher.exists())
+
+        receive_hook = common/'.husky/_/push-to-checkout'
+        receive_hook.parent.mkdir(parents=True)
+        shutil.copy2(sibling_hook, receive_hook)
+        self.sync('private', linked)
+        self.assertTrue(os.access(dispatcher, os.X_OK))
     def test_private_sync_accepts_target_with_prunable_sibling(self):
         stale=self.base/'stale-tmp'; good=self.base/'good-two'
         run('git','worktree','add','-b','stale',stale,cwd=self.repo)

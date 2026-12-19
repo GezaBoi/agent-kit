@@ -42,6 +42,9 @@ CURRENT_COMMANDS = {'gate', 'integrate', 'deploy', 'sync', 'registry', 'doctor',
                     '_impeccable-hook', '_impeccable-skill'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
+RECEIVE_HOOKS = {'pre-receive', 'update', 'post-receive', 'post-update', 'push-to-checkout'}
+
+
 def git(repo, *args, check=True, executable='git'):
     return subprocess.run([executable, '-C', str(repo), *args],
                           text=True, capture_output=True, check=check, env=git_checkout_env()).stdout.strip()
@@ -280,9 +283,11 @@ def install_hooks(repo, common, kit, python):
     atomic(meta,json.dumps(metadata)+'\n')
     import shlex
     for hook in HOOKS:
+        # A receiver opened at the repository root runs these in its Git directory.
+        hook_directories = [common/prior] if hook in RECEIVE_HOOKS else prior_directories
         if hook != 'post-checkout' and not any(
                 (directory/hook).is_file() and os.access(directory/hook, os.X_OK)
-                for directory in prior_directories):
+                for directory in hook_directories):
             (destination/hook).unlink(missing_ok=True)
             continue
         script = '#!/bin/sh\nexec ' + shlex.join([python, '-EsB', str(kit/'sync.py'), '_hook', str(meta), hook]) + ' "$@"\n'
