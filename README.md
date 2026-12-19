@@ -61,6 +61,7 @@ Shared mode produces project files you can review and commit.
 ./agent-kit sync /path/to/private-repo --mode private --version RELEASE_TAG
 ./agent-kit status
 ./agent-kit doctor /path/to/repo
+./agent-kit versions --json
 ```
 
 `--overlay /path/to/agent-kit.toml` supplies project-specific rules. Without it,
@@ -74,6 +75,18 @@ installed release location and the registered checkout are recorded there.
 A sync or enrollment started in a temporary directory or Paseo-managed worktree
 uses the durable main checkout. If Git cannot verify that checkout, run setup
 or sync from a durable main checkout directly.
+
+Run `agent-kit versions` to compare each registered project's kit version with
+the machine install. Private projects show their registered pin and shared
+projects show the manifest committed in the primary checkout. Use
+`agent-kit versions --json` for structured output. The command only reads
+local data.
+
+Doctor checks the installed Paseo CLI and macOS desktop app against Work
+Board's declared minimums when their versions are available. An older version
+adds an upgrade hint to doctor without changing its exit status.
+Work Board's All deliverables view shows the same compatibility notice and
+offers an expandable Kit versions list for registered projects.
 
 Run `agent-kit registry prune` to preview entries whose checkout and common Git
 directory are both gone. A surviving common directory can serve other worktrees.
@@ -185,9 +198,15 @@ obtain its own scheduler admission. Type `yes` after reviewing the printed plan,
 or use `--apply --yes` for explicit noninteractive approval. Release rechecks
 the approved plan, fast-forwards main, updates `VERSION` and the top changelog
 heading, and runs the full unittest suite through `agent-kit heavy unit-test`.
-Without a configured scheduler it runs directly. The 30-minute test timeout
-starts when the suite runs. On timeout, the worker terminates the suite's process
-group before reporting the failure. Release records the tested tree in a release
+Without a configured scheduler it runs directly. The default limit is 75 minutes
+for the unittest suite and for each additional candidate check run by
+`release prepare`. Set `AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES` to a whole
+number from 1 to 120 to override the per-check limit. Each deadline starts when
+its command launches after scheduler admission. On timeout, the worker
+terminates the command's process group and reports its runtime separately
+from the wait for the gate worker to start. The limit and setting are implemented
+by the selected gate controller, and an apply resumed from a journal keeps its
+original controller. Release records the tested tree in a release
 commit, creates the local tag, then pushes the exact commit to main and the tag in
 one atomic, non-forced push. Origin must support atomic pushes.
 
@@ -431,6 +450,8 @@ stdlib `tomllib`. Unknown fields are rejected. Required fields:
 | `preserve` | string array, optional | Ignored paths/globs treated as data even when a disposal rule matches |
 | `disposable_if_identical` | string array, optional | Exact ignored file paths disposable only when their contents match the main checkout |
 | `gate.steps` | array of tables, optional | Ordered scheduler submissions for `agent-kit gate run` |
+| `integration` | table, optional | Base branch and allowed GitHub reviewers for `agent-kit integrate gate` |
+| `deploy.targets` | table, optional | Full Git refs and command arguments for Work Board-approved deployments |
 | `heavy.project_max` | nonnegative integer, optional | Concurrent jobs for this repository across classes; 0 = unlimited |
 
 Project caps default to unlimited. Set `[heavy]` / `project_max = 1` in the
@@ -581,7 +602,8 @@ For machine-wide kit coordination, see [Main Orchestrator setup](docs/main-orche
 `agent-kit board` records project deliverables, status, next action, blockers,
 checklists, questions and linked design. Its verbs include `list`, `show`, `add`, `about`,
 `start`, `next`, `block`, `waiting`, `done`, `log`, `check`, `lint`, `ask`, `answer`,
-`resolve`, `claim`, `resume` and `link`. Use `agent-kit board VERB --help` for arguments.
+`resolve`, `claim`, `resume` and `link`. Request help on a verb for its arguments,
+for example `agent-kit board list --help`.
 The plugin also uses `identity` for Git verification and `delivery` to record
 recipient outcomes.
 Run it from any worktree of the repository: linked worktrees share a private
@@ -617,7 +639,7 @@ agent-kit board goal step complete onboarding STEP_ID
 agent-kit board goal step remove onboarding STEP_ID
 agent-kit board goal list --json
 agent-kit board goal list --all --json
-agent-kit board check --stale --days 2 --idle-hours 24
+agent-kit board check stale --days 2 --idle-hours 24
 agent-kit board goal park onboarding --reason "Waiting for the next release"
 agent-kit board goal done onboarding --as-owner
 agent-kit board goal done onboarding --owner-approval "Owner's approval in project chat, message 123"
@@ -765,6 +787,20 @@ question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
 Legacy reasons can reference a GitHub PR URL, `PR PR_NUMBER` or standalone `#PR_NUMBER`.
 Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
+
+Configure `[work_board].owner_aliases` in the project overlay as a list of
+alternate owner names. `board waiting --for NAME` accepts the owner, an alias,
+or a known outside person. Use display names for outside people and keep
+contact details out of the Board. A linked answer moves the item to
+**Answered, agent to act**. Resolving the question, starting the work, or
+confirming that its linked PR merged clears the follow-up.
+Include a PR URL or a reference such as `PR #42` in the wait reason when
+that PR completes the work covered by the question.
+
+Close replaced work with `board block DELIVERABLE --superseded-by REPLACEMENT
+--reason "Why it was replaced"` or use `--superseded-by-question q-N` to reference
+a recorded decision on the item. The Board retains the reason and reference
+and rolls the item up as completed work.
 
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.
@@ -1362,6 +1398,127 @@ the callback. A host shutdown or forced worker death may interrupt the gate.
 Use the notification receipt for recovery through `heavy status` and
 `heavy notify-redeliver` when a completion report is orphaned.
 
+## Gate an ordered PR batch
+
+Configure the project overlay and its `[[gate.steps]]` before submitting a batch.
+
+```toml
+[integration]
+base = "main"
+approvers = ["reviewer-login"]
+```
+
+```sh
+agent-kit integrate gate 17 23 19
+agent-kit integrate status RUN_ID
+```
+
+The command uses the operator's Git and GitHub CLI authentication against one
+canonical `github.com` origin. Each PR must be open, ready for review, target
+the configured branch, and carry a current approval for its exact head from a
+configured reviewer who did not author it. Blocking reviews, changed heads,
+conflicts, and heads already contained in an earlier merge stop the batch.
+
+The runner builds one merge commit per PR in argument order, then runs the gate
+on the final detached checkout. Each step executes on that checkout even when
+ordinary gate runs can share results. A tracked change or a checkout switch
+fails the gate. Use the integration run ID from the submission or callback to
+see the base and head SHAs, attributable merge commits, final tip and gate logs.
+The runner removes the temporary checkout after the gate and retains the pinned
+objects under `$XDG_STATE_HOME/agent-kit/integration` (default
+`~/.local/state/agent-kit/integration`).
+
+Gate submission and status leave remote refs untouched. A green result covers
+the recorded candidate and gate plan. The gate executes reviewed PR code with the gate
+account's access, so use a trusted gate host and keep deployment credentials
+under the owner's control. Use the [merge train](docs/merge-train.md) when a
+project needs hosted isolation.
+
+### Publish the tested candidate
+
+```sh
+agent-kit integrate publish RUN_ID --dry-run
+agent-kit integrate publish RUN_ID --request DELIVERABLE
+agent-kit integrate publish RUN_ID --approval DELIVERABLE/q-N --apply
+```
+
+Request on an active Work Board deliverable. Answers route to the Paseo caller
+or, from an ordinary shell, to the deliverable's assigned agent. The request
+records the repository, base ref and SHA, run ID, ordered PR heads, tested
+candidate SHA and plan digests. The project owner chooses **Approve** on that
+question in Work Board. Use the returned `DELIVERABLE/q-N` reference on apply
+or pass it to the dry run to check the approval. A dry run performs read-only
+checks and leaves the board and remote refs untouched.
+
+Apply rebuilds the ordered merges, checks the gate receipt and current plan,
+and verifies that the live base, PR heads and reviews still match. It advances
+the base once to the tested descendant with an exact lease on the old base SHA.
+Reviews and PR heads can change between the final check and the push. The lease
+protects the base, and the push remains pinned to the reviewed commits.
+
+If GitHub rejects the update, check the branch rules or use the merge train.
+The helper stops after the rejected push. It performs no force retry or
+per-PR merge fallback.
+
+## Deploy an approved SHA
+
+Declare a target in the project's canonical, owner-managed overlay. A registered
+private overlay takes precedence. A bare repository requires a verified
+authoritative worktree, such as the registered checkout. The ref must be a full
+GitHub branch or tag ref. The command uses an argument array and runs directly
+from a clean, detached checkout at the approved commit.
+
+```toml
+[deploy.targets.production]
+ref = "refs/heads/main"
+argv = ["./ops/deploy"]
+```
+
+```sh
+agent-kit deploy production --sha FULL_SHA --dry-run
+agent-kit deploy production --sha FULL_SHA --request DELIVERABLE
+agent-kit deploy production --sha FULL_SHA --approval DELIVERABLE/q-N --apply
+```
+
+The dry run prints the effective command, target, SHA and approval status.
+The request uses the same owner confirmation flow as publication. Apply
+requires the live ref, target, SHA and command plan to match the approval
+exactly. The command runs in the operator's environment and can write to its
+temporary checkout. Apply is unavailable inside a project gate. Keep
+credentials outside agent-writable paths and out of overlay arguments.
+The kit leaves credential management to the operator.
+
+### Approval and recovery
+
+Both helpers require the guarded Work Board answer and its matching receipt
+for the exact typed request. Ordinary CLI answers, `--by` labels and chat
+messages cannot grant this approval. This is a local release-level guard
+against accidental actions. Anyone with the same OS user access can reproduce
+the guarded input or edit local state. A separate owner-account boundary is
+future work after 1.0.
+
+Apply consumes the approval and records a started attempt in one Work Board
+transaction before pushing or running the deploy command. The attempt shows
+the recorded outcome and exit status under that question. An interrupted or
+uncertain attempt keeps the approval consumed. For publication, check the live
+base ref. For deploy, check the target system for effects from the interrupted
+command. In the original clone, use `agent-kit board show DELIVERABLE --json`
+to find the question's `approval_attempt.receipt_id`. Record what you observed
+on that exact attempt.
+
+```sh
+agent-kit board reconcile-action DELIVERABLE q-N --attempt RECEIPT_ID \
+  --outcome no-effect --note "Verified the target and observed no change"
+```
+
+Choose `completed`, `no-effect` or `partial-effect` based on what you observed.
+Reconciliation requires the target execution lock. Generic question closure
+has no effect on recovery. Once reconciliation is recorded, request and obtain
+a fresh guarded owner approval. An earlier approval remains unusable even if
+it was still unspent. Other local clones using the same private Work Board
+state enforce the outstanding reconciliation for that GitHub repository and
+target. The helpers never replay an attempt automatically.
+
 ## Verification
 
 Run the fast default from the kit source checkout. Use the full Python suite
@@ -1379,6 +1536,8 @@ agent-kit heavy unit-test -- sh tests/test-pr-watch.sh
 staged, unstaged and unignored new files. It selects directly changed tests
 and tests for explicitly mapped paths. Unmapped paths, shared changes and
 deleted tests trigger full discovery. Add `--list` to see the selected modules.
+
+The CLI docs checker validates command and flag names, leaving required positional arguments to the CLI parser.
 
 Tests build tagged release fixtures and scratch clones in a private temporary
 directory outside repositories. They check shared drift/idempotence, private

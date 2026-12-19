@@ -8,8 +8,8 @@ import shlex
 import sys
 import tempfile
 
-from tools.release import (GATE_TIMEOUT_MINUTES, MAIN, UNRELEASED, ReleaseError,
-                           acquire_live_main, ancestor, atomic, gate_timed_out, git, live_origin,
+from tools.release import (MAIN, UNRELEASED, ReleaseError,
+                           acquire_live_main, ancestor, atomic, gate_timeout, git, live_origin,
                            local_branch_tip, note_untracked_overlay, recovery_bytes,
                            prepare_receipt, ref, regular_blob, release_files, release_prior, tag_state, write_bytes)
 
@@ -237,8 +237,8 @@ def prepare_release(repo, common, tag, branch_names, supplied_entries, controlle
     release_files(checkout, tag, candidate)
     release_prior(checkout, tag, candidate, refs)
     print(f'Run the complete candidate gate for {candidate}', flush=True)
-    if gate_timed_out(repo, {'tag': tag, 'candidate': candidate}, complete=True, controller=controller):
-        raise ReleaseError(f'full unittest gate timed out after {GATE_TIMEOUT_MINUTES} min; no test result')
+    if message := gate_timeout(repo, {'tag': tag, 'candidate': candidate}, complete=True, controller=controller):
+        raise ReleaseError(message)
     if ref(checkout, 'HEAD') != candidate:
         raise ReleaseError('integration checkout changed during verification')
     check_merge(checkout, branch, candidate)

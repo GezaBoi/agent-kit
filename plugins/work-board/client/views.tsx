@@ -3,8 +3,9 @@ import { useState } from "react";
 import { AgentName, useAgentName } from "./agent-name";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { deliverableAbout, deliverableHistory, deliverableNextCopy, deliverableProgress, lifecycle } from "./deliverable-data";
-import { ScrollView, View } from "react-native";
+import { ScrollView, Text, View } from "react-native";
 import type { BoardGoal, BoardItem, BoardScope } from "../shared/board";
+import type { WorkBoardVersions } from "../shared/versions";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import {
   activeSince, answerFeedback, hasCurrentWork, laterRows, ownerQuestions, ownerQuestionOrder, overdueThreads,
@@ -18,6 +19,7 @@ import { BoardLinks, itemFileTarget } from "./board-links";
 import { boardLinkLabels } from "../shared/board-links";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
+import { KitVersions, PaseoVersionNotice } from "./versions";
 
 export const statusNames: Record<BoardItem["status"], string> = {
   planned: "Planned", in_progress: "In progress", in_review: "In review",
@@ -30,10 +32,13 @@ export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_ke
 }
 
 export function statusLabel(item: BoardItem) {
+  if (item.superseded) return "Superseded";
+  if (item.derived.answered_wait && !item.blockers.length) return "Answered, agent to act";
   return item.status === "waiting_on_owner" && item.owner_wait?.derived?.scheduled ? "Later" : statusNames[item.status];
 }
 
 function StatusChips({ item }: { item: BoardItem }) {
+  if (item.superseded) return <View style={styles.row}><Chip>Superseded</Chip></View>;
   const { derived } = item;
   const wait = visibleOwnerWait(item);
   return <View style={styles.row}>
@@ -184,24 +189,31 @@ function ItemCard({ item, target, now, openProject, showQuestions, muted, projec
   </Card>;
 }
 
-export function DeliverableView({ repo, item, scope, now, highlight, goal, openGoal }: {
+export function DeliverableView({ repo, item, scope, now, highlight, goal, openGoal, successor }: {
   repo: Pick<Repository, "projectId" | "repository_key" | "project" | "project_owner">; item: BoardItem; scope?: BoardScope; now: number;
   highlight?: string; goal?: BoardGoal; openGoal?: (stepId?: string) => void;
+  successor?: { title: string; open: () => void };
 }) {
   const target = scopedTarget(repo, item, scope);
   const files = itemFileTarget(item, scope);
   const { theme, layout } = useAppearance();
   const colors = theme.colors;
   const [width, setWidth] = useState(0);
+  const [showReplacementQuestion, setShowReplacementQuestion] = useState(false);
   const progress = deliverableProgress(item);
   const owner = useAgentName(item.owner, item.role, item.owner ? "Deliverable owner" : "Unassigned", repo.project_owner);
   const about = deliverableAbout(item);
   const next = item.next !== progress.reason?.text ? deliverableNextCopy(item) : undefined;
   const compact = layout.compact || width < 500;
-  const lifecycleTone = progress.attention === "Blocked" ? "danger" : progress.attention ? "warning"
-    : progress.stage === "Approved" || progress.stage === "Done" ? "success" : "muted";
+  const lifecycleTone = progress.attention === "Blocked" ? "danger"
+    : item.superseded || progress.attention === "Answered, agent to act" ? "muted"
+    : progress.attention ? "warning" : progress.stage === "Approved" || progress.stage === "Done" ? "success" : "muted";
   const stageLabel = progress.attention && progress.stage ? `${progress.stage} · ${progress.attention}` : progress.label;
   const threads = questionThreads(item.questions);
+  const answeredAt = progress.attention === "Answered, agent to act"
+    ? item.questions.find(({ id }) => id === item.derived.answered_wait)?.answer?.at : undefined;
+  const questionId = item.superseded?.target_kind === "question" ? item.superseded.target : undefined;
+  const replacementQuestion = item.questions.find(({ id }) => id === questionId);
   const open = threads.filter((thread) => {
     const latest = thread.at(-1)!;
     return !latest.resolution;
@@ -215,12 +227,26 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
     <View style={styles.stack} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
       <Copy tone="muted">{repo.project}</Copy>
       <Copy heading="page"><BoardLinks text={item.title} target={files} /></Copy>
-      {progress.reason && <Card highlighted>
-        <Copy heading="item">{"person" in progress.reason ? `Waiting on ${progress.reason.person}` : "Blocker"}</Copy>
+      {progress.reason && <Card highlighted={!item.superseded} muted={Boolean(item.superseded)}>
+        <Copy heading="item">{"person" in progress.reason ? `Waiting on ${progress.reason.person}`
+          : item.superseded ? "Why it was superseded"
+          : progress.attention === "Answered, agent to act" ? "Answered request" : "Blocker"}</Copy>
         <Copy><BoardLinks text={progress.reason.text} target={files} /></Copy>
-        <Copy tone="muted">Since {new Date(progress.reason.since).toLocaleString(undefined, {
+        {item.superseded && <Copy tone="muted">
+          Replaced by {successor ? <Text accessibilityRole="link" onPress={successor.open}
+            style={{ color: colors.foreground, textDecorationLine: "underline" }}>{boardLinkLabels(successor.title)}</Text>
+            : replacementQuestion ? <Text accessibilityRole="link" accessibilityState={{ expanded: showReplacementQuestion }}
+              onPress={() => setShowReplacementQuestion(!showReplacementQuestion)}
+              style={{ color: colors.foreground, textDecorationLine: "underline" }}>
+              {boardLinkLabels(replacementQuestion.headline || replacementQuestion.text)}
+            </Text> : item.superseded.target}
+        </Copy>}
+        {showReplacementQuestion && replacementQuestion &&
+          <QuestionCard item={item} question={replacementQuestion} target={target} now={now} />}
+        {answeredAt ? <Copy tone="muted">Answered {age(answeredAt, now)}</Copy>
+          : <Copy tone="muted">Since {new Date(progress.reason.since).toLocaleString(undefined, {
           month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-        })}</Copy>
+        })}</Copy>}
       </Card>}
       <Copy tone="muted">{owner}</Copy>
       {compact || !progress.stage ? <View style={styles.row}><Chip tone={lifecycleTone}>{stageLabel}</Chip></View>
@@ -328,8 +354,8 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
   </>;
 }
 
-export function Overview({ hostId, repositories, now, openProject }: {
-  hostId: string; repositories: Repository[]; now: number; openProject: (key: string) => void;
+export function Overview({ hostId, repositories, now, openProject, versions }: {
+  hostId: string; repositories: Repository[]; now: number; openProject: (key: string) => void; versions?: WorkBoardVersions;
 }) {
   const { theme } = useAppearance();
   const rows = repositories.flatMap((repo) => repo.items.map((item) => ({ repo, item })));
@@ -379,6 +405,7 @@ export function Overview({ hostId, repositories, now, openProject }: {
       <Copy heading="page">Work board</Copy>
       <Copy tone="muted">{repositories.length} {repositories.length === 1 ? "project" : "projects"} · {active.length} open
         {latest ? ` · Updated ${age(latest.updated_at)}` : ""}</Copy>
+      <PaseoVersionNotice report={versions} />
     </View>
     <View style={styles.section}>
       <GroupTitle title="Questions for you" count={toAnswer.length} />
@@ -409,5 +436,6 @@ export function Overview({ hostId, repositories, now, openProject }: {
     {group("Everything else", other)}
     <Later rows={later} theme={theme} />
     {group("Recently done", recent)}
+    <KitVersions report={versions} />
   </>;
 }

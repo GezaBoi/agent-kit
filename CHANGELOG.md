@@ -3,6 +3,20 @@
 - Link a local Work Board to a server with per-project opt-in, scoped machine tokens, automatic snapshot updates through Paseo, and a manual CLI fallback.
 - Answer mirrored questions from the server with local race protection and durable delivery through Paseo 0.21.6 or later.
 
+# 0.9.20
+
+- Add the Work Board server with verified sign-in and board import and export.
+
+- Match Work Board owner waits against configured aliases, mark superseded deliverables as complete, and show answered owner waits as agent follow-up until resolved or their linked PR merges.
+- Give the release unittest suite and each candidate check 75 minutes by default, with a bounded override and separate reporting for runtime and scheduler wait.
+
+# 0.9.19
+
+- Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.
+- Check documented CLI examples in the test gate.
+- Gate an ordered batch of reviewed GitHub PRs on one pinned integration candidate.
+- Publish a tested integration candidate or run a declared deployment with one exact Work Board owner approval.
+
 # 0.9.18
 
 - Reserve Work Board identity, origin, lease, preview, extension and message fields while keeping existing boards compatible.

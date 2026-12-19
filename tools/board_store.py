@@ -117,13 +117,22 @@ def state_home():
     return Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state').expanduser()
 
 
-def identity(cwd):
+def identity(cwd, *, deadline=None):
     # Use separate invocations so a newline in a path doesn't split the fields.
-    root = git(cwd, 'rev-parse', '--show-toplevel')
-    common = git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    root = git(cwd, 'rev-parse', '--show-toplevel', timeout=git_probe_timeout(deadline))
+    common = git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir', timeout=git_probe_timeout(deadline))
     if not root or not common:
         raise ValueError('run board from a Git worktree or use board list --all')
     return Path(root).resolve(), Path(common).resolve()
+
+
+def git_probe_timeout(deadline):
+    if deadline is None:
+        return 3
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError('repository lookup deadline exceeded')
+    return min(3, remaining)
 
 
 def repository_key(common):
@@ -164,6 +173,52 @@ def overlay_owner_name(overlay):
     return checked_owner_name(orchestrator.get('owner')) if isinstance(orchestrator, dict) else ''
 
 
+def overlay_owner_aliases(overlay):
+    settings = overlay.get('work_board', {})
+    if not isinstance(settings, dict):
+        raise ValueError('work_board must be a table')
+    aliases = settings.get('owner_aliases', [])
+    if not isinstance(aliases, list) or any(
+            not isinstance(name, str) or not name.strip() or len(name) > 256
+            or any(c in name for c in '\0\n\r') for name in aliases):
+        raise ValueError('work_board.owner_aliases must be a list of nonempty names')
+    return list(dict.fromkeys(name.strip() for name in aliases))
+
+
+def owner_recipient(name, repository):
+    return name.casefold() in {value.casefold() for value in
+                              (repository['project_owner'], *repository.get('owner_aliases', []))}
+
+
+def owner_wait_matches(wait, repository, viewer):
+    if (wait.get('for_identity') or {}).get('kind') == 'person':
+        return not owner_recipient(viewer, repository) and wait['for'].casefold() == viewer.casefold()
+    if owner_recipient(wait['for'], repository):
+        return owner_recipient(viewer, repository)
+    return wait['for'].casefold() == viewer.casefold()
+
+
+def outside_recipients(items):
+    names = {}
+    for item in items:
+        for row in (item, *item['questions']):
+            for entry in ((row.get('outside_wait') or {}), *row.get('outside_answers', [])):
+                if name := text(entry.get('person')):
+                    if board_outside.valid_person_name(name):
+                        names.setdefault(name.casefold(), name)
+    return names
+
+
+def wait_recipient_identity(name, repository, outside):
+    if owner_recipient(name, repository):
+        return repository.get('project_owner_identity') or {'kind': 'owner', 'name': repository['project_owner']}
+    if known := outside.get(name.casefold()):
+        key = repository['repository_key']
+        identifier = str(uuid5(NAMESPACE_URL, f'agent-kit:outside:{key}:{known.casefold()}'))
+        return {'kind': 'person', 'name': known, 'id': identifier}
+    return None
+
+
 def not_before_fields(value, root, common):
     if not LOCAL_DATE.fullmatch(value):
         raise ValueError('--not-before requires YYYY-MM-DD or YYYY-MM-DDTHH:MM')
@@ -194,12 +249,14 @@ def context(cwd, *, configured_owner=configured_owner_name):
     overlay = project_overlay(identity=(root, common))
     canonical = common.parent if common.name == '.git' else root
     owner = overlay_owner_name(overlay) or configured_owner() or DEFAULT_OWNER
+    aliases = overlay_owner_aliases(overlay)
     return root, common, {
         'repository_key': repository_key(common),
         'project': text(overlay.get('project')) or canonical.name,
         'cwd': str(canonical),
         'project_owner': owner,
         'project_owner_identity': {'kind': 'owner', 'name': owner},
+        **({'owner_aliases': aliases} if aliases else {}),
     }
 
 
@@ -309,6 +366,8 @@ def update_repository(repository, current):
     identity = repository.get('project_owner_identity')
     same_owner = repository.get('project_owner') == current['project_owner']
     repository.update(current)
+    if not current.get('owner_aliases'):
+        repository.pop('owner_aliases', None)
     if identity is not None and same_owner:
         repository['project_owner_identity'] = identity
 
@@ -418,18 +477,20 @@ def discovery(directory, *, configured_owner=None, on_error=None):
             if data is not None:
                 if deadline is not None:
                     repository = data['repository']
-                    owner = current_overlay_owner(repository, deadline)
-                    if owner is not None:
+                    overlay = current_owner_overlay(repository, deadline)
+                    if overlay is not None:
+                        owner, aliases = overlay
                         owner = owner or configured_owner() or DEFAULT_OWNER
                         update_repository(repository, {
                             'project_owner': owner,
                             'project_owner_identity': {'kind': 'owner', 'name': owner},
+                            **({'owner_aliases': aliases} if aliases else {}),
                         })
                 yield data
 
 
-def current_overlay_owner(repository, deadline):
-    """Read the current overlay owner, or return None for an unverified checkout."""
+def current_owner_overlay(repository, deadline):
+    """Read the owner and aliases, or return None for an unverified checkout."""
     remaining = deadline - monotonic()
     if remaining <= 0:
         return None
@@ -444,7 +505,8 @@ def current_overlay_owner(repository, deadline):
             if not parent and common_path:
                 common = Path(common_path).resolve()
                 if repository_key(common) == repository['repository_key']:
-                    return overlay_owner_name(project_overlay(identity=(root, common)))
+                    overlay = project_overlay(identity=(root, common))
+                    return overlay_owner_name(overlay), overlay_owner_aliases(overlay)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return None
@@ -469,9 +531,9 @@ def optional_json(path):
     return {}, None
 
 
-def same_repository(path, key):
+def same_repository(path, key, *, deadline=None):
     try:
-        _, common = identity(path)
+        _, common = identity(path, deadline=deadline)
         return repository_key(common) == key
     except (ValueError, OSError, subprocess.TimeoutExpired):
         return False
@@ -662,20 +724,20 @@ def project_schedule(item, timestamp, synthesized):
     return questions + bool(wait_schedule['scheduled'] and linked is None)
 
 
-def visible_owner_wait(item, owner, viewer, *, synthesized):
+def visible_owner_wait(item, repository, viewer, *, synthesized):
     wait = item['owner_wait']
     if not wait or is_scheduled(wait):
         return None
-    recipient = wait['for'].casefold()
+    owner = repository['project_owner']
     if reference := wait.get('question_id'):
         question = next((row for row in item['questions'] if row['id'] == reference), None)
         if (question is None or question['state'] not in OPEN_QUESTIONS or is_scheduled(question)
                 or board_outside.active(question) or (question.get('agent_check') or {}).get('state') == 'checking'):
             return None
-        if recipient in (owner.casefold(), viewer.casefold()) and any(
+        if (owner_wait_matches(wait, repository, owner) or owner_wait_matches(wait, repository, viewer)) and any(
                 question['id'] == reference for question in active_owner_questions(item)):
             return None
-    if not synthesized or recipient != owner.casefold():
+    if not synthesized or not owner_wait_matches(wait, repository, owner):
         return wait
     # An unanswered match takes precedence over older answers. A checkpoint
     # renewed after all matching answers may be asking again.
@@ -688,7 +750,7 @@ def visible_owner_wait(item, owner, viewer, *, synthesized):
 
 
 def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
-                 repository_matches=same_repository):
+                 repository_matches=same_repository, merged_wait=None):
     from .board_question_check import project as project_question_check
     from .preview import link_lines, migrate_question_preview, project_question_preview, project_review_url
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
@@ -734,9 +796,19 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
 
     age = timestamp - datetime.fromisoformat(item['updated_at'])
     status = item['status']
+    answered_wait = None
+    if status == 'waiting_on_owner' and (owner_wait := item['owner_wait']):
+        reference = owner_wait.get('question_id')
+        linked = next((row for row in item['questions'] if row['id'] == reference), None)
+        if linked is not None and linked['answer'] is not None:
+            status = item['status'] = 'blocked' if item['blockers'] else 'planned'
+            if linked.get('resolution') is not None or (merged_wait and merged_wait(owner_wait)):
+                item['owner_wait'] = None
+            else:
+                answered_wait = reference
     synthesized = saved['owner_wait'] is None
     scheduled_count = project_schedule(item, timestamp, synthesized)
-    wait = visible_owner_wait(item, repository['project_owner'], viewer, synthesized=synthesized)
+    wait = visible_owner_wait(item, repository, viewer, synthesized=synthesized)
     open_count = sum(question['state'] in OPEN_QUESTIONS and not is_scheduled(question)
                      for question in item['questions'])
     explicit_next = item['next'] and (saved.get('_next_at') or item['next'] != DEFAULT_NEXT)
@@ -750,7 +822,7 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         'stale': not outside_only and ((status == 'planned' and age >= 7*DAY)
                  or (status in ('in_progress', 'in_review', 'blocked') and age >= DAY)),
         'overdue': bool(wait and timestamp - datetime.fromisoformat(active_since(wait, 'since')) >= DAY),
-        'waiting_on_you': bool(wait and wait['for'].casefold() == viewer.casefold()),
+        'waiting_on_you': bool(wait and owner_wait_matches(wait, repository, viewer)),
         'owner_wait_suppressed': item['owner_wait'] is not None and wait is None,
         'scheduled': bool(scheduled_count),
         'scheduled_count': scheduled_count,
@@ -761,8 +833,20 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         'active': done_age is None or done_age < DAY,
         'recently_done': done_age is not None and done_age < 7*DAY,
     }
+    if answered_wait:
+        item['derived']['answered_wait'] = answered_wait
     if milestone := lifecycle_evidence(saved):
         item['derived']['lifecycle'] = milestone
+    owner_name = repository['project_owner']
+    if (owner_wait := item['owner_wait']) and (owner_wait.get('for_identity') or {}).get('kind') != 'person':
+        if owner_recipient(owner_wait['for'], repository):
+            owner_wait['for'] = owner_name
+    for event in item['activity']:
+        for alias in sorted(repository.get('owner_aliases', ()), key=len, reverse=True):
+            prefix = f'Waiting on {alias}: '
+            if event['text'][:len(prefix)].casefold() == prefix.casefold():
+                event['text'] = f'Waiting on {owner_name}: ' + event['text'][len(prefix):]
+                break
     for question in item['questions']:
         if reference := question.get('preview'):
             scope = {'repository': item['repository_key'], 'deliverable': item['deliverable'],
@@ -871,10 +955,11 @@ def goal_waits(item, owner):
 
 
 def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None,
-                 repository_matches=None):
+                 repository_matches=None, merged_wait=None):
     items = sorted(items, key=lambda row: row['deliverable'])
     repository_matches = repository_matches or cache(same_repository)
-    deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches)
+    deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches,
+                                 merged_wait=merged_wait)
                     for item in items]
     waits = [wait for item in deliverables for wait in item['owner_waits']]
     waits.sort(key=lambda row: (datetime.fromisoformat(row['since']), row['deliverable'], row.get('question_id', '')))
@@ -891,7 +976,7 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     running = next((status for status in RUNNING if any(item['status'] == status for item in items)), None)
     live_running = next((status for status in RUNNING
                          if any(item['status'] == status for item in live)), None)
-    owner_waiting = any(wait['for'].casefold() == repository['project_owner'].casefold() for wait in waits)
+    owner_waiting = any(owner_wait_matches(wait, repository, repository['project_owner']) for wait in waits)
     scheduled_slugs = {item['deliverable'] for item in open_items if item['derived']['scheduled_only']}
     scheduled = (bool(open_items) and len(scheduled_slugs) == len(open_items)
                  and all(step.get('deliverable') in scheduled_slugs for step in remaining))
@@ -913,11 +998,13 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
                             *(activity['last_activity_at'] for item in open_items
                               if (activity := activities.get(item.get('owner'))) and activity['last_activity_at'])])
         idle_hours = max(0, (timestamp - last_activity) // timedelta(hours=1))
+    answered_count = sum(bool(item['derived'].get('answered_wait')) for item in open_items)
     return {**goal, 'status': status, 'done_at': done_at, 'steps': steps,
             'remaining_steps': remaining, 'scheduled_only': status == 'scheduled',
             'activation_at': activation, 'idle_hours': idle_hours,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,
             'outside_only': outside_only,
+            **({'answered_wait_count': answered_count} if answered_count and not goal['parked'] and not done_at else {}),
             'live_running_status': live_running,
             'wait_since': waits[0]['since'] if waits else None}
 

@@ -106,6 +106,14 @@ esac
                 self.assertEqual(json.loads(response.stdout), state)
                 self.assertEqual(path.read_text(), encoded)
 
+    def set_legacy_wait_recipient(self, deliverable, name):
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        wait = data['items'][deliverable]['owner_wait']
+        wait['for'] = name
+        wait.pop('for_identity', None)
+        path.write_text(json.dumps(data))
+
     def test_main_text_accepts_both_positions_and_named_forms(self):
         self.board('add', 'Work', '--deliverable', 'work')
         choices = ('--headline', 'Decision', '--choice', 'Yes', '--choice', 'No')
@@ -279,6 +287,76 @@ esac
         self.assertEqual(item['derived']['scheduled_count'], 0)
         self.assertFalse(item['derived']['waiting_on_you'])
         self.assertNotIn('derived', item['owner_wait'])
+        self.assertEqual(item['derived']['answered_wait'], question)
+        self.assertEqual(item['status'], 'planned')
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['answered_wait_count'], 1)
+
+    def test_answered_wait_clears_after_linked_pr_merges(self):
+        self.run_cmd('git', 'remote', 'add', 'origin', 'git@github.com:Owner/project.git')
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Which approach works?')['question']['id']
+        self.board('waiting', 'work', '--question', question, '--reason', 'Review PR #42')
+        self.board('answer', 'work', question, '--text', 'Proceed')
+        gh = self.bin/'gh'
+        gh.write_text("""#!/bin/sh
+[ "$2:$3:$5" = "view:42:github.com/owner/project" ] || exit 99
+printf '{"state":"%s"}' "$BOARD_TEST_PR_STATE"
+""")
+        gh.chmod(0o700)
+        closed = self.board('show', 'work', env={**self.env, 'BOARD_TEST_PR_STATE': 'CLOSED'})['item']
+        self.assertEqual(closed['derived']['answered_wait'], question)
+        merged_env = {**self.env, 'BOARD_TEST_PR_STATE': 'MERGED'}
+        merged = self.board('show', 'work', env=merged_env)['item']
+        self.assertIsNone(merged['owner_wait'])
+        self.assertNotIn('answered_wait', merged['derived'])
+        self.assertNotIn('answered_wait_count', self.board('goal', 'list', env=merged_env)['goals'][0])
+
+        self.board('start', 'work', '--next', 'Review the next change')
+        self.board('link', 'work', '--pr', json.dumps(
+            {'number': 42, 'url': 'https://github.com/owner/project/pull/42', 'ci': None, 'review': None}))
+        later = self.board('ask', 'work', 'When should the new work begin?')['question']['id']
+        self.board('waiting', 'work', '--question', later, '--reason', 'Choose the start date')
+        self.board('answer', 'work', later, '--text', 'Friday')
+        unrelated = self.board('show', 'work', env=merged_env)['item']
+        self.assertEqual(unrelated['derived']['answered_wait'], later)
+
+    def test_answered_wait_repository_probe_respects_read_budget(self):
+        import shutil
+
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Which approach works?')['question']['id']
+        self.board('waiting', 'work', '--question', question, '--reason', 'Review PR #42')
+        self.board('answer', 'work', question, '--text', 'Proceed')
+        real_git = shutil.which('git', path=self.env['PATH'])
+        shim = self.bin/'git'
+        shim.write_text('''#!/bin/sh
+case "$*" in
+    *--show-toplevel*) exec sleep 4 ;;
+esac
+exec "$BOARD_TEST_REAL_GIT" "$@"
+''')
+        shim.chmod(0o700)
+        started = time.monotonic()
+        item = self.board('list', '--all', cwd=self.base, env={**self.env, 'BOARD_TEST_REAL_GIT': real_git}
+                          )['repositories'][0]['items'][0]
+        self.assertLess(time.monotonic() - started, 2.8)
+        self.assertEqual(item['derived']['answered_wait'], question)
+
+    def test_superseded_deliverable_leaves_blocked_rollup_and_can_reopen(self):
+        self.board('goal', 'create', 'Delivery', '--id', 'delivery')
+        self.board('add', 'Old work', '--deliverable', 'older', '--goal-id', 'delivery')
+        self.board('add', 'Replacement', '--deliverable', 'newer', '--goal-id', 'delivery')
+        self.board('block', 'older', '--text', 'Lane parked')
+        self.assertIn('supersession_recorded_as_blocker', {row['code'] for row in self.board('lint')['findings']})
+        item = self.board('block', 'older', '--text', 'Replacement selected', '--superseded-by', 'newer')['item']
+        self.assertEqual(item['status'], 'done')
+        self.assertEqual(item['superseded']['target'], 'newer')
+        self.assertEqual(item['superseded']['by'], {'kind': 'agent', 'id': 'lead-full'})
+        self.assertEqual(item['blockers'], [])
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['status'], 'idle')
+        self.assertIn('cycle', self.rejected('block', 'newer', '--text', 'Reverse', '--superseded-by', 'older'))
+        reopened = self.board('start', 'older', '--next', 'Revisit')['item']
+        self.assertNotIn('superseded', reopened)
 
     def test_lint_is_read_only_for_empty_and_legacy_boards(self):
         self.assertEqual(self.board('lint')['findings'], [])
@@ -556,6 +634,7 @@ esac
         active = onboarding()
         self.assertEqual(active['status'], 'active')
         self.assertEqual(active['owner_waits'], [{'deliverable': 'review', 'for': 'Alex',
+                                                 'for_identity': {'kind': 'owner', 'name': 'Alex'},
                                                  'reason': 'Choose reviewers', 'since': active['wait_since']}])
         self.assertIn('running', self.rejected('goal', 'done', 'onboarding', '--as-owner'))
         self.board('done', 'work')
@@ -771,6 +850,7 @@ esac
         self.board('answer', 'open', 'q-2', '--text', 'Answered', '--by', 'Alex')
         self.board('waiting', 'open', '--for', 'Alex', '--reason', 'Verify result')
         self.board('add', 'Waiting on vendor', '--deliverable', 'vendor')
+        self.board('waiting', 'vendor', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Check availability')
         self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability')
         self.board('add', 'Done', '--deliverable', 'finished')
         self.board('ask', 'finished', 'Obsolete question')
@@ -788,6 +868,74 @@ esac
         self.assertEqual(path.read_bytes(), before)
         self.board('waiting', 'open', '--reason', 'First question?', '--question', 'q-1')
         self.assertEqual(counts('Alex'), {'repositories': [{'repository_key': key, 'count': 1}]})
+
+    def test_known_outside_recipient_is_named_in_confirmation_and_activity(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('waiting', 'work', '--waiting-on', 'Vendor', '--reason', 'Find contact', '--check-in', '1d')
+        result = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'vendor', '--reason', 'Check availability')
+        self.assertIn('Waiting on Vendor: Check availability', result.stdout)
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['activity'][0]['text'], 'Waiting on Vendor: Check availability')
+
+    def test_owner_aliases_resolve_for_legacy_and_new_waits(self):
+        overlay = self.repo/'agent-kit.toml'
+        overlay.write_text(overlay.read_text()+'\n[work_board]\nowner_aliases = ["AlphaLogin"]\n')
+        self.board('add', 'Work', '--deliverable', 'work')
+        item = self.board('waiting', 'work', '--for', 'ALPHALOGIN', '--reason', 'Verify result')['item']
+        self.assertEqual(item['owner_wait']['for_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(item['owner_wait']['for'], 'Alex')
+        self.assertTrue(item['derived']['waiting_on_you'])
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['status'], 'waiting_on_owner')
+        self.assertTrue(self.board('show', 'work', '--viewer', 'alphalogin')['item']['derived']['waiting_on_you'])
+        self.assertFalse(self.board('show', 'work', '--viewer', 'Other')['item']['derived']['waiting_on_you'])
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        wait = data['items']['work']['owner_wait']
+        self.assertEqual(wait['for'], 'ALPHALOGIN')
+        del wait['for_identity']
+        data['items']['work']['activity'][0]['text'] = 'Waiting on AlphaLogin: Verify result'
+        path.write_text(json.dumps(data))
+        projected = self.board('show', 'work')['item']
+        self.assertTrue(projected['derived']['waiting_on_you'])
+        self.assertEqual(projected['owner_wait']['for'], 'Alex')
+        self.assertEqual(projected['activity'][0]['text'], 'Waiting on Alex: Verify result')
+        before = path.read_bytes()
+        error = self.rejected('waiting', 'work', '--for', 'Other', '--reason', 'Verify result')
+        self.assertIn('Valid names: Alex, AlphaLogin', error)
+        self.assertIn('confirm creating an outside person', error)
+        self.assertEqual(path.read_bytes(), before)
+        wait['for'] = 'Other'
+        path.write_text(json.dumps(data))
+        self.assertIn('unknown_wait_recipient', {row['code'] for row in self.board('lint')['findings']})
+
+    def test_owner_alias_linked_question_can_start_discussion(self):
+        overlay = self.repo/'agent-kit.toml'
+        overlay.write_text(overlay.read_text()+'\n[work_board]\nowner_aliases = ["AlphaLogin"]\n')
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Review the approach?')['question']['id']
+        item = self.board('waiting', 'work', '--question', question, '--for', 'AlphaLogin',
+                          '--reason', 'Review the approach')['item']
+        payload = json.dumps({'by': 'Alex', 'delivery_plan': [
+            {'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+             'title': 'Orchestrator', 'message': 'Discuss the approach.'},
+        ]})
+        discussion = self.board('discuss', 'work', question, '--payload-stdin',
+                                '--repository-key', item['repository_key'],
+                                '--if-updated-at', item['updated_at'], input=payload)['question']
+        self.assertEqual(discussion['id'], question)
+        self.assertIsNone(discussion['answer'])
+
+    def test_outside_wait_rejects_contact_handles_without_writing(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        path = self.state_file()
+        before = path.read_bytes()
+        for handle in ('partner@example.test', '@partner', '+1 (555) 010-1234'):
+            with self.subTest(handle=handle):
+                error = self.rejected('waiting', 'work', '--waiting-on', handle, '--check-in', '1d',
+                                      '--reason', 'Check availability')
+                self.assertIn('display name', error)
+                self.assertNotIn(handle, error)
+                self.assertEqual(path.read_bytes(), before)
 
     def test_owner_waits_project_independent_open_questions(self):
         self.board('add', 'Two decisions')
@@ -1378,6 +1526,7 @@ esac
              'for': 'Alex', 'since': new_ask['with_owner_at']},
         ])
         self.assertEqual(self.board('show', 'work')['item']['status'], 'waiting_on_owner')
+        self.board('waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Choose scope')
         vendor = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')['item']['owner_wait']
         self.assertEqual([wait for wait in release()['owner_waits'] if 'question_id' not in wait],
                          [{'deliverable': 'work', **vendor}])
@@ -1675,6 +1824,9 @@ elif verb == 'logs':
         finding, = [row for row in self.board('lint')['findings'] if row['code'] == 'parked_for_owner']
         self.assertEqual(finding['goal_id'], 'example')
         self.assertFalse(any('board ask' in fix for fix in finding['fixes']))
+        self.board('waiting', 'work', '--question', question['id'], '--reason', 'Approve this')
+        self.board('answer', 'work', question['id'], '--text', 'Proceed')
+        self.assertNotIn('parked_for_owner', {row['code'] for row in self.board('lint')['findings']})
 
     def test_lint_does_not_ask_for_existing_owner_question(self):
         self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Owner to approve the plan')
@@ -1749,7 +1901,9 @@ elif verb == 'logs':
         machine = config/'machine.toml'
         machine.write_text('[work_board]\nowner_name = "Machine Owner"\n')
         self.board('add', 'Review work')
-        waiting = self.board('waiting', '--for', 'Machine Owner', '--reason', 'Check the result')['item']
+        self.board('waiting', '--reason', 'Check the result')
+        self.set_legacy_wait_recipient('work', 'Machine Owner')
+        waiting = self.board('show', 'work')['item']
         self.assertTrue(waiting['derived']['waiting_on_you'])
         local = self.board('list')
         key = local['repository_key']
@@ -1783,7 +1937,8 @@ elif verb == 'logs':
 
     def test_global_default_viewer_refreshes_overlay_owner_read_only(self):
         self.board('add', 'Review work')
-        self.board('waiting', '--for', 'Release Owner', '--reason', 'Check the result')
+        self.board('waiting', '--reason', 'Check the result')
+        self.set_legacy_wait_recipient('work', 'Release Owner')
         path = self.state_file()
         saved = path.read_bytes()
         key = self.board('identity')['repository_key']
@@ -2581,7 +2736,7 @@ elif verb == 'logs':
         self.assertTrue(age(8)['stale'])
         self.board('start', '--next', 'Review')
         self.assertTrue(age(2)['stale'])
-        self.board('waiting', '--for', 'Casey', '--reason', 'Approve')
+        self.board('waiting', '--reason', 'Approve')
         self.assertTrue(age(2)['overdue'])
         self.assertFalse(age(2)['stale'])
         self.board('done')

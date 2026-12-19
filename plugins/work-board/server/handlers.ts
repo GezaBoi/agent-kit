@@ -22,6 +22,7 @@ import {
 } from "../shared/board";
 import { choiceNeedsNote, discussionContext, ownerWaitDiscussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
+import { boardVersionsRpc } from "../shared/versions";
 import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
@@ -187,6 +188,8 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     return { repositories: routeRepositories(repositories, locations),
       workspaces: deliverable ? undefined : workspaces, ownerTimezone: cli.ownerTimezone };
   });
+
+  server.handle(boardVersionsRpc, async () => (await BoardCli.forRequest()).versions());
 
   server.handle(boardFileRpc, async (input, { paseo }) => {
     const cli = await BoardCli.forRequest();

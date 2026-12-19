@@ -4,6 +4,12 @@ from datetime import datetime, timedelta
 import re
 
 
+def valid_person_name(value):
+    return (0 < len(value) <= 256 and not any(c in value for c in '@\0\n\r')
+            and not re.search(r'[a-z][a-z0-9+.-]*://|\b(?:mailto|tel|sip):', value, re.I)
+            and not re.fullmatch(r'[+\d ().-]+', value))
+
+
 def interval(value):
     match = re.fullmatch(r'([1-9][0-9]{0,4})([hmwd])', value)
     if not match:
@@ -34,6 +40,8 @@ def active(row):
 def start(row, person, seconds, reason, stamp):
     from .board_store import iso
 
+    if not valid_person_name(person):
+        raise ValueError('outside person requires a display name without contact details')
     row['outside_wait'] = {'person': person, 'reason': reason, 'since': stamp, 'interval_seconds': seconds,
                            'next_check_in_at': iso(datetime.fromisoformat(stamp) + timedelta(seconds=seconds))}
     if 'id' in row:
