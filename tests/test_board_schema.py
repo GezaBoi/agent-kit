@@ -19,6 +19,20 @@ class BoardSchemaTest(test_board.BoardTest):
                      'BoardClaim', 'IdentityRef', 'ListResult', 'ShowResult', 'GoalListResult'):
             self.assertIn(name, schema['$defs'])
 
+    def test_relayed_answer_provenance_is_optional_and_validated(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        validator = Validator(json.loads(path.read_text()))
+        answer = {'text': 'Yes', 'by': 'Owner', 'at': '2026-01-02T03:04:05Z'}
+        validator.validate(answer, 'BoardAnswer')
+        relayed = {
+            **answer,
+            'answered_by': {'kind': 'person', 'id': 'person-alpha'},
+            'recorded_by': {'kind': 'agent', 'id': 'machine-alpha'},
+            'source': {'channel': 'work-board-server', 'message_ref': 'a' * 64},
+        }
+        validator.validate(relayed, 'BoardAnswer')
+        with self.assertRaises(InvalidValue):
+            validator.validate({**relayed, 'source': {'channel': 'work-board-server'}}, 'BoardAnswer')
 
     def checked(self, definition, *args, **kwargs):
         result = self.board(*args, **kwargs)

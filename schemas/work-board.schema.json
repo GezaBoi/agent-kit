@@ -536,6 +536,14 @@
         "at"
       ]
     },
+    "RelayedAnswerSource": {
+      "type": "object",
+      "properties": {
+        "channel": { "type": "string" },
+        "message_ref": { "type": "string" }
+      },
+      "required": ["channel", "message_ref"]
+    },
     "BoardAnswer": {
       "type": "object",
       "properties": {
@@ -565,6 +573,15 @@
         },
         "by_identity": {
           "$ref": "#/$defs/IdentityRef"
+        },
+        "answered_by": {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        "recorded_by": {
+          "$ref": "#/$defs/IdentityRef"
+        },
+        "source": {
+          "$ref": "#/$defs/RelayedAnswerSource"
         }
       },
       "propertyNames": {
