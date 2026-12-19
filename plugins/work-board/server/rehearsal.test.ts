@@ -198,6 +198,39 @@ test("global goals batch checkout validation and use no per-goal Paseo reads", a
   assert.equal(argv.filter((arg) => arg === "identity").length, 0);
 });
 
+test("a CLI ask routed directly to the owner counts on the project board and goal card", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "start", "work", "--next", "Prepare the release");
+  f.cli(f.repo, "ask", "work", "Should we ship the release?", "--id", "q-release", "--by", "reviewer",
+    "--headline", "Ship the release?", "--choice", "Ship", "--choice", "Wait",
+    "--recommend-choice", "1", "--choice-consequence", "1=Publish the candidate", "--with-owner");
+
+  const scope = { kind: "project", projectId: "project" } as const;
+  const load = async () => {
+    const { repositories } = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
+    const project = goalOverview(repositories, Date.now());
+    const row = project.groups.flatMap(({ rows }) => rows).find(({ goal }) => goal.id === "release")!;
+    return { project, row };
+  };
+  const { project, row } = await load();
+  const [item] = row.goal.deliverables;
+  assert.equal(item.status, "in_progress");
+  assert.equal(item.owner_wait, null);
+  assert.deepEqual(project.waiting.map(({ question }) => question?.id), ["q-release"]);
+  assert.deepEqual(row.asks.map(({ question }) => question?.id), ["q-release"]);
+  assert.deepEqual(item.questions.map(({ id, state }) => [id, state]), [
+    ["q-rate", "open"], ["q-release", "with_owner"],
+  ]);
+
+  f.cli(f.repo, "answer", "work", "q-release", "--text", "Ship", "--by", "Casey");
+  const answered = await load();
+  assert.equal(answered.project.waiting.length, 0);
+  assert.equal(answered.row.asks.length, 0);
+});
+
 test("goal progress uses linked deliverables and routes each design wait once", async (t) => {
   const { goalAsks, goalProgress, goalStatusLabel, readyToClose } = await import("../client/goal-data");
   const { deliverableProgress } = await import("../client/deliverable-data");
@@ -228,7 +261,7 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   assert.deepEqual(goalProgress(goal, asks).groups.map(({ state, steps }) =>
     [state, steps.map(({ step }) => step.text)]), [
     ["Needs you", ["Review the design"]],
-    ["Underway", ["Write the guide"]],
+    ["Needs an owner", ["Write the guide"]],
     ["Not started", ["Announce the change"]],
   ]);
   assert.equal(readyToClose(goal), false);
@@ -248,6 +281,17 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   assert.equal(goalStatusLabel(completed.goal), "Ready to close");
   f.cli(f.repo, "goal", "done", "release", "--as-owner");
   assert.equal(goalStatusLabel((await load()).goal), "Done");
+});
+
+test("typed wait details stay with their own blocker in a mixed list", async (t) => {
+  const { deliverableProgress } = await import("../client/deliverable-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "block", "work", "--wait-kind", "ci", "--reason", "Verify the build");
+  f.cli(f.repo, "block", "work", "--reason", "Unrelated blocker");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const progress = deliverableProgress(item);
+  assert.equal(progress.label, "Waiting on CI");
+  assert.equal(progress.reason?.text, "Verify the build");
 });
 
 test("deliverable summaries derive milestones, unblockers and verified agent work", async (t) => {
@@ -309,7 +353,7 @@ test("deliverable summaries derive milestones, unblockers and verified agent wor
   f.cli(f.repo, "waiting", "work", "--waiting-on", "Release lead", "--check-in", "1d", "--reason", "Confirm the guide can ship");
   const waiting = deliverableProgress(await read());
   assert.equal(waiting.reason?.text, "Confirm the guide can ship");
-  assert.equal(waiting.label, "Waiting on others");
+  assert.equal(waiting.label, "Waiting on Release lead");
   f.cli(f.repo, "block", "work", "--text", "The sample fails to install");
   const blocked = deliverableProgress(await read());
   assert.equal(blocked.label, "Blocked");
@@ -344,8 +388,6 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
   f.cli(f.repo, "waiting", "external", "--waiting-on", "Vendor", "--check-in", "1d", "--reason", "Review");
-  f.cli(f.repo, "outside-answer", "external", "--text", "Reviewed");
-  f.cli(f.repo, "waiting", "external", "--for", "Vendor", "--reason", "Sign");
   f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
   f.cli(f.foreign, "with-owner", "work", "q-rate");
   const { repositories } = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
@@ -357,7 +399,8 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
     [question, "Approve the release notes", "Approve timing?", "Review the sketch", "Foreign ask"]);
   const active = model.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(active.goal.status, "active");
-  assert.equal(goalStatusLabel(active.goal), "Active");
+  const activeSummary = "1 waiting on Vendor · 2 waiting on Casey · 3 need an owner";
+  assert.equal(goalStatusLabel(active.goal), activeSummary);
   assert.equal(active.asks.length, 4);
   assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 5);
   const first = model.waiting[0];
@@ -381,14 +424,18 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const updated = goalOverview(refreshed.repositories, Date.now());
   assert.deepEqual(updated.waiting.map(({ text }) => text), ["Approve the release notes", "Foreign ask"]);
   const reviewed = updated.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
-  assert.equal(goalStatusLabel(reviewed.goal), "In review");
+  assert.equal(reviewed.goal.status, "active");
+  assert.equal(reviewed.goal.live_running_status, "in_review");
+  const reviewedSummary = goalStatusLabel(reviewed.goal).split(" · ");
+  assert.ok(reviewedSummary.includes("1 waiting on Vendor"));
+  assert.ok(reviewedSummary.includes("1 waiting on Casey"));
   assert.equal(reviewed.asks.length, 1);
 
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
     updated_at: new Date(now).toISOString(), deliverables: [], owner_waits: [], wait_since: null };
   const old = { ...recent, id: "old", done_at: new Date(now - 7 * 86_400_000).toISOString() };
   const savedReview = { ...active.goal, id: "saved-review", running_status: "in_review" as const,
-    live_running_status: null, deliverables: [{
+    waiting_reasons: undefined, needs_owner_count: undefined, live_running_status: null, deliverables: [{
     ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
   }], owner_waits: [], wait_since: null };
   assert.equal(goalStatusLabel(savedReview), "Active");
@@ -397,7 +444,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const blocked = { ...idle, id: "blocked", status: "blocked" as const };
   const many = Array.from({ length: 10 }, (_, index) => ({ ...idle, id: `idle-${index}` }));
   const sections = goalOverview([{ ...local, goals: [...many, idle, blocked, recent, old, review, active.goal] }], now);
-  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)), ["Active", "In review", "Blocked"]);
+  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)), [activeSummary, "In review", "Blocked"]);
   assert.equal(sections.groups[0].rows.length, 14);
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });
@@ -1591,6 +1638,10 @@ test("outside waits stay visible in compact Queue data and reject owner actions"
   ]);
   assert.equal(attention.waiting, 1);
   assert.equal(attention.projects.filter(({ waiting, outside }) => waiting === 0 && outside === 1).length, 1);
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), {
+    workspaces: [{ workspaceId: "linked", count: 1 }, { workspaceId: "main", count: 1 }],
+    next_activation: projection.outside[0].wait.next_check_in_at,
+  });
   const question = projection.outside[1].question!;
   assert.ok(question.global_id);
   assert.ok(question.origin_host);
@@ -2326,10 +2377,11 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   const labels = goalLabelsByDeliverable(scoped.repositories);
   assert.deepEqual(labels.get(`${repositoryKey}/work`), labels.get(`${repositoryKey}/second`));
   const goalLabel = labels.get(`${repositoryKey}/work`);
+  assert.equal(group.needs_owner_count, 1);
   assert.equal(goalLabel?.title, group.title);
   assert.equal(goalLabel?.goalId, group.id);
   assert.equal(goalLabel?.repositoryKey, repositoryKey);
-  assert.match(goalLabel?.status ?? "", /^Scheduled/);
+  assert.match(goalLabel?.status ?? "", /^Scheduled · .+ · 1 needs an owner$/);
   const { repositories } = await f.rpc(boardListRpc, { scope });
   const queue = projectQueue(repositories, labels);
   assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));
@@ -2468,25 +2520,31 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
   f.directory.pop();
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  const beforeFallback = (await readFile(f.argvLog, "utf8")).length;
   await writeFile(join(f.bin, "agent-kit"), [
     "#!/bin/sh",
     "printf '%s\\0' \"$@\" >> \"$WORK_BOARD_TEST_ARGV\"",
-    'case "$4:$5" in',
-    "  --queue:*) printf '\\nagent-kit board: error: unrecognized arguments: --queue\\n' >&2; exit 2 ;;",
-    "  *:--include-outside-check-ins) exit 2 ;;",
-    "esac",
+    'if [ "$5" = "--include-outside-check-ins" ]; then',
+    "  printf '\\nagent-kit board: error: unrecognized arguments: --include-outside-check-ins\\n' >&2",
+    "  exit 2",
+    "fi",
+    'if [ "$4" = "--queue" ]; then',
+    "  printf '\\nagent-kit board: error: unrecognized arguments: --queue\\n' >&2",
+    "  exit 2",
+    "fi",
     'exec "$WORK_BOARD_TEST_CLI" "$@"',
     "",
   ].join("\n"));
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  const fallbackArgs = (await readFile(f.argvLog, "utf8")).slice(beforeFallback).split("\0");
+  assert.equal(fallbackArgs.filter((arg) => arg === "--attention-counts").length, 2);
   const cli = await BoardCli.forRequest();
   const legacyList = await cli.listAll();
-  const beforeLegacyRequests = (await readFile(f.argvLog, "utf8")).length;
+  const beforeQueueFallback = (await readFile(f.argvLog, "utf8")).length;
   assert.deepEqual(await cli.listAll(undefined, true), legacyList);
-  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
-  const legacyArgs = (await readFile(f.argvLog, "utf8")).slice(beforeLegacyRequests).split("\0");
-  assert.equal(legacyArgs.filter((arg) => arg === "--queue").length, 1);
-  assert.equal(legacyArgs.filter((arg) => arg === "--attention-counts").length, 1);
-  assert.ok(!legacyArgs.includes("--include-outside-check-ins"));
+  const queueFallbackArgs = (await readFile(f.argvLog, "utf8")).slice(beforeQueueFallback).split("\0");
+  assert.equal(queueFallbackArgs.filter((arg) => arg === "--all").length, 2);
+  assert.equal(queueFallbackArgs.filter((arg) => arg === "--queue").length, 1);
   assert.deepEqual(f.messages, []);
 });
 

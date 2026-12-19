@@ -15,5 +15,5 @@ export function useQueueSource(hostId: string) {
   const snapshot = online ? directory.snapshot : offlineSnapshot;
   const live = useSyncExternalStore(online ? directory.subscribe : subscribeOffline, snapshot, snapshot);
   const board = useBoardList(hostId, globalQueueScope, undefined, { queue: true, enabled: online });
-  return { board, directory, live, online, ...queueSourceModel(board.data, live, online) };
+  return { board, directory, live, online, ...queueSourceModel(board.data, live, online, board.dataUpdatedAt || Date.now()) };
 }

@@ -31,7 +31,7 @@ type CheckoutIdentity = {
   checkoutRoot: string | null;
   isMainWorktree: boolean | null;
 };
-class UnknownQueueFlag extends Error {}
+class UnsupportedListFlag extends Error {}
 export class MirrorFeedbackWithdrawn extends Error {}
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
@@ -290,9 +290,9 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
-    allowQueueFallback = false,
+    fallbackFlag?: string,
   ): Promise<z.output<Schema>> {
-    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, allowQueueFallback);
+    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, fallbackFlag);
   }
 
   private async runJson<Schema extends z.ZodType>(
@@ -301,7 +301,7 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
-    allowQueueFallback = false,
+    fallbackFlag?: string,
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
     return runBoardProcess(async () => {
@@ -327,9 +327,9 @@ export class BoardCli {
             (args[1] === "answer" || (args[1] === "server" && args[3] === "resend"))) {
           throw new MirrorFeedbackWithdrawn("The mock-up feedback was withdrawn.");
         }
-        if (allowQueueFallback && rejected.code === 2 && typeof rejected.stderr === "string"
-          && rejected.stderr.trimEnd().endsWith("\nagent-kit board: error: unrecognized arguments: --queue")) {
-          throw new UnknownQueueFlag();
+        if (fallbackFlag && rejected.code === 2 && typeof rejected.stderr === "string"
+          && rejected.stderr.trimEnd().endsWith(`\nagent-kit board: error: unrecognized arguments: ${fallbackFlag}`)) {
+          throw new UnsupportedListFlag();
         }
         // CLI errors can contain private paths or input.
         throw new Error(failure);
@@ -421,17 +421,24 @@ export class BoardCli {
     const failure = "Could not read the work board.";
     if (queue) {
       try {
-        return await this.run(homedir(), [...args, "--queue"], schema, failure, undefined, true);
+        return await this.run(homedir(), [...args, "--queue"], schema, failure, undefined, "--queue");
       } catch (error) {
-        if (!(error instanceof UnknownQueueFlag)) throw error;
+        if (!(error instanceof UnsupportedListFlag)) throw error;
       }
     }
     return this.run(homedir(), args, schema, failure);
   }
 
-  attentionCounts() {
-    return this.run(homedir(), ["list", "--all", "--attention-counts"],
-      attentionResultSchema, "Could not read Work Board attention counts.");
+  async attentionCounts() {
+    const args = ["list", "--all", "--attention-counts"];
+    const checkIns = "--include-outside-check-ins";
+    const failure = "Could not read Work Board attention counts.";
+    try {
+      return await this.run(homedir(), [...args, checkIns], attentionResultSchema, failure, undefined, checkIns);
+    } catch (error) {
+      if (!(error instanceof UnsupportedListFlag)) throw error;
+    }
+    return this.run(homedir(), args, attentionResultSchema, failure);
   }
 
   list(cwd: string, deliverable?: string) {
@@ -568,6 +575,11 @@ export class BoardCli {
 
   queueAction(cwd: string, action: RpcInput<typeof boardQueueActionRpc>) {
     const guard = ["--repository-key", action.repositoryKey, "--if-updated-at", action.revision];
+    if (action.kind === "outside-check-in") {
+      return this.run(cwd, ["outside-check-in", action.deliverable, ...guard, "--if-check-in-at", action.checkInAt,
+        ...(action.questionId ? ["--question", action.questionId] : []), ...(action.later ? ["--later"] : [])],
+      itemResult, "Could not update the outside check-in. Refresh Queue and check the card.");
+    }
     const target = action.kind === "defer-question" ? ["--question", action.questionId]
       : ["--if-owner-wait-since", action.waitSince];
     const args = action.kind === "done" ? ["done"] : ["defer", "--not-before", action.notBefore];

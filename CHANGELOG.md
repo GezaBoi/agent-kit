@@ -5,6 +5,12 @@
 - Record optional actor, recorder and source provenance on answers relayed from the Work Board server.
 - Publish declared raster and HTML mock-ups with linked Work Boards and relay comments and pins through the existing answer delivery path.
 
+# 0.9.21
+
+- Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.
+- Route a new Work Board question directly to the owner with `board ask --with-owner`.
+- Keep manual sync writes in the requested Git checkout, including temporary and Paseo-linked worktrees. Keep doctor read-only when launched from a vendored kit.
+
 # 0.9.20
 
 - Add the Work Board server with verified sign-in and board import and export.

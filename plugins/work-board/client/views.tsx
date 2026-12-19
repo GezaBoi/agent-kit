@@ -35,6 +35,10 @@ export function scopedTarget(repo: Pick<Repository, "projectId" | "repository_ke
 export function statusLabel(item: BoardItem) {
   if (item.superseded) return "Superseded";
   if (item.derived.answered_wait && !item.blockers.length) return "Answered, agent to act";
+  const wait = item.derived.wait_reasons?.[0];
+  if (wait?.kind === "legacy") return statusNames.blocked;
+  if (wait) return `Waiting on ${wait.subject}`;
+  if (item.derived.needs_owner) return "Needs an owner";
   return item.status === "waiting_on_owner" && item.owner_wait?.derived?.scheduled ? "Later" : statusNames[item.status];
 }
 
@@ -202,6 +206,7 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
   const [width, setWidth] = useState(0);
   const [showReplacementQuestion, setShowReplacementQuestion] = useState(false);
   const progress = deliverableProgress(item);
+  const waits = item.derived.wait_reasons ?? [];
   const owner = useAgentName(item.owner, item.role, item.owner ? "Deliverable owner" : "Unassigned", repo.project_owner);
   const about = deliverableAbout(item);
   const next = item.next !== progress.reason?.text ? deliverableNextCopy(item) : undefined;
@@ -209,7 +214,7 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
   const lifecycleTone = progress.attention === "Blocked" ? "danger"
     : item.superseded || progress.attention === "Answered, agent to act" ? "muted"
     : progress.attention ? "warning" : progress.stage === "Approved" || progress.stage === "Done" ? "success" : "muted";
-  const stageLabel = progress.attention && progress.stage ? `${progress.stage} · ${progress.attention}` : progress.label;
+  const stageLabel = progress.attention && progress.stage ? `${progress.stage} · ${progress.label}` : progress.label;
   const threads = questionThreads(item.questions);
   const answeredAt = progress.attention === "Answered, agent to act"
     ? item.questions.find(({ id }) => id === item.derived.answered_wait)?.answer?.at : undefined;
@@ -249,7 +254,13 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
           month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
         })}</Copy>}
       </Card>}
-      <Copy tone="muted">{owner}</Copy>
+      <Copy tone={item.derived.needs_owner ? "warning" : "muted"}>{item.derived.needs_owner ? "Needs an owner" : owner}</Copy>
+      {waits.map(({ kind, subject, since, next_check_in_at: deadline }) => <Copy
+        key={`${kind}/${subject}/${since}`} tone="muted">
+        {waits.length > 1 ? `Next check for ${subject} ` : "Next check "}{new Date(deadline).toLocaleString(undefined, {
+          month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+        })}
+      </Copy>)}
       {compact || !progress.stage ? <View style={styles.row}><Chip tone={lifecycleTone}>{stageLabel}</Chip></View>
         : <View accessibilityLabel="Deliverable lifecycle" style={styles.row}>
           {lifecycle.map((stage) => stage === progress.stage

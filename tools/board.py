@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, preview
+from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, board_waits, preview
 from . import board_export, board_server, board_server_answer
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
@@ -178,7 +178,7 @@ def actor_context(args):
     if by:
         args.actor_identity = ({'kind': 'agent', 'id': caller_id} if by == caller_id
                                else store.owner_identity(by))
-    if not by and args.verb in ('answer', 'claim', 'resume'):
+    if not by and args.verb in ('answer', 'claim', 'resume', 'outside-check-in'):
         by = args.project_owner
         args.actor_identity = {'kind': 'owner', 'name': by}
     return by, owner_id, role, deliverable
@@ -234,8 +234,9 @@ def block(item, args, stamp, by):
                               'by': args.actor_identity or {'kind': 'owner', 'name': args.project_owner}}
         return 'Superseded: ' + args.text, {}
     transition(item, 'blocked', stamp)
-    item['blockers'].append({'text': args.text, 'severity': args.severity, 'since': stamp})
-    return 'Blocked: '+args.text, {}
+    blocker = board_waits.new_blocker(args, stamp)
+    item['blockers'].append(blocker)
+    return f"Waiting on {board_waits.blocker_subject(blocker)} · {args.text}", {}
 
 
 def waiting(item, args, stamp, by):
@@ -250,7 +251,7 @@ def waiting(item, args, stamp, by):
             raise ValueError('waiting requires --reason for a new standalone outside wait')
         if replaces_owner_wait:
             transition(item, 'in_progress', stamp)
-        board_outside.start(target, args.waiting_on, args.check_in, reason, stamp)
+        board_outside.start(target, args.waiting_on, args.check_in, reason, stamp, args.preview_repository)
         return 'Waiting on '+args.waiting_on+': '+reason, {'question': target} if args.question else {}
     has_design_url = args.design_url is not None
     has_design_workspace = args.design_workspace is not None
@@ -275,9 +276,14 @@ def waiting(item, args, stamp, by):
                                                                      'question': args.question})
         question['preview'] = {'port': urlsplit(args.design_url).port or 443}
     transition(item, 'waiting_on_owner', stamp)
+    interval = args.check_in or board_waits.DEFAULT_CHECK_IN
+    active_from = max(stamp, args.schedule.get('not_before', stamp))
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'for_identity': args.wait_identity,
                           'reason': args.reason,
-                          'since': stamp, **args.schedule}
+                          'since': stamp, 'interval_seconds': interval,
+                          'next_check_in_at': board_waits.deadline(active_from, interval), **args.schedule}
+    if args.check_in is None:
+        item['owner_wait']['default_check_in'] = True
     if args.question:
         item['owner_wait']['question_id'] = args.question
     if args.pr:
@@ -313,7 +319,9 @@ def defer(item, args, stamp, by):
         return 'Deferred '+question['id'], {'question': question}
     if item['owner_wait'] is None:
         transition(item, 'waiting_on_owner', stamp)
-    item['owner_wait'] = {**args.current_wait, **args.schedule}
+    interval = args.current_wait.get('interval_seconds', board_waits.DEFAULT_CHECK_IN)
+    item['owner_wait'] = {**args.current_wait, **args.schedule,
+                          'next_check_in_at': board_waits.deadline(args.schedule['not_before'], interval)}
     return 'Deferred owner wait', {}
 
 
@@ -404,13 +412,16 @@ def new_question(identifier, text, by, stamp, owner, **fields):
     return question
 
 
-def ask(item, args, stamp, by):
+def ask(item, args, stamp, by, *, with_owner=False):
     if not by or not agent_id(by):
         raise ValueError('asking requires PASEO_AGENT_ID or --by with an agent ID')
     identifier = unique_id(item['questions'], args.id or next_id(item['questions'], 'q-'), 'question')
     question = new_question(identifier, args.text, agent_id(by), stamp, args.project_owner,
                             choices=list(dict.fromkeys(args.choice)),
                             free_text_allowed=args.free_text or not args.choice, **args.schedule)
+    if with_owner:
+        require_active(item)
+        question.update(seen_at=stamp, with_owner_at=stamp)
     if headline := getattr(args, 'headline', None):
         question['headline'] = headline
     if blocks := getattr(args, 'blocks', None):
@@ -454,7 +465,7 @@ def ask(item, args, stamp, by):
             transition(item, 'in_progress', stamp)
     if waiting_on := getattr(args, 'waiting_on', None):
         require_active(item)
-        board_outside.start(question, waiting_on, args.check_in, question['text'], stamp)
+        board_outside.start(question, waiting_on, args.check_in, question['text'], stamp, args.preview_repository)
     if preview_port is not None:
         require_active(item)
         share = preview.share_locked(args.preview_path, args.preview_entries, preview_port,
@@ -467,7 +478,12 @@ def ask(item, args, stamp, by):
         extras['preview'] = share
     warn_duplicate_question(item, question)
     item['questions'].append(question)
-    return 'Asked '+identifier+': '+args.text, extras
+    verb = 'Routed to owner ' if with_owner else 'Asked '
+    return verb+identifier+': '+args.text, extras
+
+
+def ask_from_cli(item, args, stamp, by):
+    return ask(item, args, stamp, by, with_owner=args.with_owner)
 
 
 def triage_question(item, args, stamp, by):
@@ -610,25 +626,85 @@ def require_owner_question(question):
         raise ValueError('question is waiting on an outside person; record the outside answer first')
 
 
+def person_request(item, args, stamp, by):
+    require_active(item)
+    if not by or not agent_id(by):
+        raise ValueError('requesting an outside person requires an agent ID')
+    if not board_outside.valid_person_name(args.person):
+        raise ValueError('outside person requires a display name without contact details')
+    if store.owner_recipient(args.person, args.repository) or args.person.casefold() in args.known_people:
+        raise ValueError('person already has a name on this board')
+    existing = next((row for row in item['questions']
+                     if (row.get('outside_person_request') or '').casefold() == args.person.casefold()
+                     and store.question_state(row) in store.OPEN_QUESTIONS), None)
+    if existing is not None:
+        return None, {'question': existing}
+    headline = 'Create outside person?'
+    question = new_question(next_id(item['questions'], 'q-'), f'Add {args.person} as an outside person on this board?',
+                            by, stamp, args.project_owner, headline=headline, choices=['Create', 'Decline'],
+                            free_text_allowed=False, outside_person_request=args.person)
+    item['questions'].append(question)
+    return 'Requested owner confirmation for an outside person', {'question': question}
+
+
+def person_confirm(item, args, stamp, by):
+    question = find(item['questions'], args.question_id, 'question')
+    person = question.get('outside_person_request')
+    answer = question.get('answer')
+    if (not person or not board_outside.valid_person_name(person) or store.owner_recipient(person, args.repository)
+            or not question.get('with_owner_at')
+            or not answer or answer.get('text') != 'Create' or answer.get('other')
+            or not store.owner_recipient(answer['by'], args.repository)
+            or (answer.get('by_identity') or {}).get('kind') in {'agent', 'role'}):
+        raise ValueError('this request requires a recorded Create answer from the project owner')
+    people = args.repository.setdefault('outside_people', [])
+    if any(row['name'].casefold() == person.casefold() for row in people):
+        return None, {'question': question}
+    if question.get('resolution'):
+        raise ValueError('the outside-person request was already closed')
+    people.append({'name': person, 'id': store.outside_person_id(person, args.preview_repository)})
+    question['resolution'] = {'note': 'Outside person registered with the owner’s approval', 'at': stamp}
+    return 'Created outside person', {'question': question}
+
+
+def outside_check_in(item, args, stamp, by):
+    require_active(item)
+    target = unanswered_question(item, args.question) if args.question else item
+    wait = board_outside.active(target)
+    if not wait or wait['next_check_in_at'] != args.if_check_in_at:
+        raise ValueError('outside check-in changed; refresh the board before acting')
+    if board_outside.date(wait['next_check_in_at']) > board_outside.date(stamp):
+        raise ValueError('outside check-in is not due')
+    interval = board_waits.DEFAULT_CHECK_IN if args.later else wait['interval_seconds']
+    wait['next_check_in_at'] = board_waits.deadline(stamp, interval)
+    if args.later:
+        return 'Postponed outside check-in by one day', {}
+    wait['last_check_in'] = {'at': stamp, 'status': 'followed_up', 'by': args.actor_identity}
+    return 'Recorded outside check-in', {}
+
+
 def outside_answer(item, args, stamp, by):
     require_active(item)
     target = unanswered_question(item, args.question_id) if args.question_id else item
     wait = board_outside.active(target)
     if not wait:
         raise ValueError('no active outside wait')
+    person = board_outside.person_label(wait)
     additional_question = args.handoff and not args.question_id and item['owner_wait']
     if additional_question:
         asker = agent_id(by or item['owner'] or '')
         if not asker or not store.AGENT_ID.fullmatch(asker):
             raise ValueError('handing off an additional owner question requires an agent ID')
-    board_outside.answer(target, wait, args.text, by or args.project_owner, stamp)
+    actor = by or args.project_owner
+    identity = args.actor_identity or {'kind': 'owner', 'name': actor}
+    board_outside.answer(target, wait, args.text, actor, stamp, identity, args.preview_repository)
     if args.question_id:
         if args.handoff:
             target.setdefault('seen_at', stamp)
             target['with_owner_at'] = stamp
             target['recipient_identity'] = {'kind': 'owner', 'name': args.project_owner}
         else:
-            target['resolution'] = {'note': 'Outside answer received from '+wait['person'], 'at': stamp}
+            target['resolution'] = {'note': 'Outside answer received from '+person, 'at': stamp}
     elif additional_question:
         target = new_question(next_id(item['questions'], 'q-'), wait['reason'], asker, stamp, args.project_owner,
                               choices=[], free_text_allowed=True, seen_at=stamp, with_owner_at=stamp,
@@ -636,8 +712,9 @@ def outside_answer(item, args, stamp, by):
         item['questions'].append(target)
     elif args.handoff:
         transition(item, 'waiting_on_owner', stamp)
-        item['owner_wait'] = {'for': args.project_owner, 'reason': wait['reason'], 'since': stamp}
-    return 'Recorded outside answer from '+wait['person'], {'question': target} if args.question_id or additional_question else {}
+        item['owner_wait'] = {'for': args.project_owner, 'reason': wait['reason'], 'since': stamp,
+                              'for_identity': {'kind': 'owner', 'name': args.project_owner}}
+    return 'Recorded outside answer from '+person, {'question': target} if args.question_id or additional_question else {}
 
 
 def question_note(item, args, stamp, by):
@@ -932,6 +1009,8 @@ def parser():
     projection = listing.add_mutually_exclusive_group()
     projection.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
     projection.add_argument('--queue', action='store_true', help='with --all, return Queue items and recent answer receipts')
+    listing.add_argument('--include-outside-check-ins', action='store_true',
+                         help='with --attention-counts, include due and upcoming outside check-ins')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
     command('identity')
     verbs.add_parser('export', help='emit the complete persisted Work Board as JSON', allow_abbrev=False)
@@ -967,6 +1046,13 @@ def parser():
     blocker = mutation('block', block)
     main_text(blocker, '--reason', '--text', dest='text')
     blocker.add_argument('--severity', type=nonempty, default='normal')
+    blocker.add_argument('--wait-kind', choices=('ci', 'time', 'dependency'))
+    blocker.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
+    blocker.add_argument('--watcher', type=nonempty, metavar='AGENT_ID')
+    dependency = blocker.add_mutually_exclusive_group()
+    dependency.add_argument('--depends-on', type=slug, metavar='DELIVERABLE')
+    dependency.add_argument('--pr', dest='pr_number', type=positive_int, metavar='N')
+    blocker.set_defaults(_blocker_parser=blocker)
     supersession = blocker.add_mutually_exclusive_group()
     supersession.add_argument('--superseded-by', type=slug, metavar='DELIVERABLE')
     supersession.add_argument('--superseded-by-question', type=question_reference, metavar='QUESTION_ID')
@@ -984,6 +1070,10 @@ def parser():
     reference.add_argument('--pr', type=positive_int, metavar='N', help='link a PR in this repository')
     wait.add_argument('--design-url', type=design_review_url, help='loopback or kit-registered tailnet URL for an owner design review')
     wait.add_argument('--design-workspace', type=workspace_id, help='Paseo workspace ID containing the mockup')
+    person = mutation('person-request', person_request)
+    person.add_argument('--name', dest='person', type=one_line, required=True)
+    registration = mutation('person-confirm', person_confirm)
+    registration.add_argument('question_id', type=question_reference)
     finish = mutation('done', done)
     later = mutation('defer', defer)
     defer_target = later.add_mutually_exclusive_group(required=True)
@@ -1053,7 +1143,7 @@ def parser():
     authority.add_argument('--owner-approval', type=nonempty, help='cite the owner approval')
     goal_done.add_argument('--by', type=nonempty, help='orchestrator attribution for --owner-approval')
 
-    question = mutation('ask', ask, implicit_text=True, brief=True)
+    question = mutation('ask', ask_from_cli, implicit_text=True, brief=True)
     main_text(question, '--text', fallback='deliverable')
     question.add_argument('--id', type=question_reference)
     question.add_argument('--preview-port', type=preview.port_number,
@@ -1065,7 +1155,10 @@ def parser():
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--headline', type=one_line, help='short question separate from the full text')
     question.add_argument('--blocks', type=one_line, help='what work is blocked until this question is answered')
-    question.add_argument('--waiting-on', type=one_line, metavar='PERSON')
+    audience = question.add_mutually_exclusive_group()
+    audience.add_argument('--waiting-on', type=one_line, metavar='PERSON')
+    audience.add_argument('--with-owner', action='store_true',
+                          help='route to the project owner without a separate triage step')
     question.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
     question.set_defaults(_outside_parser=question)
     question.add_argument('--recommend-choice', type=positive_int, metavar='N',
@@ -1119,6 +1212,11 @@ def parser():
     main_text(outside_reply, '--text', fallback='question_id',
               help_text='reply text, required for a standalone reply that looks like a question ID')
     outside_reply.add_argument('--handoff', action='store_true', help='send the question or wait back to the owner')
+    check_in = mutation('outside-check-in', outside_check_in)
+    check_in.add_argument('--question', type=question_reference, metavar='QUESTION_ID')
+    check_in.add_argument('--if-check-in-at', required=True, help='require the current outside check-in date')
+    check_in.add_argument('--if-updated-at', required=True, help='require the current deliverable revision')
+    check_in.add_argument('--later', action='store_true', help='postpone for one day without recording a follow-up')
     confirm = mutation('confirm', confirm_question)
     confirm.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     for action in (close, confirm):
@@ -1160,10 +1258,11 @@ def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
     viewer = args.viewer or repo['project_owner']
     queue = getattr(args, 'queue', False)
+    activities = {} if queue else read_agent_activity((item.get('owner') for item in items.values()), include_missing=True)
     merged_wait = None if queue else board_lint.PullRequests(repo['cwd'], repo['repository_key'],
                                                             deadline=args.pr_read_deadline).merged_wait
     projected = (store.project_item(item, repo, timestamp, viewer, discover_design=args.all and not queue,
-                                    merged_wait=merged_wait)
+                                    merged_wait=merged_wait, agent_activity=activities)
                  for item in sorted(matches, key=lambda row: row['deliverable']))
     return {**repo, 'items': list(queue_items(projected, timestamp) if queue else projected)}
 
@@ -1201,7 +1300,7 @@ def queue_items(items, timestamp):
         ])
         yield item
 
-def attention_count(data, viewer, timestamp, repository_matches):
+def attention_count(data, viewer, timestamp, repository_matches, *, include_outside_check_ins=False):
     repo = data['repository']
     count = 0
     next_activation = None
@@ -1211,6 +1310,14 @@ def attention_count(data, viewer, timestamp, repository_matches):
         item = store.project_item(saved, repo, timestamp, viewer, repository_matches=repository_matches)
         count += queue_owner_wait(item)
         count += sum(1 for _ in store.active_owner_questions(item))
+        if include_outside_check_ins and store.owner_recipient(viewer, repo):
+            for _, wait in board_outside.pending(saved):
+                check_in = board_outside.date(wait['next_check_in_at'])
+                if timestamp >= check_in:
+                    count += 1
+                else:
+                    value = wait['next_check_in_at']
+                    next_activation = min(value, next_activation) if next_activation else value
         for row in [item['owner_wait'], *item['questions']]:
             if not row:
                 continue
@@ -1616,8 +1723,9 @@ def mutate(args, directory, root, common, repo):
             goal = data['goals'].get(store.goal_id(item))
             if goal is None:
                 raise ValueError('deliverable has no saved goal; use board goal attach first')
-            guard_workflow_question(data, item, args)
             if args.verb == 'block':
+                if args.depends_on:
+                    board_waits.check_dependency(items, deliverable, args.depends_on)
                 if args.superseded_by:
                     replacement = locate(items, args.superseded_by)
                     if replacement is item:
@@ -1634,14 +1742,25 @@ def mutate(args, directory, root, common, repo):
                     question = find(item['questions'], args.superseded_by_question, 'question')
                     if question['answer'] is None:
                         raise ValueError('the superseding decision must have a recorded answer')
+            if args.verb in ('person-request', 'person-confirm') or (args.verb == 'waiting' and not args.waiting_on):
+                args.repository = data['repository']
+                people = args.repository.get('outside_people', [])
+                args.known_people = store.outside_recipients(items.values(), people)
             if args.verb == 'waiting' and not args.waiting_on:
                 recipient = args.recipient or args.project_owner
-                outside = {} if store.owner_recipient(recipient, repo) else store.outside_recipients(items.values())
+                outside = args.known_people
                 args.wait_identity = store.wait_recipient_identity(recipient, repo, outside)
                 if args.wait_identity is None:
                     names = [args.project_owner, *repo.get('owner_aliases', ()), *sorted(outside.values())]
                     raise ValueError('unknown wait recipient. Valid names: ' + ', '.join(names)
-                                     + '. Ask the project owner to confirm creating an outside person.')
+                                     + '. Use board person-request DELIVERABLE --name NAME to ask the owner to confirm creating an outside person.')
+                if args.wait_identity['kind'] == 'person':
+                    if not args.check_in:
+                        raise ValueError('waiting on an outside person requires --check-in')
+                    if args.schedule or args.pr or args.design_url or args.design_workspace:
+                        raise ValueError('outside waits take a check-in interval without owner scheduling, PR or design options')
+                    args.waiting_on = args.wait_identity['name']
+            guard_workflow_question(data, item, args)
             before = deepcopy(item)
             note, extras = args.handler(item, args, stamp, by)
             triggers_check = args.verb in ('ask', 'waiting', 'answer', 'with-owner', 'withdraw', 'outside-answer')
@@ -1676,8 +1795,8 @@ def mutate(args, directory, root, common, repo):
             store.record_activity(item, note, stamp, by, pr_updated=pr_updated, review_started=review_started)
     if pending_checks:
         launch_question_checks(root, repo['repository_key'])
-    if (args.verb in ('start', 'ask', 'waiting', 'with-owner', 'outside-answer')
-            and reminders_pending({'items': {item['deliverable']: item}}, datetime.fromisoformat(stamp))):
+    if (args.verb in ('add', 'start', 'ask', 'waiting', 'with-owner', 'outside-answer', 'block', 'done', 'defer')
+            and reminders_pending(data, datetime.fromisoformat(stamp))):
         wake_reminders()
     if args.verb in ('answer', 'resolve', 'done', 'withdraw', 'outside-answer') or (args.verb == 'ask' and (args.follow_up or args.supersedes)):
         try:
@@ -1723,6 +1842,11 @@ def display_status(item):
         return 'superseded'
     if item['derived'].get('answered_wait'):
         return 'answered, agent to act'
+    if reasons := item['derived'].get('wait_reasons'):
+        reason = reasons[0]
+        return f"waiting on {reason['subject']} since {reason['since']}, check {reason['next_check_in_at']}"
+    if item['derived'].get('needs_owner'):
+        return 'needs an owner'
     wait = item['owner_wait'] if item['status'] == 'waiting_on_owner' else None
     return display_state(wait, item['status'])
 
@@ -1820,6 +1944,10 @@ def emit(result, as_json, *, show_history=False, brief=False, confirmation=None)
                 status += f" · {goal['parked']['reason']}"
         if count := goal.get('answered_wait_count'):
             status += f' · {count} answered, agent to act'
+        if reasons := goal.get('waiting_reasons'):
+            status = ' · '.join(f"{row['count']} waiting on {row['subject']}" for row in reasons)
+        if count := goal.get('needs_owner_count'):
+            status += f' · {count} needs an owner'
         print(f"{goal['id']}\t{status}\t{goal['title']}")
         if confirmation:
             print(confirmation)
@@ -1887,6 +2015,14 @@ def parse_cli(argv):
         if args.verb == 'answer':
             args._answer_parser.error('unexpected arguments. Supply answer text with --text or --other.')
         cli.error('unrecognized arguments: '+' '.join(extra))
+    if blocker_parser := getattr(args, '_blocker_parser', None):
+        dependency = args.depends_on or args.pr_number
+        if bool(dependency) != (args.wait_kind == 'dependency'):
+            blocker_parser.error('use --wait-kind dependency with --depends-on DELIVERABLE or --pr N')
+        if args.watcher and (args.wait_kind != 'ci' or not agent_id(args.watcher)):
+            blocker_parser.error('--watcher requires --wait-kind ci and a valid agent ID')
+        if (args.superseded_by or args.superseded_by_question) and (args.wait_kind or args.check_in):
+            blocker_parser.error('supersession closes the item and takes no wait kind or check-in')
     if args.verb == 'answer':
         if args.also and args.payload_stdin:
             args._answer_parser.error('bundled answers require CLI answer text and recorded attribution')
@@ -1896,7 +2032,7 @@ def parse_cli(argv):
         if args.text is None and not args.payload_stdin:
             args._answer_parser.error('answer requires --text or --other')
     if outside_parser := getattr(args, '_outside_parser', None):
-        if bool(args.waiting_on) != bool(args.check_in):
+        if (args.waiting_on and not args.check_in) or (args.verb != 'waiting' and args.check_in and not args.waiting_on):
             outside_parser.error('--waiting-on and --check-in must be provided together')
         if args.verb == 'waiting' and not (args.reason or args.waiting_on):
             outside_parser.error('waiting requires --reason')
@@ -1906,6 +2042,8 @@ def parse_cli(argv):
     if args.verb == 'list' and (args.attention_counts or args.queue) and (not args.all or args.deliverable):
         flag = '--queue' if args.queue else '--attention-counts'
         cli.error(flag+' requires --all and cannot be combined with --deliverable')
+    if args.verb == 'list' and args.include_outside_check_ins and not args.attention_counts:
+        cli.error('--include-outside-check-ins requires --attention-counts')
     return args
 
 
@@ -1949,6 +2087,8 @@ def main(argv=None):
                 print('Board reminder worker requested')
             else:
                 print(f"Queued {result['check_ins_queued']} check-ins and {result['digests_queued']} digests")
+                if outside_due := result.get('outside_check_ins_due'):
+                    print(f'{outside_due} outside check-ins need owner follow-up')
             return 0
         if args.verb == 'lint':
             board_lint.emit(board_lint.report(directory, args.all, timestamp), args.json)
@@ -1963,7 +2103,8 @@ def main(argv=None):
             result = stale_report(directory, args, timestamp, configured_owner)
         elif reading_goals and args.all:
             boards = [store.migrate(data) for data in store.discovery(directory, configured_owner=configured_owner)]
-            activities = read_agent_activity(item.get('owner') for data in boards for item in data['items'].values())
+            activities = read_agent_activity((item.get('owner') for data in boards for item in data['items'].values()),
+                                             include_missing=True)
             result = {'repositories': [goal_listing(data, data['repository'], args, timestamp, activities)
                                        for data in boards]}
         elif args.verb == 'list' and args.all:
@@ -1971,7 +2112,8 @@ def main(argv=None):
             if args.attention_counts:
                 repository_matches = cache(store.same_repository)
                 result = {'repositories': [attention_count(data, args.viewer or data['repository']['project_owner'],
-                                                           timestamp, repository_matches)
+                                                           timestamp, repository_matches,
+                                                           include_outside_check_ins=args.include_outside_check_ins)
                                            for data in boards]}
             else:
                 result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
@@ -1981,7 +2123,8 @@ def main(argv=None):
             args.viewer = args.viewer or repo['project_owner']
             if reading_goals:
                 data = store.local_goals(directory, repo, root, common)
-                activities = read_agent_activity(item.get('owner') for item in data['items'].values())
+                activities = read_agent_activity((item.get('owner') for item in data['items'].values()),
+                                                 include_missing=True)
                 result = goal_listing(data, repo, args, timestamp, activities)
                 result['workspace_root'] = str(root)
             elif args.verb == 'reconcile-action':
@@ -2009,7 +2152,9 @@ def main(argv=None):
                     item = locate(items, deliverable)
                     merged_wait = board_lint.PullRequests(repo['cwd'], repo['repository_key'],
                                                           deadline=args.pr_read_deadline).merged_wait
-                    result = {'item': store.project_item(item, repo, timestamp, args.viewer, merged_wait=merged_wait)}
+                    activities = read_agent_activity([item.get('owner')], include_missing=True)
+                    result = {'item': store.project_item(item, repo, timestamp, args.viewer, merged_wait=merged_wait,
+                                                         agent_activity=activities)}
             else:
                 result = mutate(args, directory, root, common, repo)
         brief = getattr(args, 'brief', False)

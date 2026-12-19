@@ -246,6 +246,8 @@ export const boardQueueActionRpc = defineRpc({
     z.strictObject({ ...actionTarget, kind: z.literal("defer-question"), questionId: slug, notBefore: boardNotBefore }),
     z.strictObject({ ...actionTarget, kind: z.literal("defer-wait"), waitSince: timestamp, notBefore: boardNotBefore }),
     z.strictObject({ ...actionTarget, kind: z.literal("done"), waitSince: timestamp }),
+    z.strictObject({ ...actionTarget, kind: z.literal("outside-check-in"),
+      questionId: slug.optional(), checkInAt: timestamp, later: z.boolean() }),
   ]),
   output: z.object({ item: boardItem }),
 });

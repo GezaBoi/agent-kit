@@ -10,6 +10,11 @@ def valid_person_name(value):
             and not re.fullmatch(r'[+\d ().-]+', value))
 
 
+def person_label(row):
+    person = row.get('person')
+    return person if isinstance(person, str) and valid_person_name(person) else 'Outside person'
+
+
 def interval(value):
     match = re.fullmatch(r'([1-9][0-9]{0,4})([hmwd])', value)
     if not match:
@@ -37,21 +42,36 @@ def active(row):
     return None
 
 
-def start(row, person, seconds, reason, stamp):
-    from .board_store import iso
+def start(row, person, seconds, reason, stamp, repository_key):
+    from .board_store import iso, outside_person_id
 
     if not valid_person_name(person):
         raise ValueError('outside person requires a display name without contact details')
-    row['outside_wait'] = {'person': person, 'reason': reason, 'since': stamp, 'interval_seconds': seconds,
+    previous = row.get('outside_wait') or {}
+    legacy = (previous.get('person', '').casefold() == person.casefold()
+              and (previous.get('legacy_person') or not previous.get('person_id')))
+    row['outside_wait'] = {'person': person, 'person_id': outside_person_id(person, repository_key),
+                           'reason': reason, 'since': stamp, 'interval_seconds': seconds,
                            'next_check_in_at': iso(datetime.fromisoformat(stamp) + timedelta(seconds=seconds))}
+    if legacy:
+        row['outside_wait']['legacy_person'] = True
     if 'id' in row:
         row['recipient_identity'] = {'kind': 'outside', 'name': person}
     for field in ('not_before', 'not_before_input'):
         row.pop(field, None)
 
 
-def answer(row, wait, text, by, stamp):
-    row.setdefault('outside_answers', []).append({'person': wait['person'], 'text': text, 'by': by, 'at': stamp})
+def answer(row, wait, text, by, stamp, identity, repository_key):
+    from .board_store import outside_person_id
+
+    person = person_label(wait)
+    entry = {'person': person, 'text': text, 'by': by, 'at': stamp, 'recorded_by': identity}
+    if valid_person_name(wait['person']):
+        identifier = wait.get('person_id') or outside_person_id(person, repository_key)
+        entry['answered_by'] = {'kind': 'person', 'name': person, 'id': identifier}
+        if wait.get('legacy_person') or not wait.get('person_id'):
+            entry['legacy_person'] = True
+    row.setdefault('outside_answers', []).append(entry)
     del row['outside_wait']
 
 
@@ -69,7 +89,7 @@ def pending(item):
 
 def projection(item):
     return [{'deliverable': item['deliverable'], **({} if identifier is None else {'question_id': identifier}),
-             **{key: value for key, value in wait.items() if not key.startswith('_')}}
+             **{key: value for key, value in wait.items() if not key.startswith('_')}, 'person': person_label(wait)}
             for identifier, wait in pending(item)]
 
 

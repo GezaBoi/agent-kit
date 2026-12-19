@@ -5,6 +5,15 @@ import subprocess
 import tempfile
 
 
+def git_checkout_env():
+    """Keep process-local Git selectors from overriding a checkout path."""
+    env = os.environ.copy()
+    for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX'):
+        env.pop(name, None)
+    env['GIT_OPTIONAL_LOCKS'] = '0'
+    return env
+
+
 def transient_checkout(path):
     path = Path(path).resolve()
     roots = [Path('/tmp'), Path('/private/tmp'), Path(tempfile.gettempdir()),
@@ -23,7 +32,7 @@ def registered_root(common, registered, fallback=None):
     configured = configured_worktree(common)
     result = subprocess.run(
         ['git', '--git-dir', str(common), 'worktree', 'list', '--porcelain', '-z'],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=git_checkout_env())
     if result.returncode:
         return verified_root(common, (configured, registered, fallback), registered)
 
@@ -47,7 +56,7 @@ def registered_root(common, registered, fallback=None):
 def configured_worktree(common):
     result = subprocess.run(
         ['git', '--git-dir', str(common), 'config', '--get', 'core.worktree'],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=git_checkout_env())
     if result.returncode:
         return None
     configured = Path(result.stdout.decode().strip())
@@ -56,26 +65,27 @@ def configured_worktree(common):
 
 def checkout_identity(path):
     path = Path(path).resolve()
+    env = git_checkout_env()
     try:
         inside = subprocess.run(
             ['git', '-C', str(path), 'rev-parse', '--is-inside-work-tree'], check=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
         if inside.stdout.strip() != b'true':
             return None
         top = Path(subprocess.run(
             ['git', '-C', str(path), 'rev-parse', '--show-toplevel'], check=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
         ).stdout.decode().strip()).resolve()
         common = Path(subprocess.run(
             ['git', '-C', str(top), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
             check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL, env=env
         ).stdout.decode().strip()).resolve()
     except (OSError, subprocess.CalledProcessError):
         return None
     # A separate Git admin directory without core.worktree can be mistaken
     # for its own working tree; it cannot be a safe project write target.
-    if top == common:
+    if top == common or not path.is_relative_to(top):
         return None
     return top, common
 

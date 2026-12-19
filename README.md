@@ -72,9 +72,10 @@ commands before real adoption. Later syncs reuse the chosen mode, pin and overla
 The machine-local registry is `~/.config/agent-kit/repos.toml`, keyed by the
 absolute common Git directory (so all worktrees share one choice). Mode, tag,
 installed release location and the registered checkout are recorded there.
-A sync or enrollment started in a temporary directory or Paseo-managed worktree
-uses the durable main checkout. If Git cannot verify that checkout, run setup
-or sync from a durable main checkout directly.
+`agent-kit sync PATH` writes checkout files only to the Git worktree containing
+`PATH`. For a temporary or Paseo-managed linked worktree, the registry records
+the durable main checkout. If Git cannot verify that durable checkout, sync
+stops. Guided enrollment previews its target before writing.
 
 Run `agent-kit versions` to compare each registered project's kit version with
 the machine install. Private projects show their registered pin and shared
@@ -92,8 +93,8 @@ Run `agent-kit registry prune` to preview entries whose checkout and common Git
 directory are both gone. A surviving common directory can serve other worktrees.
 `agent-kit registry prune --apply` writes a timestamped backup alongside
 `repos.toml` before removing the listed entries. Doctor points to prune for a
-missing registered checkout and to sync from the main checkout when its shared
-overlay is missing.
+missing registered checkout and checks the overlay and managed files of the
+requested checkout.
 `XDG_CONFIG_HOME/agent-kit` and `XDG_DATA_HOME/agent-kit` are respected
 (defaults: `~/.config/agent-kit` and `~/.local/share/agent-kit`).
 `AGENT_KIT_CONFIG_HOME` and `AGENT_KIT_DATA_HOME` take precedence and name the
@@ -244,9 +245,9 @@ release runs `paseo plugin reload work-board`.
 After publication, release checks and syncs registered private repositories,
 then runs `doctor` in each existing worktree. It resolves each repository to
 Git's primary worktree (the first record from `git worktree list --porcelain -z`),
-even when an older registry entry points at a linked checkout. Private sync
-continues to materialize every existing worktree under the registry lock,
-including excluded files, and release runs doctor in each. The release operator's
+even when an older registry entry points at a linked checkout. Release rollout
+verifies each private worktree before materializing its excluded files under the
+registry lock. The release operator's
 summary contains the private sync results and the shared adoption reminders.
 Sync selects the machine-local Work Board reminder worker from the synced pin
 when that version supports worker handover. The most recent successful sync
@@ -356,9 +357,10 @@ outputs and release manifest.
 repository**, because sync sets local `core.hooksPath` and installs a dispatcher.
 Claude Code auto-mode may classify this as Unauthorized Persistence; route the
 installation to the human/orchestrator rather than asking implementation agents
-to bypass that classifier. Sync materializes **all existing worktrees** of the
-repository and prints a summary of successes and conflicts. A conflict is preserved
-and reported with nonzero exit status; other eligible worktrees are still set up.
+to bypass that classifier. A manual sync materializes the named checkout.
+Run sync with the path of each other existing worktree you want to update.
+Guided private enrollment and release rollout cover existing worktrees and
+report conflicts.
 **New worktrees need no follow-up action**: the installed hook materializes them
 when Git creates them. Use a stable `python3` on PATH (or set `AGENT_KIT_PYTHON`
 to a stable absolute entry point) when syncing. Existing private installations
@@ -790,7 +792,10 @@ When `gh` cannot verify a PR, lint still performs the local checks.
 
 Configure `[work_board].owner_aliases` in the project overlay as a list of
 alternate owner names. `board waiting --for NAME` accepts the owner, an alias,
-or a known outside person. Use display names for outside people and keep
+or a known outside person. Use `board person-request DELIVERABLE --name NAME`,
+route the resulting question with `board with-owner`, and run
+`board person-confirm DELIVERABLE QUESTION_ID` after the owner chooses **Create**.
+Use display names for outside people and keep
 contact details out of the Board. A linked answer moves the item to
 **Answered, agent to act**. Resolving the question, starting the work, or
 confirming that its linked PR merged clears the follow-up.
@@ -801,6 +806,16 @@ Close replaced work with `board block DELIVERABLE --superseded-by REPLACEMENT
 --reason "Why it was replaced"` or use `--superseded-by-question q-N` to reference
 a recorded decision on the item. The Board retains the reason and reference
 and rolls the item up as completed work.
+
+Record outside waits with `board waiting DELIVERABLE --waiting-on NAME
+--check-in 1d --reason "What you need"`. Once due, Queue asks the owner to
+follow up. Record CI or time waits with `board block DELIVERABLE --wait-kind ci
+--reason "What needs to finish" --check-in 4h` (use `time` for a time-based wait).
+Use `--wait-kind dependency --depends-on OTHER_DELIVERABLE` for another item
+or `--wait-kind dependency --pr N` for a PR on the repository’s GitHub origin.
+Completed dependencies put the item back in the ready state and queue an
+orchestrator check-in. When an interval is omitted, the Board uses 24 hours
+and reports the default in lint.
 
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.
@@ -949,7 +964,9 @@ accept minutes (`m`), hours (`h`), days (`d`), or weeks
 (`w`). The Board records the person, reason, start, interval and next check-in
 in `outside_wait` as `person`, `reason`, `since`, `interval_seconds`, and
 `next_check_in_at`. The item’s `waiting_on_others` lists active outside waits
-with an optional `question_id`. The Queue shows them in **Waiting on others**.
+with an optional `question_id`. Upcoming waits appear in **Waiting on others**.
+Overdue check-ins count in **Waiting on you**. Use **Followed up** to record the
+check-in and restart its interval, or **Later** to postpone it for one day.
 When all remaining work is waiting outside, `derived.outside_only` is true
 and the stale sweep skips the deliverable.
 
@@ -985,6 +1002,13 @@ are closed to triage. Board CLI question and claim commands record state.
 After a successful CLI answer, send the asker or their Lead the question ID
 and decision once.
 Confirming an answer, claim or resume in Paseo also attempts delivery.
+
+To file a decision directly in **Waiting on you**, use
+`agent-kit board ask DELIVERABLE "QUESTION" --with-owner`. The question is
+routed without changing the deliverable's status. If it has a future
+`--not-before` date, it appears in **Later** until activation. Plain
+`board ask` files a question for triage. To route an existing question, run
+`agent-kit board with-owner DELIVERABLE q-N`.
 
 In `board list --json` and `board show --json`, each question projects a
 `state` of `open`, `seen`, `with_owner`, `answered` or `resolved` alongside

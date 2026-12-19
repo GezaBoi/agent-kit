@@ -179,17 +179,22 @@ else
 fi
 ''')
         self.env['PASEO_AGENT_ID'] = 'alpha'
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        agents.mkdir(parents=True)
+        (agents/'alpha.json').write_text(json.dumps({'id': 'alpha', 'status': 'idle',
+                                                     'labels': {'role': 'Orchestrator'}}))
         self.cli('board', 'add', 'Fixture reminders', '--deliverable', 'work', cwd=repo)
-        for person in ('Alpha desk', 'Beta desk'):
-            self.cli('board', 'ask', 'work', 'Check the room?', '--waiting-on', person,
-                     '--check-in', '3d', cwd=repo)
+        # The legacy CLI can create this blocker and the successor can check in on it.
+        self.cli('board', 'block', 'work', '--text', 'Check the room', cwd=repo)
         directory = self.base/'state/agent-kit/board'
         return next(directory.glob('*.json'))
 
     @staticmethod
-    def make_reminder_due(path, index):
+    def make_reminder_due(path, *, legacy_question=False):
         data = json.loads(path.read_text())
-        data['items']['work']['questions'][index]['outside_wait']['next_check_in_at'] = '2020-01-01T00:00:00Z'
+        item = data['items']['work']
+        wait = item['questions'][0]['outside_wait'] if legacy_question else item['blockers'][0]
+        wait['next_check_in_at'] = '2020-01-01T00:00:00Z'
         path.write_text(json.dumps(data))
 
     def test_reminder_worker_migrates_v0915_during_guarded_sync(self):
@@ -202,7 +207,9 @@ fi
         repo = self.register('private', 'alpha', version=legacy)
         common, entry = next(iter(self.registry().items()))
         path = self.reminder_fixture(repo)
-        self.make_reminder_due(path, 0)
+        self.cli('board', 'ask', 'work', 'Check the room?', '--waiting-on', 'Alpha desk',
+                 '--check-in', '3d', cwd=repo)
+        self.make_reminder_due(path, legacy_question=True)
         delivery_ready = self.base/'delivery-ready'
         delivery_release = self.base/'delivery-release'
         self.env.update(FIXTURE_DELIVERY_READY=str(delivery_ready), FIXTURE_DELIVERY_RELEASE=str(delivery_release))
@@ -217,7 +224,7 @@ fi
         self.addCleanup(reap, old)
         self.wait_for_reminder(delivery_ready.exists)
         self.assertEqual(self.reminder_holder(), old.pid)
-        self.make_reminder_due(path, 1)
+        self.make_reminder_due(path)
         self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
         sync = subprocess.Popen([self.source/'agent-kit', 'sync', repo, '--version', TAG,
                                  '--release-guard', common, 'private', legacy, self.initial],
@@ -241,13 +248,17 @@ fi
         successor = self.wait_for_reminder(self.reminder_holder)
         self.assertNotEqual(successor, old.pid)
         self.wait_for_reminder(lambda: self.calls.exists() and len(self.calls.read_text().splitlines()) == 2)
-        self.assertEqual([row.split('check in with ')[1].split('.')[0] for row in self.calls.read_text().splitlines()],
-                         ['Alpha desk', 'Beta desk'])
+        legacy_send, successor_send = self.calls.read_text().splitlines()
+        self.assertIn('check in with Alpha desk', legacy_send)
+        self.assertIn('work is due for a check-in on a blocker review', successor_send)
         self.assertEqual(json.loads((path.parent/'reminder-target').read_text())['install'],
                          self.registry()[common]['kit'])
 
     def test_sync_and_shared_only_release_transfer_and_stop_reminder_worker(self):
         repo = self.register('shared', 'alpha')
+        self.commit('adopt generated files', cwd=repo)
+        linked = self.base/'alpha-linked'
+        self.git('worktree', 'add', '--detach', linked, cwd=repo)
         path = self.reminder_fixture(repo)
         state = path.parent
         self.env['AGENT_KIT_BOARD_REMINDER_AUTOSTART'] = '1'
@@ -257,10 +268,13 @@ fi
         synced = self.wait_for_reminder(self.reminder_holder)
         self.assertNotEqual(first, synced)
         before = (self.config/'repos.toml').read_bytes()
+        before_trees = {root: self.tree_bytes(root, timestamps=True) for root in (repo, linked)}
         self.assertIn('Refresh Board reminders', self.release('--apply', '--yes').stdout)
         released = self.wait_for_reminder(self.reminder_holder)
         self.assertNotIn(released, (first, synced))
         self.assertEqual((self.config/'repos.toml').read_bytes(), before)
+        for root, snapshot in before_trees.items():
+            self.assertEqual(self.tree_bytes(root, timestamps=True), snapshot)
         chosen = json.loads((state/'reminder-target').read_text())['install']
         self.assertTrue(Path(chosen).name.startswith(TAG+'-'))
         wrong = self.base/'other-paseo'
@@ -310,7 +324,7 @@ fi
                 self.wait_for_reminder(child_started.exists)
                 self.assertIsNone(sync.poll())
                 self.assertNotEqual(target_path.read_bytes(), first_target)
-                self.make_reminder_due(path, 0)
+                self.make_reminder_due(path)
             finally:
                 child_exit.touch()
             stdout, stderr = sync.communicate(timeout=10)
@@ -322,7 +336,7 @@ fi
         self.cli('board', 'reminders', cwd=repo)
         sends = self.calls.read_text().splitlines()
         self.assertEqual(len(sends), 1)
-        self.assertIn('check in with Alpha desk', sends[0])
+        self.assertIn('work is due for a check-in on a blocker review', sends[0])
 
     def test_reminder_worker_backs_off_for_unavailable_checkout(self):
         repo = self.register('private', 'alpha')
@@ -369,17 +383,20 @@ exec "$FIXTURE_GIT" "$@"
         (self.config/'repos.toml').write_text(text)
 
     @staticmethod
-    def tree_bytes(root):
+    def tree_bytes(root, *, timestamps=False):
         result = {}
         for path in sorted(root.rglob('*')):
             relative = str(path.relative_to(root))
-            mode = stat.S_IMODE(path.lstat().st_mode)
+            info = path.lstat()
+            mode = stat.S_IMODE(info.st_mode)
             if path.is_symlink():
                 result[relative] = ('symlink', mode, os.readlink(path))
             elif path.is_dir():
                 result[relative] = ('directory', mode)
             elif path.is_file():
                 result[relative] = ('file', mode, path.read_bytes())
+            if timestamps and relative in result:
+                result[relative] += (info.st_mtime_ns, info.st_ctime_ns)
         return result
 
     def seen(self):
@@ -1973,11 +1990,14 @@ exec {real_git} "$@"
         clean = self.register('shared', 'shared-clean')
         dirty = self.register('shared', 'shared-dirty')
         self.commit('adopt generated files', cwd=clean)
+        linked = self.base/'.paseo/worktrees/shared/linked'
+        linked.parent.mkdir(parents=True)
+        self.git('worktree', 'add', '--detach', linked, cwd=clean)
         dirty_rules = dirty/'AGENTS.md'
         dirty_rules.write_bytes(dirty_rules.read_bytes() + b'\nowner edit\n')
 
         before_registry = (self.config/'repos.toml').read_bytes()
-        before_trees = {repo: self.tree_bytes(repo) for repo in (clean, dirty)}
+        before_trees = {repo: self.tree_bytes(repo, timestamps=True) for repo in (clean, dirty, linked)}
         applied = self.release('--apply', '--yes')
         for repo in (clean, dirty):
             self.assertIn(f'Adopt shared repository {str(repo)!r}', applied.stdout)
@@ -1985,8 +2005,8 @@ exec {real_git} "$@"
         self.assertNotIn('Sync ', applied.stdout)
         self.assertNotIn('Doctor ', applied.stdout)
         self.assertEqual((self.config/'repos.toml').read_bytes(), before_registry)
-        for repo in (clean, dirty):
-            self.assertEqual(self.tree_bytes(repo), before_trees[repo])
+        for repo, snapshot in before_trees.items():
+            self.assertEqual(self.tree_bytes(repo, timestamps=True), snapshot)
         self.assertEqual(self.seen(), ['gate'])
 
         # Registry changes made between apply and resume affect only the
@@ -1997,7 +2017,7 @@ exec {real_git} "$@"
         del entries[dirty_key]
         self.save_registry(entries)
         before_registry = (self.config/'repos.toml').read_bytes()
-        before_trees = {repo: self.tree_bytes(repo) for repo in (clean, dirty, added)}
+        before_trees = {repo: self.tree_bytes(repo, timestamps=True) for repo in (clean, dirty, added, linked)}
 
         resumed = self.release('--apply', '--yes')
         for repo in (clean, added):
@@ -2006,8 +2026,8 @@ exec {real_git} "$@"
         self.assertNotIn('Sync ', resumed.stdout)
         self.assertNotIn('Doctor ', resumed.stdout)
         self.assertEqual((self.config/'repos.toml').read_bytes(), before_registry)
-        for repo in (clean, dirty, added):
-            self.assertEqual(self.tree_bytes(repo), before_trees[repo])
+        for repo, snapshot in before_trees.items():
+            self.assertEqual(self.tree_bytes(repo, timestamps=True), snapshot)
         self.assertEqual(self.seen(), ['gate'])
 
     def test_s5_shared_release_is_adoption_only_even_at_internal_guard(self):
@@ -2023,6 +2043,27 @@ exec {real_git} "$@"
         self.assertIn('shared repositories must adopt releases via their own flow', rejected.stderr)
         self.assertEqual((self.config/'repos.toml').read_bytes(), before)
         self.assertEqual(self.pins(), [OLD])
+
+    def test_mixed_rollout_with_plugin_reload_leaves_shared_worktrees_untouched(self):
+        self.branch('plugin', 'plugins/work-board/client/pills.tsx')
+        self.git('checkout', 'main')
+        private = self.register('private', 'private')
+        shared = self.register('shared', 'shared')
+        self.commit('adopt generated files', cwd=shared)
+        private_linked = self.base/'private-linked'
+        shared_linked = self.base/'shared-linked'
+        self.git('worktree', 'add', '--detach', private_linked, cwd=private)
+        self.git('worktree', 'add', '--detach', shared_linked, cwd=shared)
+        before = {repo: self.tree_bytes(repo, timestamps=True) for repo in (shared, shared_linked)}
+
+        result = self.release('--branch', 'plugin', '--skip-smoke', 'fixture override', '--apply', '--yes')
+
+        self.assertIn(f'Doctor {str(private_linked)!r}', result.stdout)
+        self.assertIn(f'Adopt shared repository {str(shared)!r}', result.stdout)
+        self.assertEqual(self.seen(), ['gate', 'paseo plugin reload work-board'])
+        self.assertEqual(self.pins(), [TAG, OLD])
+        for repo, snapshot in before.items():
+            self.assertEqual(self.tree_bytes(repo, timestamps=True), snapshot)
 
     def test_s5_manual_shared_sync_keeps_linked_overlay_root(self):
         repo = self.register('shared', 'shared-root')

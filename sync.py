@@ -20,13 +20,14 @@ import tomllib
 
 if __name__ == '__main__':
     command_index = 2 if sys.argv[1:2] == ['_launch'] else 1
-    if sys.argv[command_index:command_index+1] in (['setup'], ['setup-orchestrator'], ['link'], ['instructions']):
+    if sys.argv[command_index:command_index+1] in (
+            ['setup'], ['setup-orchestrator'], ['link'], ['instructions'], ['sync'], ['doctor'], ['release']):
         sys.dont_write_bytecode = True
 
 from generate import BEGIN, END, GUIDE, is_generated_guide, outputs
 from tools.cli import ArgumentParser
 from tools.machine import config_dir, heavy_mode, private_overlay_path, registry_path
-from tools.registry_paths import checkout_identity, registered_root, transient_checkout
+from tools.registry_paths import checkout_identity, git_checkout_env, registered_root, transient_checkout
 
 ROOT = Path(__file__).resolve().parent
 SETUP_MARKER = 'setup-completed'
@@ -41,8 +42,12 @@ CURRENT_COMMANDS = {'gate', 'integrate', 'deploy', 'sync', 'registry', 'doctor',
                     '_impeccable-hook', '_impeccable-skill'}
 HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate', 'reference-transaction', 'push-to-checkout', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
 
+RECEIVE_HOOKS = {'pre-receive', 'update', 'post-receive', 'post-update', 'push-to-checkout'}
+
+
 def git(repo, *args, check=True, executable='git'):
-    return subprocess.run([executable, '-C', str(repo), *args], text=True, capture_output=True, check=check).stdout.strip()
+    return subprocess.run([executable, '-C', str(repo), *args],
+                          text=True, capture_output=True, check=check, env=git_checkout_env()).stdout.strip()
 
 def locations():
     config = config_dir()
@@ -50,7 +55,10 @@ def locations():
     return config, cache
 
 def identity(repo, *, git_executable='git'):
-    repo = Path(git(repo, 'rev-parse', '--show-toplevel', executable=git_executable)).resolve()
+    requested = Path(repo).resolve()
+    repo = Path(git(requested, 'rev-parse', '--show-toplevel', executable=git_executable)).resolve()
+    if not requested.is_relative_to(repo):
+        raise ValueError(f'Git worktree root {repo} does not contain the requested path {requested}')
     common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir', executable=git_executable)).resolve()
     return repo, common
 
@@ -136,6 +144,7 @@ def stale_registration(key, entry):
 
 
 def registration_checkout(repo, common):
+    """Choose a durable registry anchor. Manual sync retains its own checkout."""
     if not transient_checkout(repo):
         return repo
     main = common.parent
@@ -147,7 +156,8 @@ def snapshot(source, version):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', version): raise ValueError('version must be a tag name')
     # Resolve tags, never arbitrary branch tips. Archive contains no Git metadata.
     commit = git(source, 'rev-parse', '--verify', f'refs/tags/{version}^{{commit}}')
-    raw = subprocess.run(['git','-C',str(source),'archive',commit],check=True,capture_output=True).stdout
+    raw = subprocess.run(['git', '-C', str(source), 'archive', commit],
+                         check=True, capture_output=True, env=git_checkout_env()).stdout
     with tempfile.TemporaryDirectory(prefix='agent-kit-archive-') as tmp:
         temp = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
@@ -260,14 +270,24 @@ def install_hooks(repo, common, kit, python):
     effective = git(repo,'config','--get','core.hooksPath',check=False)
     if effective and effective != current: raise ValueError('worktree/global hooksPath override: reconcile before sync')
     if destination.exists() and not meta.exists(): raise ValueError('unmanaged hook dispatcher directory')
+    prior = Path(previous)
+    if prior.is_absolute():
+        prior_directories = [prior]
+    else:
+        # The dispatcher is common to all worktrees. Relative hooks still run
+        # from their own checkout when Git calls the dispatcher.
+        prior_directories = [tree/prior for tree in existing_worktrees(repo)
+                             if checkout_identity(tree) == (tree, common)]
     destination.mkdir(exist_ok=True)
     metadata = {'previous':previous, 'kit':str(kit), 'config':str(locations()[0]), 'data':str(locations()[1])}
     atomic(meta,json.dumps(metadata)+'\n')
     import shlex
     for hook in HOOKS:
-        prior = Path(previous)/hook
-        if not prior.is_absolute(): prior = repo/prior
-        if hook != 'post-checkout' and not (prior.is_file() and os.access(prior,os.X_OK)):
+        # A receiver opened at the repository root runs these in its Git directory.
+        hook_directories = [common/prior] if hook in RECEIVE_HOOKS else prior_directories
+        if hook != 'post-checkout' and not any(
+                (directory/hook).is_file() and os.access(directory/hook, os.X_OK)
+                for directory in hook_directories):
             (destination/hook).unlink(missing_ok=True)
             continue
         script = '#!/bin/sh\nexec ' + shlex.join([python, '-EsB', str(kit/'sync.py'), '_hook', str(meta), hook]) + ' "$@"\n'
@@ -397,8 +417,7 @@ def write_sync(repo, common, mode, kit, manifest, registry, prepared, *, registe
 
 def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=False, *, first_overlay=None):
     repo, common = identity(path)
-    if not materialize:
-        repo = registration_checkout(repo, common)
+    registration = None if materialize else registration_checkout(repo, common)
     with registry_lock():
         registry = load_registry(); key = str(common); entry = registry.get(key,{})
         mode = mode or entry.get('mode')
@@ -423,11 +442,10 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
         if materialize:
             registered_repo = None
         elif mode == 'private':
-            root = registered_root(common, entry.get('repo', repo), fallback=repo)
-            registered_repo = str(repo if transient_checkout(root) else root)
+            root = registered_root(common, entry.get('repo', registration), fallback=registration)
+            registered_repo = str(registration if transient_checkout(root) else root)
         else:
-            # Shared overlays belong to the checkout where the manual sync ran.
-            registered_repo = str(repo)
+            registered_repo = str(registration)
         write_sync(repo, common, mode, kit, manifest, registry, prepared,
                    register=not materialize, keep_overlay=keep_overlay or (materialize and overlay_path.exists()),
                    registered_repo=registered_repo)
@@ -436,11 +454,15 @@ def sync(path, mode=None, version=None, source=ROOT, config=None, materialize=Fa
     print(f'{repo}: {mode} {manifest["version"]} {manifest["hash"][:12]}')
     if mode == 'private' and not materialize:
         print('Private installation is a one-time human/orchestrator step: it installs local Git hooks. New worktrees are materialized automatically; agents need no follow-up sync.')
+    if mode == 'private' and first_overlay is not None:
+        # Guided setup explicitly approves materializing the existing worktrees.
         completed = [str(repo)]
         failures = []
         for worktree in existing_worktrees(repo):
             if worktree == repo: continue
             try:
+                if identity(worktree) != (worktree, common):
+                    raise ValueError('registered worktree identity changed')
                 sync(worktree, materialize=True)
                 completed.append(str(worktree))
             except (ValueError,OSError,subprocess.CalledProcessError) as e:
@@ -500,8 +522,8 @@ def doctor_report(path):
             registered = Path(entry['repo'])
             if checkout_missing(registered):
                 errors.append(missing_checkout_error(registered))
-            elif mode == 'shared' and not (registered/'agent-kit.toml').is_file():
-                errors.append(f'Registered checkout {registered} lacks agent-kit.toml. Run agent-kit sync from the main checkout.')
+            elif mode == 'shared' and registered.resolve() == repo and not (repo/'agent-kit.toml').is_file():
+                errors.append(f'Registered checkout {repo} lacks agent-kit.toml. Run agent-kit sync with the intended checkout path.')
         materialized = state.exists()
         if not materialized and mode != 'shared': errors.append('worktree not materialized; run sync')
         else:

@@ -25,7 +25,9 @@ Put routine progress and gate results on Work Board. Send the Orchestrator one e
 
 When the owner needs to start work together with the Orchestrator, record a standalone owner to-do with `board waiting` or ask a question with choices if a decision is needed. When the owner names a day, including “tomorrow,” record that date with `--not-before`.
 
-Before ending a turn to wait on a dependency, record it on the deliverable. Use `board waiting` for owner waits and `board block` for other dependencies. Record what you are waiting for, who owns it, and when the wait began. Continue all work that can proceed independently. Escalate immediately to the Orchestrator if the dependency has no active owner.
+Before ending a turn to wait on a dependency, record it on the deliverable. Record what you are waiting for, who owns it, and when the wait began. Set a check-in. Use `board waiting` for owner waits and `board waiting --waiting-on NAME --check-in INTERVAL` for outside people. Use `board block` for other dependencies with `--wait-kind ci`, `--wait-kind time` or `--wait-kind dependency`. Link the relevant deliverable or PR for a dependency. Continue all work that can proceed independently. Escalate immediately to the Orchestrator if the dependency has no active owner.
+
+Record superseded work with `board block --superseded-by DELIVERABLE` or `--superseded-by-question QUESTION_ID`. Act on answered waits and resolve the linked question or start the next action. Use outside people’s display names and keep contact details out of the Board.
 
 At merge-ready or terminal blocked/stopped, follow the Delivery friction rule: record the concise episode through `agent-kit friction add`, preserving provenance and stable occurrence ids. This is part of the existing delivery report, not another implementation summary.
 

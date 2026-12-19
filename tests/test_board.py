@@ -42,9 +42,9 @@ fi
 case "$2" in
   lead|lead-full)
     [ -z "${BOARD_TEST_PROBE_FAILURE:-}" ] && [ -z "${PASEO_HOST:-}" ] || exit 99
-    printf '%s' '{"Id":"lead-full","Provider":"codex","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' ;;
+    printf '{"Id":"lead-full","Provider":"codex","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "$BOARD_TEST_AGENT_CWD" ;;
   project-orchestrator) printf '%s' '{"Id":"project-orchestrator","Provider":"claude"}' ;;
-  reviewer) printf '%s' '{"Id":"reviewer-full","Labels":{"role":"Reviewer","deliverable":"work"}}' ;;
+  reviewer|reviewer-full) printf '{"Id":"reviewer-full","Cwd":"%s","Labels":{"role":"Reviewer","deliverable":"work"}}' "${BOARD_TEST_WATCHER_CWD:-}" ;;
   slow) sleep 5 ;;
   malformed) printf 'not json' ;;
   large) head -c 100000 /dev/zero ;;
@@ -55,6 +55,7 @@ esac
         self.env['BOARD_TEST_SENDS'] = str(self.sends)
         paseo.chmod(0o700)
         self.repo = self.make_repo('repo')
+        self.env['BOARD_TEST_AGENT_CWD'] = str(self.repo)
 
     def make_repo(self, name):
         repo = self.base/name
@@ -249,6 +250,15 @@ esac
         withdrawal = self.run_cmd(CLI, 'board', *next_command, '--json', input=json.dumps(payload), ok=False)
         self.assertEqual(withdrawal.returncode, 3)
         self.assertIn('mock-up', withdrawal.stderr)
+
+    def set_legacy_outside_person(self, deliverable, name=None):
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        wait = data['items'][deliverable]['outside_wait']
+        wait.pop('person_id', None)
+        if name is not None:
+            wait['person'] = name
+        path.write_text(json.dumps(data))
 
     def test_main_text_accepts_both_positions_and_named_forms(self):
         self.board('add', 'Work', '--deliverable', 'work')
@@ -534,7 +544,7 @@ exec "$BOARD_TEST_REAL_GIT" "$@"
         path.write_text(json.dumps(data))
         findings = {row['code']: row for row in self.board('lint')['findings']}
         self.assertEqual(set(findings), {'old_unanswered_question', 'parked_for_owner',
-                                        'owner_todo_without_wait', 'goal_without_work'})
+                                        'owner_todo_without_wait', 'goal_without_work', 'unlinked_goal_step'})
         self.assertEqual(findings['goal_without_work']['goal_id'], 'empty')
         self.assertEqual(findings['owner_todo_without_wait']['confidence'], 'low')
         self.assertIn('agent-kit board waiting work', findings['owner_todo_without_wait']['fixes'][0])
@@ -665,7 +675,7 @@ esac
     def test_pr_lookup_timeout_preserves_local_findings(self):
         self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/owner/project.git')
         self.board('add', 'Work')
-        self.board('waiting', 'work', '--reason', 'Check the PR', '--pr', '4')
+        self.board('waiting', 'work', '--reason', 'Check the PR', '--pr', '4', '--check-in', '1d')
         gh = self.bin/'gh'
         gh.write_text("#!/bin/sh\nprintf '%s' 'private gh failure' >&2\nexec sleep 30\n")
         gh.chmod(0o700)
@@ -769,9 +779,12 @@ esac
         self.agent_record('lead-full', status='running')
         active = onboarding()
         self.assertEqual(active['status'], 'active')
-        self.assertEqual(active['owner_waits'], [{'deliverable': 'review', 'for': 'Alex',
-                                                 'for_identity': {'kind': 'owner', 'name': 'Alex'},
-                                                 'reason': 'Choose reviewers', 'since': active['wait_since']}])
+        wait, = active['owner_waits']
+        self.assertEqual(wait, {'deliverable': 'review', 'for': 'Alex',
+                                'for_identity': {'kind': 'owner', 'name': 'Alex'},
+                                'reason': 'Choose reviewers', 'since': active['wait_since'],
+                                'default_check_in': True, 'interval_seconds': 86400,
+                                'next_check_in_at': (datetime.fromisoformat(wait['since']) + timedelta(days=1)).isoformat()})
         self.assertIn('running', self.rejected('goal', 'done', 'onboarding', '--as-owner'))
         self.board('done', 'work')
         self.assertEqual(onboarding()['status'], 'waiting_on_owner')
@@ -987,7 +1000,8 @@ esac
         self.board('waiting', 'open', '--for', 'Alex', '--reason', 'Verify result')
         self.board('add', 'Waiting on vendor', '--deliverable', 'vendor')
         self.board('waiting', 'vendor', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Check availability')
-        self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability')
+        self.set_legacy_outside_person('vendor')
+        self.board('waiting', 'vendor', '--for', 'Vendor', '--reason', 'Check availability', '--check-in', '1d')
         self.board('add', 'Done', '--deliverable', 'finished')
         self.board('ask', 'finished', 'Obsolete question')
         self.board('with-owner', 'finished', 'q-1')
@@ -1008,7 +1022,9 @@ esac
     def test_known_outside_recipient_is_named_in_confirmation_and_activity(self):
         self.board('add', 'Work', '--deliverable', 'work')
         self.board('waiting', 'work', '--waiting-on', 'Vendor', '--reason', 'Find contact', '--check-in', '1d')
-        result = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'vendor', '--reason', 'Check availability')
+        self.set_legacy_outside_person('work')
+        result = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'vendor', '--reason', 'Check availability',
+                              '--check-in', '1d')
         self.assertIn('Waiting on Vendor: Check availability', result.stdout)
         item = self.board('show', 'work')['item']
         self.assertEqual(item['activity'][0]['text'], 'Waiting on Vendor: Check availability')
@@ -1317,30 +1333,254 @@ esac
         self.assertEqual(closed['withdrawal']['reason'], 'Unneeded')
         self.assertEqual(self.board('show', 'work')['item']['waiting_on_others'], [])
 
-    def test_due_outside_check_in_sends_one_queued_prompt_to_assigned_agent(self):
+    def test_due_outside_check_in_becomes_owner_todo_without_sending(self):
         self.board('add', 'Venue review')
         self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue coordinator', '--check-in', '3d')
         path = self.state_file()
         data = json.loads(path.read_text())
         wait = data['items']['work']['questions'][0]['outside_wait']
+        counts = ('list', '--all', '--attention-counts')
+        extended = (*counts, '--include-outside-check-ins')
+        empty_count = {'repository_key': data['repository']['repository_key'], 'count': 0}
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [empty_count])
+        self.assertEqual(self.board(*extended, cwd=self.base)['repositories'],
+                         [dict(empty_count, next_activation=wait['next_check_in_at'])])
+        self.assertEqual(self.board(*extended, '--viewer', 'Other', cwd=self.base)['repositories'], [empty_count])
         wait['next_check_in_at'] = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         path.write_text(json.dumps(data))
 
-        self.board('reminders', env={**self.env, 'BOARD_TEST_PROBE_FAILURE': '1'})
+        self.assertEqual(self.board('reminders')['outside_check_ins_due'], 1)
         self.assertFalse(self.sends.exists())
-        pending = self.board('show', 'work')['item']['waiting_on_others'][0]
+        item = self.board('show', 'work')['item']
+        pending = item['waiting_on_others'][0]
         self.assertEqual(pending['next_check_in_at'], wait['next_check_in_at'])
-        self.assertEqual(pending['last_check_in']['status'], 'unconfirmed')
-        self.board('reminders')
+        self.assertNotIn('last_check_in', pending)
+        self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [empty_count])
+        self.assertEqual(self.board(*extended, cwd=self.base)['repositories'], [dict(empty_count, count=1)])
+        flags = ('work', '--question', 'q-1', '--if-check-in-at', pending['next_check_in_at'],
+                 '--if-updated-at', item['updated_at'])
+        self.assertIn('deliverable changed', self.rejected('outside-check-in', *flags[:-1], 'stale'))
+        self.assertIn('outside check-in changed', self.rejected('outside-check-in', 'work', '--question', 'q-1',
+                      '--if-check-in-at', 'stale', '--if-updated-at', item['updated_at']))
+        postponed = self.board('outside-check-in', *flags, '--later')['item']
+        next_check = postponed['waiting_on_others'][0]
+        self.assertNotIn('last_check_in', next_check)
+        self.assertEqual(datetime.fromisoformat(next_check['next_check_in_at']) - datetime.fromisoformat(postponed['updated_at']),
+                         timedelta(days=1))
+        self.assertEqual(self.board(*extended, cwd=self.base)['repositories'],
+                         [dict(empty_count, next_activation=next_check['next_check_in_at'])])
+        data = json.loads(path.read_text())
+        data['items']['work']['questions'][0]['outside_wait']['next_check_in_at'] = pending['next_check_in_at']
+        path.write_text(json.dumps(data))
+        item = self.board('outside-check-in', *flags[:-1], postponed['updated_at'])['item']
+        wait = item['waiting_on_others'][0]
+        self.assertEqual(wait['last_check_in']['by'], {'kind': 'agent', 'id': 'lead-full'})
+        self.assertEqual(wait['last_check_in']['status'], 'followed_up')
+        self.assertEqual(datetime.fromisoformat(wait['next_check_in_at']) - datetime.fromisoformat(item['updated_at']),
+                         timedelta(days=3))
+        self.assertFalse(self.sends.exists())
+        answer = self.board('outside-answer', 'work', 'q-1', '--text', 'Confirmed')['question']
+        self.assertEqual(answer['outside_answers'][0]['answered_by']['id'], pending['person_id'])
+        self.assertEqual(answer['outside_answers'][0]['recorded_by']['id'], 'lead-full')
+        self.assertNotIn('outside_check_ins_due', self.board('reminders'))
+
+    def test_dependency_completes_and_queues_once(self):
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        agents.mkdir(parents=True)
+        (agents/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'idle',
+                                                        'labels': {'role': 'Lead'}}))
+        (agents/'project-orchestrator.json').write_text(json.dumps({'id': 'project-orchestrator', 'status': 'idle',
+                                                                   'labels': {'role': 'Orchestrator'}}))
+        self.board('add', 'Dependent', '--deliverable', 'dependent')
+        self.board('add', 'Dependency', '--deliverable', 'dependency')
+        self.board('block', 'dependent', '--wait-kind', 'dependency', '--depends-on', 'dependency',
+                   '--reason', 'Wait for setup')
+        self.assertIn('cycle', self.rejected('block', 'dependency', '--wait-kind', 'dependency',
+                                             '--depends-on', 'dependent', '--reason', 'Wait for result'))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.board('done', 'dependency')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
         sends = self.wait_for_sends(1)
-        self.assertIn('lead-full\t', sends[0])
-        self.assertIn('Venue coordinator', sends[0])
-        self.assertIn('q-1', sends[0])
-        self.board('reminders')
+        self.assertIn('project-orchestrator\t', sends[0])
+        self.assertIn('dependent is ready after dependency completed', sends[0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.assertEqual(len(self.sends.read_text().splitlines()), 1)
-        updated = self.board('show', 'work')['item']['waiting_on_others'][0]
-        self.assertEqual(updated['last_check_in']['status'], 'queued')
-        self.assertGreater(datetime.fromisoformat(updated['next_check_in_at']), datetime.now(timezone.utc))
+        updated = self.board('show', 'dependent')['item']
+        self.assertEqual(updated['status'], 'planned')
+        self.assertEqual(updated['blockers'], [])
+
+    def test_outside_person_creation_requires_owner_confirmation(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        self.board('waiting', 'work', '--waiting-on', 'Partner', '--reason', 'Verify', '--check-in', '1d')
+        self.assertIn('unknown wait recipient', self.rejected('waiting', 'work', '--for', 'Partner',
+                                                              '--reason', 'Verify', '--check-in', '1d'))
+        request = self.board('person-request', 'work', '--name', 'Partner')['question']
+        self.assertIn('requires a recorded Create answer', self.rejected('person-confirm', 'work', request['id']))
+        self.board('with-owner', 'work', request['id'])
+        self.board('answer', 'work', request['id'], '--other', 'Create', '--by', 'Alex')
+        self.assertIn('requires a recorded Create answer', self.rejected('person-confirm', 'work', request['id']))
+        self.assertNotIn('outside_people', json.loads(self.state_file().read_text())['repository'])
+        request = self.board('person-request', 'work', '--name', 'Partner')['question']
+        self.board('with-owner', 'work', request['id'])
+        self.board('answer', 'work', request['id'], '--text', 'Create', '--by', 'Alex')
+        self.board('person-confirm', 'work', request['id'])
+        self.board('person-confirm', 'work', request['id'])
+        repository = json.loads(self.state_file().read_text())['repository']
+        person, = repository['outside_people']
+        self.assertEqual(person['name'], 'Partner')
+        self.assertIn('requires --check-in', self.rejected('waiting', 'work', '--for', 'partner',
+                                                          '--reason', 'Verify'))
+        item = self.board('waiting', 'work', '--for', 'partner', '--reason', 'Verify', '--check-in', '1d')['item']
+        self.assertEqual(item['waiting_on_others'][0]['person_id'], person['id'])
+
+    def test_closed_owner_and_legacy_blocker_are_visible_in_goal_rollup(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('block', 'work', '--text', 'Wait for rollout')
+        rows = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        rows.mkdir(parents=True)
+        (rows/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'closed'}))
+        projected = self.board('show', 'work')['item']
+        self.assertEqual(projected['derived']['needs_owner'], 'closed')
+        self.assertEqual(projected['derived']['wait_reasons'][0]['kind'], 'legacy')
+        goal = self.board('goal', 'list')['goals'][0]
+        self.assertEqual(goal['needs_owner_count'], 1)
+        self.assertEqual(goal['waiting_reasons'][0]['count'], 1)
+
+    def test_partial_dependency_does_not_send_a_ready_prompt(self):
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        agents.mkdir(parents=True)
+        (agents/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'idle'}))
+        for slug in ('work', 'first', 'second'):
+            self.board('add', slug, '--deliverable', slug)
+        for target in ('first', 'second'):
+            self.board('block', 'work', '--wait-kind', 'dependency', '--depends-on', target, '--reason', target)
+        self.board('done', 'first')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertEqual(self.board('show', 'work')['item']['status'], 'blocked')
+        self.addCleanup(self.board, 'reminders', '--stop-for', self.env['PASEO_HOME'])
+        self.board('done', 'second', env={**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'})
+        self.assertIn('work is ready after second completed', self.wait_for_sends(1)[0])
+
+    def test_completed_dependency_does_not_announce_readiness_during_owner_wait(self):
+        self.agent_record('lead-full', status='idle')
+        for slug in ('work', 'setup'):
+            self.board('add', slug, '--deliverable', slug)
+        self.board('block', 'work', '--wait-kind', 'dependency', '--depends-on', 'setup', '--reason', 'Needs setup')
+        question = self.board('ask', 'work', 'Owner review?')['question']['id']
+        self.board('with-owner', 'work', question)
+        self.board('waiting', 'work', '--question', question, '--reason', 'Owner review')
+        self.board('done', 'setup')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+        self.board('answer', 'work', question, '--text', 'Approved')
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        data['items']['work']['blockers'][0]['next_check_in_at'] = (
+            datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertIn('work is ready after setup completed', self.wait_for_sends(1)[0])
+
+    def test_prefixed_watcher_requires_verified_active_status(self):
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', 'offline')
+        self.board('block', 'work', '--wait-kind', 'ci', '--watcher', 'paseo:reviewer-full', '--reason', 'CI')
+        path = self.state_file()
+        env = {**self.env, 'BOARD_TEST_WATCHER_CWD': str(self.repo)}
+        for status, archived, queued in (('stopped', False, 0), ('idle', True, 0), (None, False, 0), ('idle', False, 1)):
+            with self.subTest(status=status, archived=archived):
+                self.agent_record('reviewer-full', status=status, archived=archived)
+                state = json.loads(path.read_text())
+                state['items']['work']['blockers'][0]['next_check_in_at'] = (
+                    datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+                path.write_text(json.dumps(state))
+                self.assertEqual(self.board('reminders', env=env)['check_ins_queued'], queued)
+        self.assertEqual(len(self.wait_for_sends(1)), 1)
+
+    def test_check_in_watcher_must_be_active_in_the_same_repository(self):
+        other = self.make_repo('other')
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
+        agents.mkdir(parents=True)
+        agent = agents/'reviewer-full.json'
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', 'reviewer-full')
+        self.board('block', 'work', '--wait-kind', 'ci', '--watcher', 'reviewer-full', '--reason', 'CI')
+        path = self.state_file()
+        for cwd, status, queued in ((other, 'idle', 0), (self.repo, 'stopped', 0), (self.repo, 'idle', 1)):
+            with self.subTest(cwd=cwd, status=status):
+                agent.write_text(json.dumps({'id': 'reviewer-full', 'status': status}))
+                state = json.loads(path.read_text())
+                state['items']['work']['blockers'][0]['next_check_in_at'] = (
+                    datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+                path.write_text(json.dumps(state))
+                env = {**self.env, 'BOARD_TEST_WATCHER_CWD': str(cwd)}
+                self.assertEqual(self.board('reminders', env=env)['check_ins_queued'], queued)
+                self.assertEqual(self.sends.exists(), bool(queued))
+
+    def test_pr_dependency_polling_advances_after_unavailable_probe(self):
+        self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/example/project.git')
+        gh = self.bin/'gh'
+        gh.write_text("#!/bin/sh\n[ \"$3\" = 2 ] || exit 1\nprintf '%s' '{\"state\":\"MERGED\"}'\n")
+        gh.chmod(0o700)
+        for slug, number in (('first', 1), ('second', 2)):
+            self.board('add', slug, '--deliverable', slug)
+            self.board('block', slug, '--wait-kind', 'dependency', '--pr', str(number), '--reason', 'Wait for merge')
+        self.board('reminders')
+        self.assertEqual(self.board('show', 'second')['item']['status'], 'blocked')
+        self.board('reminders')
+        self.assertEqual(self.board('show', 'second')['item']['status'], 'planned')
+        self.assertEqual(self.board('show', 'first')['item']['status'], 'blocked')
+
+    def test_legacy_outside_contact_does_not_enter_relayed_answer(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('waiting', 'work', '--waiting-on', 'Partner', '--reason', 'Verify', '--check-in', '1d')
+        handle = 'partner' + '@example.test'
+        self.set_legacy_outside_person('work', handle)
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['waiting_on_others'][0]['person'], 'Outside person')
+        item = self.board('outside-answer', 'work', '--text', 'Verified')['item']
+        answer = item['outside_answers'][0]
+        self.assertEqual(answer['person'], 'Outside person')
+        self.assertNotIn('answered_by', answer)
+        self.assertNotIn(handle, self.state_file().read_text())
+
+    def test_linked_owner_wait_retains_the_explicit_check_in_in_goal(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Confirm?')['question']['id']
+        self.board('with-owner', 'work', question)
+        wait = self.board('waiting', 'work', '--question', question, '--reason', 'Confirm',
+                          '--check-in', '4h')['item']['owner_wait']
+        goal = self.board('goal', 'list')['goals'][0]
+        row, = goal['owner_waits']
+        self.assertEqual(row['next_check_in_at'], wait['next_check_in_at'])
+        self.assertEqual(row['interval_seconds'], 4 * 60 * 60)
+
+    def test_deferred_linked_wait_rebases_goal_deadline_on_activation(self):
+        from tools import board_store as store
+
+        self.board('add', 'Work')
+        question = self.board('ask', 'work', 'Confirm?')['question']['id']
+        self.board('with-owner', 'work', question)
+        self.board('waiting', 'work', '--question', question, '--reason', 'Confirm', '--check-in', '4h')
+        self.board('defer', 'work', '--question', question, '--not-before', '2099-12-16T09:00')
+        data = json.loads(self.state_file().read_text())
+        repo, saved = data['repository'], data['items']['work']
+        activation = datetime.fromisoformat(saved['questions'][0]['not_before'])
+        projected = store.project_goal(data['goals'][saved['_goal_id']], [saved], repo, activation, repo['project_owner'])
+        wait, = projected['owner_waits']
+        self.assertEqual(datetime.fromisoformat(wait['next_check_in_at']), activation + timedelta(hours=4))
+
+    def test_completed_deliverable_rejects_linked_outside_check_in(self):
+        self.board('add', 'Work')
+        question = self.board('ask', 'work', 'Confirm?', '--waiting-on', 'Vendor', '--check-in', '1d')['question']
+        item = self.board('done', 'work')['item']
+        path = self.state_file()
+        data = json.loads(path.read_text())
+        due = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        data['items']['work']['questions'][0]['outside_wait']['next_check_in_at'] = due
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        self.assertIn('deliverable is done', self.rejected('outside-check-in', 'work', '--question', question['id'],
+                      '--if-check-in-at', due, '--if-updated-at', item['updated_at']))
+        self.assertEqual(path.read_bytes(), before)
 
     def test_question_digest_defaults_to_three_days(self):
         from unittest.mock import patch
@@ -1406,8 +1646,9 @@ esac
         from unittest.mock import patch
         from tools import board_reminder_worker as worker
 
+        self.agent_record('lead-full', status='idle')
         self.board('add', 'Fixture reminders')
-        self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue desk', '--check-in', '3d')
+        self.board('block', 'work', '--wait-kind', 'time', '--reason', 'Confirm entrance hours', '--check-in', '3d')
         path = self.state_file().resolve()
         home = self.env['PASEO_HOME']
         initializing = self.base/'successor-initializing'
@@ -1447,7 +1688,7 @@ esac
                 time.sleep(.025)
             self.assertTrue(initializing.exists())
             data = json.loads(path.read_text())
-            wait = data['items']['work']['questions'][0]['outside_wait']
+            wait = data['items']['work']['blockers'][0]
             wait['next_check_in_at'] = '2020-01-01T00:00:00Z'
             path.write_text(json.dumps(data))
             boundary.update(channel=readers[0], board=path.read_bytes())
@@ -1483,7 +1724,7 @@ esac
                     worker.refresh(path.parent, successor, self.base)
             self.assertEqual(worker.target(path.parent, Path(home).resolve()), selected)
 
-        self.assertIn('check in with Venue desk', self.wait_for_sends(1)[0])
+        self.assertIn('due for a check-in on time', self.wait_for_sends(1)[0])
         self.board('reminders')
         self.assertEqual(len(self.sends.read_text().splitlines()), 1)
 
@@ -1663,9 +1904,11 @@ esac
         ])
         self.assertEqual(self.board('show', 'work')['item']['status'], 'waiting_on_owner')
         self.board('waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Choose scope')
-        vendor = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope')['item']['owner_wait']
-        self.assertEqual([wait for wait in release()['owner_waits'] if 'question_id' not in wait],
-                         [{'deliverable': 'work', **vendor}])
+        self.set_legacy_outside_person('work')
+        outside = self.board('waiting', 'work', '--for', 'Vendor', '--reason', 'Choose scope',
+                             '--check-in', '1d')['item']['waiting_on_others']
+        self.assertEqual(outside[0]['person'], 'Vendor')
+        self.assertFalse(any('question_id' not in wait for wait in release()['owner_waits']))
 
     def test_stale_alias_and_legacy_checks_never_write(self):
         empty = json.loads(self.run_cmd(CLI, 'board', 'check', '--stale').stdout)

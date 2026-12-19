@@ -32,6 +32,7 @@ export function deliverableProgress(item: BoardItem) {
   const requests = ownerRequests(item);
   const outside = item.waiting_on_others?.[0] ?? item.outside_wait;
   const blocked = item.status === "blocked" || item.blockers.length > 0;
+  const recordedWait = item.derived.wait_reasons?.find(({ kind }) => kind === "ci" || kind === "time" || kind === "dependency");
   const answeredWait = item.derived.answered_wait ? item.owner_wait : undefined;
   let stage: Stage | undefined;
   if (item.status === "done") stage = "Done";
@@ -43,13 +44,20 @@ export function deliverableProgress(item: BoardItem) {
   if (item.superseded) stage = undefined;
   const attention = item.superseded || stage === "Done" ? undefined
     : requests.length ? "Needs you"
+    : recordedWait ? `Waiting on ${recordedWait.subject}`
     : blocked ? "Blocked" : outside ? "Waiting on others" : wait ? "Waiting"
     : answeredWait ? "Answered, agent to act"
+    : item.derived.needs_owner ? "Needs an owner"
     : item.derived.scheduled_only ? "Scheduled" : undefined;
-  const label = item.superseded ? "Superseded" : attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
+  const label = item.superseded ? "Superseded"
+    : attention === "Waiting on others" && outside ? `Waiting on ${outside.person}`
+    : attention ?? (stage === "Building" ? "In progress" : stage ?? "Planned");
   const block = [...item.blockers].sort((a, b) => Date.parse(b.since) - Date.parse(a.since))[0];
+  const recordedBlock = recordedWait && item.blockers.find((entry) =>
+    entry.kind === recordedWait.kind && entry.since === recordedWait.since && !entry.resolved_at);
   const outsideReason = outside && { text: outside.reason, since: outside.since, person: outside.person };
   const reason = item.superseded ? { text: item.superseded.reason, since: item.superseded.at }
+    : recordedWait && recordedBlock ? { text: recordedBlock.text, since: recordedWait.since, person: recordedWait.subject }
     : attention === "Answered, agent to act" && answeredWait
       ? { text: answeredWait.reason, since: answeredWait.since }
     : attention === "Blocked" ? block ?? outsideReason

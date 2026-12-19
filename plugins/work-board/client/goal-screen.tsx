@@ -170,7 +170,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
     <View style={styles.stack}>
       <View style={styles.row}>
         <Chip>{repo.project}</Chip>
-        {(goal.status !== "waiting_on_owner" || !asks.length) &&
+        {(goal.status !== "waiting_on_owner" || !asks.length || goal.waiting_reasons?.length || goal.needs_owner_count) &&
           <Chip tone={readyToClose(goal) || goal.status === "done" ? "success" : "muted"}>{status}</Chip>}
         {Boolean(goal.answered_wait_count) && goal.status !== "idle" &&
           <Chip>{goal.answered_wait_count} answered, agent to act</Chip>}
@@ -239,7 +239,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           return state === "Done" || state === "Not started"
             ? <Disclosure key={state} label={label} initiallyExpanded={steps.some(({ step }) => step.id === focusStep)}>{rows}</Disclosure>
             : <View key={state} style={styles.stack}>
-              <Copy heading="item" tone={state === "Needs you" ? "warning" : state === "Blocked" ? "danger" : "normal"}>{label}</Copy>
+              <Copy heading="item" tone={state === "Needs you" || state === "Needs an owner" ? "warning" : state === "Blocked" ? "danger" : "normal"}>{label}</Copy>
               {rows}
             </View>;
         })}
