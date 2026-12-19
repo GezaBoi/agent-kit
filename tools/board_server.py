@@ -383,7 +383,7 @@ def _scan(board_directory):
                 root, common = identity(checkout)
                 key = repository_key(common)
                 if path.stem == key:
-                    links.append({'key': key, 'checkout': str(root), 'server_person': args.server_person, 'file': key + '.json',
+                    links.append({'key': key, 'checkout': str(root), 'file': key + '.json',
                                   'origin': binding['origin'], 'source': binding['source'],
                                   'receives': bool(binding.get('server_person') and binding['revision'])})
             except (OSError, ValueError):

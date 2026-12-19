@@ -89,6 +89,10 @@ def main():
         state = base / 'state' / 'agent-kit' / 'board-server'
         bindings = [json.loads(path.read_text()) for path in state.glob('*.json')]
         sources = {binding['project']: binding['source'] for binding in bindings}
+        scanned = json.loads(command(first, env, 'server', 'internal', 'scan'))['links']
+        assert {row['checkout']: row['source'] for row in scanned} == {
+            str(first.resolve()): sources[a['project']], str(second.resolve()): sources[b['project']],
+        }
         for path in state.glob('*.secret'):
             assert path.stat().st_mode & 0o777 == 0o600
         print(json.dumps(sources), flush=True)
