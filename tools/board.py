@@ -411,13 +411,16 @@ def new_question(identifier, text, by, stamp, owner, **fields):
     return question
 
 
-def ask(item, args, stamp, by):
+def ask(item, args, stamp, by, *, with_owner=False):
     if not by or not agent_id(by):
         raise ValueError('asking requires PASEO_AGENT_ID or --by with an agent ID')
     identifier = unique_id(item['questions'], args.id or next_id(item['questions'], 'q-'), 'question')
     question = new_question(identifier, args.text, agent_id(by), stamp, args.project_owner,
                             choices=list(dict.fromkeys(args.choice)),
                             free_text_allowed=args.free_text or not args.choice, **args.schedule)
+    if with_owner:
+        require_active(item)
+        question.update(seen_at=stamp, with_owner_at=stamp)
     if headline := getattr(args, 'headline', None):
         question['headline'] = headline
     if blocks := getattr(args, 'blocks', None):
@@ -474,7 +477,12 @@ def ask(item, args, stamp, by):
         extras['preview'] = share
     warn_duplicate_question(item, question)
     item['questions'].append(question)
-    return 'Asked '+identifier+': '+args.text, extras
+    verb = 'Routed to owner ' if with_owner else 'Asked '
+    return verb+identifier+': '+args.text, extras
+
+
+def ask_from_cli(item, args, stamp, by):
+    return ask(item, args, stamp, by, with_owner=args.with_owner)
 
 
 def triage_question(item, args, stamp, by):
@@ -1103,7 +1111,7 @@ def parser():
     authority.add_argument('--owner-approval', type=nonempty, help='cite the owner approval')
     goal_done.add_argument('--by', type=nonempty, help='orchestrator attribution for --owner-approval')
 
-    question = mutation('ask', ask, implicit_text=True, brief=True)
+    question = mutation('ask', ask_from_cli, implicit_text=True, brief=True)
     main_text(question, '--text', fallback='deliverable')
     question.add_argument('--id', type=question_reference)
     question.add_argument('--preview-port', type=preview.port_number,
@@ -1115,7 +1123,10 @@ def parser():
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--headline', type=one_line, help='short question separate from the full text')
     question.add_argument('--blocks', type=one_line, help='what work is blocked until this question is answered')
-    question.add_argument('--waiting-on', type=one_line, metavar='PERSON')
+    audience = question.add_mutually_exclusive_group()
+    audience.add_argument('--waiting-on', type=one_line, metavar='PERSON')
+    audience.add_argument('--with-owner', action='store_true',
+                          help='route to the project owner without a separate triage step')
     question.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
     question.set_defaults(_outside_parser=question)
     question.add_argument('--recommend-choice', type=positive_int, metavar='N',

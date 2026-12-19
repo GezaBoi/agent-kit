@@ -198,6 +198,39 @@ test("global goals batch checkout validation and use no per-goal Paseo reads", a
   assert.equal(argv.filter((arg) => arg === "identity").length, 0);
 });
 
+test("a CLI ask routed directly to the owner counts on the project board and goal card", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "start", "work", "--next", "Prepare the release");
+  f.cli(f.repo, "ask", "work", "Should we ship the release?", "--id", "q-release", "--by", "reviewer",
+    "--headline", "Ship the release?", "--choice", "Ship", "--choice", "Wait",
+    "--recommend-choice", "1", "--choice-consequence", "1=Publish the candidate", "--with-owner");
+
+  const scope = { kind: "project", projectId: "project" } as const;
+  const load = async () => {
+    const { repositories } = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
+    const project = goalOverview(repositories, Date.now());
+    const row = project.groups.flatMap(({ rows }) => rows).find(({ goal }) => goal.id === "release")!;
+    return { project, row };
+  };
+  const { project, row } = await load();
+  const [item] = row.goal.deliverables;
+  assert.equal(item.status, "in_progress");
+  assert.equal(item.owner_wait, null);
+  assert.deepEqual(project.waiting.map(({ question }) => question?.id), ["q-release"]);
+  assert.deepEqual(row.asks.map(({ question }) => question?.id), ["q-release"]);
+  assert.deepEqual(item.questions.map(({ id, state }) => [id, state]), [
+    ["q-rate", "open"], ["q-release", "with_owner"],
+  ]);
+
+  f.cli(f.repo, "answer", "work", "q-release", "--text", "Ship", "--by", "Casey");
+  const answered = await load();
+  assert.equal(answered.project.waiting.length, 0);
+  assert.equal(answered.row.asks.length, 0);
+});
+
 test("goal progress uses linked deliverables and routes each design wait once", async (t) => {
   const { goalAsks, goalProgress, goalStatusLabel, readyToClose } = await import("../client/goal-data");
   const { deliverableProgress } = await import("../client/deliverable-data");
