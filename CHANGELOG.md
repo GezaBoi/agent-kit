@@ -1,6 +1,7 @@
 # Unreleased
 
 - Match Work Board owner waits against configured aliases, mark superseded deliverables as complete, and show answered owner waits as agent follow-up until resolved or their linked PR merges.
+- Give the release unittest suite and each candidate check 75 minutes by default, with a bounded override and separate reporting for runtime and scheduler wait.
 
 # 0.9.19
 
