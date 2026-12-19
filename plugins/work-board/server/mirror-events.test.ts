@@ -84,10 +84,10 @@ test("answer streams multiplex by origin and resume feedback from the acknowledg
   assert.deepEqual(acknowledgements, [["a", 1, "delivered"], ["a", 2, undefined]]);
 
   first.disconnect();
-  pending.push(feedback);
   await until(() => streams.get(origin) !== first);
   const resumed = streams.get(origin)!;
   const priorReads = reads.length;
+  pending.push(feedback);
   resumed.ready();
   await until(() => reads.length >= priorReads + 2);
   assert.deepEqual(reads.slice(priorReads, priorReads + 2), [["a", 2], ["b", 0]]);
