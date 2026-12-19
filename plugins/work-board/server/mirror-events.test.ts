@@ -5,7 +5,7 @@ import type { MirrorEvent, MirrorLink } from "../shared/mirror";
 import type { BoardCli } from "./cli";
 import { mirrorEventSessions } from "./mirror-events";
 
-test("answer streams multiplex by origin and resume each link from its acknowledged cursor", async t => {
+test("answer streams multiplex by origin and resume feedback from the acknowledged cursor", async t => {
   const link = (label: string, origin: string, receives = true): MirrorLink => ({
     key: label.repeat(64), checkout: "/fixture/" + label, file: label + ".json", source: label, origin, receives,
   });
@@ -23,6 +23,12 @@ test("answer streams multiplex by origin and resume each link from its acknowled
   const deliveries: [string, number, string][] = [];
   const acknowledgements: [string, number, string | undefined][] = [];
   const pending: MirrorEvent[] = [{ sequence: 1, status: "pending" }, { sequence: 2, status: "withdrawn" }];
+  const feedback: MirrorEvent = { sequence: 3, status: "pending", feedback: {
+    comment: "Increase the spacing",
+    pins: [{ kind: "html", attachment_hash: "1".repeat(64), x: 0.25, y: 0.75, screen: "main",
+      viewport_width: 390, viewport_height: 540 }],
+  } };
+  const receivedFeedback: Array<MirrorEvent["feedback"]> = [];
   let releaseDelivery = () => {};
   const delivery = new Promise<void>(resolve => { releaseDelivery = resolve; });
   t.after(() => releaseDelivery());
@@ -46,6 +52,7 @@ test("answer streams multiplex by origin and resume each link from its acknowled
   };
   const worker = mirrorEventSessions(async () => cli as BoardCli, async (binding, event, actor) => {
     deliveries.push([binding.source, event.sequence, actor]);
+    if (event.feedback) receivedFeedback.push(event.feedback);
     await delivery;
     return "delivered";
   });
@@ -71,11 +78,18 @@ test("answer streams multiplex by origin and resume each link from its acknowled
   assert.deepEqual(acknowledgements, [["a", 1, "delivered"], ["a", 2, undefined]]);
 
   first.disconnect();
+  pending.push(feedback);
   await until(() => streams.get(origin) !== first);
   const resumed = streams.get(origin)!;
   const priorReads = reads.length;
   resumed.ready();
   await until(() => reads.length >= priorReads + 2);
-  assert.deepEqual(reads.slice(priorReads), [["a", 2], ["b", 0]]);
-  assert.deepEqual(deliveries, [["a", 1, "a"]]);
+  assert.deepEqual(reads.slice(priorReads, priorReads + 2), [["a", 2], ["b", 0]]);
+  await until(() => acknowledgements.length === 3);
+  assert.deepEqual(acknowledgements[2], ["a", 3, "delivered"]);
+  const afterFeedback = reads.length;
+  resumed.wake([alpha.key]);
+  await until(() => reads.length > afterFeedback);
+  assert.deepEqual(deliveries, [["a", 1, "a"], ["a", 3, "a"]]);
+  assert.deepEqual(receivedFeedback, [feedback.feedback]);
 });
