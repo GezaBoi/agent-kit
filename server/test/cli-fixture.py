@@ -18,7 +18,7 @@ def command(repo, env, *args, succeeds=True):
     if (result.returncode == 0) != succeeds:
         # Keep command failures free of fixture credentials.
         raise AssertionError(f'Unexpected exit from board {args[0]} {args[1]}')
-    return result.stdout + result.stderr
+    return result.stdout if succeeds else result.stdout + result.stderr
 
 
 def link(repo, env, origin, project, secret):
@@ -89,7 +89,7 @@ def main():
         state = base / 'state' / 'agent-kit' / 'board-server'
         bindings = [json.loads(path.read_text()) for path in state.glob('*.json')]
         sources = {binding['project']: binding['source'] for binding in bindings}
-        scanned = json.loads(command(first, env, 'server', 'internal', 'scan'))['links']
+        scanned = json.loads(command(first, env, 'server', 'internal', 'scan', '--json'))['links']
         assert {row['checkout']: row['source'] for row in scanned} == {
             str(first.resolve()): sources[a['project']], str(second.resolve()): sources[b['project']],
         }
