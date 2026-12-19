@@ -1,0 +1,32 @@
+{
+  "name": "agent-kit-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test --test-reporter=dot test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "generate": "node scripts/generate.mjs",
+    "drift": "node scripts/generate.mjs --check",
+    "check": "node --check src/main.ts",
+    "test:gate": "sh scripts/gate.sh",
+    "test:postgres": "sh scripts/postgres-test.sh"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "10.3.0",
+    "ajv": "8.20.0",
+    "fastify": "5.12.10",
+    "openid-client": "6.9.1",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "json-schema-to-typescript": "16.0.0",
+    "typescript": "5.9.3"
+  }
+}
