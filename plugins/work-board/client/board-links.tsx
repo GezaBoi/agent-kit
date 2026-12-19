@@ -21,14 +21,19 @@ function locationParams(target: FileTarget): PluginScreenParams {
   return params;
 }
 
-export function BoardLinks({ text, target }: { text: string; target?: FileTarget | null }) {
+export function BoardLinks({ text, target, documentLabels }: {
+  text: string; target?: FileTarget | null; documentLabels?: boolean;
+}) {
   const { theme, openScreen } = useAppearance();
   return <>{parseBoardLinks(text).map(({ text, path, href }, index) => {
     const press = path && target && openScreen
       ? () => openScreen({ screenId: fileScreenId, params: { ...locationParams(target), path } })
       : href ? () => { void openExternalUrl(href).catch(() => {}); } : undefined;
+    const file = path?.split("/").pop();
+    const webFile = documentLabels && href ? new URL(href).pathname.split("/").pop() : undefined;
+    const label = documentLabels ? file || (webFile?.includes(".") ? webFile : "Document ›") : text;
     return press ? <Text key={index} accessibilityRole="link" onPress={press}
-      style={{ color: theme.colors.foreground, textDecorationLine: "underline" }}>{text}</Text> : text;
+      style={{ color: theme.colors.foreground, textDecorationLine: "underline" }}>{label}</Text> : text;
   })}</>;
 }
 

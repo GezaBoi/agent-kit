@@ -343,6 +343,8 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "add", "Waiting", "--deliverable", "waiting", "--goal-id", "release");
   f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
+  f.cli(f.repo, "waiting", "external", "--waiting-on", "Vendor", "--check-in", "1d", "--reason", "Review");
+  f.cli(f.repo, "outside-answer", "external", "--text", "Reviewed");
   f.cli(f.repo, "waiting", "external", "--for", "Vendor", "--reason", "Sign");
   f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
   f.cli(f.foreign, "with-owner", "work", "q-rate");
@@ -2384,6 +2386,9 @@ test("the configured machine owner sees their waits in project goals and workspa
   const f = await fixture(t);
   const owner = "Machine Owner";
   await writeFile(f.machine, `[work_board]\nowner_name = "${owner}"\n`);
+  const aliasOverlay = `[orchestrator]\nowner = "Casey"\n[work_board]\nowner_aliases = ["${owner}"]\n`;
+  await writeFile(join(f.repo, "agent-kit.toml"), aliasOverlay);
+  await writeFile(join(f.linked, "agent-kit.toml"), aliasOverlay);
   f.cli(f.linked, "waiting", "work", "--for", owner, "--reason", "Verify result");
 
   const { item } = await f.rpc(boardShowRpc, f.target);
@@ -2463,6 +2468,25 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
   f.directory.pop();
   assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  await writeFile(join(f.bin, "agent-kit"), [
+    "#!/bin/sh",
+    "printf '%s\\0' \"$@\" >> \"$WORK_BOARD_TEST_ARGV\"",
+    'case "$4:$5" in',
+    "  --queue:*) printf '\\nagent-kit board: error: unrecognized arguments: --queue\\n' >&2; exit 2 ;;",
+    "  *:--include-outside-check-ins) exit 2 ;;",
+    "esac",
+    'exec "$WORK_BOARD_TEST_CLI" "$@"',
+    "",
+  ].join("\n"));
+  const cli = await BoardCli.forRequest();
+  const legacyList = await cli.listAll();
+  const beforeLegacyRequests = (await readFile(f.argvLog, "utf8")).length;
+  assert.deepEqual(await cli.listAll(undefined, true), legacyList);
+  assert.deepEqual(await f.rpc(boardAttentionRpc, {}), result);
+  const legacyArgs = (await readFile(f.argvLog, "utf8")).slice(beforeLegacyRequests).split("\0");
+  assert.equal(legacyArgs.filter((arg) => arg === "--queue").length, 1);
+  assert.equal(legacyArgs.filter((arg) => arg === "--attention-counts").length, 1);
+  assert.ok(!legacyArgs.includes("--include-outside-check-ins"));
   assert.deepEqual(f.messages, []);
 });
 

@@ -1,3 +1,7 @@
+# Unreleased
+
+- Match Work Board owner waits against configured aliases, mark superseded deliverables as complete, and show answered owner waits as agent follow-up until resolved or their linked PR merges.
+
 # 0.9.19
 
 - Show Paseo compatibility notices and registered project kit versions in the CLI and Work Board.

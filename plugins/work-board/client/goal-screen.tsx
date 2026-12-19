@@ -3,14 +3,14 @@ import { useMutationState } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
-import { boardLinkLabels } from "../shared/board-links";
+import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { BoardActions, QuestionCard } from "./actions";
 import { errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
-import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose } from "./goal-data";
+import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose, successorDeliverable } from "./goal-data";
 import { reviewWorkspaceFromParams } from "./design-review";
 import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
@@ -55,6 +55,7 @@ function GoalContent({ params, host, navigation, open }: Props) {
   const goal = repo && findGoal(repo.goals, goalId);
   const item = goal?.deliverables.find((row) => row.repository_key === key && row.deliverable === deliverable);
   const { deliverable: _deliverable, ...parent } = params;
+  const successor = successorDeliverable(item, repo?.goals);
   const now = list.dataUpdatedAt;
   return <View style={styles.section}>
     <View style={styles.split}>
@@ -69,6 +70,8 @@ function GoalContent({ params, host, navigation, open }: Props) {
     {repo && goal && (deliverable
       ? item ? <DeliverableView key={item.deliverable} repo={repo} item={item}
         scope={scope.kind === "workspace" || repo.projectId ? scope : undefined} now={now} goal={goal}
+        successor={successor && { title: successor.item.title,
+          open: () => open({ ...parent, goalId: successor.goalId, deliverable: successor.item.deliverable, stepId: "" }) }}
         openGoal={(stepId) => open({ ...parent, stepId: stepId ?? "" })} />
         : <Copy tone="muted">This deliverable is no longer attached to the goal.</Copy>
       : <GoalDetail key={`${key}/${goal.id}/${params.stepId ?? ""}`} repo={repo} goal={goal} scope={scope}
@@ -169,6 +172,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         <Chip>{repo.project}</Chip>
         {(goal.status !== "waiting_on_owner" || !asks.length) &&
           <Chip tone={readyToClose(goal) || goal.status === "done" ? "success" : "muted"}>{status}</Chip>}
+        {Boolean(goal.answered_wait_count) && goal.status !== "idle" &&
+          <Chip>{goal.answered_wait_count} answered, agent to act</Chip>}
       </View>
       <Copy heading="page"><BoardLinks text={goal.title} target={goalFiles} /></Copy>
       <About points={goal.about} title={goal.title} target={goalFiles} />
@@ -211,22 +216,26 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         {!progress.total && <Copy tone="muted">No steps recorded.</Copy>}
         {progress.groups.map(({ state, steps }) => {
           const label = `${state} · ${steps.length}`;
-          const rows = steps.map(({ step, item }) => <View key={step.id} style={{ ...styles.stack, padding: 8,
-            borderBottomWidth: 1, borderColor: colors.border, backgroundColor: step.id === focusStep ? colors.surface2 : undefined }}>
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-              <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                <Copy tone={state === "Done" ? "success" : state === "Needs you" ? "warning" : "muted"}>
-                  {state === "Done" ? "✓" : state === "Not started" ? "○" : "•"}
-                </Copy>
+          const rows = steps.map(({ step, item }) => {
+            const title = item ? boardLinkLabels(item.title) : "";
+            const showStep = !item || !repeatsBoardText(title, step.text);
+            const sharedLabel = Boolean(item) && showStep && title.trim() === boardLinkLabels(step.text).trim();
+            return <View key={step.id} style={{ ...styles.stack, padding: 8,
+              borderBottomWidth: 1, borderColor: colors.border, backgroundColor: step.id === focusStep ? colors.surface2 : undefined }}>
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                {(state === "Done" || state === "Not started") &&
+                  <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                    <Copy tone={state === "Done" ? "success" : "muted"}>{state === "Done" ? "✓" : "○"}</Copy>
+                  </View>}
+                <View style={{ ...styles.stack, flex: 1 }}>
+                  {showStep && <Copy><BoardLinks text={step.text} target={goalFiles} documentLabels={sharedLabel} /></Copy>}
+                  {step.phase && <Copy tone="muted">{step.phase}</Copy>}
+                  {item && <View style={styles.row}><Button quiet label={sharedLabel ? "Open deliverable ›" : title}
+                    accessibilityLabel={`Open deliverable ${title}`} press={() => openItem(item.deliverable)} /></View>}
+                </View>
               </View>
-              <View style={{ ...styles.stack, flex: 1 }}>
-                <Copy><BoardLinks text={step.text} target={goalFiles} /></Copy>
-                {step.phase && <Copy tone="muted">{step.phase}</Copy>}
-                {item && <View style={styles.row}><Button quiet label={boardLinkLabels(item.title)}
-                  accessibilityLabel={`Open deliverable ${boardLinkLabels(item.title)}`} press={() => openItem(item.deliverable)} /></View>}
-              </View>
-            </View>
-          </View>);
+            </View>;
+          });
           return state === "Done" || state === "Not started"
             ? <Disclosure key={state} label={label} initiallyExpanded={steps.some(({ step }) => step.id === focusStep)}>{rows}</Disclosure>
             : <View key={state} style={styles.stack}>
