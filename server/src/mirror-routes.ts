@@ -26,7 +26,7 @@ export function registerMirrorRoutes(app: FastifyInstance, store: BoardStore, au
     const receiving = new Set<FastifyRequest>();
     async function beforeUpload(request: FastifyRequest<{ Params: Source }>) {
       await store.mirrorAssets.authorize(request.params, bearer(request));
-      if (receiving.size >= 2) throw new StoreError('mockup_busy');
+      if (receiving.size) throw new StoreError('mockup_busy');
       receiving.add(request);
       request.raw.once('aborted', () => receiving.delete(request));
     }

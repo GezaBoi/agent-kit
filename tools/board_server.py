@@ -365,6 +365,15 @@ def _mockups(binding, board):
     return board_server_mockup.collect(board, mode) if mode in ('static', 'interactive') else ({}, [])
 
 
+def _mockup_request_error(status, operation):
+    if status == 401:
+        return MirrorRequestError('the server rejected the credential or project scope', 'credential')
+    if status == 403:
+        return MirrorRequestError('this credential does not own the mirror source', 'credential')
+    return MirrorRequestError(f'server refused the mock-up {operation} (HTTP {status})',
+                              'offline' if status >= 500 or status == 429 else 'refused')
+
+
 def _mockup_mode(directory, binding, objects):
     if binding.get('mockups', 'auto') != 'auto' or binding.get('mockup_mode'):
         return False
@@ -372,8 +381,7 @@ def _mockup_mode(directory, binding, objects):
         return False
     status, payload = _response(directory, binding, 'GET', _mirror_path(binding) + '/mockup-mode')
     if status != 200:
-        reason = 'offline' if status >= 500 or status == 429 else 'refused'
-        raise MirrorRequestError(f'server refused the mock-up mode request (HTTP {status})', reason)
+        raise _mockup_request_error(status, 'mode request')
     try:
         mode = json.loads(payload)['mode']
         if mode not in ('static', 'interactive'):
@@ -401,7 +409,7 @@ def _upload_mockups(directory, binding, assets, refs):
     target = _mirror_path(binding) + '/assets/'
     status, data = _response(directory, binding, 'POST', target + 'lookup', {'hashes': list(assets)})
     if status != 200:
-        raise MirrorRequestError('server refused the mock-up lookup', 'offline' if status >= 500 or status == 429 else 'refused')
+        raise _mockup_request_error(status, 'lookup')
     found = json.loads(data)
     if not isinstance(found, dict):
         raise ValueError('server returned an invalid mock-up receipt')
@@ -411,7 +419,7 @@ def _upload_mockups(directory, binding, assets, refs):
                     if mime == 'application/vnd.agent-kit.mockup+json' else target + digest)
             status, data = _response(directory, binding, 'PUT', path, contents, content_type=mime)
             if status != 201:
-                raise MirrorRequestError('server refused the mock-up upload', 'offline' if status >= 500 or status == 429 else 'refused')
+                raise _mockup_request_error(status, 'upload')
             receipt = json.loads(data)
             found[digest] = receipt.get('hash') if isinstance(receipt, dict) else None
         if not isinstance(found[digest], str) or not _ACCOUNT.fullmatch(found[digest]):

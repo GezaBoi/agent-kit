@@ -10,7 +10,7 @@ type Authority = Preview & { org: string; person: string; session: string; viewe
 type Active = Authority & { bundle: MirrorBundle; size: number };
 const capability = /^[a-zA-Z0-9_-]{43}$/;
 const pathPart = /^[a-zA-Z0-9._/-]{1,512}$/;
-const budget = 96 * 1024 * 1024;
+const budget = 40 * 1024 * 1024;
 const key = () => randomBytes(32).toString('base64url');
 const hash = (script: string) => createHash('sha256').update(script).digest('base64');
 const js = (value: string) => JSON.stringify(value).replaceAll('<', '\\u003c');
