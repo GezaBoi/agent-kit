@@ -5,6 +5,16 @@ import { laterRows, ownerRequests } from "./view-data";
 
 const dayMs = 86_400_000;
 
+export function successorDeliverable(item: BoardItem | undefined, goals: readonly BoardGoal[] = []) {
+  const replacement = item?.superseded;
+  if (!item || replacement?.target_kind !== "deliverable") return;
+  for (const goal of goals) {
+    const successor = goal.deliverables.find((row) =>
+      row.repository_key === item.repository_key && row.deliverable === replacement.target);
+    if (successor) return { goalId: goal.id, item: successor };
+  }
+}
+
 export function sinceLabel(since: string, now: number) {
   const date = new Date(since);
   const label = date.toDateString() === new Date(now).toDateString() ? "today"
@@ -12,7 +22,7 @@ export function sinceLabel(since: string, now: number) {
   return `since ${label}`;
 }
 
-const stepStates = ["Needs you", "Underway", "Blocked", "Waiting", "Scheduled", "Not started", "Done"] as const;
+const stepStates = ["Needs you", "Answered, agent to act", "Underway", "Blocked", "Waiting", "Scheduled", "Not started", "Done"] as const;
 type StepState = typeof stepStates[number];
 
 export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, asks: readonly GoalAsk[] = []) {
@@ -23,6 +33,7 @@ export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, as
     const item = step.deliverable ? items.get(step.deliverable) : undefined;
     const progress = item && deliverableProgress(item);
     const state = step.completed_at ? "Done" : item && attention.has(item.deliverable) ? "Needs you"
+      : progress?.attention === "Answered, agent to act" ? "Answered, agent to act"
       : progress?.attention === "Blocked" ? "Blocked" : progress?.attention === "Scheduled" ? "Scheduled"
       : progress?.attention ? "Waiting" : progress?.stage && progress.stage !== "Done" ? "Underway" : "Not started";
     groups.get(state)!.push({ step, item });
@@ -77,6 +88,9 @@ const statusNames = {
 
 export function goalStatusLabel(goal: BoardGoal): string {
   if (readyToClose(goal)) return "Ready to close";
+  if (goal.answered_wait_count && goal.status === "idle") {
+    return `${goal.answered_wait_count} answered, agent to act`;
+  }
   const label = statusNames[goal.status];
   if (goal.status === "active" && goal.live_running_status === "in_review") return "In review";
   if (goal.status === "scheduled" && goal.activation_at) {

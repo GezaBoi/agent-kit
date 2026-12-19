@@ -1,0 +1,9 @@
+FROM cloudron/node-base:24-20261021@sha256:7435d8aca138ce01cfca4cd7ec05683223b8f5d7198c9abdaaefa1b6ba14b4c6
+WORKDIR /app/code/server
+COPY server/package.json server/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY server/src ./src
+COPY schemas/work-board.schema.json /app/code/schemas/work-board.schema.json
+USER cloudron
+EXPOSE 8080
+ENTRYPOINT ["node", "src/main.ts", "--cloudron"]

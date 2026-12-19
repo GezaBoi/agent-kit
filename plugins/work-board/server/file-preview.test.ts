@@ -5,10 +5,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
+import { boardLinkLabels, parseBoardLinks, repeatsBoardText } from "../shared/board-links";
 import { BoardCli } from "./cli";
 import { readFilePreview } from "./file-preview";
 
+test("duplicate Board copy keeps links missing from the displayed label", () => {
+  assert.equal(repeatsBoardText("Review spec", "[Review spec](spec.md)"), false);
+  assert.equal(repeatsBoardText("[Review spec](draft.md)", "[Review spec](spec.md)"), false);
+  assert.equal(repeatsBoardText("[Review spec](spec.md)", "[Review spec](spec.md)"), true);
+  assert.equal(repeatsBoardText(" Review spec ", "Review spec"), true);
+});
 test("board links preserve surrounding text, readable labels and encoded paths", () => {
   const text = "Review [Product](file:///project/draft%20one/PRODUCT.md) and [Design](<file:///project/draft two/DESIGN.md>).";
   assert.deepEqual(parseBoardLinks(text), [

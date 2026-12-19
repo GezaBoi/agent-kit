@@ -11,6 +11,7 @@ import { boardVersionsRpc } from "../shared/versions";
 import { BoardActions } from "./actions";
 import { boardKey, errorText, useBoardList, useGoalList } from "./data";
 import { reviewWorkspaceFromParams, type ReviewWorkspace } from "./design-review";
+import { successorDeliverable } from "./goal-data";
 import { GoalScreen } from "./goal-screen";
 import { useBoardQuery } from "./query";
 import { goalScreenId } from "./scope";
@@ -143,12 +144,17 @@ function ScopedBoard({ host, workspaceId, deliverable, highlight, openScreen }: 
   const repo = board.data?.repositories[0];
   const item = repo?.items.find((row) => row.deliverable === deliverable);
   const goals = useGoalList({ scope, repositoryKey: repo?.repository_key }, host.id, Boolean(item));
-  const goal = goals.data?.repositories.find(({ repository_key }) => repository_key === repo?.repository_key)?.goals
-    .find(({ deliverables }) => deliverables.some((row) => row.deliverable === deliverable && row.repository_key === repo?.repository_key));
+  const projectGoals = goals.data?.repositories.find(({ repository_key }) => repository_key === repo?.repository_key)?.goals;
+  const goal = projectGoals?.find(({ deliverables }) =>
+    deliverables.some((row) => row.deliverable === deliverable && row.repository_key === repo?.repository_key));
+  const successor = successorDeliverable(item, projectGoals);
   const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
     <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
     {repo ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt} highlight={highlight} goal={goal}
+      successor={successor && { title: successor.item.title,
+        open: () => openScreen({ screenId: goalScreenId, params: { workspaceId,
+          repositoryKey: repo.repository_key, goalId: successor.goalId, deliverable: successor.item.deliverable } }) }}
       openGoal={goal && ((stepId) => openScreen({ screenId: goalScreenId,
         params: { workspaceId, repositoryKey: repo.repository_key, goalId: goal.id, ...(stepId ? { stepId } : {}) } }))} />
       : <Copy tone="muted">{repo.items.length ? `No board entry for ${deliverable}. ` : ""}{empty}</Copy>

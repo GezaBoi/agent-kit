@@ -187,8 +187,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
       {!outside && !overview && !discussing && state === "seen" && <Chip>Seen</Chip>}
       {!outside && !discussing && state === "with_owner" && (checking || !overview) &&
         <Chip tone="warning">{checking ? "Being checked" : "With owner"}</Chip>}
-      {state === "waiting" && <Chip>Answered · Waiting for agent</Chip>}
-      {state === "overdue" && <Chip tone="warning">Answered · Waiting for agent</Chip>}
+      {(state === "waiting" || state === "overdue") && <Chip>Answered, agent to act</Chip>}
       {state === "resolved" && <Chip tone="success">{question.withdrawal ? "Withdrawn" : question.resolution?.superseded_by ? "Superseded" : "Resolved"}</Chip>}
       {state === "followed-up" && <Chip>Resolved · Followed up</Chip>}
     </View>

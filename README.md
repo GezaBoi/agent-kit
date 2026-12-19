@@ -198,9 +198,15 @@ obtain its own scheduler admission. Type `yes` after reviewing the printed plan,
 or use `--apply --yes` for explicit noninteractive approval. Release rechecks
 the approved plan, fast-forwards main, updates `VERSION` and the top changelog
 heading, and runs the full unittest suite through `agent-kit heavy unit-test`.
-Without a configured scheduler it runs directly. The 30-minute test timeout
-starts when the suite runs. On timeout, the worker terminates the suite's process
-group before reporting the failure. Release records the tested tree in a release
+Without a configured scheduler it runs directly. The default limit is 75 minutes
+for the unittest suite and for each additional candidate check run by
+`release prepare`. Set `AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES` to a whole
+number from 1 to 120 to override the per-check limit. Each deadline starts when
+its command launches after scheduler admission. On timeout, the worker
+terminates the command's process group and reports its runtime separately
+from the wait for the gate worker to start. The limit and setting are implemented
+by the selected gate controller, and an apply resumed from a journal keeps its
+original controller. Release records the tested tree in a release
 commit, creates the local tag, then pushes the exact commit to main and the tag in
 one atomic, non-forced push. Origin must support atomic pushes.
 
@@ -781,6 +787,20 @@ question on that item, or `--pr N` for a PR on the GitHub `origin` remote.
 Legacy reasons can reference a GitHub PR URL, `PR PR_NUMBER` or standalone `#PR_NUMBER`.
 Explicit URLs can be checked across known boards even if a checkout has moved.
 When `gh` cannot verify a PR, lint still performs the local checks.
+
+Configure `[work_board].owner_aliases` in the project overlay as a list of
+alternate owner names. `board waiting --for NAME` accepts the owner, an alias,
+or a known outside person. Use display names for outside people and keep
+contact details out of the Board. A linked answer moves the item to
+**Answered, agent to act**. Resolving the question, starting the work, or
+confirming that its linked PR merged clears the follow-up.
+Include a PR URL or a reference such as `PR #42` in the wait reason when
+that PR completes the work covered by the question.
+
+Close replaced work with `board block DELIVERABLE --superseded-by REPLACEMENT
+--reason "Why it was replaced"` or use `--superseded-by-question q-N` to reference
+a recorded decision on the item. The Board retains the reason and reference
+and rolls the item up as completed work.
 
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.

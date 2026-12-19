@@ -1,10 +1,12 @@
 """Release acceptance scenarios through real CLI commands and isolated Git repositories."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -12,6 +14,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unicodedata
@@ -52,6 +55,7 @@ class ReleaseTests(unittest.TestCase):
                     'FIXTURE_CONFIG': str(self.config)}
         self.env.pop('HEAVY_SCHEDULER', None)
         self.env.pop('HEAVY_JOB_CLASS', None)
+        self.env.pop('AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES', None)
         self.script(self.fake/'paseo', '[ "$*" = "plugin reload work-board" ] || exit 99\n'
                     'echo "paseo $*" >> "$FIXTURE_CALLS"\n')
         self.script(self.fake/'gh', 'echo gh >> "$FIXTURE_CALLS"\nexit 99\n')
@@ -129,6 +133,18 @@ class ReleaseTests(unittest.TestCase):
         self.commit('target baseline', cwd=repo)
         self.cli('sync', '--source', self.source, '--version', version, '--mode', mode, repo)
         return repo
+
+    def test_server_is_excluded_from_release_snapshot_and_shared_sync(self):
+        archive = subprocess.check_output(['git', 'archive', '--format=tar', OLD], cwd=self.source)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+            names = source.getnames()
+        self.assertIn('schemas/work-board.schema.json', names)
+        self.assertFalse(any(name == 'server' or name.startswith('server/') for name in names))
+        target = self.register('shared', 'synthetic-server-exclusion')
+        vendor = target / '.agent-kit'
+        manifest = json.loads((vendor / 'MANIFEST.json').read_text())
+        self.assertNotIn('server', {path.split('/', 1)[0] for path in manifest['files']})
+        self.assertFalse((vendor / 'server').exists())
 
     def reminder_holder(self):
         lock = self.base/'state/agent-kit/board/reminder-worker.lock'
@@ -1162,7 +1178,9 @@ exec "$FIXTURE_GIT" "$@"
                                       'work-board ci --ignore-scripts --no-audit --no-fund',
                                       'work-board run rehearse', 'work-board run typecheck',
                                       'dev-insights ci --ignore-scripts --no-audit --no-fund',
-                                      'dev-insights test', 'dev-insights run typecheck'])
+                                      'dev-insights test', 'dev-insights run typecheck',
+                                      'server ci --ignore-scripts --no-audit --no-fund',
+                                      'server run test:gate', 'server run typecheck', 'server run drift'])
 
     def test_prepare_unions_three_parallel_changelogs_in_a_temporary_worktree(self):
         self.prepare_fixture()
@@ -1415,6 +1433,29 @@ exec "$FIXTURE_GIT" "$@"
         self.assertIn('Work Board rehearsal', log.read_text())
         self.assertIn('PRIVATE_CANARY', log.read_text())
 
+    def assert_gate_timeout_timing(self, stderr, check):
+        timing = re.search(
+            rf'{re.escape(check)} timed out after running for (\d+) min (\d+) sec '
+            r'\(waited (\d+) min (\d+) sec for the gate worker to start\)',
+            stderr)
+        self.assertIsNotNone(timing, stderr)
+        run_minutes, run_seconds, wait_minutes, wait_seconds = map(int, timing.groups())
+        self.assertGreaterEqual(run_minutes * 60 + run_seconds, 1, stderr)
+        self.assertGreaterEqual(wait_minutes * 60 + wait_seconds, 2, stderr)
+
+    def test_prepare_reports_candidate_check_run_time_and_gate_wait(self):
+        self.prepare_fixture()
+        self.shorten_gate_timeout()
+        self.branch('candidate')
+        self.add_changelog_entry('Candidate feature.')
+        self.git('checkout', 'main')
+        self.scheduler('shift 8\nsleep 2\nexec "$@"\n')
+        self.script(self.fake/'npm', '[ "$*" != "run rehearse" ] || sleep 20\n')
+        result = self.cli('release', 'prepare', TAG, '--branch', 'candidate', code=2)
+        self.assert_gate_timeout_timing(result.stderr, 'Work Board rehearsal')
+        self.git('show-ref', '--verify', 'refs/heads/integrate-0.9.3', code=128)
+        self.assertEqual(self.seen(), ['scheduler', 'gate', 'pr-watch'])
+
     def test_gate_imports_candidate_root_modules_with_a_conflicting_pythonpath(self):
         (self.source/'gate_fixture_module.py').write_text('MARK = "candidate"\n')
         (self.fake/'gate_fixture_module.py').write_text('MARK = "outside snapshot"\n')
@@ -1587,15 +1628,18 @@ exec "$FIXTURE_GIT" "$@"
         self.assertNotIn('timed out', run.stdout + run.stderr)
         self.assertEqual(self.seen(), ['scheduler'])
 
-    def test_release_gate_uses_machine_scheduler_and_can_resume_after_timeout(self):
-        timeout = self.base/'gate-timeout'
-        self.env['FIXTURE_GATE_TIMEOUT'] = str(timeout)
+    def shorten_gate_timeout(self):
         worker = self.source/'tools'/'release_gate.py'
-        worker.write_text(worker.read_text().replace('GATE_TIMEOUT_MINUTES = 30',
+        worker.write_text(worker.read_text().replace('GATE_TIMEOUT_MINUTES = 75',
                                                      'GATE_TIMEOUT_MINUTES = 1 / 60'))
         self.commit('fixture gate controller timeout')
         self.git('push', 'origin', 'main')
         self.initial = self.git('rev-parse', 'main').stdout.strip()
+
+    def test_release_gate_uses_machine_scheduler_and_can_resume_after_timeout(self):
+        timeout = self.base/'gate-timeout'
+        self.env['FIXTURE_GATE_TIMEOUT'] = str(timeout)
+        self.shorten_gate_timeout()
         (self.source/'tests'/'test_first_timeout.py').write_text(
             'import os, time\nfrom pathlib import Path\n'
             'if Path(os.environ["FIXTURE_GATE_TIMEOUT"]).exists():\n    time.sleep(20)\n')
@@ -1603,11 +1647,12 @@ exec "$FIXTURE_GIT" "$@"
         self.git('checkout', 'main')
         worker_stderr = self.base/'worker-stderr'
         self.env['FIXTURE_WORKER_STDERR'] = str(worker_stderr)
-        self.scheduler('shift 8\nexec "$@" 2>"$FIXTURE_WORKER_STDERR"\n')
+        self.scheduler('shift 8\nsleep 2\nexec "$@" 2>"$FIXTURE_WORKER_STDERR"\n')
         timeout.touch()
         run = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
         diagnostic = worker_stderr.read_text() if worker_stderr.exists() else run.stderr
         self.assertIn('full unittest gate timed out', run.stderr, diagnostic)
+        self.assert_gate_timeout_timing(run.stderr, 'full unittest gate')
         self.assertIn('Release files and full unittest gate | timed out', run.stdout)
         self.assertNotIn('inspect the failure', run.stderr)
         self.assertIn('Resume', run.stdout)
@@ -1618,6 +1663,15 @@ exec "$FIXTURE_GIT" "$@"
         timeout.unlink()
         self.release('--apply', '--yes')
         self.assertEqual(self.seen(), ['scheduler', 'scheduler', 'gate'])
+
+    def test_release_reports_invalid_gate_timeout(self):
+        self.branch('candidate')
+        self.git('checkout', 'main')
+        self.env['AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES'] = '121'
+        result = self.release('--branch', 'candidate', '--apply', '--yes', code=2)
+        self.assertIn('AGENT_KIT_RELEASE_GATE_TIMEOUT_MINUTES must be a whole number from 1 to 120',
+                      result.stderr)
+        self.assertEqual(self.seen(), [])
 
     def test_s3_candidate_bound_private_evidence_and_conditional_reload(self):
         self.branch('plugin', 'plugins/work-board/client/pills.tsx')
@@ -2073,6 +2127,27 @@ exec {real_git} "$@"
 
 
 class ReleaseGateTests(unittest.TestCase):
+    def test_timeout_setting_defaults_and_bounds(self):
+        from tools import release_gate
+
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(release_gate.gate_timeout_minutes(), 75)
+            for value in ('1', '120'):
+                with self.subTest(value=value):
+                    os.environ[release_gate.GATE_TIMEOUT_ENV] = value
+                    self.assertEqual(release_gate.gate_timeout_minutes(), int(value))
+            for value in ('', '0', '-1', '1.5', '121', '1000', 'unlimited'):
+                with self.subTest(value=value):
+                    os.environ[release_gate.GATE_TIMEOUT_ENV] = value
+                    with self.assertRaisesRegex(ValueError, 'whole number from 1 to 120'):
+                        release_gate.gate_timeout_minutes()
+
+    def test_timeout_from_an_older_pinned_controller(self):
+        from tools.release import gate_timeout_message
+
+        self.assertEqual(gate_timeout_message('full unittest gate', b'timeout', 0),
+                         'full unittest gate timed out after 30 min; no test result')
+
     def test_an_empty_python_gate_cannot_pass_prepare(self):
         from tools import release_gate
 
@@ -2203,7 +2278,7 @@ class ReleaseGateTests(unittest.TestCase):
             stopped = False
             try:
                 with (patch.object(release_gate, 'GATE', command),
-                      patch.object(release_gate, 'GATE_TIMEOUT_MINUTES', 1 / 60),
+                      patch.object(release_gate, 'gate_timeout_minutes', return_value=1 / 60),
                       patch.object(release_gate.os, 'killpg', side_effect=delayed_kill),
                       patch.object(sys, 'argv', [str(ROOT/'tools/release_gate.py'), str(result)])):
                     self.assertEqual(release_gate.main(), 124)
