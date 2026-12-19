@@ -63,8 +63,10 @@ for (const backend of backends) {
         const feedback = await store.mirrorEvents.read({ ...scope, source }, grant.token, 0);
         assert.equal(feedback.length, 2);
         for (const [index, viewport] of [[0, 390], [1, 1280]]) {
-          assert.equal(feedback[index].feedback.comment, 'Align the heading at ' + viewport);
-          const [pin] = feedback[index].feedback.pins;
+          const entry = feedback[index];
+          assert.ok(entry.status === 'pending' && 'feedback' in entry && entry.feedback);
+          assert.equal(entry.feedback.comment, 'Align the heading at ' + viewport);
+          const [pin] = entry.feedback.pins;
           assert.equal(pin.attachment_hash, hash);
           assert.equal(pin.screen, 'main');
           assert.ok(Math.abs(pin.x - 0.5) < 0.01 && Math.abs(pin.y - 0.5) < 0.01);
