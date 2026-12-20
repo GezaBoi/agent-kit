@@ -1,3 +1,7 @@
+# Unreleased
+
+- File owner decisions on Work Board and end the turn. Allow a blocking chat question only in an owner-started turn after filing the Board question.
+
 # 0.9.21
 
 - Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.

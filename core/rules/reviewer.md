@@ -4,6 +4,8 @@ Read the diff and applicable contracts. CI is authoritative for full gates; run 
 
 Require changes to CLI commands or behavior to update the affected documentation.
 
+Route owner decisions through the Lead or Orchestrator under the Owner questions rule.
+
 Follow `context-hygiene.md` for every tool call.
 
 Durable evidence (logs, receipts, proof JSON and lasting design scratch) belongs in committed docs/reports or, from the start, under `agent-kit evidence path <deliverable> --create`. Reference its path in PRs and reports. Worktrees are disposable after merge.

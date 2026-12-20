@@ -205,6 +205,13 @@ class KitTests(unittest.TestCase):
 
     def test_role_scoped_startup_for_both_providers_and_modes(self):
         safety = 'Follow the repository instructions. Preserve unrelated work. Obtain explicit authority for reserved actions.'
+        owner_questions = (
+            'board ask ... --with-owner',
+            "only if the owner's own chat message started the current turn",
+            'file the Board question first',
+            'agent message, callback, reminder or schedule',
+            'End the turn',
+        )
         role_sections = {
             'orchestrator': {'Orchestrator', 'Delivery friction', 'Review Process'},
             'lead': {'Lead', 'Delivery friction', 'Review Process'},
@@ -230,7 +237,7 @@ class KitTests(unittest.TestCase):
                         effective = root + out.get(generate.GUIDE, '')
                         for required in (safety, '# Context hygiene', '# Token Policy', '# Handoff Format',
                                          '# Model Routing', 'Code Reviewer', 'Example Reviewer',
-                                         'read no role skill', 'explicit authority'):
+                                         'read no role skill', 'explicit authority', *owner_questions):
                             self.assertIn(required, effective)
                         self.assertFalse(re.findall(r'^# (?:Orchestrator|Lead|Implementer|Reviewer|Risk Reviewer|Watcher)$',
                                                     effective, re.M))
@@ -239,7 +246,9 @@ class KitTests(unittest.TestCase):
                                 f'.claude/commands/agent-kit-{role}.md']:
                             skill = out[path]
                             self.assertEqual(set(re.findall(r'^# ([^\n]+)$', skill, re.M)) - {f'agent-kit {role}'},
-                                             expected, path)
+                                             expected | {'Owner questions'}, path)
+                            for required in owner_questions:
+                                self.assertIn(required, skill, path)
 
     def test_shared_offline_generation_and_drift(self):
         self.sync('shared'); self.assertEqual(self.cli('doctor',self.repo).returncode,0)

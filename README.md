@@ -851,6 +851,10 @@ grouped by state and the deliverables working on them. Phase labels appear
 on their steps. The project board also shows agents working or waiting in
 that repository's checkout and worktrees.
 
+Agents file owner decisions on Work Board and end the turn so other messages
+can start new turns. A blocking question form is allowed only after the
+question is filed and only on a turn started by the owner’s own chat message.
+
 Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
 `request_user_input` forms visible in the selected host's agent directory.
 Complete every question before submitting. Queue checks the exact request

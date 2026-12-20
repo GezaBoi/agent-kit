@@ -115,7 +115,8 @@ class Setup:
         self.args = args
         self.providers = providers
         self.files = list_files()
-        self.files[Path('AGENTS.md')] = RULE.read_bytes()
+        owner_questions = ROOT / 'core/rules/owner-questions.md'
+        self.files[Path('AGENTS.md')] = RULE.read_bytes() + b'\n' + owner_questions.read_bytes()
         if technical_level:
             self.files[Path('docs/decisions.md')] = (
                 f"# Decisions\n\nOwner's preferred level of technical detail is {technical_level}. "

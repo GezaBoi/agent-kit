@@ -192,11 +192,15 @@ def outputs(repo, kit, config, private=False):
     # baseline for a shared worktree's first sync after checkout.
     routing = kit/'core/templates/role-routing.md'
     universal = None
+    owner_questions = rules.get('owner-questions')
     if routing.is_file():
         required = set(UNIVERSAL_RULES).union(*ROLE_RULES.values())
         if missing := sorted(required - rules.keys()):
             raise ValueError('missing kit rules: ' + ', '.join(missing))
-        universal = '\n\n'.join([routing.read_text().strip(), *(rules[name] for name in UNIVERSAL_RULES)])
+        universal_rules = [routing.read_text().strip(), *(rules[name] for name in UNIVERSAL_RULES)]
+        if owner_questions:
+            universal_rules.append(owner_questions)
+        universal = '\n\n'.join(universal_rules)
     overlay_exclusions = {'agents_md', 'safety_prelude'} if universal else {'agents_md'}
     rendered_overlay = '\n'.join(f'{key}: {json.dumps(value, ensure_ascii=False)}'
                                  for key, value in data.items() if key not in overlay_exclusions)
@@ -237,6 +241,8 @@ def outputs(repo, kit, config, private=False):
             text = '\n\n'.join([*role_rules,
                                 rules['context-hygiene'], rules['token-policy'],
                                 rules['handoff-format'], rendered_overlay])
+        if owner_questions:
+            text += '\n\n' + owner_questions
         for tool in SKILL_DIRS:
             out[skill_path(tool, role)] = (kit/'core/templates/skill.md').read_text().format(role=role, rules=text)
         out[f'.claude/commands/agent-kit-{role}.md'] = (kit/'core/templates/command.md').read_text().format(role=role, rules=text)
