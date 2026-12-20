@@ -1,6 +1,7 @@
 import type { PluginClientContext, PluginScreenParams, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
+import { ChatQuestions } from "./client/chat-questions";
 import { registerBoardCommands } from "./client/commands";
 import { FileViewer } from "./client/file-viewer";
 import { GoalScreen } from "./client/goal-screen";
@@ -73,6 +74,10 @@ export default function contribute(client: PluginClientContext) {
     }),
     ...registerBoardCommands(client),
   ];
+
+  if (client.addChatFooterItem) {
+    removers.push(client.addChatFooterItem({ id: "owner-questions", Component: ChatQuestions }));
+  }
 
   if (client.addWorkspaceRowBadgeItem) {
     removers.push(client.addWorkspaceRowBadgeItem({

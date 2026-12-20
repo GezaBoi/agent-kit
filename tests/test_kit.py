@@ -205,6 +205,13 @@ class KitTests(unittest.TestCase):
 
     def test_role_scoped_startup_for_both_providers_and_modes(self):
         safety = 'Follow the repository instructions. Preserve unrelated work. Obtain explicit authority for reserved actions.'
+        owner_questions = (
+            'board ask ... --with-owner',
+            "only if the owner's own chat message started the current turn",
+            'file the Board question first',
+            'agent message, callback, reminder or schedule',
+            'End the turn',
+        )
         role_sections = {
             'orchestrator': {'Orchestrator', 'Delivery friction', 'Review Process'},
             'lead': {'Lead', 'Delivery friction', 'Review Process'},
@@ -230,7 +237,7 @@ class KitTests(unittest.TestCase):
                         effective = root + out.get(generate.GUIDE, '')
                         for required in (safety, '# Context hygiene', '# Token Policy', '# Handoff Format',
                                          '# Model Routing', 'Code Reviewer', 'Example Reviewer',
-                                         'read no role skill', 'explicit authority'):
+                                         'read no role skill', 'explicit authority', *owner_questions):
                             self.assertIn(required, effective)
                         self.assertFalse(re.findall(r'^# (?:Orchestrator|Lead|Implementer|Reviewer|Risk Reviewer|Watcher)$',
                                                     effective, re.M))
@@ -239,7 +246,9 @@ class KitTests(unittest.TestCase):
                                 f'.claude/commands/agent-kit-{role}.md']:
                             skill = out[path]
                             self.assertEqual(set(re.findall(r'^# ([^\n]+)$', skill, re.M)) - {f'agent-kit {role}'},
-                                             expected, path)
+                                             expected | {'Owner questions'}, path)
+                            for required in owner_questions:
+                                self.assertIn(required, skill, path)
 
     def test_shared_offline_generation_and_drift(self):
         self.sync('shared'); self.assertEqual(self.cli('doctor',self.repo).returncode,0)
@@ -758,15 +767,17 @@ class KitTests(unittest.TestCase):
                         for phrase in phrases:
                             self.assertIn(phrase, generated[path])
 
-    def test_lead_live_polling_is_scoped_to_web_in_generated_adapters(self):
+    def test_lead_web_review_ends_turn_while_waiting_in_generated_adapters(self):
         generated = generate.outputs(self.repo, ROOT, ROOT/'core/templates/agent-kit.toml', False)
         adapters = [generate.skill_path(tool, 'lead') for tool in generate.SKILL_DIRS]
         adapters.append('.claude/commands/agent-kit-lead.md')
         for path in adapters:
             with self.subTest(path=path):
                 rule = generated[path].split('## Impeccable design review\n', 1)[1].split('\n## ', 1)[0]
-                self.assertIn('For web live review, serve the session and poll Impeccable until review ends.', rule)
-                self.assertNotIn('Keep serving the live session and polling Impeccable', rule)
+                self.assertIn('For web live review, serve the session, route the Board question and end the turn.', rule)
+                self.assertIn('Handle Impeccable review activity in subsequent turns', rule)
+                self.assertIn('On **Revise**, route the updated proposal as a follow-up and end the turn again.', rule)
+                self.assertNotIn('poll Impeccable until review ends', rule)
                 self.assertIn('For native approval, link a loopback gallery of simulator/device screenshots', rule)
 
     def test_section_preserves_surrounding_content(self):

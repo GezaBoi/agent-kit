@@ -138,9 +138,17 @@ def regular_file(path):
 
 def open_regular_fd(path, flags=os.O_RDONLY, *, mode=0o600):
     """Open a regular file for a caller that owns the descriptor and locking."""
+    flags |= os.O_NONBLOCK | os.O_NOFOLLOW
     with _directory(path.parent) as directory_fd:
         try:
-            fd = os.open(path.name, flags | os.O_NONBLOCK | os.O_NOFOLLOW, mode, dir_fd=directory_fd)
+            try:
+                fd = os.open(path.name, flags, mode, dir_fd=directory_fd)
+            except FileNotFoundError:
+                if not flags & os.O_CREAT:
+                    raise
+                # On macOS, a concurrent first create can report ENOENT even
+                # as another caller publishes the file in this directory.
+                fd = os.open(path.name, flags, mode, dir_fd=directory_fd)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError(f"{path.name} must be a regular file") from exc

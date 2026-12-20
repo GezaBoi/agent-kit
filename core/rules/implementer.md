@@ -2,7 +2,7 @@
 
 Implement the approved acceptance criteria in the assigned repository/worktree. Preserve unrelated work. Use the project package manager and targeted tests while iterating, then the full declared gate once on the final tree. Stop after acceptance and gates pass. Ask the lead about scope changes. Never acquire commit, push, merge or deployment authority merely from a review finding.
 
-Record questions immediately with `agent-kit board ask` on your source deliverable and tell your Lead the question ID.
+Record questions immediately with `agent-kit board ask` on your source deliverable and tell your Lead the question ID. For owner decisions, follow the Owner questions rule. Send the ID through your Lead to the Orchestrator and end the turn.
 
 When blocked, record who or what you are waiting on and set a check-in. Use `board waiting` for owner waits, `board waiting --waiting-on NAME --check-in INTERVAL` for outside replies, and `board block --wait-kind ci|time|dependency` for automated waits. Link a dependency to its deliverable or PR. Act on answered waits and clear them when you start the next action. Tell your Lead when the work has been superseded.
 

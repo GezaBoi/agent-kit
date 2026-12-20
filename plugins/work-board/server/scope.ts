@@ -28,7 +28,7 @@ export async function workspace(paseo: Daemon, id: string) {
 
 async function gitWorkspaceCheckouts(paseo: Daemon) {
   const workspaces = await collectPages((cursor) => paseo.workspaces.list({ page: { limit: 100, cursor } }));
-  return workspaces.flatMap((row) => row.projectKind === "git" && !row.archivingAt && row.workspaceDirectory
+  return workspaces.flatMap((row) => row.projectKind === "git" && row.projectId && !row.archivingAt && row.workspaceDirectory
     ? [{ workspaceId: row.id, projectId: row.projectId, cwd: row.workspaceDirectory }]
     : []);
 }
@@ -113,7 +113,7 @@ export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys:
 export async function resolveScope(paseo: Daemon, scope: Exclude<BoardScope, { kind: "global" }>): Promise<Location> {
   if (scope.kind === "workspace") {
     const row = await workspace(paseo, scope.workspaceId);
-    if (!row?.workspaceDirectory) throw new Error("A registered Git workspace is required.");
+    if (!row?.workspaceDirectory || !row.projectId) throw new Error("A registered Git workspace is required.");
     return { projectId: row.projectId, cwd: row.workspaceDirectory };
   }
   const row = (await projects(paseo)).find((candidate) => candidate.projectId === scope.projectId);
