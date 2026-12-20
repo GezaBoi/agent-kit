@@ -5,7 +5,7 @@ import type { FileTarget } from "../shared/file-preview";
 import { Disclosure } from "./board-summary";
 import { questionCopy } from "../shared/question-copy";
 import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
-import { BoardText, ExternalBoardLink } from "./board-links";
+import { BoardText, PreviewBoardLink } from "./board-links";
 import { QueueDisclosure } from "./queue-layout";
 import { Copy, styles } from "./ui";
 
@@ -31,11 +31,12 @@ export function QuestionSummary({ question, target, heading = "item", itemTitle,
 }
 
 export function QuestionPreviewLinks({ preview, reviewUrl }: { preview?: Question["preview"]; reviewUrl?: string }) {
-  const designUrls = [...new Set([reviewUrl, preview?.tailnet_url].filter((url): url is string => Boolean(url)))];
+  const tailnetUrl = preview?.tailnet_url;
   const localUrl = preview?.local_url;
   return <>
-    {designUrls.map((url) => <ExternalBoardLink key={url} label="Open design preview" url={url} />)}
-    {localUrl && !designUrls.includes(localUrl) && <ExternalBoardLink label="Open local preview" url={localUrl} />}
+    {tailnetUrl && <PreviewBoardLink label="Tailnet preview" url={tailnetUrl} />}
+    {reviewUrl && reviewUrl !== tailnetUrl && <PreviewBoardLink label="Design review" url={reviewUrl} />}
+    {localUrl && localUrl !== tailnetUrl && localUrl !== reviewUrl && <PreviewBoardLink label="Local preview" url={localUrl} />}
   </>;
 }
 

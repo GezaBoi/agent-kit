@@ -116,6 +116,29 @@ test("expanded Board requests retain linked evidence even with the summary hidde
   assert.deepEqual(link.props.target, target);
 });
 
+test("structured question previews prefer tailnet and identify distinct copy destinations", async () => {
+  const { QuestionPreviewLinks } = await import("../client/question-details");
+  const { PreviewBoardLink } = await import("../client/board-links");
+  const preview = {
+    tailnet_url: "https://preview.fixture.ts.net:19843",
+    local_url: "http://127.0.0.1:19843",
+  };
+  const reviewUrl = preview.local_url + "/review#board";
+  const links = QuestionPreviewLinks({ preview, reviewUrl }).props.children as ReactElement[];
+  assert.ok(links.every((link) => link.type === PreviewBoardLink));
+  assert.deepEqual(links.map((link) => link.props), [
+    { label: "Tailnet preview", url: preview.tailnet_url },
+    { label: "Design review", url: reviewUrl },
+    { label: "Local preview", url: preview.local_url },
+  ]);
+  const localLink = PreviewBoardLink({ label: "Design review", url: reviewUrl });
+  assert.deepEqual(localLink?.props.parts, [{ text: "Design review", href: reviewUrl }]);
+  assert.equal(localLink?.props.copyLabel, "Design review");
+  const tailnetLink = PreviewBoardLink({ label: "Tailnet preview", url: preview.tailnet_url });
+  assert.deepEqual(tailnetLink?.props.parts, [{ text: "Open tailnet preview", href: preview.tailnet_url }]);
+  assert.equal(QuestionPreviewLinks({ preview, reviewUrl: preview.tailnet_url }).props.children[1], false);
+});
+
 test("expanded standalone Board waits retain their linked evidence", async () => {
   const { StandaloneWait } = await import("../client/owner-wait-action");
   const { BoardLinks } = await import("../client/board-links");

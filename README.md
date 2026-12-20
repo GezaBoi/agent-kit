@@ -905,10 +905,11 @@ support queueing prompts from plugins, as supplied by the Work Board's Paseo
 
 Use Markdown links such as `[Design](file:///path/to/repository/DESIGN.md)`
 in Work Board text. Tap the label on desktop or mobile to read the host file
-in Paseo. HTTP and HTTPS links open externally. On question cards, select the
+in Paseo. On question cards, web links open externally and you can select the
 text to copy it, or use **Copy link** to copy a bare URL, a Markdown web link,
-or a design preview destination. **Review design** still opens the workspace
-browser where available. By default, the viewer can read
+or a design preview destination. Open a shared tailnet preview from your device.
+Loopback URLs can be copied for use on the Work Board host. **Review design**
+opens the workspace browser where available. By default, the viewer can read
 the board item's Git worktrees and common directory. Relative link destinations
 resolve from the item's worktree. The viewer renders UTF-8 text, Markdown,
 and PNG, JPEG or WebP images. Files above 256 KiB for text or 4 MiB for images

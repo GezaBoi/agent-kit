@@ -13,7 +13,9 @@ import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 import { QuestionCard } from "./actions";
+import { linkedDesignReview } from "./design-review";
 import { StandaloneWait } from "./owner-wait-action";
+import { QuestionPreviewLinks } from "./question-details";
 import { scopedTarget } from "./views";
 
 // The SDK's theme type omits the typography tokens exposed by newer clients.
@@ -109,7 +111,7 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
   return <View style={{ minHeight: 44, paddingHorizontal: 10, paddingVertical: 7, gap: 3, borderBottomWidth: 1,
     borderColor: colors.border, backgroundColor: colors.surface1 }}>
     {linkedTitle && <BoardText heading="item" text={headline} target={files} />}
-    <Pressable accessibilityRole="button" accessibilityLabel={`${title}, ${where}, ${wait}`}
+    <Pressable accessibilityRole="button" accessibilityLabel={`${linkedTitle ? `${action} · ` : ""}${title}, ${where}, ${wait}`}
       accessibilityState={inline ? { expanded } : undefined}
       onPress={() => inline ? setExpanded(!expanded) : openGoal()}
       style={{ flexDirection: "row", alignItems: "center", minHeight: 44, justifyContent: "space-between", gap: 6, minWidth: 0 }}>
@@ -121,6 +123,8 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
     </Pressable>
     <RowText theme={theme} text={where} lines={0} small muted />
     {parts.map((part, index) => <BoardText key={index} prefix="• " text={part} target={files} />)}
+    {ask.question && !expanded && <QuestionPreviewLinks preview={ask.question.preview}
+      reviewUrl={linkedDesignReview(ask.question.id, ask.item.owner_wait)?.url} />}
     {compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
     {ask.question?.discussion_started_at && !expanded &&
       <RowText theme={theme} text="Discussing with orchestrator" lines={0} small warning />}

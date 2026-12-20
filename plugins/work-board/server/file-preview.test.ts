@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { boardLinkLabels, parseBoardLinks, repeatsBoardText } from "../shared/board-links";
+import { boardLinkLabels, isLoopbackBoardUrl, parseBoardLinks, repeatsBoardText } from "../shared/board-links";
 import { BoardCli } from "./cli";
 import { readFilePreview } from "./file-preview";
 
@@ -55,6 +55,29 @@ test("bare web links do not change Markdown destinations or literal code", () =>
     { text: "Read", href: "https://docs.example.test/end." },
   ]);
   assert.deepEqual(parseBoardLinks("https://user:pass@web.example.test/"), [{ text: "https://user:pass@web.example.test/" }]);
+});
+
+test("single-quoted bare URLs exclude the matching quote and preserve apostrophes inside URLs", () => {
+  const text = "See 'https://docs.example.test/O'Brien/', https://docs.example.test/don't, and [exact](https://docs.example.test/end').";
+  assert.deepEqual(parseBoardLinks(text), [
+    { text: "See '" },
+    { text: "https://docs.example.test/O'Brien/", href: "https://docs.example.test/O'Brien/" },
+    { text: "', " },
+    { text: "https://docs.example.test/don't", href: "https://docs.example.test/don't" },
+    { text: ", and " },
+    { text: "exact", href: "https://docs.example.test/end'" },
+    { text: "." },
+  ]);
+});
+
+test("question links recognize loopback addresses and leave ordinary web destinations external", () => {
+  for (const href of ["http://127.0.0.1:19843/review", "http://127.1:19843/", "http://localhost:19843/",
+    "https://preview.localhost./", "http://[::1]:19843/", "http://[::ffff:127.0.0.1]:19843/"]) {
+    assert.equal(isLoopbackBoardUrl(href), true, href);
+  }
+  for (const href of ["https://preview.example.test:19843/", "https://localhost.example.test/"]) {
+    assert.equal(isLoopbackBoardUrl(href), false, href);
+  }
 });
 
 test("malformed escaped links remain plain text", () => {

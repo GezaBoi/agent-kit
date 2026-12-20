@@ -10,6 +10,13 @@ export function webDestination(text: string, url: string): BoardLinkPart {
   return { text };
 }
 
+// Call only with validated web destinations. URL normalizes numeric host aliases.
+export function isLoopbackBoardUrl(href: string) {
+  const host = new URL(href).hostname.replace(/\.$/, "");
+  return /(?:^|\.)localhost$/i.test(host) || host.startsWith("127.") || host === "0.0.0.0"
+    || host === "[::]" || host === "[::1]" || /^\[::ffff:(?:7f[\da-f]{2}:[\da-f]+|0:0)\]$/i.test(host);
+}
+
 function destination(text: string, url: string): BoardLinkPart {
   if (/^https?:\/\//i.test(url)) return webDestination(text, url);
   const fileUrl = /^file:\/\/\/(?!\/)/i.test(url);
@@ -76,7 +83,7 @@ export function boardCodeAndLinkSpans(value: string) {
   }))];
 }
 
-function bareUrl(candidate: string) {
+function bareUrl(candidate: string, quoted: boolean) {
   let end = candidate.length;
   const counts = new Map<string, number>();
   const pairs: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{" };
@@ -84,6 +91,10 @@ function bareUrl(candidate: string) {
   while (end) {
     const last = candidate[end - 1];
     if (/[.,;:!?…]/u.test(last)) end--;
+    else if (quoted && last === "'") {
+      quoted = false;
+      end--;
+    }
     else if (pairs[last] && (counts.get(last) ?? 0) > (counts.get(pairs[last]) ?? 0)) {
       counts.set(last, (counts.get(last) ?? 0) - 1);
       end--;
@@ -104,7 +115,7 @@ export function parseBoardLinks(value: string): BoardLinkPart[] {
       const index = start + match.index;
       while (spans[code] && spans[code].end <= index) code++;
       if (spans[code]?.start <= index) continue;
-      const url = bareUrl(match[0]);
+      const url = bareUrl(match[0], value[index - 1] === "'");
       const part = webDestination(url, url);
       if (!part.href) continue;
       if (index > end) parts.push({ text: value.slice(end, index) });
