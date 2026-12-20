@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import type { PoolClient } from 'pg';
 
-type Parameter = string | number | null;
+type Parameter = string | number | null | Uint8Array;
 export type Row = Record<string, Parameter>;
 
 export interface Sql {

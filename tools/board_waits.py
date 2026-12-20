@@ -107,6 +107,6 @@ def ownership_issue(item, activities):
     if activity := activities.get(owner):
         if activity['archived']:
             return 'archived'
-        if activity['status'] in {'closed', 'stopped', 'unknown'}:
+        if activity['status'] in {'stopped', 'unknown'}:
             return activity['status']
     return None

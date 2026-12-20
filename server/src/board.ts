@@ -7,6 +7,7 @@ interface Placement { path: Location; key: string }
 export interface DecomposedBoard {
   shape: string;
   records: Map<string, BoardRecord>;
+  placements: Placement[];
 }
 
 export class BoardConflict extends Error {
@@ -58,7 +59,7 @@ export function decompose(board: JsonObject, source: string): DecomposedBoard {
     }
     envelope[field] = {};
   }
-  return { shape: normalize({ envelope, placements: placements as unknown as Json }), records };
+  return { shape: normalize({ envelope, placements: placements as unknown as Json }), records, placements };
 }
 
 export function compose(shape: string, records: ReadonlyMap<string, JsonObject>): JsonObject {

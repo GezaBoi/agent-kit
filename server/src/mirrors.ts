@@ -1,0 +1,256 @@
+import { decompose } from './board.ts';
+import { isBoard, normalize, object, unsafeField } from './contract.ts';
+import type { Json, JsonObject } from './contract.ts';
+import type { Scope } from './database.ts';
+import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
+import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
+import type { Engine, Row, Sql } from './sql.ts';
+import { StoreError } from './store-error.ts';
+
+export const mirrorBodyLimit = 2 * 1024 * 1024;
+export const mirrorRecordLimit = 5000;
+const day = 24 * 60 * 60 * 1000;
+const sourcePattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+type MirrorScope = Scope & { source: string };
+export type MirrorViewer = { token: string } | { person: string };
+export type MirrorInput = { revision?: unknown; machine?: unknown; board?: unknown; attachments?: unknown };
+type BoardPolicy = (db: Sql, org: string, board: JsonObject) => Promise<{
+  board: JsonObject;
+  maskedDeliverables: ReadonlySet<string>;
+}>;
+
+export class RevisionConflict extends Error {
+  readonly revision: number;
+
+  constructor(revision: number) {
+    super('mirror_revision_conflict');
+    this.revision = revision;
+  }
+}
+
+function keys(scope: MirrorScope) {
+  if (!sourcePattern.test(scope.source)) throw new StoreError('not_found');
+  return [scope.org, scope.project, scope.source] as const;
+}
+
+function checkRevision(expected: unknown, current: number) {
+  if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) {
+    throw new StoreError('invalid_revision');
+  }
+  if (expected !== current) throw new RevisionConflict(current);
+}
+
+function sourceRow(db: Sql, scope: MirrorScope) {
+  return db.get('SELECT * FROM mirror_sources WHERE org = ? AND project = ? AND source = ?', ...keys(scope));
+}
+
+function metadata(row: Row, now: number) {
+  const lastPushed = String(row.last_pushed);
+  const ageDays = Math.max(0, Math.floor((now - Date.parse(lastPushed)) / day));
+  return {
+    source: String(row.source),
+    machine: String(row.machine),
+    revision: Number(row.revision),
+    lastPushed,
+    stale: ageDays >= 30,
+    ageDays,
+  };
+}
+
+function recordLabel(board: JsonObject, path: (string | number)[]) {
+  const kind = path.length === 2 ? (path[0] === 'goals' ? 'Goal' : 'Deliverable') :
+    ({ owner_wait: 'Owner wait', outside_wait: 'Outside wait', answer: 'Answer' }[String(path.at(-1))] ?? 'Question');
+  let title = 'Untitled';
+  let record: Json | undefined = board;
+  for (const part of path) {
+    record = Array.isArray(record) ? record[Number(part)] : object(record) ? record[String(part)] : undefined;
+    if (object(record)) {
+      const label = record.title ?? record.text ?? record.reason;
+      if (typeof label === 'string' && label.trim()) title = label;
+    }
+  }
+  return { kind, title };
+}
+
+function checkDepth(input: unknown) {
+  const pending: [unknown, number][] = [[input, 0]];
+  while (pending.length) {
+    const [value, depth] = pending.pop()!;
+    if (depth > 64) throw new StoreError('mirror_depth_limit');
+    if (value !== null && typeof value === 'object') {
+      for (const child of Object.values(value)) pending.push([child, depth + 1]);
+    }
+  }
+}
+
+export class Mirrors {
+  readonly #engine: Engine;
+  readonly #checkProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>;
+  readonly #registryPolicy: BoardPolicy;
+  readonly #withdraw: (db: Sql, scope: MirrorScope) => Promise<void>;
+  readonly #now: () => number;
+
+  constructor(
+    engine: Engine,
+    checkProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>,
+    registryPolicy: BoardPolicy,
+    withdraw: (db: Sql, scope: MirrorScope) => Promise<void>,
+    now = () => Date.now(),
+  ) {
+    this.#engine = engine;
+    this.#checkProject = checkProject;
+    this.#registryPolicy = registryPolicy;
+    this.#withdraw = withdraw;
+    this.#now = now;
+  }
+
+  push(scope: MirrorScope, token: string, input: MirrorInput) {
+    return this.#engine.transaction(true, async db => {
+      const grant = await authorizeGrant(db, scope, token);
+      const old = await sourceRow(db, scope);
+      if (old && old.grant_id !== grant) throw new StoreError('forbidden');
+      if (old && old.board === null) throw new StoreError('mirror_retired');
+      checkRevision(input.revision, Number(old?.revision ?? 0));
+      const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
+      if (!machine || machine.length > 100 || /[\p{Cc}]/u.test(machine)) throw new StoreError('invalid_machine');
+
+      checkDepth(input.board);
+      if (!isBoard(input.board)) throw new StoreError('invalid_board');
+      const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ?', scope.org))
+        .map(row => String(row.handle)));
+      if (unsafeField(input.board, handles) || unsafeField(machine, handles) ||
+          containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
+        throw new StoreError('unsafe_board');
+      }
+      const { board, maskedDeliverables } = await this.#registryPolicy(db, scope.org, input.board);
+      if (!isBoard(board)) throw new StoreError('invalid_erasure');
+      const records = decompose(board, scope.source).records.size;
+      if (records > mirrorRecordLimit) throw new StoreError('mirror_record_limit');
+
+      const payload = normalize(board);
+      const now = this.#now();
+      const lastPushed = new Date(now).toISOString();
+      const scopeKeys = keys(scope);
+      const identical = old && old.board === payload && old.machine === machine;
+      if (identical && !await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables)) {
+        await db.run('UPDATE mirror_sources SET last_pushed = ? WHERE org = ? AND project = ? AND source = ?',
+          lastPushed, ...scopeKeys);
+        return { revision: Number(old.revision), lastPushed, records };
+      }
+      const revision = Number(old?.revision ?? 0) + 1;
+      await db.run(`
+        INSERT INTO mirror_sources (org, project, source, grant_id, revision, machine, last_pushed, board)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (org, project, source) DO UPDATE SET revision = excluded.revision,
+          machine = excluded.machine, last_pushed = excluded.last_pushed, board = excluded.board
+      `, ...scopeKeys, grant, revision, machine, lastPushed, payload);
+      if (!identical) await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables);
+      await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ...scopeKeys, revision, 'pushed', records, lastPushed);
+      return { revision, lastPushed, records };
+    });
+  }
+
+  listOrganization(org: string, person: string) {
+    return this.#engine.transaction(false, async db => {
+      const rows = await db.all(`
+        SELECT s.project, s.source, s.revision, s.machine, s.last_pushed, assignment.person AS assignment, m.role
+        FROM mirror_sources AS s
+        JOIN org_members AS m ON m.org = s.org AND m.person = ?
+        JOIN persons AS p ON p.org = m.org AND p.id = m.person
+        LEFT JOIN project_members AS assignment ON assignment.org = s.org AND assignment.project = s.project
+          AND assignment.person = m.person
+        WHERE s.org = ? AND s.board IS NOT NULL AND p.deleted = 0 AND p.redirect IS NULL
+          AND (assignment.person IS NOT NULL OR m.role = 'owner')
+        ORDER BY s.project, s.machine, s.source
+      `, person, org);
+      return rows.map(row => ({
+        ...metadata(row, this.#now()), project: String(row.project),
+        canRead: row.assignment !== null, canRemove: row.role === 'owner',
+      }));
+    });
+  }
+
+  read(scope: MirrorScope, viewer: MirrorViewer) {
+    return this.#engine.transaction(false, async db => {
+      if ('token' in viewer) await authorizeGrant(db, scope, viewer.token);
+      else await this.#checkProject(db, scope, viewer.person);
+      const row = await sourceRow(db, scope);
+      if (!row || row.board === null) throw new StoreError('not_found');
+      const board = JSON.parse(String(row.board)) as JsonObject;
+      const { records, placements } = decompose(board, scope.source);
+      const disagreements = new Map<string, Set<string>>();
+      function compare(key: string, payload: string, source: string) {
+        if (key.startsWith('["global",') && records.has(key) && records.get(key)!.payload !== payload) {
+          const sources = disagreements.get(key) ?? new Set<string>();
+          sources.add(source);
+          disagreements.set(key, sources);
+        }
+      }
+      const imports = await db.all('SELECT key, payload FROM board_records WHERE org = ? AND project = ?', scope.org, scope.project);
+      for (const imported of imports) compare(String(imported.key), String(imported.payload), 'Imported Work Board');
+      const peers = await db.all(`
+        SELECT source, machine, board FROM mirror_sources WHERE org = ? AND project = ? AND source <> ? AND board IS NOT NULL
+      `, ...keys(scope));
+      for (const peer of peers) {
+        const contributions = decompose(JSON.parse(String(peer.board)), String(peer.source)).records;
+        for (const { key, payload } of contributions.values()) compare(key, payload, String(peer.machine));
+      }
+      const conflicts = [...disagreements.keys()].map(key => (JSON.parse(key) as [string, string])[1]).sort();
+      const conflictDetails = placements.flatMap(({ path, key }) => {
+        const sources = disagreements.get(key);
+        return sources ? [{ ...recordLabel(board, path), sources: [String(row.machine), ...[...sources].sort()] }] : [];
+      });
+      const attachments = 'person' in viewer ? (await db.all(`
+        SELECT r.deliverable, r.question, r.hash, a.mime FROM mirror_asset_refs r
+        JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
+        WHERE r.org = ? AND r.project = ? AND r.source = ? ORDER BY r.deliverable, r.question, r.hash
+      `, ...keys(scope))).map(asset => ({
+        deliverable: String(asset.deliverable), question: String(asset.question), hash: String(asset.hash),
+        bundle: asset.mime === 'application/vnd.agent-kit.mockup+json',
+      })) : [];
+      return { ...metadata(row, this.#now()), board, conflicts, conflictDetails, attachments };
+    });
+  }
+
+  remove(scope: MirrorScope, viewer: MirrorViewer, expected: unknown) {
+    return this.#engine.transaction(true, async db => {
+      const grant = 'token' in viewer ? await authorizeGrant(db, scope, viewer.token) : undefined;
+      if ('person' in viewer) await requireMirrorOwner(db, scope.org, viewer.person);
+      const row = await sourceRow(db, scope);
+      if (!row) throw new StoreError('not_found');
+      if (grant && row.grant_id !== grant) throw new StoreError('forbidden');
+      if (row.board === null) return;
+      const revision = Number(row.revision);
+      checkRevision(expected, revision);
+      const scopeKeys = keys(scope);
+      await db.run(`
+        UPDATE mirror_sources SET revision = ?, machine = NULL, last_pushed = NULL, board = NULL
+        WHERE org = ? AND project = ? AND source = ?
+      `, revision + 1, ...scopeKeys);
+      await this.#withdraw(db, scope);
+      await db.run('DELETE FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?', ...scopeKeys);
+      await db.run('DELETE FROM mirror_asset_staging WHERE org = ? AND project = ? AND source = ?', ...scopeKeys);
+      await collectMirrorAssets(db, scope, this.#now());
+      await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ...scopeKeys, revision + 1, 'removed', 0, new Date(this.#now()).toISOString());
+    });
+  }
+
+  async scrub(db: Sql, org: string) {
+    const rows = await db.all('SELECT project, source, board FROM mirror_sources WHERE org = ? AND board IS NOT NULL', org);
+    for (const row of rows) {
+      const { board, maskedDeliverables } = await this.#registryPolicy(db, org, JSON.parse(String(row.board)));
+      if (!isBoard(board)) throw new StoreError('invalid_erasure');
+      if (maskedDeliverables.size) {
+        const refs = await db.all('SELECT deliverable, hash FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?',
+          org, row.project, row.source);
+        const hashes = refs.filter(ref => maskedDeliverables.has(String(ref.deliverable))).map(ref => String(ref.hash));
+        if (hashes.length) await eraseMirrorAssets(db, { org, project: String(row.project) }, hashes, this.#now());
+      }
+      await db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
+        normalize(board), org, row.project, row.source);
+    }
+  }
+}

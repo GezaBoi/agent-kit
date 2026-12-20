@@ -83,3 +83,82 @@ export const enrollmentMigration = `
   DELETE FROM auth_challenges;
   DELETE FROM auth_invites;
 `;
+
+export const mirrorMigration = `
+  CREATE TABLE mirror_grants (
+    org TEXT NOT NULL, id TEXT NOT NULL, issuer TEXT NOT NULL, label TEXT NOT NULL,
+    digest TEXT NOT NULL UNIQUE, revoked INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (org, id), FOREIGN KEY (org, issuer) REFERENCES persons
+  );
+  CREATE TABLE mirror_grant_projects (
+    org TEXT NOT NULL, grant_id TEXT NOT NULL, project TEXT NOT NULL,
+    PRIMARY KEY (org, grant_id, project),
+    FOREIGN KEY (org, grant_id) REFERENCES mirror_grants,
+    FOREIGN KEY (org, project) REFERENCES projects
+  );
+  CREATE TABLE mirror_sources (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL, grant_id TEXT NOT NULL,
+    revision BIGINT NOT NULL, machine TEXT, last_pushed TEXT, board TEXT,
+    PRIMARY KEY (org, project, source),
+    FOREIGN KEY (org, project) REFERENCES projects,
+    FOREIGN KEY (org, grant_id, project) REFERENCES mirror_grant_projects
+  );
+  CREATE TABLE mirror_history (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL, revision BIGINT NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('pushed', 'removed')), records INTEGER NOT NULL, at TEXT NOT NULL,
+    PRIMARY KEY (org, project, source, revision),
+    FOREIGN KEY (org, project, source) REFERENCES mirror_sources
+  );
+`;
+
+export const mirrorAnswersMigration = `
+  ALTER TABLE mirror_grant_projects ADD COLUMN receive_answers INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE mirror_answer_events (
+    org TEXT NOT NULL, project TEXT NOT NULL, sequence BIGINT NOT NULL,
+    source TEXT NOT NULL, deliverable TEXT NOT NULL, question TEXT NOT NULL, question_version TEXT NOT NULL,
+    actor TEXT NOT NULL, text TEXT, note TEXT, other INTEGER NOT NULL, created_at TEXT NOT NULL,
+    status TEXT NOT NULL, updated_at TEXT NOT NULL, retry_of BIGINT,
+    PRIMARY KEY (org, project, sequence),
+    FOREIGN KEY (org, project, source) REFERENCES mirror_sources,
+    FOREIGN KEY (org, actor) REFERENCES persons
+  );
+  CREATE INDEX mirror_answers_source ON mirror_answer_events (org, project, source, sequence);
+  CREATE UNIQUE INDEX mirror_one_pending_answer ON mirror_answer_events
+    (org, project, source, deliverable, question) WHERE status = 'pending';
+`;
+
+export const mirrorAssetsMigration = `
+  ALTER TABLE mirror_answer_events ADD COLUMN feedback TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'answer' CHECK (entry_kind IN ('answer', 'feedback'));
+  DROP INDEX mirror_one_pending_answer;
+  CREATE UNIQUE INDEX mirror_one_pending_answer ON mirror_answer_events
+    (org, project, source, deliverable, question) WHERE status = 'pending' AND entry_kind = 'answer';
+  CREATE TABLE mirror_assets (
+    org TEXT NOT NULL, project TEXT NOT NULL, hash TEXT NOT NULL, mime TEXT NOT NULL,
+    bytes BYTEA NOT NULL, size INTEGER NOT NULL,
+    PRIMARY KEY (org, project, hash), FOREIGN KEY (org, project) REFERENCES projects
+  );
+  CREATE TABLE mirror_asset_inputs (
+    org TEXT NOT NULL, project TEXT NOT NULL, input_hash TEXT NOT NULL, hash TEXT NOT NULL,
+    PRIMARY KEY (org, project, input_hash),
+    FOREIGN KEY (org, project, hash) REFERENCES mirror_assets ON DELETE CASCADE
+  );
+  CREATE TABLE mirror_asset_staging (
+    org TEXT NOT NULL, project TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL,
+    grant_id TEXT NOT NULL, expires BIGINT NOT NULL,
+    PRIMARY KEY (org, project, hash, source, grant_id),
+    FOREIGN KEY (org, project, hash) REFERENCES mirror_assets,
+    FOREIGN KEY (org, grant_id, project) REFERENCES mirror_grant_projects
+  );
+  CREATE TABLE mirror_asset_refs (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL,
+    deliverable TEXT NOT NULL, question TEXT NOT NULL, hash TEXT NOT NULL,
+    PRIMARY KEY (org, project, source, deliverable, question, hash),
+    FOREIGN KEY (org, project, source) REFERENCES mirror_sources,
+    FOREIGN KEY (org, project, hash) REFERENCES mirror_assets
+  );
+  CREATE TABLE mirror_asset_erasures (
+    org TEXT NOT NULL, project TEXT NOT NULL, hash TEXT NOT NULL, erased_at TEXT NOT NULL,
+    PRIMARY KEY (org, project, hash), FOREIGN KEY (org, project) REFERENCES projects
+  );
+`;

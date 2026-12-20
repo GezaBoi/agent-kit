@@ -19,6 +19,31 @@ class BoardSchemaTest(test_board.BoardTest):
                      'BoardClaim', 'IdentityRef', 'ListResult', 'ShowResult', 'GoalListResult'):
             self.assertIn(name, schema['$defs'])
 
+    def test_relayed_answer_provenance_is_optional_and_validated(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        validator = Validator(json.loads(path.read_text()))
+        answer = {'text': 'Yes', 'by': 'Owner', 'at': '2026-01-02T03:04:05Z'}
+        validator.validate(answer, 'BoardAnswer')
+        relayed = {
+            **answer,
+            'answered_by': {'kind': 'person', 'id': 'person-alpha'},
+            'recorded_by': {'kind': 'agent', 'id': 'machine-alpha'},
+            'source': {'channel': 'work-board-server', 'message_ref': 'a' * 64},
+        }
+        validator.validate(relayed, 'BoardAnswer')
+        with self.assertRaises(InvalidValue):
+            validator.validate({**relayed, 'source': {'channel': 'work-board-server'}}, 'BoardAnswer')
+
+    def test_feedback_pins_retain_normalized_positions_and_html_screen_context(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        validator = Validator(json.loads(path.read_text()))
+        raster = {'kind': 'raster', 'attachment_hash': 'a' * 64, 'x': 0.125, 'y': 1}
+        html = {**raster, 'kind': 'html', 'screen': 'home', 'viewport_width': 390, 'viewport_height': 844}
+        validator.validate(raster, 'FeedbackPin')
+        validator.validate({**html, 'element_path': 'main > h1'}, 'FeedbackPin')
+        for invalid in ({**raster, 'x': -0.01}, {**raster, 'y': True}, {**html, 'screen': ''}, {**html, 'clip_hash': 'b' * 64}):
+            with self.assertRaises(InvalidValue):
+                validator.validate(invalid, 'FeedbackPin')
 
     def checked(self, definition, *args, **kwargs):
         result = self.board(*args, **kwargs)

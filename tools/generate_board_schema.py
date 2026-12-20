@@ -85,6 +85,7 @@ class Generator:
             'array': {'items', 'minItems', 'maxItems'},
             'string': {'pattern', 'format', 'minLength', 'maxLength'},
             'integer': {'minimum', 'maximum'},
+            'number': {'minimum', 'maximum'},
             'boolean': set(),
             'null': set(),
         }
@@ -159,7 +160,7 @@ class PythonGenerator(Generator):
             value = schema.get('additionalProperties')
             child = self.render(value) if value and value != {'$ref': '#/$defs/ExtensionValue'} else 'object'
             return f'dict[str, {child}]'
-        return {'string': 'str', 'integer': 'int', 'boolean': 'bool', 'null': 'None'}[kind]
+        return {'string': 'str', 'integer': 'int', 'number': 'float', 'boolean': 'bool', 'null': 'None'}[kind]
 
 
 def generate_python(source):

@@ -26,3 +26,7 @@ cloudron install --image registry.example.test/work-board:reviewed-version \
 Replace `OWNER_SUBJECT` with the exact OIDC subject of the approved first owner. Cloudron login alone does not grant application membership. For a pre-login database, supply the existing org, project and owner settings described in the self-hosting guide before the first sign-in. Run the initial import using a synthetic board and the authenticated instructions in the self-hosting guide.
 
 Use Cloudron's app backup and restore workflow for PostgreSQL and app storage. Test restoration into an isolated location before promoting real data. Back up before replacing the image and keep the previous reviewed image available.
+
+Raster and static HTML mock-up feedback work on the dashboard origin.
+Interactive HTML requires the separate HTTPS site and routing described
+in the [self-hosting guide](self-hosting.md#optional-interactive-mock-up-origin).

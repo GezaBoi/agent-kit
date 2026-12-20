@@ -1,11 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
+import { getDomain } from 'tldts';
 import type { Scope } from './database.ts';
 import type { ProviderName } from './auth-store.ts';
 import type { ClientConfig } from './providers.ts';
 
 export interface LoginConfig {
   origin: URL;
+  mockupOrigin?: URL;
   scope: Scope;
   firstProvider: ProviderName;
   firstSubject: string;
@@ -69,6 +71,12 @@ export async function configuration(env: NodeJS.ProcessEnv, flags: string[] = []
   const login: LoginConfig = {
     origin, scope, firstProvider, firstSubject, existingOwner, trustProxy: readProxyRanges(env.AGENT_KIT_TRUST_PROXY),
   };
+  if (env.AGENT_KIT_MOCKUP_ORIGIN) {
+    const viewer = httpsUrl(env.AGENT_KIT_MOCKUP_ORIGIN, true);
+    const site = (url: URL) => getDomain(url.hostname, { allowPrivateDomains: true });
+    if (!site(viewer) || !site(origin) || site(viewer) === site(origin)) throw new Error('mockup_origin_must_use_a_separate_site');
+    login.mockupOrigin = viewer;
+  }
   const prefix = mode === 'cloudron' ? 'CLOUDRON_OIDC_' : 'AGENT_KIT_OIDC_';
   const issuer = env[prefix + 'ISSUER'];
   const oidcId = env[prefix + 'CLIENT_ID'];

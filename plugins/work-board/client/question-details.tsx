@@ -74,6 +74,14 @@ export function QuestionDetails({ question, target }: { question: Question; targ
         {by} · {new Date(at).toLocaleDateString()} · <BoardLinks text={text} target={target} />
       </Copy>)}
       <OutsideAnswers answers={question.outside_answers} target={target} />
+      {question.feedback_notes?.map(note => <View key={note.source.message_ref} style={styles.stack}>
+        <Copy tone="muted">Mock-up feedback · {new Date(note.recorded_at).toLocaleDateString()}</Copy>
+        <Copy>{note.text}</Copy>
+        {note.pins?.map((pin, index) => <Copy key={index} tone="muted">
+          Pin {index + 1} · {Math.round(pin.x * 100)}% across, {Math.round(pin.y * 100)}% down
+          {pin.kind === "html" ? ` · ${pin.screen} · ${pin.viewport_width}×${pin.viewport_height}` : ""}
+        </Copy>)}
+      </View>)}
     </View>
   </QueueDisclosure>;
 }
