@@ -100,9 +100,17 @@ export function scheduledFromLabel(input: string, year?: "numeric") {
   return `from ${day}${time ? ` at ${time}` : ""}`;
 }
 
-export function laterRows(item: BoardItem) {
+type LaterRow = ReturnType<typeof questionCopy> & {
+  key: string;
+  at: string;
+  label: string;
+  preview?: Question["preview"];
+  reviewUrl?: string;
+};
+
+export function laterRows(item: BoardItem): LaterRow[] {
   if (item.status === "done") return [];
-  const rows = [];
+  const rows: LaterRow[] = [];
   for (const question of item.questions) {
     const schedule = question.derived;
     if (!question.outside_wait && question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
