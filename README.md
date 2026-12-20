@@ -851,6 +851,13 @@ grouped by state and the deliverables working on them. Phase labels appear
 on their steps. The project board also shows agents working or waiting in
 that repository's checkout and worktrees.
 
+In Paseo 0.22 and later, open the agent’s chat to answer owner-routed questions
+on deliverables assigned to that agent. The card sits above the composer and
+shows the choices, recommendation, consequences, and any permitted Other
+answer. **Iterate with orchestrator** opens the same discussion as Work Board.
+**Send answer** uses Work Board’s delivery to the asking agent. If you answer in
+Work Board, the open chat updates to show the recorded answer.
+
 Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
 `request_user_input` forms visible in the selected host's agent directory.
 Complete every question before submitting. Queue checks the exact request

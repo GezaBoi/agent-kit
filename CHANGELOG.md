@@ -1,3 +1,7 @@
+# Unreleased
+
+- Show answerable Work Board questions in the chats of agents assigned to the work on Paseo 0.22 and later.
+
 # 0.9.21
 
 - Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.

@@ -11,6 +11,7 @@ import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenIn
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
+import { chatQuestions } from "../client/chat-question-data";
 import { submitOnModifiedEnter } from "../client/web-keyboard";
 import { boardFileRpc } from "../shared/file-preview";
 import { collectPages } from "../shared/pages";
@@ -2023,6 +2024,59 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   for (const receiptValue of ["reviewer", "lead", "parent", "accepted", "unconfirmed"]) {
     assert.ok(!argv.includes(receiptValue), "Private receipt data reached the spawned CLI arguments");
   }
+});
+
+test("chat shows only its owner's routed questions and delivers a single wake-up for each provider", async (t) => {
+  const f = await fixture(t);
+  f.agents.get("lead")!.provider = "codex";
+  f.agents.get("reviewer")!.provider = "claude";
+  f.cli(f.repo, "add", "Claude work", "--deliverable", "claude-work", "--owner", "reviewer");
+  f.cli(f.repo, "ask", "work", "Codex decision?", "--id", "q-codex", "--by", "lead",
+    "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "ask", "claude-work", "Claude decision?", "--id", "q-claude", "--by", "reviewer",
+    "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "ask", "claude-work", "Answer elsewhere?", "--id", "q-elsewhere", "--by", "reviewer",
+    "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "ask", "work", "Later decision?", "--id", "q-later", "--by", "lead",
+    "--with-owner", "--not-before", "2099-01-01");
+  f.cli(f.foreign, "ask", "work", "Foreign decision?", "--id", "q-foreign", "--by", "foreign", "--with-owner");
+
+  const list = async () => (await f.rpc(boardListRpc, { scope: f.target.scope })).repositories[0].items;
+  const before = await list();
+  const codex = chatQuestions(before, "lead", new Set());
+  const claude = chatQuestions(before, "reviewer", new Set());
+  assert.deepEqual(codex.map(({ question }) => question.id), ["q-codex"]);
+  assert.deepEqual(claude.map(({ question }) => question.id).sort(), ["q-claude", "q-elsewhere"]);
+  assert.equal(chatQuestions(before, "foreign", new Set()).length, 0);
+  assert.equal(chatQuestions(before, "parent", new Set()).length, 0);
+
+  const wakes: string[] = [];
+  f.hooks.onSend = async (id) => {
+    const agent = f.agents.get(id)!;
+    assert.equal(agent.status, "closed");
+    agent.status = "idle";
+    wakes.push(id);
+  };
+  for (const [agentId, card] of [["lead", codex[0]], ["reviewer", claude.find(({ question }) => question.id === "q-claude")!]] as const) {
+    const { item } = (await f.rpc(boardShowRpc, { ...f.target, deliverable: card.item.deliverable }));
+    const preview = { ...f.target, deliverable: item.deliverable, revision: item.updated_at,
+      kind: "answer", questionId: card.question.id } as const;
+    const input = { ...preview, text: "Ship", confirmedRecipients: await f.confirmation(preview) };
+    const submit = () => f.rpc(boardActionRpc, input);
+    const outcomes = await Promise.allSettled([submit(), submit()]);
+    assert.equal(outcomes.filter(({ status }) => status === "fulfilled").length, 1);
+    assert.deepEqual(f.messages.filter(([id]) => id === agentId).map(([id]) => id), [agentId]);
+    assert.equal(f.agents.get(agentId)!.status, "idle");
+  }
+  assert.deepEqual(wakes, ["lead", "reviewer"]);
+  assert.deepEqual(f.deliveryBehaviors, ["queue", "queue"]);
+  assert.equal(chatQuestions(await list(), "lead", new Set()).length, 0);
+
+  f.cli(f.repo, "answer", "claude-work", "q-elsewhere", "--text", "Ship", "--by", "Casey");
+  const refreshed = chatQuestions(await list(), "reviewer", new Set(claude.map(({ key }) => key)));
+  assert.deepEqual(refreshed.map(({ question }) => [question.id, question.state]).sort(),
+    [["q-claude", "answered"], ["q-elsewhere", "answered"]]);
+  assert.equal(f.messages.length, 2);
 });
 
 test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {
