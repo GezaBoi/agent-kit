@@ -386,10 +386,10 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const approvals: RpcOutput<typeof boardMergeApprovalsRpc>["approvals"] = [];
     if (!approver) return { approvals, unavailable: false };
 
-    const { repositories } = await cli.listAll(undefined, true);
+    const { repositories, repository_errors } = await cli.listAll(undefined, true, true);
     const requested = repositories.filter(({ items }) => items.some(approvalNumber));
     const locations = await verifiedLocations(paseo, cli, new Set(requested.map(({ repository_key }) => repository_key)));
-    let unavailable = false;
+    let unavailable = Boolean(repository_errors?.length);
     let github: MergeApprovalGitHub | undefined;
     const defaultBranches = new Map<string, string>();
     for (const { repository_key: repositoryKey, items } of requested) {

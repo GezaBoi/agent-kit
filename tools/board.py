@@ -2058,7 +2058,10 @@ def global_listing(directory, args, timestamp, configured_owner, *, goals):
     errors = []
 
     def unavailable(key, project=None):
-        errors.append({'repository_key': key, **({'project': project} if project else {})})
+        label = store.text(project)
+        if label and re.search(r'[\ud800-\udfff]', label):
+            label = ''
+        errors.append({'repository_key': key, **({'project': label} if label else {})})
 
     boards = store.discovery(directory, configured_owner=configured_owner,
                              on_error=unavailable if args.allow_partial else None)
@@ -2079,10 +2082,13 @@ def global_listing(directory, args, timestamp, configured_owner, *, goals):
                                       include_outside_check_ins=args.include_outside_check_ins)
             else:
                 row = listing(data['items'], repo, args, timestamp)
+            if args.allow_partial:
+                # A row that cannot be emitted as UTF-8 JSON must not poison the aggregate.
+                json.dumps(row, ensure_ascii=False, allow_nan=False).encode('utf-8')
         except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
             if not args.allow_partial:
                 raise
-            unavailable(repo['repository_key'], store.text(repo.get('project')))
+            unavailable(repo['repository_key'], repo.get('project'))
         else:
             repositories.append(row)
     return {'repositories': repositories, **({'repository_errors': errors} if errors else {})}

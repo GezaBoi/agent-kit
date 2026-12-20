@@ -803,6 +803,7 @@ test("global Work Board names a damaged project and still shows healthy projects
     "{not valid JSON",
     JSON.stringify({ ...saved, items: { bad: null } }),
     JSON.stringify({ ...saved, repository: { ...saved.repository, project: 42 } }),
+    JSON.stringify({ ...saved, repository: { ...saved.repository, project: "\ud800" } }),
   ]) {
     await writeFile(file, corrupt);
     for (const result of [
@@ -823,6 +824,23 @@ test("global Work Board names a damaged project and still shows healthy projects
   const recovered = await f.rpc(boardListRpc, { scope });
   assert.equal(recovered.repositories.length, 2);
   assert.equal(recovered.unavailableProjects, undefined);
+
+  await writeFile(join(f.bin, "agent-kit"), [
+    "#!/bin/sh",
+    'unknown=""',
+    'for flag in "$@"; do',
+    '  case "$flag" in --allow-partial|--queue|--include-outside-check-ins) unknown="$unknown $flag";; esac',
+    'done',
+    'if [ -n "$unknown" ]; then',
+    '  printf "agent-kit board: error: unrecognized arguments:%s\\n" "$unknown" >&2',
+    '  exit 2',
+    'fi',
+    'exec "$WORK_BOARD_TEST_CLI" "$@"',
+    "",
+  ].join("\n"));
+  assert.equal((await f.rpc(boardListRpc, { scope, queue: true })).repositories.length, 2);
+  assert.equal((await f.rpc(boardGoalListRpc, { scope })).repositories.length, 2);
+  await f.rpc(boardAttentionRpc, {});
 });
 
 test("the rehearsal fixture stops its background reminder worker during teardown", async (t) => {
@@ -1010,6 +1028,18 @@ if (JSON.stringify(args) === JSON.stringify(["auth", "token", "--hostname", "git
   }
   return { ...f, settings, review, endpoint, optIn, setPolicy, setGitHub, calls, reviewsPosted, listApprovals, queue, confirmation, request };
 }
+
+test("Queue still discovers healthy merge approvals when another board is corrupt", async (t) => {
+  const f = await approvalFixture(t);
+  const { repository_key: damaged } = boardRepository.parse(f.cli(f.foreign, "list"));
+  await writeFile(join(f.base, "state", "agent-kit", "board", damaged + ".json"), "{not valid JSON");
+  const { approvals, unavailable } = await f.listApprovals();
+  assert.equal(unavailable, true);
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].repositoryKey, f.target.repositoryKey);
+  assert.equal(approvals[0].head, oldHead);
+  assert.deepEqual(await f.reviewsPosted(), []);
+});
 
 for (const [mode, providers] of [
   ["Claude-only", ["claude", "claude"]],
