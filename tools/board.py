@@ -234,8 +234,7 @@ def block(item, args, stamp, by):
                               'by': args.actor_identity or {'kind': 'owner', 'name': args.project_owner}}
         return 'Superseded: ' + args.text, {}
     transition(item, 'blocked', stamp)
-    blocker = board_waits.new_blocker(args, stamp)
-    item['blockers'].append(blocker)
+    blocker = board_waits.record_blocker(item['blockers'], args, stamp)
     return f"Waiting on {board_waits.blocker_subject(blocker)} · {args.text}", {}
 
 
@@ -275,12 +274,17 @@ def waiting(item, args, stamp, by):
                                                                      'deliverable': item['deliverable'],
                                                                      'question': args.question})
         question['preview'] = {'port': urlsplit(args.design_url).port or 443}
+    previous = item['owner_wait']
+    same_target = (previous and item['status'] == 'waiting_on_owner'
+                   and previous.get('question_id') == args.question
+                   and previous.get('pr_number') == args.pr
+                   and store.owner_wait_matches(previous, args.repository, args.wait_identity['name']))
     transition(item, 'waiting_on_owner', stamp)
     interval = args.check_in or board_waits.DEFAULT_CHECK_IN
     active_from = max(stamp, args.schedule.get('not_before', stamp))
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'for_identity': args.wait_identity,
                           'reason': args.reason,
-                          'since': stamp, 'interval_seconds': interval,
+                          'since': previous['since'] if same_target else stamp, 'interval_seconds': interval,
                           'next_check_in_at': board_waits.deadline(active_from, interval), **args.schedule}
     if args.check_in is None:
         item['owner_wait']['default_check_in'] = True

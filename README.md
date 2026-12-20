@@ -817,6 +817,13 @@ Completed dependencies put the item back in the ready state and queue an
 orchestrator check-in. When an interval is omitted, the Board uses 24 hours
 and reports the default in lint.
 
+Run `board waiting` again for the same recipient and linked question or PR to
+update the reason or check-in while keeping the original start date.
+Run `board block` again with the same wait kind and dependency, PR, or
+unlinked reason to replace that blocker's check-in and retain its start date.
+For both commands, the new interval starts at the time of the update or the
+scheduled start, whichever is later.
+
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.
 A date alone starts at local midnight. Set `[work_board].owner_timezone` to

@@ -392,6 +392,10 @@ esac
         started = self.board(*command, item['updated_at'], input=payload)
         self.assertIn('has already been submitted',
                       self.rejected(*command, started['item']['updated_at'], input=payload))
+        renewed = self.board('waiting', 'work', '--reason', 'Start the setup with the revised plan')['item']
+        self.assertIn('has already been submitted',
+                      self.rejected(*command, renewed['updated_at'], input=payload))
+        self.board('start', 'work', '--next', 'Set up the first workspace')
         replacement = self.board('waiting', 'work', '--reason', 'Start the next setup')['item']
         self.assertIn('owner wait changed',
                       self.rejected(*command, replacement['updated_at'], input=payload))
@@ -1332,6 +1336,56 @@ esac
         self.assertNotIn('outside_wait', closed)
         self.assertEqual(closed['withdrawal']['reason'], 'Unneeded')
         self.assertEqual(self.board('show', 'work')['item']['waiting_on_others'], [])
+
+    def test_owner_wait_renewal_keeps_start_and_reschedules_from_update(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        original = self.board('waiting', 'work', '--reason', 'Review initial draft', '--check-in', '1d')['item']
+        renewed = self.board('waiting', 'work', '--reason', 'Review updated draft', '--check-in', '2h')['item']
+        self.assertNotEqual(original['updated_at'], renewed['updated_at'])
+        self.assertEqual(renewed['owner_wait']['since'], original['owner_wait']['since'])
+        self.assertEqual(renewed['owner_wait']['reason'], 'Review updated draft')
+        self.assertEqual(datetime.fromisoformat(renewed['owner_wait']['next_check_in_at'])
+                         - datetime.fromisoformat(renewed['updated_at']), timedelta(hours=2))
+
+        question = self.board('ask', 'work', 'Approve the draft?')['question']
+        replacement = self.board('waiting', 'work', '--question', question['id'],
+                                 '--reason', 'Approve the draft')['item']
+        self.assertEqual(replacement['owner_wait']['since'], replacement['updated_at'])
+
+    def test_outside_wait_renewal_keeps_start_for_the_same_person(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        original = self.board('waiting', 'work', '--waiting-on', 'Venue coordinator',
+                              '--check-in', '1d', '--reason', 'Get opening hours')['item']
+        renewed = self.board('waiting', 'work', '--waiting-on', 'Venue coordinator',
+                             '--check-in', '3h', '--reason', 'Get weekend hours')['item']
+        wait, = renewed['waiting_on_others']
+        self.assertEqual(wait['since'], original['waiting_on_others'][0]['since'])
+        self.assertEqual(wait['reason'], 'Get weekend hours')
+        self.assertEqual(datetime.fromisoformat(wait['next_check_in_at'])
+                         - datetime.fromisoformat(renewed['updated_at']), timedelta(hours=3))
+
+        replacement = self.board('waiting', 'work', '--waiting-on', 'Venue manager',
+                                 '--check-in', '1d', '--reason', 'Confirm opening hours')['item']
+        self.assertEqual(replacement['waiting_on_others'][0]['since'], replacement['updated_at'])
+
+    def test_blocker_renewal_keeps_identity_and_other_blockers(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        self.board('add', 'Dependency', '--deliverable', 'setup')
+        flags = ('block', 'work', '--wait-kind', 'dependency', '--depends-on', 'setup')
+        original = self.board(*flags, '--reason', 'Wait for setup')['item']['blockers'][0]
+        self.board('block', 'work', '--wait-kind', 'ci', '--reason', 'Wait for checks')
+        renewed = self.board(*flags, '--reason', 'Wait for the setup result', '--check-in', '3h')['item']
+        blocker, other = renewed['blockers']
+        self.assertEqual(blocker['since'], original['since'])
+        self.assertEqual(blocker['id'], original['id'])
+        self.assertEqual(blocker['text'], 'Wait for the setup result')
+        self.assertEqual(datetime.fromisoformat(blocker['next_check_in_at'])
+                         - datetime.fromisoformat(renewed['updated_at']), timedelta(hours=3))
+        self.assertEqual(other['text'], 'Wait for checks')
+        again = self.board('block', 'work', '--wait-kind', 'ci', '--reason', 'Wait for checks',
+                           '--check-in', '4h')['item']
+        self.assertEqual(len(again['blockers']), 2)
+        self.assertEqual(again['blockers'][1]['since'], other['since'])
 
     def test_due_outside_check_in_becomes_owner_todo_without_sending(self):
         self.board('add', 'Venue review')
