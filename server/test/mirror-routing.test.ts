@@ -9,7 +9,7 @@ import { createAuth } from '../src/auth.ts';
 import { digest } from '../src/auth-store.ts';
 import { object } from '../src/contract.ts';
 import { BoardStore } from '../src/database.ts';
-import { questionVersion } from '../src/mirror-events.ts';
+import { questionDisplayVersion } from '../src/mirror-events.ts';
 import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration,
   mirrorMigration } from '../src/migrations.ts';
 import type { Provider } from '../src/providers.ts';
@@ -50,6 +50,15 @@ for (const backend of backends) {
               'owner', 'Decision', 0, '2000-01-01', ?, '2000-01-01', ?)
           `, sequence, status, JSON.stringify({ comment: 'Private discussion', pins: [] }));
         }
+        for (let sequence = 4; sequence < 110; sequence += 1) {
+          await db.run(`
+            INSERT INTO mirror_answer_events
+              (org, project, sequence, source, deliverable, question, question_version,
+               actor, text, other, created_at, status, updated_at)
+            VALUES ('fixture', 'project', ?, 'source', 'item', ?, 'v1',
+              'owner', 'Unrelated answer', 0, '2000-01-01', 'delivered', '2000-01-01')
+          `, sequence, 'unrelated-' + sequence);
+        }
       });
     } finally {
       await legacy.close();
@@ -58,7 +67,8 @@ for (const backend of backends) {
     t.after(() => store.close());
     const scope = { org: 'fixture', project: 'project', source: 'source' };
     const review = await store.mirrorEvents.status(scope, 'owner');
-    assert.deepEqual(review.statuses.map(row => row.status), ['delivered', 'review_required', 'review_required']);
+    assert.deepEqual(review.statuses.filter(row => row.question === 'question').map(row => row.status),
+      ['delivered', 'review_required', 'review_required']);
     await assert.rejects(store.mirrorEvents.resend(scope, 'owner', 1), /answer_not_retryable/);
     assert.deepEqual((await store.mirrorEvents.inbox(scope.org, 'owner')).entries, []);
   });
@@ -88,7 +98,8 @@ for (const backend of backends) {
     const input = { ...base, id: 'q-2', global_id: 'input-id', intent: 'input' };
     const ownDecision = { ...decision, id: 'q-3', global_id: 'holder-id', decision_recipient_identity: identity(member),
       decision_authority: 'source_holder' };
-    item.questions = [decision, input, ownDecision];
+    const raceDecision = { ...decision, id: 'q-4', global_id: 'race-id' };
+    item.questions = [decision, input, ownDecision, raceDecision];
     const snapshot = { board, machine: 'fixture', routingVersion: 2, sourcePerson: member };
     const published = await store.mirrors.push(scope, grant.token, { ...snapshot, revision: 0 });
     await assert.rejects(store.mirrors.push(scope, grant.token,
@@ -97,9 +108,9 @@ for (const backend of backends) {
       { projectOwner: owner, sourceHolder: member });
     const submitDecision = (person: string, comment?: string) =>
       store.mirrorEvents.submit(scope, person, 'deliverable-beta', decision.id, 'Use the focused change', '', true,
-        comment ? { comment } : undefined, questionVersion(decision));
+        comment ? { comment } : undefined, questionDisplayVersion(decision));
     const consent = (person: string, action: string) =>
-      store.mirrorEvents.consent(scope, person, 'deliverable-beta', decision.id, questionVersion(decision), action);
+      store.mirrorEvents.consent(scope, person, 'deliverable-beta', decision.id, questionDisplayVersion(decision), action);
     const read = () => store.mirrorEvents.read(scope, grant.token, 0, 2);
 
     await assert.rejects(submitDecision(owner), /forbidden/);
@@ -109,7 +120,10 @@ for (const backend of backends) {
     const origin = 'https://board.example.test';
     const actor = { provider: 'oidc', instance: origin, subject: 'fixture-owner' } as const;
     const now = Date.now();
-    assert.ok(await store.auth.signIn(scope, actor, actor, null, now, owner));
+    const ownerSession = await store.auth.signIn(scope, actor, actor, null, now, owner);
+    assert.ok(ownerSession);
+    const ownerView = await store.auth.session(ownerSession, now);
+    assert.ok(ownerView);
     const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, {
       scope, origin: new URL(origin), firstProvider: actor.provider, firstSubject: actor.subject, trustProxy: [],
     }, [{ name: actor.provider, instance: actor.instance } as Provider]) });
@@ -123,21 +137,48 @@ for (const backend of backends) {
       assert.ok(viewer);
       return { cookie: '__Host-agent-kit-session=' + session, csrf: viewer.csrf };
     };
-    const holder = await headersFor(member, 'holder');
-    const third = await headersFor(other, 'third');
+    const holder = await headersFor(member, 'fixture-login-amber');
+    const third = await headersFor(other, 'fixture-login-green');
     const cardPath = `/mirrors/${scope.project}/${scope.source}/questions/deliverable-beta/${decision.id}`;
     const response = await app.inject({ url: cardPath, headers: { cookie: holder.cookie } });
     assert.equal(response.statusCode, 200);
     assert.match(response.body, /Send to Project owner\?/);
+    const authorHeaders = { cookie: '__Host-agent-kit-session=' + ownerSession, origin,
+      'content-type': 'application/x-www-form-urlencoded' };
+    const refused = await app.inject({
+      method: 'POST', url: cardPath + '/answer', headers: authorHeaders,
+      payload: new URLSearchParams({ csrf: ownerView.csrf, questionVersion: questionDisplayVersion(decision),
+        send: 'response', selection: 'write-in', other: 'Keep my Decision draft', comment: 'Keep my Input draft' }).toString(),
+    });
+    assert.equal(refused.statusCode, 403, refused.body);
+    assert.match(refused.body, /Keep my Decision draft/);
+    assert.match(refused.body, /Keep my Input draft/);
+    assert.match(refused.body, /Send feedback only/);
     const approve = (auth: typeof holder) => app.inject({
       method: 'POST', url: cardPath + '/decision-consent',
       headers: { cookie: auth.cookie, origin, 'content-type': 'application/x-www-form-urlencoded' },
-      payload: new URLSearchParams({ csrf: auth.csrf, questionVersion: questionVersion(decision), action: 'approve' }).toString(),
+      payload: new URLSearchParams({ csrf: auth.csrf, questionVersion: questionDisplayVersion(decision), action: 'approve' }).toString(),
     });
     assert.equal((await approve(third)).statusCode, 403);
     const approval = await approve(holder);
     assert.equal(approval.statusCode, 303);
     assert.equal(approval.headers.location, cardPath);
+    let revision = published.revision;
+    const since = new Date().toISOString();
+    const deadline = new Date(Date.now() + 600_000).toISOString();
+    item.questions = [{ ...decision, outside_wait: {
+      person: 'Outside partner', since, reason: 'Waiting for clarification', interval_seconds: 600, next_check_in_at: deadline,
+    } }, input, ownDecision, raceDecision];
+    revision = (await store.mirrors.push(scope, grant.token, { ...snapshot, revision })).revision;
+    assert.equal((await store.mirrorEvents.questionCard(scope, owner, 'deliverable-beta', decision.id)).canDecide, false);
+    await assert.rejects(submitDecision(owner), /answer_waiting_outside/);
+    item.questions = [{ ...decision, agent_check: { state: 'checking', reference: ownDecision.id, since, deadline } },
+      input, ownDecision, raceDecision];
+    revision = (await store.mirrors.push(scope, grant.token, { ...snapshot, revision })).revision;
+    assert.equal((await store.mirrorEvents.questionCard(scope, owner, 'deliverable-beta', decision.id)).canDecide, false);
+    await assert.rejects(submitDecision(owner), /answer_checking/);
+    item.questions = [decision, input, ownDecision, raceDecision];
+    revision = (await store.mirrors.push(scope, grant.token, { ...snapshot, revision })).revision;
     await assert.rejects(submitDecision(other, 'Do not store this'), /forbidden/);
     await assert.rejects(submitDecision(member), /forbidden/);
     assert.deepEqual(await read(), []);
@@ -158,7 +199,7 @@ for (const backend of backends) {
       { authorized: true, consentRevision: 1 });
 
     const inputResult = await store.mirrorEvents.submit(scope, owner, 'deliverable-beta', input.id,
-      'Consider this option', null, true, { comment: 'Try a compact layout' }, questionVersion(input));
+      'Consider this option', null, true, { comment: 'Try a compact layout' }, questionDisplayVersion(input));
     assert.equal(inputResult.sequence, undefined);
     assert.ok(inputResult.inputId);
     assert.equal((await read()).length, 1);
@@ -176,10 +217,27 @@ for (const backend of backends) {
     assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
     assert.deepEqual(await read(), [{ sequence: 1, status: 'blocked' }]);
     await store.mirrorEvents.consent(scope, member, 'deliverable-beta', ownDecision.id,
-      questionVersion(ownDecision), 'approve');
+      questionDisplayVersion(ownDecision), 'approve');
     const self = await store.mirrorEvents.submit(scope, member, 'deliverable-beta', ownDecision.id,
-      'Use my own preference', null, true, undefined, questionVersion(ownDecision));
+      'Use my own preference', null, true, undefined, questionDisplayVersion(ownDecision));
     assert.equal(self.sequence, 2);
+    await store.mirrorEvents.consent(scope, member, 'deliverable-beta', raceDecision.id,
+      questionDisplayVersion(raceDecision), 'approve');
+    const race = await store.mirrorEvents.submit(scope, owner, 'deliverable-beta', raceDecision.id,
+      'Use the server decision', null, true, { comment: 'Keep the illustration' }, questionDisplayVersion(raceDecision));
+    assert.equal(race.sequence, 3);
+    assert.ok(race.inputId);
+    await store.mirrorEvents.acknowledge(scope, grant.token, 3, 'answered_locally', 2);
+    item.questions = [decision, input, ownDecision, { ...raceDecision, answer: original.answer }];
+    await store.mirrors.push(scope, grant.token, { ...snapshot, revision });
+    const reopened = await app.inject({ url: cardPath.replace(/q-1$/u, 'q-4'), headers: authorHeaders });
+    assert.equal(reopened.statusCode, 200);
+    assert.match(reopened.body, /Decision · Skipped because a local answer already applies/);
+    assert.match(reopened.body, /href="#recorded-answer"/);
+    assert.match(reopened.body, /<h2>Recorded answer<\/h2><p>Ready<\/p>/);
+    assert.match(reopened.body, /Feedback · Available in the requester’s inbox/);
+    assert.ok((await store.mirrorEvents.inbox(scope.org, member)).entries
+      .some(entry => entry.intent === 'input' && entry.feedback?.comment === 'Keep the illustration'));
     await store.setProjectMember(scope, owner, member, false);
     assert.deepEqual((await store.mirrorEvents.inbox(scope.org, member)).entries, []);
     assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 2), { authorized: false });

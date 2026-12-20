@@ -9,6 +9,19 @@ const authCookie = '__Host-agent-kit-session';
 const stateCookie = '__Host-agent-kit-oauth';
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 
+function mirrorDestination(value: unknown) {
+  if (typeof value !== 'string' || value.length > 2000 ||
+      !/^\/mirrors(?:[/?]|$)/u.test(value) || /[\\\p{Cc}]/u.test(value)) return null;
+  const url = new URL(value, 'https://work-board.invalid');
+  if (!/^\/mirrors(?:\/|$)/u.test(url.pathname)) return null;
+  return url.pathname + url.search;
+}
+
+export function signInPage(returnTo: string) {
+  const destination = mirrorDestination(returnTo);
+  return destination ? '/?' + new URLSearchParams({ returnTo: destination }) : '/';
+}
+
 export interface SignedIn {
   id: string;
   org: string;
@@ -59,15 +72,18 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
         done(null, Object.fromEntries(new URLSearchParams(String(body))));
       });
       const limit = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
-      type Start = { Params: { provider: ProviderName }; Body: { invite?: unknown } };
+      type ReturnTo = { returnTo?: string };
+      type Start = { Params: { provider: ProviderName }; Body: { invite?: unknown }; Querystring: ReturnTo };
       function callback(provider: ProviderName) {
         return new URL('/auth/' + provider + '/callback', origin);
       }
 
-      app.get('/', async (request, reply) => {
-        if (await viewer(request)) return reply.code(303).redirect('/mirrors');
-        const links = providers.map(({ name }) => `<li><a href="/auth/${name}/start">Sign in with ${name}</a>
-          <form method="post" action="/auth/${name}/start">
+      app.get<{ Querystring: ReturnTo }>('/', async (request, reply) => {
+        const destination = mirrorDestination(request.query.returnTo);
+        if (await viewer(request)) return reply.code(303).redirect(destination ?? '/mirrors');
+        const query = destination ? '?' + new URLSearchParams({ returnTo: destination }) : '';
+        const links = providers.map(({ name }) => `<li><a href="/auth/${name}/start${query}">Sign in with ${name}</a>
+          <form method="post" action="/auth/${name}/start${query}">
           <label>Invite token <input name="invite" required autocomplete="off"></label>
           <button>Accept invite with ${name}</button></form></li>`).join('');
         return reply.type('text/html').send(`<!doctype html><html lang="en"><meta charset="utf-8">
@@ -85,7 +101,7 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
           }
           invite = request.body.invite;
         }
-        const challenge = await store.begin(provider.name, invite, now());
+        const challenge = await store.begin(provider.name, invite, now(), mirrorDestination(request.query.returnTo));
         cookie(reply, stateCookie, challenge.browser, 5 * 60);
         return reply.code(303).redirect(provider.authorize(challenge, callback(provider.name)).href);
       }
@@ -118,7 +134,7 @@ export function createAuth(store: AuthStore, config: LoginConfig, providers: Pro
         const prior = await viewer(request);
         if (prior) await store.revoke(prior.session);
         cookie(reply, authCookie, session, sessionLifetime / 1000);
-        return reply.code(303).redirect('/session');
+        return reply.code(303).redirect(mirrorDestination(challenge.return_to) ?? '/mirrors');
       });
 
       app.get('/session', async (request, reply) => {

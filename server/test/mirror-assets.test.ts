@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import sharp from 'sharp';
 import { createApp } from '../src/app.ts';
 import { object } from '../src/contract.ts';
-import { questionVersion } from '../src/mirror-events.ts';
+import { questionDisplayVersion } from '../src/mirror-events.ts';
 import { createAuth } from '../src/auth.ts';
 import type { Provider } from '../src/providers.ts';
 import { fixture } from './fixture.ts';
@@ -52,7 +52,7 @@ for (const backend of backends) {
     assert.ok(object(item) && Array.isArray(item.questions) && object(item.questions[0]));
     const question = item.questions[0];
     question.requester_identity = { kind: 'person', id: viewer.id };
-    const version = questionVersion(question);
+    const version = questionDisplayVersion(question, [hash]);
     const attachments = [{ deliverable: 'deliverable-beta', question: 'q-1', hash }];
     const push = (revision: number, refs: unknown, token = headers.authorization) => app.inject({
       method: 'PUT', url: upload, headers: { authorization: token },
@@ -84,6 +84,8 @@ for (const backend of backends) {
     assert.deepEqual(entry.feedback, comment);
     assert.deepEqual(await store.mirrorEvents.read(scoped, grant.token, 0, 2), []);
     assert.equal((await push(1, [])).json().revision, 2);
+    await assert.rejects(store.mirrorEvents.submit(scoped, viewer.id, 'deliverable-beta', 'q-1', undefined, undefined,
+      false, { comment: 'Old tab without a pin' }, version), /question_changed/);
     assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 404);
     assert.deepEqual(await store.mirrorAssets.lookup(scoped, grant.token, [digest]), {});
     await store.mirrorAssets.stage(scoped, grant.token, digest, input, 'image/png');

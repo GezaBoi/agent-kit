@@ -164,6 +164,7 @@ export const mirrorAssetsMigration = `
 `;
 
 export const mirrorRoutingMigration = `
+  ALTER TABLE auth_challenges ADD COLUMN return_to TEXT;
   ALTER TABLE mirror_sources ADD COLUMN routing_version INTEGER NOT NULL DEFAULT 1;
   ALTER TABLE mirror_sources ADD COLUMN source_person TEXT;
   ALTER TABLE mirror_answer_events ADD COLUMN routing_version INTEGER NOT NULL DEFAULT 1;
@@ -172,6 +173,8 @@ export const mirrorRoutingMigration = `
   ALTER TABLE mirror_answer_events ADD COLUMN authority_kind TEXT CHECK (authority_kind IN ('project_owner', 'source_holder'));
   ALTER TABLE mirror_answer_events ADD COLUMN source_person TEXT;
   ALTER TABLE mirror_answer_events ADD COLUMN consent_revision BIGINT;
+  ALTER TABLE mirror_answer_events ADD COLUMN displayed_version TEXT;
+  CREATE INDEX mirror_answers_question ON mirror_answer_events (org, project, source, deliverable, question, sequence);
   UPDATE mirror_answer_events SET status = 'review_required'
   WHERE status IN ('pending', 'uncertain');
   CREATE TABLE mirror_decision_consents (

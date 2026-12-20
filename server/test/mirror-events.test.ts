@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { createApp } from '../src/app.ts';
 import type { JsonObject } from '../src/contract.ts';
-import { questionVersion } from '../src/mirror-events.ts';
+import { questionDisplayVersion } from '../src/mirror-events.ts';
 import { createAuth } from '../src/auth.ts';
 import type { Provider } from '../src/providers.ts';
 import { fixture } from './fixture.ts';
@@ -49,7 +49,7 @@ for (const backend of backends) {
       const stream = opened.body!.getReader();
       assert.match(Buffer.from((await stream.read()).value!).toString(), /ready/);
 
-      const submit = () => store.mirrorEvents.submit(source, owner, 'deliverable-beta', 'q-1', 'A fixture answer', '', true, undefined, questionVersion(question));
+      const submit = () => store.mirrorEvents.submit(source, owner, 'deliverable-beta', 'q-1', 'A fixture answer', '', true, undefined, questionDisplayVersion(question));
       assert.equal((await submit()).sequence, 1);
       assert.match(Buffer.from((await stream.read()).value!).toString(), /event: wake/);
       await assert.rejects(submit(), /answer_pending/);

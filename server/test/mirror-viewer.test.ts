@@ -72,15 +72,20 @@ for (const backend of backends) {
           const entry = feedback.find(row => row.feedback?.comment === 'Align the heading at ' + viewport);
           assert.ok(entry?.intent === 'input' && entry.feedback);
           assert.equal(entry.feedback.comment, 'Align the heading at ' + viewport);
-          const [pin] = entry.feedback.pins;
+          assert.equal(entry.feedback.pins.length, 2);
+          const [pin, moved] = entry.feedback.pins;
           assert.equal(pin.attachment_hash, hash);
           assert.equal(pin.screen, 'main');
           assert.ok(Math.abs(pin.x - 0.5) < 0.01 && Math.abs(pin.y - 0.5) < 0.01);
           assert.match(pin.element_path, /main/);
+          assert.ok(Math.abs(moved.x - 0.65) < 0.01 && Math.abs(moved.y - 0.55) < 0.01);
+          assert.equal(moved.attachment_hash, hash);
         }
       }
       const member = { cookie: '__Host-agent-kit-session=' + token, host: origin.host };
-      assert.equal((await app.inject({ url: wrapper })).statusCode, 404);
+      const signedOut = await app.inject({ url: wrapper });
+      assert.equal(signedOut.statusCode, 303);
+      assert.equal(new URL(String(signedOut.headers.location), origin).searchParams.get('returnTo'), wrapper);
       assert.equal((await app.inject({ url: wrapper, headers: { ...member, 'sec-fetch-site': 'cross-site' } })).statusCode, 404);
       const page = await app.inject({ url: wrapper, headers: member });
       assert.equal(page.statusCode, 200, page.body);

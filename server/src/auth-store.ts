@@ -20,6 +20,7 @@ export interface Challenge {
   verifier: string;
   nonce: string;
   invite: string | null;
+  return_to: string | null;
 }
 
 export function opaque(): string {
@@ -47,15 +48,17 @@ export class AuthStore {
     this.#engine = engine;
   }
 
-  begin(provider: ProviderName, invite: string | null, now: number) {
+  begin(provider: ProviderName, invite: string | null, now: number, returnTo: string | null = null) {
     return this.#engine.transaction(true, async db => {
       await db.run('DELETE FROM auth_challenges WHERE expires <= ?', now);
       const state = opaque();
       const browser = opaque();
       const verifier = opaque();
       const nonce = opaque();
-      await db.run('INSERT INTO auth_challenges VALUES (?, ?, ?, ?, ?, ?, ?)',
-        digest(state), digest(browser), provider, verifier, nonce, invite && digest(invite), now + challengeLifetime);
+      await db.run(`
+        INSERT INTO auth_challenges (state, browser, provider, verifier, nonce, invite, expires, return_to)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, digest(state), digest(browser), provider, verifier, nonce, invite && digest(invite), now + challengeLifetime, returnTo);
       return { state, browser, verifier, nonce };
     });
   }
@@ -63,7 +66,7 @@ export class AuthStore {
   take(provider: ProviderName, state: string, browser: string, now: number): Promise<Challenge | undefined> {
     return this.#engine.transaction(true, async db => {
       const row = await db.get(`
-        SELECT provider, verifier, nonce, invite FROM auth_challenges
+        SELECT provider, verifier, nonce, invite, return_to FROM auth_challenges
         WHERE state = ? AND browser = ? AND provider = ? AND expires > ?
       `, digest(state), digest(browser), provider, now);
       if (!row) return undefined;
