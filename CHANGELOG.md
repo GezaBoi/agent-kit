@@ -2,6 +2,12 @@
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
 
+# 0.9.23
+
+- Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.
+- File owner decisions on Work Board and end the turn. Allow a blocking chat question only in an owner-started turn after filing the Board question.
+- Show answerable Work Board questions in the chats of agents assigned to the work on Paseo 0.22 and later.
+
 # 0.9.22
 
 - Link a local Work Board to a server with per-project opt-in, scoped machine tokens, automatic snapshot updates through Paseo, and a manual CLI fallback.

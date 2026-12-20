@@ -57,7 +57,9 @@ through the local Work Board. Local answers and withdrawals take precedence.
 The companion plugin handles receiving independently of Claude or Codex.
 
 Paseo 0.21.6 and later use durable message IDs to deduplicate retried answer
-delivery. On older daemons, an interrupted send can leave delivery uncertain.
+delivery. The Work Board plugin uses the host's Paseo client at runtime, so
+plugin reloads require no plugin-local npm install. On older daemons, an
+interrupted send can leave delivery uncertain.
 The uncertain outcome persists across daemon upgrades.
 The owner can explicitly choose **Send again**, which records a new delivery
 attempt. An uncertain attempt may have already reached the agent.

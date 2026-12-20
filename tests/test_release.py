@@ -1157,6 +1157,7 @@ exec "$FIXTURE_GIT" "$@"
     def prepare_fixture(self):
         self.env['TMPDIR'] = str(self.base)
         (self.source/'tests'/'test-pr-watch.sh').write_text('echo pr-watch >> "$FIXTURE_CALLS"\n')
+        (self.source/'tests'/'test-work-board-clean-load.sh').write_text('echo work-board-clean-load >> "$FIXTURE_CALLS"\n')
         self.script(self.fake/'npm',
                     'printf "%s %s\n" "${PWD##*/}" "$*" >> "$FIXTURE_CALLS"\n')
         self.commit('fixture candidate gate tools')
@@ -1194,6 +1195,7 @@ exec "$FIXTURE_GIT" "$@"
         self.assertEqual(self.seen(), ['scheduler', 'gate', 'pr-watch',
                                       'work-board ci --ignore-scripts --no-audit --no-fund',
                                       'work-board run rehearse', 'work-board run typecheck',
+                                      'work-board-clean-load',
                                       'dev-insights ci --ignore-scripts --no-audit --no-fund',
                                       'dev-insights test', 'dev-insights run typecheck',
                                       'server ci --ignore-scripts --no-audit --no-fund',
