@@ -65,8 +65,9 @@ export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys:
     projects(paseo),
     gitWorkspaceCheckouts(paseo),
   ]);
-  const candidates = new Map(directory.map(({ projectId, projectRootPath }) => [
-    projectId, { rootPath: projectRootPath, paths: new Set([projectRootPath]) },
+  const candidates = new Map(directory.map(({ projectId, projectRootPath, projectDisplayName, projectCustomName }) => [
+    projectId, { rootPath: projectRootPath, paths: new Set([projectRootPath]),
+      name: projectCustomName || projectDisplayName || basename(projectRootPath) },
   ]));
   for (const { projectId, cwd } of workspaces) {
     candidates.get(projectId)?.paths.add(cwd);
@@ -104,7 +105,7 @@ export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys:
     if (eligible.length !== 1) continue;
     const { cwd, projectId } = eligible[0];
     locations.set(key, { cwd, projectId });
-    projectNames.set(key, basename(candidates.get(projectId)?.rootPath ?? cwd));
+    projectNames.set(key, candidates.get(projectId)?.name ?? basename(cwd));
   }
   return { locations, projectNames, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
 }

@@ -710,7 +710,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   };
   const directory = [
     { projectId: "project", projectRootPath: repo, projectKind: "git" },
-    { projectId: "foreign", projectRootPath: foreign, projectKind: "git" },
+    { projectId: "foreign", projectRootPath: foreign, projectKind: "git", projectDisplayName: "Foreign project" },
   ];
   const paseo = {
     agents: {
@@ -811,7 +811,7 @@ test("global Work Board names a damaged project and still shows healthy projects
       await f.rpc(boardGoalListRpc, { scope }),
     ]) {
       assert.deepEqual(result.repositories.map((repo) => repo.repository_key), [healthy]);
-      assert.deepEqual(result.unavailableProjects, [{ repositoryKey: damaged, project: "foreign" }]);
+      assert.deepEqual(result.unavailableProjects, [{ repositoryKey: damaged, project: "Foreign project" }]);
     }
     await f.rpc(boardAttentionRpc, {});
   }
