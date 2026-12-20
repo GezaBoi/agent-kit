@@ -42,7 +42,7 @@ export function GoalRow({ theme, repo, goal, asks, open, scope }: {
   const { colors } = theme;
   const progress = goalProgress(goal, asks);
   const muted = goal.status === "idle" || goal.status === "scheduled" || goal.status === "done";
-  const pointer = `${asks.length} needs you`;
+  const pointer = asks.length ? `${asks.length} needs you` : "";
   const summary = goal.status === "waiting_on_owner" && asks.length ? "" : goalStatusLabel(goal);
   const counts = progress.total ? `${progress.done} of ${progress.total} steps done` : "";
   const files = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
@@ -194,7 +194,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
     {list.data && <>
       <View style={{ gap: 5 }}>
         <Text accessibilityRole="header" style={{ color: theme.colors.statusWarning, fontWeight: "700",
-          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you ({model.waiting.length})</Text>
+          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you{model.waiting.length ? ` (${model.waiting.length})` : ""}</Text>
         {model.waiting.length > 0 && <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 7, overflow: "hidden" }}>
           {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal}
             compact={layout.compact} scope={scope} inline={Boolean(walkthrough)} />)}

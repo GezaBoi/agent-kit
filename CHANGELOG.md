@@ -1,3 +1,7 @@
+# Unreleased
+
+- Hide empty owner-attention counts, remove repeated text in Queue Later, and show scheduled dates with a time only when one was entered.
+
 # 0.9.22
 
 - Link a local Work Board to a server with per-project opt-in, scoped machine tokens, automatic snapshot updates through Paseo, and a manual CLI fallback.

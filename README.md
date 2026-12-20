@@ -824,8 +824,9 @@ an IANA time zone in the project overlay or in `machine.toml`. The project takes
 precedence and the default is `Europe/Berlin`. During a daylight-saving overlap
 the first occurrence is used. A time in a daylight-saving gap is rejected.
 JSON records the UTC `not_before` and the original `not_before_input`.
-Work Board shows scheduled entries in **Later**. They enter attention counts and
-the `/o` agenda at activation if otherwise eligible. Linked waits and unanswered
+Work Board shows scheduled entries in **Later** with a “from” date. It shows an
+explicitly entered time, including midnight. Scheduled entries enter attention
+counts and the `/o` agenda at activation if otherwise eligible. Linked waits and unanswered
 questions activate at the later of their two dates. A goal with only scheduled
 deliverables skips stale escalation until activation. Remaining goal steps and
 independent deliverable work, including explicit next actions, retain normal

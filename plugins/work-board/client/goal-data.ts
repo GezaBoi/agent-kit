@@ -1,7 +1,7 @@
 import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/board";
 import { emptyImplicitGoal } from "../shared/board";
 import { deliverableProgress } from "./deliverable-data";
-import { laterRows, ownerRequests } from "./view-data";
+import { laterRows, ownerRequests, scheduledFromLabel } from "./view-data";
 
 const dayMs = 86_400_000;
 
@@ -87,7 +87,22 @@ const statusNames = {
   blocked: "Blocked", idle: "Idle", done: "Done",
 } satisfies Record<BoardGoal["status"], string>;
 
-export function goalStatusLabel(goal: BoardGoal): string {
+function goalActivationLabel(goal: BoardGoal) {
+  if (!goal.activation_at) return;
+  for (const item of goal.deliverables) {
+    if (item.status === "done") continue;
+    for (const row of [...item.questions, item.owner_wait]) {
+      const schedule = row?.derived;
+      if (schedule?.scheduled && schedule.activation_at === goal.activation_at && schedule.activation_input) {
+        return scheduledFromLabel(schedule.activation_input, "numeric");
+      }
+    }
+  }
+  const date = new Date(goal.activation_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  return `from ${date}`;
+}
+
+export function goalStatusLabel(goal: BoardGoal, showActivation = true): string {
   if (readyToClose(goal)) return "Ready to close";
   const reasons = (goal.waiting_reasons ?? []).map(({ subject, count }) => `${count} waiting on ${subject}`);
   if (goal.needs_owner_count) {
@@ -95,10 +110,7 @@ export function goalStatusLabel(goal: BoardGoal): string {
     reasons.push(`${count} ${count === 1 ? "needs" : "need"} an owner`);
   }
   if (goal.status === "scheduled") {
-    const date = goal.activation_at && new Date(goal.activation_at).toLocaleString(undefined, {
-      dateStyle: "medium", timeStyle: "short",
-    });
-    return ["Scheduled", date, ...reasons].filter(Boolean).join(" · ");
+    return ["Scheduled", showActivation && goalActivationLabel(goal), ...reasons].filter(Boolean).join(" · ");
   }
   if (reasons.length) return reasons.join(" · ");
   if (goal.answered_wait_count && goal.status === "idle") {
@@ -118,7 +130,7 @@ export function goalLabelsByDeliverable(repos: readonly GoalRepository[]) {
   const labels = new Map<string, { title: string; status: string; goalId: string; repositoryKey: string }>();
   for (const repo of repos) {
     for (const goal of repo.goals) {
-      const label = { title: goal.title, status: goalStatusLabel(goal), goalId: goal.id, repositoryKey: repo.repository_key };
+      const label = { title: goal.title, status: goalStatusLabel(goal, false), goalId: goal.id, repositoryKey: repo.repository_key };
       for (const item of goal.deliverables) {
         if (item.repository_key === repo.repository_key) labels.set(`${repo.repository_key}/${item.deliverable}`, label);
       }

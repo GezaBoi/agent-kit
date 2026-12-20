@@ -192,10 +192,10 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           }).length}</Copy>
           <Copy tone="muted">{progress.total ? "steps underway" : "deliverables underway"}</Copy>
         </View>
-        <View style={{ ...styles.stack, flex: 1 }}>
-          <Copy heading="item" tone={asks.length ? "warning" : "normal"}>{asks.length}</Copy>
-          <Copy tone={asks.length ? "warning" : "muted"}>needs you</Copy>
-        </View>
+        {asks.length > 0 && <View style={{ ...styles.stack, flex: 1 }}>
+          <Copy heading="item" tone="warning">{asks.length}</Copy>
+          <Copy tone="warning">needs you</Copy>
+        </View>}
       </View>
       {readyToClose(goal) && <Copy tone="success">All steps and deliverables are finished. The owner or orchestrator can record closure.</Copy>}
     </View>

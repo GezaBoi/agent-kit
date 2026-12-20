@@ -2334,9 +2334,13 @@ test("scheduled-only goals show their activation and explicit next work stays vi
   assert.equal(hasCurrentWork(goal.deliverables[0]), false);
   assert.equal(goal.status, "scheduled");
   assert.equal(goal.activation_at, "2099-12-15T23:00:00.000000Z");
-  assert.match(goalStatusLabel(goal), /^Scheduled · /);
+  assert.equal(goalStatusLabel(goal), "Scheduled · from Wed 16 Dec 2099");
   const badge = await f.rpc(boardAttentionRpc, {});
   assert.deepEqual(badge, { workspaces: [], next_activation: "2099-12-15T23:00:00.000000Z" });
+  f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", `${date}T00:00`, "--question", "q-rate");
+  goal = await current();
+  assert.equal(goal.activation_at, "2099-12-15T23:00:00.000000Z");
+  assert.equal(goalStatusLabel(goal), "Scheduled · from Wed 16 Dec 2099 at 00:00");
   f.cli(f.repo, "start", "work", "--next", "Implement validation");
   f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", date, "--question", "q-rate");
   goal = await current();
@@ -2365,7 +2369,7 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   const [original] = before.repositories[0].goals;
   f.cli(f.repo, "add", "Second delivery", "--goal", original.title, "--deliverable", "second");
   f.cli(f.repo, "waiting", "work", "--reason", "First review", "--question", "q-rate", "--not-before", "2099-12-16");
-  f.cli(f.repo, "waiting", "second", "--reason", "Second review", "--not-before", "2099-12-17");
+  f.cli(f.repo, "waiting", "second", "--reason", "Second delivery\nCheck the release notes.", "--not-before", "2099-12-17T00:00");
   f.cli(f.repo, "goal", "step", "add", original.id, "Ship second", "--deliverable", "second");
   const scoped = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
   const [group] = scoped.repositories[0].goals;
@@ -2381,11 +2385,16 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   assert.equal(goalLabel?.title, group.title);
   assert.equal(goalLabel?.goalId, group.id);
   assert.equal(goalLabel?.repositoryKey, repositoryKey);
-  assert.match(goalLabel?.status ?? "", /^Scheduled · .+ · 1 needs an owner$/);
+  assert.equal(goalLabel?.status, "Scheduled · 1 needs an owner");
   const { repositories } = await f.rpc(boardListRpc, { scope });
   const queue = projectQueue(repositories, labels);
   assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));
-  assert.ok(queue.later[1].title.includes(" · Second delivery · Scheduled"));
+  assert.equal(queue.later[0].label, "from Wed 16 Dec");
+  assert.doesNotMatch(queue.later[0].title, /Dec|2099/);
+  assert.doesNotMatch(queue.later[1].title, /Second delivery/);
+  assert.equal(queue.later[1].headline, "Second delivery");
+  assert.equal(queue.later[1].details, "Check the release notes.");
+  assert.equal(queue.later[1].label, "from Thu 17 Dec at 00:00");
   assert.equal(goalStatusSummary(scoped.repositories), "Scheduled 1");
   assert.equal(goalStatusSummary([{ ...scoped.repositories[0], goals: [
     group, { ...group, status: "blocked" }, { ...group, status: "idle" },
