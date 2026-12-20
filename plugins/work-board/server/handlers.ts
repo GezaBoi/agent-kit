@@ -27,7 +27,7 @@ import { BoardCli, MirrorFeedbackWithdrawn } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
-import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveFeedbackRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
 import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
 
 import { deliverRecordedAnswer, messageIdentity } from "./answer-delivery";
@@ -81,6 +81,9 @@ async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
   let answerOther: true | undefined;
   if (input.kind === "answer") {
     const question = actionableQuestion(item, input.questionId);
+    if ("intent" in question && question.intent === "input") {
+      throw new Error("Send Input on the linked Work Board server card.");
+    }
     if ("text" in input) {
       const choiceIndex = question.choices.indexOf(input.text);
       const offeredChoice = choiceIndex >= 0;
@@ -515,32 +518,44 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
 }
 
 
-export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, expectedActor: string) {
+export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, sourceHolder: string) {
   const deliverable = slug.safeParse(event.deliverable);
   const questionId = slug.safeParse(event.question);
-  if (!deliverable.success || !questionId.success || (!event.text && !event.feedback) || !event.questionVersion ||
-      event.actor !== expectedActor) return "blocked" as const;
+  if (!deliverable.success || !questionId.success || !event.text || event.feedback || !event.questionVersion ||
+      event.routingVersion !== 2 || event.intent !== "decision" || event.sourcePerson !== sourceHolder ||
+      !event.actor || event.actor !== event.authorityPerson || !event.authorityKind || event.consentRevision === undefined) return "blocked" as const;
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const cli = await BoardCli.forRequest(legacySend);
+  const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
+  const verifyAuthority = async (recorded = false) => {
+    const verdict = await cli.authorizeMirrorDecision(link, event.sequence,
+      recorded ? { id: eventId, deliverable: deliverable.data } : undefined);
+    return verdict.authorized && verdict.consentRevision === event.consentRevision;
+  };
+  if (!await verifyAuthority()) return "blocked" as const;
   const daemon = await connectLocalDaemon();
   try {
     const { paseo, durable } = daemon;
-    const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
     const target = { repositoryKey: link.key, deliverable: deliverable.data, scope: { kind: "global" as const } };
     let saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
     if (!saved && event.retryOf) {
       const previous = messageIdentity(link.origin, link.key, link.source, event.retryOf);
-      await cli.recordMirrorResend(link, deliverable.data, eventId, previous);
+      try {
+        await cli.recordMirrorResend(link, deliverable.data, eventId, previous);
+      } catch (error) {
+        if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
+        throw error;
+      }
       saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
     }
     if (!saved) {
       const current = await readTarget(paseo, cli, target);
       const question = current.item.questions.find(row => row.id === questionId.data);
       if (!question || question.resolution) return "withdrawn" as const;
-      if (question.answer && !event.feedback) return "answered_locally" as const;
+      if (question.answer) return "answered_locally" as const;
       if (question.outside_wait || question.agent_check?.state === "checking") return "blocked" as const;
       const ownerName = (await cli.list(current.location.cwd, deliverable.data)).project_owner;
-      const choice = question.answer ? "" : event.text ?? "";
+      const choice = event.text;
       const action: Action = {
         ...target, revision: current.item.updated_at, kind: "answer", questionId: questionId.data,
         text: choice, note: choice && event.note || undefined,
@@ -548,39 +563,29 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
       };
       let prepared;
       try {
-        prepared = choice ? await prepare(paseo, cli, action) : {
-          ...current, routes: [{ kind: "primary" as const,
-            ...await resolveFeedbackRecipient(paseo, cli, current.item, question.asked_by) }],
-        };
+        prepared = await prepare(paseo, cli, action);
       } catch {
         const latest = (await cli.show(current.location.cwd, deliverable.data)).item;
         const fresh = latest.questions.find(row => row.id === questionId.data);
         if (!fresh || fresh.resolution) return "withdrawn" as const;
-        if (fresh.answer && !event.feedback) return "answered_locally" as const;
+        if (fresh.answer) return "answered_locally" as const;
         if (latest.updated_at !== current.item.updated_at) throw new Error("Work Board changed while resolving the recipient.");
         return "blocked" as const;
       }
       const { handle: _handle, ...recipient } = prepared.routes[0];
-      const answerMessage = choice ? messages(prepared.item, action, ownerName).primary : "";
-      const feedbackMessage = event.feedback ? [
-        `Mock-up feedback — ${deliverable.data}, ${question.id}: ${quote(event.feedback.comment)}`,
-        ...(question.answer && event.text ? ["The board already has a local answer; only the feedback was recorded."] : []),
-        ...event.feedback.pins.map(pin => `Pin ${pin.attachment_hash} (${pin.x}, ${pin.y})` +
-          (pin.kind === "html" ? ` on ${quote(pin.screen)} at ${pin.viewport_width}×${pin.viewport_height}` +
-            (pin.element_path ? ` · ${quote(pin.element_path)}` : "") : "")),
-      ].join("\n") : "";
-      const message = [answerMessage, feedbackMessage].filter(Boolean).join("\n\n");
+      const actor = event.authorityKind === "project_owner" ? "Project owner" : "Source holder";
+      const message = messages(prepared.item, action, actor).primary;
       try {
         await cli.mutate(prepared.location.cwd, action, [{ ...recipient, message }], ownerName, {
-          event: eventId, source: link.source, actor: expectedActor, version: event.questionVersion,
-        }, event.feedback);
-      } catch (error) {
-        if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
+          event: eventId, source: link.source, actor: event.actor, version: event.questionVersion,
+          source_person: sourceHolder, authority: event.authorityKind, consent_revision: event.consentRevision,
+        });
+      } catch {
         const latest = (await cli.show(prepared.location.cwd, deliverable.data)).item;
         const fresh = latest.questions.find(row => row.id === questionId.data);
         if (!fresh || fresh.resolution) return "withdrawn" as const;
         saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
-        if (!saved && fresh.answer && !event.feedback) return "answered_locally" as const;
+        if (!saved && fresh.answer) return "answered_locally" as const;
         if (!saved && latest.updated_at !== prepared.item.updated_at) throw new Error("Work Board changed before the answer was saved.");
         if (!saved) return "blocked" as const;
       }
@@ -591,6 +596,10 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
     if (recipient.status === "accepted") return "delivered" as const;
     if (recipient.status === "unconfirmed") return "uncertain" as const;
     if (recipient.status === "not_sent") return "blocked" as const;
+    if (!await verifyAuthority(true)) {
+      await cli.recordDelivery(link.checkout, target, eventId, recipient.agentId, "not_sent");
+      return "blocked" as const;
+    }
     const { reserved } = await cli.reserveMirrorAttempt(link, eventId, durable);
     const outcome = reserved ? await deliverRecordedAnswer(paseo, cli, link.key,
       { ...recipient, handle: paseo.agents.ref(recipient.agentId) }, recipient.message, durable ? eventId : undefined)
@@ -600,9 +609,6 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
     }
     await cli.recordDelivery(link.checkout, target, eventId, recipient.agentId, outcome);
     return outcome === "accepted" ? "delivered" as const : outcome === "not_sent" ? "blocked" as const : "uncertain" as const;
-  } catch (error) {
-    if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
-    throw error;
   } finally {
     await daemon.close();
   }

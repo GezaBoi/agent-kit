@@ -355,6 +355,13 @@ export class BoardCli {
       mirrorEvents, "Could not read Work Board answer events.");
   }
 
+  authorizeMirrorDecision(link: MirrorLink, sequence: number, recorded?: { id: string; deliverable: string }) {
+    return this.run(link.checkout, ["server", "internal", "authorize", "--source", link.source,
+      "--sequence", String(sequence), ...(recorded ? ["--event", recorded.id, "--deliverable", recorded.deliverable] : [])], z.object({
+      authorized: z.boolean(), consentRevision: z.number().int().nonnegative().optional(),
+    }), "Could not verify Work Board Decision authority.");
+  }
+
   acknowledgeMirrorEvent(link: MirrorLink, sequence: number, outcome?: string) {
     const status = outcome ? ["--outcome", outcome] : [];
     return this.run(link.checkout, ["server", "internal", "ack", "--source", link.source,
@@ -546,7 +553,8 @@ export class BoardCli {
   }
 
   mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan, ownerName: string,
-    remote?: { event: string; source: string; actor: string; version: string },
+    remote?: { event: string; source: string; actor: string; version: string;
+      source_person: string; authority: "project_owner" | "source_holder"; consent_revision: number },
     feedback?: MirrorEvent["feedback"]) {
     const guard = [
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision,

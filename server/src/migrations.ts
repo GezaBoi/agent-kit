@@ -162,3 +162,40 @@ export const mirrorAssetsMigration = `
     PRIMARY KEY (org, project, hash), FOREIGN KEY (org, project) REFERENCES projects
   );
 `;
+
+export const mirrorRoutingMigration = `
+  ALTER TABLE mirror_sources ADD COLUMN routing_version INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE mirror_sources ADD COLUMN source_person TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN routing_version INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE mirror_answer_events ADD COLUMN requester_person TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN authority_person TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN authority_kind TEXT CHECK (authority_kind IN ('project_owner', 'source_holder'));
+  ALTER TABLE mirror_answer_events ADD COLUMN source_person TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN consent_revision BIGINT;
+  UPDATE mirror_answer_events SET status = 'review_required'
+  WHERE status IN ('pending', 'uncertain');
+  CREATE TABLE mirror_decision_consents (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL,
+    deliverable TEXT NOT NULL, question TEXT NOT NULL, question_version TEXT NOT NULL,
+    source_person TEXT NOT NULL, decision_person TEXT NOT NULL,
+    authority TEXT NOT NULL CHECK (authority IN ('project_owner', 'source_holder')),
+    revision BIGINT NOT NULL, approved_at TEXT NOT NULL, withdrawn_at TEXT,
+    PRIMARY KEY (org, project, source, deliverable, question, question_version),
+    FOREIGN KEY (org, project, source) REFERENCES mirror_sources,
+    FOREIGN KEY (org, source_person) REFERENCES persons,
+    FOREIGN KEY (org, decision_person) REFERENCES persons
+  );
+  CREATE TABLE mirror_question_inputs (
+    org TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL, id TEXT NOT NULL,
+    deliverable TEXT NOT NULL, question TEXT NOT NULL, question_version TEXT NOT NULL,
+    requester_person TEXT NOT NULL, actor TEXT NOT NULL, text TEXT, note TEXT,
+    other INTEGER NOT NULL, feedback TEXT, decision_sequence BIGINT, created_at TEXT NOT NULL,
+    PRIMARY KEY (org, project, source, id),
+    FOREIGN KEY (org, project, source) REFERENCES mirror_sources,
+    FOREIGN KEY (org, requester_person) REFERENCES persons,
+    FOREIGN KEY (org, actor) REFERENCES persons,
+    FOREIGN KEY (org, project, decision_sequence) REFERENCES mirror_answer_events,
+    CHECK (text IS NOT NULL OR feedback IS NOT NULL)
+  );
+  CREATE INDEX mirror_input_inbox ON mirror_question_inputs (org, requester_person, created_at, id);
+`;

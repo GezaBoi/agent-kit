@@ -144,7 +144,9 @@ window.addEventListener('message', event => {
       typeof screen !== 'string' || screen.length > 64) return;
   const pin = { kind:'html', attachment_hash:${js(scope.hash)}, x, y, viewport_width:width, viewport_height:height, screen };
   if (typeof path === 'string' && path.length && path.length <= 512) pin.element_path = path;
-  document.querySelector('#pin').value = JSON.stringify(pin);
+  const field = document.querySelector('#pin');
+  if (!field) return;
+  field.value = JSON.stringify(pin);
   document.querySelector('output').textContent = 'Pin on ' + screen + ' at ' + Math.round(100*x) + '%, ' + Math.round(100*y) + '%.';
 });
 `;
@@ -153,15 +155,21 @@ window.addEventListener('message', event => {
       ? String((request.query as Record<string, unknown>).deliverable) : '';
     const question = typeof (request.query as Record<string, unknown>)?.question === 'string'
       ? String((request.query as Record<string, unknown>).question) : '';
+    const card = await store.mirrorEvents.questionCard(scope, person.id, deliverable, question).catch(error => {
+      if (!(error instanceof StoreError)) throw error;
+      return null;
+    });
+    const canComment = !!card?.canGiveInput && card.assets.some(asset => asset.hash === scope.hash);
     reply.header('Referrer-Policy', 'same-origin');
     return document(reply, 'Mock-up preview',
       `<h1>Mock-up preview</h1><iframe title="Mock-up viewer" src="${escape(target)}" width="100%" height="630"></iframe>
-      <form method="post" action="${action}"><input type="hidden" name="csrf" value="${escape(person.csrf)}">
+      ${canComment ? `<form method="post" action="${action}"><input type="hidden" name="csrf" value="${escape(person.csrf)}">
       <input type="hidden" name="deliverable" value="${escape(deliverable)}">
       <input type="hidden" name="question" value="${escape(question)}">
+      <input type="hidden" name="questionVersion" value="${escape(card.version)}">
       <input type="hidden" id="pin" name="html_pin"><p><output></output></p>
       <label>Mock-up feedback <textarea name="comment" required maxlength="4000"></textarea></label>
-      <button>Send feedback</button></form>`, script,
+      <button>Send feedback</button></form>` : ''}`, script,
       `default-src 'none'; frame-src ${viewer}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
   });
 

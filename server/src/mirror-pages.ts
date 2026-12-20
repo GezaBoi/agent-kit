@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Auth } from './auth.ts';
-import { object } from './contract.ts';
+import { isFeedbackPin, object } from './contract.ts';
+import type { JsonObject } from './contract.ts';
 import type { BoardStore } from './database.ts';
 import { StoreError } from './store-error.ts';
 
@@ -78,6 +79,23 @@ const back = '<nav><a href="/mirrors">Work Board mirrors</a></nav>';
 
 type Form = Record<string, string | undefined>;
 type Source = { project: string; source: string };
+type QuestionRoute = Source & { deliverable: string; question: string };
+
+function questionPath(scope: QuestionRoute) {
+  return `/mirrors/${encodeURIComponent(scope.project)}/${encodeURIComponent(scope.source)}/questions/${encodeURIComponent(scope.deliverable)}/${encodeURIComponent(scope.question)}`;
+}
+
+function answerFields(question: JsonObject) {
+  const options = Array.isArray(question.choices) ? question.choices.filter((choice): choice is string =>
+    typeof choice === 'string') : [];
+  const choice = options.length ?
+    `<label>Choice <select name="choice"><option value="">Select a choice</option>${
+      options.map(value => `<option value="${escape(value)}">${escape(value)}</option>`).join('')
+    }</select></label><label>Explanation, if required <input name="note" maxlength="4000"></label>` : '';
+  const custom = question.free_text_allowed === true ?
+    '<label>Write an answer <textarea name="other" maxlength="4000"></textarea></label>' : '';
+  return choice + custom;
+}
 
 export function registerMirrorPages(app: FastifyInstance, store: BoardStore, auth: Auth) {
   async function signedIn(request: FastifyRequest, reply: FastifyReply) {
@@ -133,7 +151,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
           `<label><input type="checkbox" name="project_${escape(project)}" value="1"> ${escape(project)}</label>`).join('')}
         </fieldset><label><input type="checkbox" name="receive_answers" value="1"> Receive server answers</label>
         <button>Create token</button></form>` : ''}</section>` : '';
-    return page(reply, 'Work Board mirrors', `<h1>Work Board mirrors</h1>
+    return page(reply, 'Work Board mirrors', `<h1>Work Board mirrors</h1><nav><a href="/mirrors/feedback">My feedback</a></nav>
       <section><h2>Mirrored boards</h2>${links ? `<ul>${links}</ul>` : '<p>No Work Boards have been pushed.</p>'}</section>
       ${tokenControls}`);
   });
@@ -182,38 +200,16 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
         const outcomes: Record<string, string> = {
           pending: 'Awaiting local delivery', delivered: 'Delivered to agent', answered_locally: 'Not applied: answered locally',
           withdrawn: 'Not applied: withdrawn', blocked: 'Not applied: delivery blocked', uncertain: 'Delivery uncertain',
+          review_required: 'Review and resubmit this response',
         };
-        const options = Array.isArray(question.choices) ? question.choices.filter((choice): choice is string =>
-          typeof choice === 'string') : [];
-        const choice = options.length ?
-          `<label>Choice <select name="choice"><option value="">Select a choice</option>${
-            options.map(value => `<option value="${escape(value)}">${escape(value)}</option>`).join('')
-          }</select></label><label>Explanation, if required <input name="note" maxlength="4000"></label>` : '';
-        const custom = question.free_text_allowed === true ?
-          '<label>Write an answer <textarea name="other" maxlength="4000"></textarea></label>' : '';
-        const open = answerAccess?.enabled && !question.answer && !question.resolution &&
-          last?.status !== 'pending' && last?.status !== 'uncertain' && last?.status !== 'delivered' && (choice || custom);
+        const cardPath = questionPath({ ...request.params, deliverable: String(item.deliverable),
+          question: String(question.id) });
         const resend = [last, recentFeedback].filter((state, index, entries) => state && entries.indexOf(state) === index)
           .map(state => answerAccess?.enabled && state?.status === 'uncertain' && state.actor === viewer.id ?
           `<details><summary>Send again</summary><p>The first message may have reached the agent.</p>
             <form method="post" action="${action}/resend">${csrfField(viewer.csrf)}
               <input type="hidden" name="sequence" value="${Number(state.sequence)}"><button>Send again</button>
             </form></details>` : '').join('');
-        const canComment = !!answerAccess?.enabled && !question.resolution && assets.length > 0;
-        const formId = `feedback-${itemIndex}-${questionIndex}`;
-        const pinFields = rasters.length ? `<details><summary>Pin feedback to an image</summary>
-            <label>Mock-up <select name="asset"><option value="">No pin</option>
-              ${rasters.map((asset, index) => `<option value="${escape(asset.hash)}">Mock-up ${index + 1}</option>`).join('')}
-            </select></label>
-            <label>Horizontal position <input type="number" name="x" min="0" max="1" step="any"></label>
-            <label>Vertical position <input type="number" name="y" min="0" max="1" step="any"></label>
-          </details>` : '';
-        const comment = canComment ? `<label>Mock-up feedback <textarea name="comment" maxlength="4000"></textarea></label>
-          ${pinFields}` : '';
-        const form = open || canComment ? `<form id="${formId}" method="post" action="${action}/answer">
-          ${csrfField(viewer.csrf)}<input type="hidden" name="deliverable" value="${escape(String(item.deliverable))}">
-          <input type="hidden" name="question" value="${escape(String(question.id))}">
-          ${open ? choice + custom : ''}${comment}<button>${canComment ? 'Send to agent' : 'Send answer'}</button></form>` : '';
         const bundleLinks = assets.filter(asset => asset.bundle).map((asset, index) => {
           const query = new URLSearchParams({ deliverable: asset.deliverable, question: asset.question });
           const href = action + '/preview/' + encodeURIComponent(asset.hash) + '?' + query;
@@ -223,14 +219,13 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
           const href = action + '/assets/' + encodeURIComponent(asset.hash);
           const label = `Mock-up ${index + 1}`;
           const image = `<img class="mockup" loading="lazy" src="${href}" alt="${label}">`;
-          return `<p>${canComment ? `<button type="button" aria-label="Pin to ${label.toLowerCase()}"
-            data-pin-form="${formId}" data-pin-image="${escape(asset.hash)}">${image}</button>` : image}
+          return `<p>${image}
             <a href="${href}" target="_blank" rel="noopener">Open ${label.toLowerCase()} at full size</a></p>`;
         }).join('');
         return `<li><strong>${escape(String(question.text ?? 'Question'))}</strong>${bundleLinks}${images}
           ${last ? `<p>${escape(outcomes[String(last.status)] ?? String(last.status))}</p>` : ''}
           ${recentFeedback && recentFeedback !== last ? `<p>Feedback · ${escape(outcomes[String(recentFeedback.status)])}</p>` : ''}
-          ${form}${resend}</li>`;
+          ${!question.resolution ? `<a href="${cardPath}">Open question</a>` : ''}${resend}</li>`;
       }) : []);
     const show = (rows: typeof deliverables, heading: string) => rows.length ? `<section><h2>${heading}</h2><ul>${
       rows.map(row => `<li><strong>${escape(String(row.title ?? 'Untitled'))}</strong>${
@@ -249,23 +244,106 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       { images: attachments.length > 0 });
   });
 
-  app.post<{ Params: Source; Body: Form }>('/mirrors/:project/:source/answer',
-    { bodyLimit: 48_000, config: { rateLimit: { max: 15, timeWindow: '1 minute' } } }, async (request, reply) => {
-      const viewer = await form(request, reply);
-      if (!viewer) return;
-      const { choice, deliverable, question, note, other, comment, asset, x, y, html_pin: htmlPin } = request.body;
-      if (!deliverable || !question || (!!choice && !!other?.trim())) throw new StoreError('invalid_answer');
-      if (asset && (!comment?.trim() || !x?.trim() || !y?.trim())) throw new StoreError('invalid_mockup_feedback');
-      const pins = asset ? [{ kind: 'raster', attachment_hash: asset, x: Number(x), y: Number(y) }] : [];
-      if (htmlPin) {
-        if (asset || !comment?.trim()) throw new StoreError('invalid_mockup_feedback');
-        try { pins.push(JSON.parse(htmlPin)); } catch { throw new StoreError('invalid_mockup_feedback'); }
-      }
-      await store.mirrorEvents.submit({ org: viewer.org, ...request.params }, viewer.id, deliverable, question,
-        other?.trim() || choice, note, !!other?.trim(), comment?.trim() ? { comment, pins } : undefined);
-      return reply.code(303).redirect('/mirrors/' + encodeURIComponent(request.params.project) + '/' +
-        encodeURIComponent(request.params.source));
-    });
+  app.get<{ Querystring: { before?: string } }>('/mirrors/feedback', async (request, reply) => {
+    const viewer = await signedIn(request, reply);
+    if (!viewer) return;
+    const inbox = await store.mirrorEvents.inbox(viewer.org, viewer.id, request.query.before);
+    const entries = inbox.entries.map(entry => {
+      const feedback = object(entry.feedback) ? entry.feedback : null;
+      const pins = Array.isArray(feedback?.pins) ? feedback.pins.filter(isFeedbackPin) : [];
+      const status = entry.intent === 'input' ? 'Available to requester' : ({
+        delivered: 'Delivered to asking agent', pending: 'Awaiting local delivery',
+        uncertain: 'Delivery uncertain', answered_locally: 'Answered locally', withdrawn: 'Withdrawn',
+      } as Record<string, string>)[String(entry.status)] ?? 'Delivery blocked';
+      return `<li><strong>${escape(entry.question)}</strong><p>${escape(entry.project)} · ${status}</p>
+        ${entry.author ? `<p>From ${escape(String(entry.author))}</p>` : ''}
+        ${[entry.text, entry.note, feedback?.comment].filter(value => typeof value === 'string' && value)
+          .map(value => `<p>${escape(String(value))}</p>`).join('')}
+        ${pins.map(pin => `<p>Pin ${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%${
+          pin.kind === 'html' ? ` · ${escape(pin.screen)}` : ''}</p>`).join('')}</li>`;
+    }).join('');
+    const older = inbox.before ? `<p><a href="/mirrors/feedback?before=${encodeURIComponent(inbox.before)}">Older feedback</a></p>` : '';
+    return page(reply, 'My feedback', `${back}<h1>My feedback</h1>${entries ? `<ul>${entries}</ul>` :
+      '<p>No feedback yet.</p>'}${older}`);
+  });
+
+  const cards = '/mirrors/:project/:source/questions/:deliverable/:question';
+  app.get<{ Params: QuestionRoute }>(cards, async (request, reply) => {
+    const viewer = await signedIn(request, reply);
+    if (!viewer) return;
+    const { deliverable, question: id } = request.params;
+    const card = await store.mirrorEvents.questionCard({ org: viewer.org, ...request.params }, viewer.id, deliverable, id);
+    const { question, consent } = card;
+    const href = questionPath(request.params);
+    const mirror = '/mirrors/' + encodeURIComponent(request.params.project) + '/' + encodeURIComponent(request.params.source);
+    const hidden = csrfField(viewer.csrf) + `<input type="hidden" name="questionVersion" value="${escape(card.version)}">`;
+    const action = consent ? `<form method="post" action="${href}/decision-consent">${hidden}
+      <p>Source ${escape(consent.machine)} · Asking agent ${escape(String(question.asked_by))}</p>
+      ${consent.approved ? '<p>Decision requested.</p><button name="action" value="withdraw">Withdraw consent</button>' :
+        `<button name="action" value="approve">Send to ${escape(consent.name)}?</button>`}</form>` : '';
+    const rasters = card.assets.filter(asset => asset.mime === 'image/webp');
+    const images = rasters.map((asset, index) => {
+      const hash = encodeURIComponent(String(asset.hash));
+      const url = `${mirror}/assets/${hash}`;
+      const label = `Mock-up ${index + 1}`;
+      const image = `<img class="mockup" src="${url}" alt="${label}">`;
+      return card.canGiveInput
+        ? `<p><button type="button" aria-label="Pin feedback on ${label}" data-pin-image="${hash}" data-pin-form="question-answer">${image}</button> <a href="${url}">Open full size</a></p>`
+        : `<p><a href="${url}">${image} Open full size</a></p>`;
+    }).join('');
+    const evidence = card.assets.filter(asset => asset.mime !== 'image/webp').map((asset, index) => {
+      const hash = encodeURIComponent(String(asset.hash));
+      const query = new URLSearchParams({ deliverable, question: id });
+      return `<p><a href="${mirror}/preview/${hash}?${escape(query.toString())}">Review HTML mock-up ${index + 1}</a></p>`;
+    }).join('');
+    const pinFields = rasters.length ? `<details><summary>Pin feedback to an image</summary>
+      <label>Mock-up <select name="asset"><option value="">No pin</option>${rasters.map((asset, index) =>
+        `<option value="${escape(String(asset.hash))}">Mock-up ${index + 1}</option>`).join('')}</select></label>
+      <label>Horizontal position <input type="number" name="x" min="0" max="1" step="any"></label>
+      <label>Vertical position <input type="number" name="y" min="0" max="1" step="any"></label></details>` : '';
+    const input = question.intent === 'input';
+    const choices = card.canDecide || (input && card.canGiveInput) ? answerFields(question) : '';
+    const comment = card.canGiveInput ? '<label>Advisory feedback for the requester <textarea name="comment" maxlength="4000"></textarea></label>' + pinFields : '';
+    const answer = choices || comment ? `<form id="question-answer" method="post" action="${href}/answer">${hidden}
+      ${choices}${comment}<button>${input || !card.canDecide ? 'Send input' : 'Submit response'}</button></form>` : '';
+    const title = String(question.headline ?? 'Work Board question');
+    return page(reply, title, `${back}<h1>${escape(title)}</h1>
+      <p>${input ? 'Input goes to the requester' : 'The Decision goes to the asking agent'}.</p>
+      <p>${escape(String(question.text))}</p>${images}${evidence ? `<details><summary>Go deeper</summary>${evidence}</details>` : ''}
+      ${action}${answer}`, { images: rasters.length > 0 });
+  });
+
+  app.post<{ Params: QuestionRoute; Body: Form }>(cards + '/decision-consent', async (request, reply) => {
+    const viewer = await form(request, reply);
+    if (!viewer) return;
+    const { deliverable, question } = request.params;
+    await store.mirrorEvents.consent({ org: viewer.org, ...request.params }, viewer.id, deliverable, question,
+      request.body.questionVersion, request.body.action);
+    return reply.code(303).redirect(questionPath(request.params));
+  });
+
+  async function submitAnswer(request: FastifyRequest<{ Params: Source & Partial<QuestionRoute>; Body: Form }>,
+    reply: FastifyReply) {
+    const viewer = await form(request, reply);
+    if (!viewer) return;
+    const { choice, note, other, comment, asset, x, y, html_pin: htmlPin, questionVersion } = request.body;
+    const deliverable = request.params.deliverable ?? request.body.deliverable;
+    const question = request.params.question ?? request.body.question;
+    if (!deliverable || !question || (!!choice && !!other?.trim())) throw new StoreError('invalid_answer');
+    if (asset && (!comment?.trim() || !x?.trim() || !y?.trim())) throw new StoreError('invalid_mockup_feedback');
+    const pins = asset ? [{ kind: 'raster', attachment_hash: asset, x: Number(x), y: Number(y) }] : [];
+    if (htmlPin) {
+      if (asset || !comment?.trim()) throw new StoreError('invalid_mockup_feedback');
+      try { pins.push(JSON.parse(htmlPin)); } catch { throw new StoreError('invalid_mockup_feedback'); }
+    }
+    await store.mirrorEvents.submit({ org: viewer.org, ...request.params }, viewer.id, deliverable, question,
+      other?.trim() || choice, note, !!other?.trim(), comment?.trim() ? { comment, pins } : undefined, questionVersion);
+    return reply.code(303).redirect(questionPath({ ...request.params, deliverable, question }));
+  }
+
+  const answerLimits = { bodyLimit: 48_000, config: { rateLimit: { max: 15, timeWindow: '1 minute' } } };
+  app.post<{ Params: QuestionRoute; Body: Form }>(cards + '/answer', answerLimits, submitAnswer);
+  app.post<{ Params: Source; Body: Form }>('/mirrors/:project/:source/answer', answerLimits, submitAnswer);
 
   app.post<{ Params: Source; Body: Form }>('/mirrors/:project/:source/resend', async (request, reply) => {
     const viewer = await form(request, reply);

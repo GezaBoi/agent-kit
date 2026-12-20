@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import { createApp } from '../src/app.ts';
+import { object } from '../src/contract.ts';
+import { questionVersion } from '../src/mirror-events.ts';
 import { createAuth } from '../src/auth.ts';
 import type { Provider } from '../src/providers.ts';
 import { fixture } from './fixture.ts';
@@ -45,10 +47,16 @@ for (const backend of backends) {
     assert.deepEqual(lookup.json(), { [digest]: hash });
     assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 404);
     const board = fixture('kit');
+    assert.ok(object(board.items));
+    const item = board.items['deliverable-beta'];
+    assert.ok(object(item) && Array.isArray(item.questions) && object(item.questions[0]));
+    const question = item.questions[0];
+    question.requester_identity = { kind: 'person', id: viewer.id };
+    const version = questionVersion(question);
     const attachments = [{ deliverable: 'deliverable-beta', question: 'q-1', hash }];
     const push = (revision: number, refs: unknown, token = headers.authorization) => app.inject({
       method: 'PUT', url: upload, headers: { authorization: token },
-      payload: { board, machine: 'machine-alpha', revision, attachments: refs },
+      payload: { board, machine: 'machine-alpha', revision, attachments: refs, routingVersion: 2, sourcePerson: viewer.id },
     });
     assert.equal((await push(0, [{ ...attachments[0], question: 'missing' }])).statusCode, 400);
     assert.equal((await push(0, attachments, 'Bearer ' + peer.token)).statusCode, 400);
@@ -64,19 +72,17 @@ for (const backend of backends) {
     await assert.rejects(store.mirrorAssets.read(scoped, outsider, hash), /not_found/);
     const comment = { comment: 'Increase the spacing', pins: [{ kind: 'raster', attachment_hash: hash, x: 0.3, y: 0.75 }] };
     await assert.rejects(store.mirrorEvents.submit(scoped, viewer.id, 'deliverable-beta', 'q-1', undefined, undefined, false,
-      { ...comment, pins: [{ ...comment.pins[0], attachment_hash: 'a'.repeat(64) }] }), /invalid_mockup_feedback/);
+      { ...comment, pins: [{ ...comment.pins[0], attachment_hash: 'a'.repeat(64) }] }, version), /invalid_mockup_feedback/);
     const feedback = await app.inject({
       method: 'POST', url: `/mirrors/${scope.project}/${source}/answer`,
       headers: { ...member, origin: origin.origin, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ csrf: viewer.csrf, deliverable: 'deliverable-beta', question: 'q-1',
-        comment: comment.comment, asset: hash, x: '0.3', y: '0.75' }).toString(),
+        questionVersion: version, comment: comment.comment, asset: hash, x: '0.3', y: '0.75' }).toString(),
     });
     assert.equal(feedback.statusCode, 303);
-    const [event] = await store.mirrorEvents.read(scoped, grant.token, 0);
-    assert.ok('feedback' in event);
-    assert.deepEqual(event.feedback, comment);
-    await store.mirrorEvents.acknowledge(scoped, grant.token, event.sequence, 'delivered');
-    assert.deepEqual(await store.mirrorEvents.read(scoped, grant.token, event.sequence), []);
+    const [entry] = (await store.mirrorEvents.inbox(scope.org, viewer.id)).entries;
+    assert.deepEqual(entry.feedback, comment);
+    assert.deepEqual(await store.mirrorEvents.read(scoped, grant.token, 0, 2), []);
     assert.equal((await push(1, [])).json().revision, 2);
     assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 404);
     assert.deepEqual(await store.mirrorAssets.lookup(scoped, grant.token, [digest]), {});

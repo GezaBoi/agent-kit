@@ -554,6 +554,8 @@ def question_answer(item, question, args, stamp, by):
         recorded['note'] = note
     if remote := getattr(args, 'remote_answer', None):
         recorded.update(board_server_answer.provenance(remote, question))
+        if 'source_person' in remote:
+            recorded['intent'] = 'decision'
     return recorded
 
 
@@ -870,7 +872,7 @@ def load_plugin_payload(args):
             if 'remote' in payload:
                 args.remote_answer = board_server_answer.validate(payload['remote'])
             if 'feedback' in payload:
-                if not getattr(args, 'remote_answer', None):
+                if not getattr(args, 'remote_answer', None) or 'source_person' in args.remote_answer:
                     raise ValueError
                 args.remote_feedback = board_server_answer.feedback(payload['feedback'])
             if (args.other_text is not None or args.note is not None
@@ -1693,6 +1695,7 @@ def mutate(args, directory, root, common, repo):
                     return {'item': store.project_item(item, repo, store.now(), args.viewer),
                             'receipt_id': previous['id']}
                 question = find(item['questions'], args.question_id, 'question')
+                board_server_answer.verify_decision(remote, question, plan)
                 if feedback := getattr(args, 'remote_feedback', None):
                     board_server_answer.authorize_feedback(binding, data, deliverable, question['id'], feedback['pins'])
                 if (store.unanswered_question_workflow(data, deliverable, question)
@@ -1761,6 +1764,10 @@ def mutate(args, directory, root, common, repo):
                         raise ValueError('outside waits take a check-in interval without owner scheduling, PR or design options')
                     args.waiting_on = args.wait_identity['name']
             guard_workflow_question(data, item, args)
+            if args.verb == 'answer':
+                if any(find(item['questions'], identifier, 'question').get('intent') == 'input'
+                       for identifier in (args.question_id, *args.also)):
+                    raise ValueError('submit Input on the linked Work Board server card')
             before = deepcopy(item)
             note, extras = args.handler(item, args, stamp, by)
             triggers_check = args.verb in ('ask', 'waiting', 'answer', 'with-owner', 'withdraw', 'outside-answer')
@@ -1779,6 +1786,10 @@ def mutate(args, directory, root, common, repo):
                 receipt_id = remote['event'] if remote else uuid4().hex
                 receipt = {'id': receipt_id, 'kind': args.verb, 'recipients': plan,
                            'question_id': getattr(args, 'question_id', None)}
+                if remote and 'source_person' in remote:
+                    receipt.update(routing_version=2, intent='decision', authority_person=remote['actor'],
+                                   authority_kind=remote['authority'], source_person=remote['source_person'],
+                                   consent_revision=remote['consent_revision'], question_version=remote['version'])
                 if args.verb == 'answer' and 'approval_subject' in extras['question'] and not getattr(args, 'remote_feedback', None):
                     receipt['approval_binding'] = reserved_actions.answer_binding(extras['question'])
                 if args.verb == 'discuss' and wait_since is not None:

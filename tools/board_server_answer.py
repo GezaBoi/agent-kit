@@ -21,24 +21,41 @@ def original_receipt_id(receipt, receipts):
     return receipt['id']
 
 
-def version(question):
+def _person(identity):
+    if isinstance(identity, dict) and identity.get('kind') == 'person':
+        return identity.get('id')
+    return None
+
+
+def version(question, routed=False):
     detail = question.get('choice_details') or []
     parts = [question.get(key) for key in
              ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')]
     parts.append([isinstance(choice, dict) and choice.get('requires_note') is True for choice in detail])
+    if routed:
+        parts.extend((question.get('intent', 'decision'), _person(question.get('requester_identity')),
+                      _person(question.get('decision_recipient_identity')), question.get('decision_authority')))
     payload = json.dumps(parts, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
 def validate(value):
-    if not isinstance(value, dict) or set(value) != {'event', 'source', 'actor', 'version'}:
+    required = {'event', 'source', 'actor', 'version'}
+    routed = {'source_person', 'authority', 'consent_revision'}
+    if not isinstance(value, dict) or set(value) not in (required, required | routed):
         raise ValueError('invalid server answer provenance')
     from .board_server import _SOURCE
-    if (not all(isinstance(field, str) for field in value.values())
+    if (not all(isinstance(value[field], str) for field in required)
             or not _FINGERPRINT.fullmatch(value['event']) or not _FINGERPRINT.fullmatch(value['version'])
             or not _SOURCE.fullmatch(value['source'])
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', value['actor'])):
         raise ValueError('invalid server answer provenance')
+    if 'source_person' in value and (
+            not isinstance(value['source_person'], str)
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', value['source_person'])
+            or value['authority'] not in ('project_owner', 'source_holder')
+            or type(value['consent_revision']) is not int or value['consent_revision'] < 0):
+        raise ValueError('invalid server Decision authority')
     return value
 
 
@@ -46,9 +63,23 @@ def authorize(remote, directory, repository_key):
     from .board_server import _load
     binding = _load(directory.parent / 'board-server' / (repository_key + '.json'))
     if (not binding or binding['source'] != remote['source']
-            or binding.get('server_person') != remote['actor']):
-        raise ValueError('server answer identity or source is not linked to the local owner')
+            or binding.get('server_person') != remote.get('source_person', remote['actor'])
+            or (binding.get('routing_version') == 2 and 'source_person' not in remote)):
+        raise ValueError('server answer identity or source does not match the local link')
     return binding
+
+
+def verify_decision(remote, question, plan):
+    if 'source_person' not in remote:
+        return
+    expected = _person(question.get('decision_recipient_identity'))
+    authority = question.get('decision_authority', 'project_owner')
+    if expected is None and 'intent' not in question and 'decision_recipient_identity' not in question:
+        expected = remote['source_person']
+    if (question.get('intent') == 'input' or expected != remote['actor'] or authority != remote['authority']
+            or (authority == 'source_holder' and remote['source_person'] != expected)
+            or not plan or len(plan) != 1 or plan[0]['agentId'] != question.get('asked_by')):
+        raise ValueError('the server Decision does not match this question’s approved route')
 
 
 def feedback(value):
@@ -93,7 +124,7 @@ def authorize_feedback(binding, board, deliverable, question, pins):
 
 
 def provenance(remote, question):
-    if version(question) != remote['version']:
+    if version(question, routed='source_person' in remote) != remote['version']:
         raise ValueError('server answer targets an older question')
     return {
         'answered_by': {'kind': 'person', 'id': remote['actor']},

@@ -46,7 +46,7 @@ def add_parser(verbs):
     link.add_argument('--project', required=True)
     link.add_argument('--machine', required=True, help='label displayed on the mirror')
     link.add_argument('--credential-file', action='store_true', help='store the token in a private state file')
-    link.add_argument('--server-person', help='verified server person ID for receiving the local owner’s answers')
+    link.add_argument('--server-person', help='verified server person ID for the holder of this source')
     link.add_argument('--mockups', choices=('auto', 'static', 'interactive', 'off'), default='auto',
                       help='include declared design files after confirmation (auto uses a dedicated viewer when available)')
     link.add_argument('--test-loopback', action='store_true', help=argparse.SUPPRESS)
@@ -55,7 +55,8 @@ def add_parser(verbs):
     mockups = actions.add_parser('mockups', help='change the linked project’s mock-up policy', allow_abbrev=False)
     mockups.add_argument('mode', choices=('auto', 'static', 'interactive', 'off'))
     internal = actions.add_parser('internal', allow_abbrev=False, help=argparse.SUPPRESS)
-    internal.add_argument('operation', choices=('scan', 'push', 'approve', 'events', 'ack', 'stream', 'reserve', 'receipt', 'resend'))
+    internal.add_argument('operation', choices=('scan', 'push', 'approve', 'events', 'ack', 'stream',
+                                                'authorize', 'reserve', 'receipt', 'resend'))
     internal.add_argument('--disclosure')
     internal.add_argument('--source')
     internal.add_argument('--sequence', type=int)
@@ -279,6 +280,25 @@ def _response(directory, binding, method, target, body=None, *, content_type=Non
         connection.close()
 
 
+def decision_route(board_directory, repository_key, recipient=None):
+    directory = board_directory.parent / 'board-server'
+    binding = _load(directory / (repository_key + '.json'))
+    if binding is None or not binding.get('server_person'):
+        raise ValueError('link this board to a verified server person before routing Decisions')
+    if recipient is not None:
+        return recipient, 'source_holder' if recipient == binding['server_person'] else 'project_owner'
+    status, content = _response(directory, binding, 'GET', _mirror_path(binding) + '/decision-authority')
+    if status != 200 or len(content) > _LIMIT:
+        raise ValueError('could not verify the project owner. Use --to with the verified person ID.')
+    route = json.loads(content)
+    if route.get('sourceHolder') != binding['server_person']:
+        raise ValueError('the linked server does not recognize this source holder')
+    owner = route.get('projectOwner')
+    if not isinstance(owner, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', owner):
+        raise ValueError('the linked project has no verified owner')
+    return owner, 'project_owner'
+
+
 def _request(directory, binding, method, body):
     status, data = _response(directory, binding, method, _mirror_path(binding), body)
     if status == 204:
@@ -477,7 +497,8 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
     _, pending_assets, disclosure_labels, disclosure = _review(binding, entries, references)
     if approved and approved != disclosure:
         raise ValueError('server disclosure changed. Review the current board before approving.')
-    if automatic and not approved and snapshot == binding.get('last_snapshot'):
+    if (automatic and not approved and snapshot == binding.get('last_snapshot')
+            and 'routing_version' in binding):
         if binding.get('pending_since'):
             for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
                 binding.pop(field, None)
@@ -508,7 +529,7 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
         attachments = _upload_mockups(directory, binding, objects, references)
         result = _request(directory, binding, 'PUT', {
             'board': board, 'machine': binding['machine'], 'revision': binding['revision'],
-            'attachments': attachments,
+            'attachments': attachments, 'routingVersion': 2, 'sourcePerson': binding.get('server_person'),
         })
     except ValueError as exc:
         binding['pending_reason'] = getattr(exc, 'reason', 'refused')
@@ -517,7 +538,7 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
             raise
         return
     binding.update(revision=result['revision'], last_pushed=result['lastPushed'], last_snapshot=snapshot,
-                   outside_confirmed=list(entries),
+                   outside_confirmed=list(entries), routing_version=2 if result.get('routingVersion') == 2 else 1,
                    mockup_refs=[{**ref, 'hash': asset['hash']} for ref, asset in zip(references, attachments)])
     for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
         binding.pop(field, None)
@@ -544,7 +565,8 @@ def _scan(board_directory):
                 if path.stem == key:
                     links.append({'key': key, 'checkout': str(root), 'file': key + '.json',
                                   'origin': binding['origin'], 'source': binding['source'],
-                                  'receives': bool(binding.get('server_person') and binding['revision'])})
+                                  'receives': bool(binding.get('server_person') and binding['revision']
+                                                   and binding.get('routing_version') == 2)})
             except (OSError, ValueError):
                 continue
     print(json.dumps({'boards': str(board_directory), 'bindings': str(directory), 'links': links}))
@@ -620,10 +642,12 @@ def _event_action(args, directory, path, binding):
                 os.close(fd)
             print('{"reserved":true}')
         return
+    if binding.get('routing_version') != 2:
+        raise ValueError('answer link changed or is disabled')
     cursor = binding.get('answer_cursor', 0)
     target = _mirror_path(binding) + '/events'
     if args.operation == 'events':
-        status, content = _response(directory, binding, 'GET', f'{target}?after={cursor}')
+        status, content = _response(directory, binding, 'GET', f'{target}?after={cursor}&routingVersion=2')
         if status != 200 or len(content) > _LIMIT:
             print(json.dumps({'events': [], 'disconnected': True}))
             return
@@ -632,8 +656,26 @@ def _event_action(args, directory, path, binding):
         return
     if type(args.sequence) is not int or args.sequence <= cursor:
         raise ValueError('answer event cursor must advance')
+    if args.operation == 'authorize':
+        if args.event is not None:
+            from .board_server_answer import version
+            board = board_export.read(directory.parent / 'board', path.stem)
+            item = (board or {}).get('items', {}).get(args.deliverable, {})
+            receipt = next((row for row in item.get('delivery_receipts', ()) if row['id'] == args.event), None)
+            question = next((row for row in item.get('questions', ())
+                             if receipt and row['id'] == receipt.get('question_id')), None)
+            if (not receipt or receipt.get('routing_version') != 2 or not question or question.get('resolution')
+                    or version(question, routed=True) != receipt.get('question_version')):
+                print('{"authorized":false}')
+                return
+        status, content = _response(directory, binding, 'POST', f'{target}/{args.sequence}/authorize', {})
+        if status != 200 or len(content) > _LIMIT:
+            raise ValueError('answer authorization could not be checked')
+        print(json.dumps(json.loads(content)))
+        return
     if args.outcome:
-        status, _ = _response(directory, binding, 'PUT', f'{target}/{args.sequence}', {'status': args.outcome})
+        status, _ = _response(directory, binding, 'PUT', f'{target}/{args.sequence}',
+                              {'status': args.outcome, 'routingVersion': 2})
         if status != 204:
             raise ValueError('answer acknowledgement was refused')
     binding['answer_cursor'] = args.sequence
@@ -654,17 +696,19 @@ def _event_stream(args, board_directory):
             raise ValueError('invalid mirror repository key')
         binding = _load(directory / (key + '.json'))
         if (not binding or binding['origin'] != args.origin or not binding.get('server_person')
+                or binding.get('routing_version') != 2
                 or not binding['revision']):
             raise ValueError('mirror stream subscription changed')
         after = binding.get('answer_cursor', 0)
-        status, _ = _response(directory, binding, 'GET', f'{_mirror_path(binding)}/events?after={after}')
-        if status in (401, 403, 404, 410):
+        status, _ = _response(directory, binding, 'GET', f'{_mirror_path(binding)}/events?after={after}&routingVersion=2')
+        if status in (400, 401, 403, 404, 410):
             continue
         if status != 200:
             raise ValueError('server answer stream is unavailable')
         keys.append(key)
         subscriptions.append({**{field: binding[field] for field in ('org', 'project', 'source')},
-                              'after': binding.get('answer_cursor', 0), 'token': _token(directory, binding)})
+                              'after': binding.get('answer_cursor', 0), 'token': _token(directory, binding),
+                              'routingVersion': 2})
     if not subscriptions:
         raise ValueError('no authorized answer stream subscriptions')
     connection = _connection(binding)
