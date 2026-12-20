@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.23
 
 - Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.
 - File owner decisions on Work Board and end the turn. Allow a blocking chat question only in an owner-started turn after filing the Board question.
