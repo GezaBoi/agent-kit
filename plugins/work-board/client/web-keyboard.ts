@@ -27,9 +27,15 @@ export function submitShortcutLabel() {
   return mac ? "⌘↩" : "Ctrl+Enter";
 }
 
+export type AnswerKeyEvent = SubmitKeyEvent["nativeEvent"] & {
+  defaultPrevented: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  preventDefault: () => void;
+};
+
 export function answerFormKey(
-  event: Pick<KeyboardEvent, "key" | "keyCode" | "isComposing" | "repeat" | "defaultPrevented" |
-    "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "preventDefault">,
+  event: AnswerKeyEvent,
   focused: boolean,
   editing: boolean,
   select?: (index: number) => void,

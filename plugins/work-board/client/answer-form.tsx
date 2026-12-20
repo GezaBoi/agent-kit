@@ -4,7 +4,15 @@ import type { BoardItem } from "../shared/board";
 import { answerControls, emptyAnswerDraft, selectAnswerChoice, type AnswerDraft } from "./answer-draft";
 import { Choice, itemFileTarget } from "./board-links";
 import { Button, Copy, Input, styles, SubmitHint, useAppearance } from "./ui";
-import { answerFormKey } from "./web-keyboard";
+import { answerFormKey, type AnswerKeyEvent } from "./web-keyboard";
+
+type FormKeyEvent = AnswerKeyEvent & { target: { closest?: (selector: string) => unknown } | null };
+type WebFormRoot = {
+  ownerDocument: { activeElement: unknown };
+  contains: (element: unknown) => boolean;
+  addEventListener: (type: "keydown", listener: (event: FormKeyEvent) => void) => void;
+  removeEventListener: WebFormRoot["addEventListener"];
+};
 
 export function AnswerForm({ item, question, target, disabled, busy, submit, draft, changeDraft, compact, queue, focus }: {
   item: BoardItem;
@@ -35,16 +43,16 @@ export function AnswerForm({ item, question, target, disabled, busy, submit, dra
   }
 
   useEffect(() => {
-    if (layout.platform !== "web" || typeof document === "undefined") return;
-    function keys(event: KeyboardEvent) {
-      const rootElement = root.current as unknown as HTMLElement | null;
-      const element = event.target as HTMLElement | null;
-      const inside = rootElement?.contains(element) && rootElement.contains(document.activeElement);
-      const editing = Boolean(element?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox]"));
-      answerFormKey(event, Boolean(inside), editing, !queue && !disabled ? select : undefined, canSend ? send : undefined);
+    if (layout.platform !== "web") return;
+    const element = root.current as unknown as WebFormRoot | null;
+    if (!element?.addEventListener) return;
+    function keys(event: FormKeyEvent) {
+      const focused = Boolean(element?.contains(event.target) && element.contains(element.ownerDocument.activeElement));
+      const editing = Boolean(event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox]"));
+      answerFormKey(event, focused, editing, !queue && !disabled ? select : undefined, canSend ? send : undefined);
     }
-    document.addEventListener("keydown", keys);
-    return () => document.removeEventListener("keydown", keys);
+    element.addEventListener("keydown", keys);
+    return () => element.removeEventListener("keydown", keys);
   });
 
   return <View ref={root} style={styles.stack}>
@@ -57,11 +65,11 @@ export function AnswerForm({ item, question, target, disabled, busy, submit, dra
         radio androidTouchTarget press={() => select("other")} />}
     </View>}
     {(other || freeText) && <Input label="Your answer" value={text} focus={focus} disabled={disabled} androidTouchTarget
-      change={(value) => change({ ...current, text: value })} submit={canSend ? send : undefined} />}
+      change={(value) => change({ ...current, text: value })} />}
     {choice !== undefined && <>
       <Copy>{needsNote ? "Add a note (required)" : "Add a note (optional)"}</Copy>
       <Input label="Answer note" placeholder="Rationale or next steps" value={note} focus={focus} disabled={disabled}
-        change={(value) => change({ ...current, note: value })} submit={canSend ? send : undefined} />
+        change={(value) => change({ ...current, note: value })} />
     </>}
     <View style={styles.row}>
       <Button label={busy ? "Sending…" : "Send answer"} primary androidTouchTarget disabled={!canSend} press={send} />
