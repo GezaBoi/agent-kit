@@ -1,10 +1,10 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { boardLinkLabels } from "../shared/board-links";
+import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import type { BoardItem } from "../shared/board";
 import type { FileTarget } from "../shared/file-preview";
-import { Choice } from "./board-links";
+import { BoardText, Choice, itemFileTarget } from "./board-links";
 import { queueCardTitle, queueProjectFor, type ActiveQueueCard, type QueueProject } from "./queue-data";
 import { Copy, styles, useColors } from "./ui";
 
@@ -86,25 +86,40 @@ export function QueueIndex({ cards, projectForCard, selected, disabled, select, 
     <Copy heading="item">Requests</Copy>
     <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: compact ? 168 : 540 }}
       contentContainerStyle={compact ? { flexDirection: "row", flexWrap: "wrap" } : undefined}>
-      {cards.map((card) => {
-        const project = queueProjectFor(card, projectForCard);
-        const active = selected === card.key;
-        const title = boardLinkLabels(queueCardTitle(card));
-        return <Pressable key={card.key} onPress={() => select(card.key)} disabled={disabled}
-          accessibilityRole="button" accessibilityState={{ selected: active, disabled }}
-          accessibilityLabel={`${project.label}, ${title}`}
-          style={({ pressed }) => ({ flexDirection: "row", alignItems: "flex-start", gap: 7, minHeight: 44,
-            width: compact ? "50%" : undefined, padding: 8, borderRadius: 7,
-            backgroundColor: active || pressed ? colors.surface2 : "transparent" })}>
-          <View style={{ paddingTop: 4 }}><ProjectDot projectKey={project.key} /></View>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={3} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{title}</Text>
-            <Copy tone="muted" lines={1}>{project.label}</Copy>
-          </View>
-        </Pressable>;
-      })}
+      {cards.map((card) => <QueueRequestRow key={card.key} card={card} project={queueProjectFor(card, projectForCard)}
+        active={selected === card.key} disabled={disabled} compact={compact} select={select} colors={colors} />)}
     </ScrollView>
   </View>;
+}
+
+export function QueueRequestRow({ card, project, active, disabled, compact, select, colors }: {
+  card: ActiveQueueCard; project: QueueProject; active: boolean; disabled: boolean; compact: boolean;
+  select: (key: string) => void; colors: ReturnType<typeof useColors>;
+}) {
+  const headline = queueCardTitle(card);
+  const title = boardLinkLabels(headline);
+  const target = card.kind === "question" ? itemFileTarget(card.item)
+    : card.kind === "live" && card.form ? { agentId: card.agentId, requestId: card.requestId } : null;
+  const linked = Boolean(target && parseBoardLinks(headline).some(({ path, href }) => path || href));
+  const width = compact ? "50%" as const : undefined;
+  const action = "Select request";
+  const control = <Pressable onPress={() => select(card.key)} disabled={disabled}
+    accessibilityRole="button" accessibilityState={{ selected: active, disabled }}
+    accessibilityLabel={`${linked ? `${action} · ` : ""}${project.label}, ${title}`}
+    style={({ pressed }) => ({ flexDirection: "row", alignItems: "flex-start", gap: 7, minHeight: 44,
+      width: linked ? undefined : width, padding: 8, borderRadius: 7,
+      backgroundColor: active || pressed ? colors.surface2 : "transparent" })}>
+    <View style={{ paddingTop: 4 }}><ProjectDot projectKey={project.key} /></View>
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text selectable={Boolean(target) && !linked} numberOfLines={3}
+        style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{linked ? action : title}</Text>
+      <Copy tone="muted" lines={1}>{project.label}</Copy>
+    </View>
+  </Pressable>;
+  return linked ? <View style={{ width, minWidth: 0, paddingHorizontal: 8, paddingTop: 8 }}>
+    <BoardText heading="item" text={headline} target={target} />
+    {control}
+  </View> : control;
 }
 
 type CountProps = { label: string; count: number };

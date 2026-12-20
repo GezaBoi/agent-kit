@@ -6,7 +6,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
+import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import { choiceNeedsNote, questionCopy } from "../shared/question-copy";
+import type { FileTarget } from "../shared/file-preview";
 import { boardKey, errorText, goalKey, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
 import { linkedDesignReview, openDesignReview, type ReviewWorkspace } from "./design-review";
@@ -249,11 +251,25 @@ function FollowedUpQuestion({ item, question, target, now }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   return <View style={styles.stack}>
-    <Button label={`${questionCopy(question).headline} · Followed up`} selected={expanded} selectable
-      press={() => setExpanded(!expanded)} />
+    <FollowedUpHeading headline={questionCopy(question).headline} target={itemFileTarget(item, target?.scope)}
+      expanded={expanded} toggle={() => setExpanded(!expanded)} />
     {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
       : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}
   </View>;
+}
+
+export function FollowedUpHeading({ headline, target, expanded, toggle }: {
+  headline: string; target: FileTarget; expanded: boolean; toggle: () => void;
+}) {
+  const linked = parseBoardLinks(headline).some(({ path, href }) => path || href);
+  const action = expanded ? "Hide followed-up question" : "Show followed-up question";
+  const title = boardLinkLabels(headline);
+  return <>
+    {linked && !expanded && <BoardText heading="item" text={headline} target={target} />}
+    <Button label={linked ? action : `${title} · Followed up`}
+      accessibilityLabel={linked ? `${action} · ${title}` : undefined}
+      selected={expanded} selectable={!linked} press={toggle} />
+  </>;
 }
 
 export function QuestionThreads({ item, target, now, threads = questionThreads(item.questions) }: {

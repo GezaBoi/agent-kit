@@ -4,8 +4,9 @@ import { test } from "node:test";
 import type { ReactElement } from "react";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
-import type { BoardGoal } from "../shared/board";
+import type { BoardGoal, BoardItem } from "../shared/board";
 import { boardQuestion } from "../shared/board";
+import type { Repository } from "../client/data";
 import type { GoalAsk } from "../client/goal-data";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
@@ -82,6 +83,53 @@ test("compact Queue renders one column with numbered choices and disables unavai
   assert.deepEqual(selected, [1]);
   assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
     .every(({ props }) => Choice(props).props.disabled));
+});
+
+test("Queue and followed-up question headlines keep link actions beside navigation", async () => {
+  const { QueueRequestRow } = await import("../client/queue-layout");
+  const { FollowedUpHeading } = await import("../client/actions");
+  const { BoardText, itemFileTarget } = await import("../client/board-links");
+  const headline = "Review [the guide](https://preview.example.test/guide) and [the draft](draft.md)";
+  const question = boardQuestion.parse({
+    id: "q-review", text: headline, choices: ["Accept"], answer: null, free_text_allowed: false,
+    asked_by: "agent", asked_at: "2026-01-01T00:00:00Z",
+  });
+  const item = { repository_key: "a".repeat(64), deliverable: "draft", title: "Draft" } as BoardItem;
+  const colors = { foreground: "#fff", surface2: "#222" } as PluginScreenProps["theme"]["colors"];
+  const opened: string[] = [];
+  const render = (text: string) => QueueRequestRow({
+    card: { kind: "question", item, question: { ...question, text }, key: question.id, since: question.asked_at,
+      repo: { repository_key: item.repository_key, project: "Fixture" } as Repository },
+    project: { label: "Fixture", key: item.repository_key }, active: false, compact: true, disabled: false,
+    select: (key) => opened.push(key), colors,
+  });
+  const [queueHeadline, queueButton] = render(headline).props.children;
+  assert.equal(queueHeadline.type, BoardText);
+  assert.deepEqual(queueHeadline.props, { heading: "item", text: headline, target: itemFileTarget(item) });
+  assert.equal(queueButton.type, "Pressable");
+  assert.equal(queueButton.props.accessibilityLabel, "Select request · Fixture, Review the guide and the draft");
+  queueButton.props.onPress();
+  assert.deepEqual(opened, [question.id]);
+  const plain = render("Review the draft");
+  assert.equal(plain.type, "Pressable");
+  assert.equal(plain.props.accessibilityLabel, "Fixture, Review the draft");
+  assert.equal(plain.props.children[1].props.children[0].props.selectable, true);
+
+  const target = itemFileTarget(item, { kind: "workspace", workspaceId: "fixture-workspace" });
+  let toggles = 0;
+  const toggle = () => { toggles++; };
+  const [historyHeadline, historyButton] = FollowedUpHeading({ headline, target, expanded: false, toggle }).props.children;
+  assert.equal(historyHeadline.type, BoardText);
+  assert.deepEqual(historyHeadline.props, { heading: "item", text: headline, target });
+  assert.equal(historyButton.props.accessibilityLabel, "Show followed-up question · Review the guide and the draft");
+  historyButton.props.press();
+  assert.equal(toggles, 1);
+  const [expandedHeadline, expandedButton] = FollowedUpHeading({ headline, target, expanded: true, toggle }).props.children;
+  assert.equal(expandedHeadline, false);
+  assert.equal(expandedButton.props.accessibilityLabel, "Hide followed-up question · Review the guide and the draft");
+  const [, plainHistory] = FollowedUpHeading({ headline: "Review the draft", target, expanded: false, toggle }).props.children;
+  assert.equal(plainHistory.props.label, "Review the draft · Followed up");
+  assert.equal(plainHistory.props.selectable, true);
 });
 
 test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {
