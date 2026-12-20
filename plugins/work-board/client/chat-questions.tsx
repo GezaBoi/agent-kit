@@ -1,18 +1,19 @@
+import { AnswerForm, answerVersion } from "./answer-form";
 import {
   openExternalUrl, useAgent, useHosts, useWorkspace, type PluginChatFooterItemProps,
 } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useState } from "react";
 import { View } from "react-native";
 import type { BoardItem } from "../shared/board";
-import { choiceNeedsNote, questionCopy } from "../shared/question-copy";
+import { questionCopy } from "../shared/question-copy";
 import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
-import { BoardLinks, Choice, itemFileTarget } from "./board-links";
+import { BoardLinks, itemFileTarget } from "./board-links";
 import { chatQuestions } from "./chat-question-data";
 import { errorText, useBoardList, type Target } from "./data";
 import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
 import { RequestPoints } from "./question-details";
-import { BoardAppearance, Button, Card, Copy, Input, styles } from "./ui";
+import { BoardAppearance, Card, Copy, styles } from "./ui";
 import { ownerRequests } from "./view-data";
 
 export function ChatQuestions(props: PluginChatFooterItemProps) {
@@ -66,9 +67,6 @@ function ChatQuestionCard({ host, navigation, item, question, target, readOnly }
   target: Target;
   readOnly: boolean;
 }) {
-  const [selected, setSelected] = useState<number | "other" | null>(null);
-  const [draft, setDraft] = useState("");
-  const [note, setNote] = useState("");
   const input = !readOnly && !question.answer
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
@@ -77,22 +75,13 @@ function ChatQuestionCard({ host, navigation, item, question, target, readOnly }
   const recipients = confirmation(preview);
   const busy = delivery.isPending;
   const disabled = !input || !recipients || busy;
-  const choiceIndex = typeof selected === "number" ? selected : null;
-  const other = selected === "other" && question.free_text_allowed;
-  const freeText = !question.choices.length && question.free_text_allowed;
-  const text = choiceIndex !== null ? question.choices[choiceIndex] : other || freeText ? draft.trim() : "";
-  const explanation = choiceIndex !== null ? note.trim() : "";
-  const needsNote = choiceIndex !== null && choiceNeedsNote(question, choiceIndex, item.owner_wait);
-  const canSend = !disabled && Boolean(text) && !text.includes("\0") && !explanation.includes("\0")
-    && (!needsNote || Boolean(explanation));
   const { headline, parts, details } = questionCopy(question);
   const files = itemFileTarget(item, target.scope);
   const review = linkedDesignReview(question.id, item.owner_wait);
 
-  function send() {
-    if (!input || !recipients || !canSend || !text) return;
-    void delivery.submit({ ...input, confirmedRecipients: recipients, text,
-      ...(other ? { other: true } : {}), ...(explanation ? { note: explanation } : {}) });
+  function send(text: string, other?: true, note?: string) {
+    if (!input || !recipients || disabled) return;
+    void delivery.submit({ ...input, confirmedRecipients: recipients, text, other, note });
   }
 
   return <Card muted={Boolean(question.answer)}>
@@ -111,19 +100,9 @@ function ChatQuestionCard({ host, navigation, item, question, target, readOnly }
       {review && <Copy><BoardLinks text={`[Review design](${review.url})`} /></Copy>}
       {item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
         <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
-      {question.choices.length > 0 && <View accessibilityRole="radiogroup" accessibilityLabel="Your answer" style={styles.stack}>
-        {question.choices.map((choice, index) => <Choice key={index} text={choice} target={files}
-          selected={selected === index} disabled={disabled} radio androidTouchTarget press={() => setSelected(index)}
-          recommended={question.choice_details?.[index]?.recommended} consequence={question.choice_details?.[index]?.consequence} />)}
-        {question.free_text_allowed && <Button label="Other" selected={other} disabled={disabled} radio androidTouchTarget press={() => setSelected("other")} />}
-      </View>}
-      {(other || freeText) && <Input label="Your answer" value={draft} change={setDraft} disabled={disabled} submit={send} androidTouchTarget />}
-      {question.choices.length > 0 && !other && <>
-        <Copy>{needsNote ? "Add a note (required)" : "Add a note (optional)"}</Copy>
-        <Input label="Answer note" placeholder="Rationale or next steps" value={note} change={setNote} disabled={disabled} />
-      </>}
+      <AnswerForm key={answerVersion(question, item.owner_wait)} item={item} question={question}
+        target={files} disabled={disabled} busy={busy} submit={send} />
       <View style={styles.row}>
-        <Button label={busy ? "Sending…" : "Send answer"} primary androidTouchTarget disabled={!canSend} press={send} />
         {ownerRequests(item).some(({ question: asked }) => asked?.id === question.id) &&
           <QuestionDiscussion target={target} item={item} question={question} disabled={readOnly || busy}
             host={host} navigation={navigation} />}

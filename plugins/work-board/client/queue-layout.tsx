@@ -2,9 +2,6 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { boardLinkLabels } from "../shared/board-links";
-import type { BoardItem } from "../shared/board";
-import type { FileTarget } from "../shared/file-preview";
-import { Choice } from "./board-links";
 import { queueCardTitle, queueProjectFor, type ActiveQueueCard, type QueueProject } from "./queue-data";
 import { Copy, styles, useColors } from "./ui";
 
@@ -147,22 +144,5 @@ export function QueueDisclosure({ label, expanded, press, children, summary, min
       <Icon name={expanded ? expandedIcon : "ChevronRight"} size={16} color={colors.foregroundMuted} />
     </Pressable>
     {expanded && <View style={{ gap: 8, paddingVertical: 8 }}>{children}</View>}
-  </View>;
-}
-
-export function QueueChoices({ choices, details, target, disabled, answer, selected }: {
-  target?: FileTarget;
-  choices: readonly string[];
-  details?: BoardItem["questions"][number]["choice_details"];
-  disabled: boolean;
-  selected?: string;
-  answer: (index: number) => void;
-}) {
-  if (!choices.length) return null;
-  return <View style={styles.stack}>
-    {choices.map((choice, index) => <Choice key={index} text={choice} index={index} target={target}
-      recommended={details?.[index]?.recommended} consequence={details?.[index]?.consequence}
-      selected={selected === undefined ? undefined : selected === choice}
-      disabled={disabled} press={() => answer(index)} />)}
   </View>;
 }

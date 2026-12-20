@@ -33,7 +33,7 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({ id: fileScreenId, title: "File preview", Component: FileViewer }),
     client.addScreen({ id: queueScreenId, title: "Queue", Component: QueueScreen }),
     ...choiceActions.flatMap((id, index) => [
-      client.addAction({ id, title: `Answer Queue choice ${index + 1}`, context: "global" }),
+      client.addAction({ id, title: `Select Queue choice ${index + 1}`, context: "global" }),
       client.addKeybinding({ action: id, combo: String(index + 1), when: { scope: queueActionScope } }),
     ]),
     client.addScreen({

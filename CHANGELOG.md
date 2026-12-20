@@ -1,3 +1,7 @@
+# Unreleased
+
+- Select Work Board answers before sending, keep Queue drafts while navigating, and show saved answers with their delivery receipts.
+
 # 0.9.23
 
 - Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.
