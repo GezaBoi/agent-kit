@@ -1525,11 +1525,11 @@ test("standalone owner wait renewal during recipient verification prevents the o
       f.cli(f.repo, "waiting", "work", "--reason", "Start the replacement setup");
     }
   };
-  const replaced = await f.rpc(boardDiscussionRpc, input);
-  assert.equal(replaced.agentId, null);
+  await assert.rejects(f.rpc(boardDiscussionRpc, input), /This to-do changed before the context could be sent/);
+  const replaced = await f.rpc(boardShowRpc, f.target);
   assert.equal(replaced.item.owner_wait?.reason, "Start the replacement setup");
   assert.equal(replaced.item.owner_wait?.since, input.waitSince);
-  assert.equal(replaced.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
+  assert.deepEqual(replaced.item.delivery_receipts, []);
   assert.equal(f.messages.length, 0);
   const retry = await f.rpc(boardDiscussionRpc, { ...input, revision: replaced.item.updated_at });
   assert.equal(retry.agentId, "parent");
@@ -1586,21 +1586,52 @@ test("discussion reports an accepted send when the receipt write hits a full pro
   assert.equal(f.messages.length, 1);
 });
 
+test("standalone discussion can send once after a saturated pre-send check", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "Start the setup");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let processes: Promise<PromiseSettledResult<void>[]> | undefined;
+  let refreshes = 0;
+  f.hooks.onRefresh = (id) => {
+    if (id === "parent" && ++refreshes === 2) {
+      processes = Promise.allSettled(Array.from({ length: 36 }, () => runBoardProcess(() => held)));
+    }
+  };
+  let failure: unknown;
+  try {
+    failure = await f.rpc(boardDiscussionRpc, input).then(() => null, (error: unknown) => error);
+  } finally {
+    release();
+    await processes;
+  }
+  assert.ok(processes, "the second recipient refresh held all process slots and queue entries");
+  assert.equal(f.messages.length, 0);
+  const beforeRetry = await f.rpc(boardShowRpc, f.target);
+  assert.deepEqual(beforeRetry.item.delivery_receipts, []);
+  assert.match(String(failure), /The work board is busy/);
+
+  const retried = await f.rpc(boardDiscussionRpc, input);
+  assert.equal(retried.agentId, "parent");
+  assert.equal(retried.item.delivery_receipts.at(-1)?.recipients[0].status, "accepted");
+  await f.rpc(boardDiscussionRpc, input);
+  assert.equal(f.messages.length, 1);
+});
+
 test("standalone owner wait retries a persisted not_sent receipt", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "waiting", "work", "--reason", "Start the setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
   const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
-  const orchestrator = f.agents.get("parent")!;
-  let refreshes = 0;
-  f.hooks.onRefresh = (id) => {
-    if (id === "parent" && ++refreshes === 2) orchestrator.labels.role = "Lead";
-  };
-  const notSent = await f.rpc(boardDiscussionRpc, input);
-  assert.equal(notSent.agentId, null);
+  const cli = await BoardCli.forRequest();
+  const planned = await cli.discuss(f.repo, input, [
+    { kind: "primary", agentId: "parent", workspaceId: "main", title: "Orchestrator", message: "Start the setup" },
+  ], "Casey");
+  const notSent = await cli.recordDelivery(f.repo, input, planned.receipt_id, "parent", "not_sent");
   assert.equal(notSent.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
   assert.equal(f.messages.slice().length, 0);
-  orchestrator.labels.role = "Orchestrator";
   const retried = await f.rpc(boardDiscussionRpc, { ...input, revision: notSent.item.updated_at });
   assert.equal(retried.agentId, "parent");
   assert.equal(retried.item.delivery_receipts.at(-1)?.recipients[0].status, "accepted");

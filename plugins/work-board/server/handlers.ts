@@ -354,17 +354,20 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
     const message = wait ? ownerWaitDiscussionContext(item, wait) : discussionContext(item, question!);
     const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
+    let waitRoute: Awaited<ReturnType<typeof resolveDiscussionRecipient>> | undefined;
+    if ("waitSince" in input) {
+      waitRoute = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
+      const current = await readTargetItem(cli, location.cwd, input);
+      if (current.updated_at !== input.revision || !standaloneOwnerRequest(current, input.waitSince)) {
+        throw new Error("This to-do changed before the context could be sent.");
+      }
+    }
+    // The guarded reservation rechecks the revision before recording a pending send.
     const planned = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
     let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
     let agentId: string | null = null;
     try {
-      const route = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
-      if ("waitSince" in input) {
-        const current = await readTargetItem(cli, location.cwd, input);
-        if (current.updated_at !== planned.item.updated_at || !standaloneOwnerRequest(current, input.waitSince)) {
-          throw new Error("This to-do changed before the context could be sent.");
-        }
-      }
+      const route = waitRoute ?? await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
       agentId = route.agentId;
       status = "unconfirmed";
       await route.handle.send(message, { activeTurnBehavior: "queue" });
