@@ -7,6 +7,7 @@ import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/cli
 import type { BoardGoal, BoardItem } from "../shared/board";
 import { boardQuestion } from "../shared/board";
 import type { Repository } from "../client/data";
+import type { LiveCard } from "../client/live-questions";
 import type { GoalAsk } from "../client/goal-data";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
@@ -130,6 +131,32 @@ test("Queue and followed-up question headlines keep link actions beside navigati
   const [, plainHistory] = FollowedUpHeading({ headline: "Review the draft", target, expanded: false, toggle }).props.children;
   assert.equal(plainHistory.props.label, "Review the draft · Followed up");
   assert.equal(plainHistory.props.selectable, true);
+});
+
+test("form-null live questions keep web and file actions while approvals remain navigation rows", async () => {
+  const { QueueRequestRow } = await import("../client/queue-layout");
+  const { BoardText } = await import("../client/board-links");
+  const title = "Review [the guide](https://preview.example.test/guide) and [the draft](draft.md)";
+  const card: LiveCard = {
+    kind: "live", hostId: "fixture-host", agentId: "fixture-agent", requestId: "fixture-request", requestKind: "question",
+    key: "request", agent: "Fixture agent", title, form: null,
+  };
+  const colors = { foreground: "#fff", surface2: "#222" } as PluginScreenProps["theme"]["colors"];
+  const render = (request: LiveCard) => QueueRequestRow({
+    card: request, project: { label: "Fixture", key: "fixture" }, active: false, compact: true, disabled: false,
+    select: () => {}, colors,
+  });
+  const [headline, button] = render(card).props.children;
+  assert.equal(headline.type, BoardText);
+  assert.deepEqual(headline.props.target, { agentId: card.agentId, requestId: card.requestId });
+  assert.equal(headline.props.text, title);
+  assert.equal(button.props.accessibilityLabel, "Select request · Fixture, Review the guide and the draft");
+  for (const requestKind of ["tool", "plan"] as const) {
+    const approval = render({ ...card, requestKind });
+    assert.equal(approval.type, "Pressable");
+    assert.equal(approval.props.accessibilityLabel, "Fixture, Review the guide and the draft");
+    assert.equal(approval.props.children[1].props.children[0].props.selectable, false);
+  }
 });
 
 test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {

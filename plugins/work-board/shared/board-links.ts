@@ -13,7 +13,7 @@ export function webDestination(text: string, url: string): BoardLinkPart {
 // Call only with validated web destinations. URL normalizes numeric host aliases.
 export function isLoopbackBoardUrl(href: string) {
   const host = new URL(href).hostname.replace(/\.$/, "");
-  return /(?:^|\.)localhost$/i.test(host) || host.startsWith("127.") || host === "0.0.0.0"
+  return /(?:^|\.)localhost$/i.test(host) || /^127(?:\.\d{1,3}){3}$/.test(host) || host === "0.0.0.0"
     || host === "[::]" || host === "[::1]" || /^\[::ffff:(?:7f[\da-f]{2}:[\da-f]+|0:0)\]$/i.test(host);
 }
 

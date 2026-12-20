@@ -75,7 +75,7 @@ test("question links recognize loopback addresses and leave ordinary web destina
     "https://preview.localhost./", "http://[::1]:19843/", "http://[::ffff:127.0.0.1]:19843/"]) {
     assert.equal(isLoopbackBoardUrl(href), true, href);
   }
-  for (const href of ["https://preview.example.test:19843/", "https://localhost.example.test/"]) {
+  for (const href of ["https://preview.example.test:19843/", "https://localhost.example.test/", "https://127.docs.example.test/"]) {
     assert.equal(isLoopbackBoardUrl(href), false, href);
   }
 });

@@ -99,7 +99,7 @@ export function QueueRequestRow({ card, project, active, disabled, compact, sele
   const headline = queueCardTitle(card);
   const title = boardLinkLabels(headline);
   const target = card.kind === "question" ? itemFileTarget(card.item)
-    : card.kind === "live" && card.form ? { agentId: card.agentId, requestId: card.requestId } : null;
+    : card.kind === "live" && card.requestKind === "question" ? { agentId: card.agentId, requestId: card.requestId } : null;
   const linked = Boolean(target && parseBoardLinks(headline).some(({ path, href }) => path || href));
   const width = compact ? "50%" as const : undefined;
   const action = "Select request";
