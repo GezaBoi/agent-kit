@@ -2870,6 +2870,29 @@ test("the shared CLI gate bounds running work and backlog, including after a fai
   assert.equal(peak, 4);
 });
 
+test("a board read outlasts the write queue deadline and recovers when a slot opens", async (t) => {
+  const f = await fixture(t);
+  const cli = await BoardCli.forRequest();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const slots = Promise.all(Array.from({ length: 4 }, () => runBoardProcess(() => held)));
+  const read = cli.show(f.repo, "work");
+  const recovered = read.then(() => null, (error: unknown) => error);
+  const write = runBoardProcess(async () => assert.fail("An expired write reached the CLI"));
+  const expired = assert.rejects(write, /The work board is busy/);
+  try {
+    t.mock.timers.tick(5_001);
+    await expired;
+  } finally {
+    release();
+    await slots;
+    t.mock.timers.reset();
+  }
+  assert.ifError(await recovered);
+  assert.equal((await read).item.deliverable, "work");
+});
+
 
 test("answer shortcuts submit once and preserve plain Enter", () => {
   const cases = [

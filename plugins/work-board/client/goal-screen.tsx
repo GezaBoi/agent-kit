@@ -6,7 +6,7 @@ import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope,
 import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { BoardActions, QuestionCard } from "./actions";
-import { errorText, goalKey, useGoalList } from "./data";
+import { boardReadError, errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
@@ -63,7 +63,7 @@ function GoalContent({ params, host, navigation, open }: Props) {
         press={() => open(deliverable ? parent : scope.kind === "workspace" ? { workspaceId: scope.workspaceId } : {})} />
       {repo && goal && !deliverable && <LeadChat repo={repo} goal={goal} scope={scope} host={host} navigation={navigation} />}
     </View>
-    {list.isError && <Copy tone="warning">{errorText(list.error)}</Copy>}
+    {boardReadError(list) && <Copy tone="warning">{errorText(list.error)}</Copy>}
     {list.isPending && <Copy tone="muted">Loading goals…</Copy>}
     {list.data && !repo && <Copy tone="muted">This repository is no longer on the work board.</Copy>}
     {repo && params.goalId && !goal && <Copy tone="muted">This goal is no longer on the board.</Copy>}

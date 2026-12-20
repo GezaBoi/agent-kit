@@ -9,7 +9,7 @@ import { View } from "react-native";
 import { repositoryKey } from "../shared/board";
 import { boardVersionsRpc } from "../shared/versions";
 import { BoardActions } from "./actions";
-import { boardKey, errorText, useBoardList, useGoalList } from "./data";
+import { boardKey, boardReadError, errorText, useBoardList, useGoalList } from "./data";
 import { reviewWorkspaceFromParams, type ReviewWorkspace } from "./design-review";
 import { successorDeliverable } from "./goal-data";
 import { GoalScreen } from "./goal-screen";
@@ -74,7 +74,7 @@ export function BoardScreen(props: ScreenProps) {
         {!workspaceId && <Refresh refresh={() => {
           void catalog.refetch();
           if (!key) void versions.refetch();
-        }} loading={catalog.isFetching} error={catalog.error} />}
+        }} loading={catalog.isFetching} error={boardReadError(catalog)} />}
       </View>
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
         compact={layout.compact || width < 720} />
@@ -98,7 +98,7 @@ function WorkspaceProject({ host, workspaceId, expectedKey, compact }: {
   const matches = repo?.repository_key === expectedKey;
 
   return <>
-    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
+    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={boardReadError(board)} />
     {matches && repo ? <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} compact={compact}
       refreshProject={async () => (await board.refetch({ throwOnError: true })).data} />
       : repo ? <Copy tone="warning">This workspace belongs to a different repository now.</Copy>
@@ -150,7 +150,7 @@ function ScopedBoard({ host, workspaceId, deliverable, highlight, openScreen }: 
   const successor = successorDeliverable(item, projectGoals);
   const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
-    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
+    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={boardReadError(board)} />
     {repo ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt} highlight={highlight} goal={goal}
       successor={successor && { title: successor.item.title,
         open: () => openScreen({ screenId: goalScreenId, params: { workspaceId,

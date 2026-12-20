@@ -10,6 +10,7 @@ import { z } from "zod";
 import { filePreviewResult } from "../shared/file-preview";
 import { readFilePreview } from "./file-preview";
 import { boardVersionsRpc } from "../shared/versions";
+import { boardBusyMessage } from "../shared/board-diagnostics";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   boardItem, boardRepository, boardShowResult, goalRepository, repositoryKey, slug,
@@ -140,18 +141,18 @@ const checkoutResult = z.object({
 }).nullable();
 
 const maxQueued = 32;
-const queueTimeout = 5_000;
+const queueTimeout = { read: 10_000, write: 5_000 };
 const stdinLimit = 64 * 1024;
 
 function busy() {
-  return new Error("The work board is busy. Try again shortly.");
+  return new Error(boardBusyMessage);
 }
 
-function processGate(maxRunning: number) {
+function processGate(maxRunning: number, defaultKind: keyof typeof queueTimeout = "write") {
   let running = 0;
   const queue: (() => void)[] = [];
 
-  return async function run<T>(operation: () => Promise<T>): Promise<T> {
+  return async function run<T>(operation: () => Promise<T>, kind = defaultKind): Promise<T> {
     if (running < maxRunning) {
       running++;
     } else {
@@ -164,7 +165,7 @@ function processGate(maxRunning: number) {
         const timeout = setTimeout(() => {
           queue.splice(queue.indexOf(ready), 1);
           reject(busy());
-        }, queueTimeout);
+        }, queueTimeout[kind]);
         queue.push(ready);
       });
     }
@@ -181,7 +182,19 @@ function processGate(maxRunning: number) {
 export const runBoardProcess = processGate(4);
 // Catalog routing should not hold the slots needed by scoped board reads.
 const gitConcurrency = 12;
-const runGitProcess = processGate(gitConcurrency);
+const runGitProcess = processGate(gitConcurrency, "read");
+
+const readCommands = [
+  ["versions"],
+  ["board", "identity"],
+  ["board", "list"],
+  ["board", "show"],
+  ["board", "goal", "list"],
+  ["board", "server", "status"],
+  ["board", "server", "internal", "scan"],
+  ["board", "server", "internal", "events"],
+  ["board", "server", "internal", "receipt"],
+];
 
 function readHostPython<Schema extends z.ZodType>(
   directories: string[], script: string, schema: Schema, failure: string, cwd?: string, payload?: object,
@@ -210,7 +223,7 @@ function readHostPython<Schema extends z.ZodType>(
       }
     }
     throw new Error("Work board settings require Python 3.11+ on the daemon host.");
-  });
+  }, "read");
 }
 
 async function executableFile(path: string) {
@@ -304,6 +317,7 @@ export class BoardCli {
     fallbackFlag?: string,
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
+    const read = readCommands.some((command) => command.every((arg, index) => arg === args[index]));
     return runBoardProcess(async () => {
       try {
         const input = payload ? JSON.stringify(payload) : undefined;
@@ -334,7 +348,7 @@ export class BoardCli {
         // CLI errors can contain private paths or input.
         throw new Error(failure);
       }
-    });
+    }, read ? "read" : "write");
   }
 
   mirrorBindings() {

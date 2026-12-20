@@ -5,7 +5,7 @@ import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import type { FileTarget } from "../shared/file-preview";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { discussionReceipt, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
-import { errorText, useGoalList } from "./data";
+import { boardReadError, errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, goalStatusLabel, sinceLabel, type GoalAsk } from "./goal-data";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
 import { ProjectAgents } from "./project-agents";
@@ -189,7 +189,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
     {project && walkthrough && <ProjectWalkthrough key={`${walkthrough.host.id}/${project.repository_key}/${project.projectId}`}
       {...walkthrough} repo={project} compact={layout.compact}
       refreshProject={async () => (await list.refetch({ throwOnError: true })).data} />}
-    {list.isError && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
+    {boardReadError(list) && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
     {list.isPending && <RowText theme={theme} text="Loading goals…" small muted />}
     {list.data && <>
       <View style={{ gap: 5 }}>
