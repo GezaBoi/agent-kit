@@ -662,6 +662,12 @@ takes precedence and requires no running deliverables. Reopen an explicitly clos
 starting or moving its deliverables, or adding work to it. Reopening retains
 earlier closure records.
 
+The global Work Board keeps healthy projects visible when a project board
+cannot be read. The warning identifies the project when its Paseo checkout
+can be verified. For the same behavior on the command line, use
+`board list --all --allow-partial` or `board goal list --all --allow-partial`.
+With `--json`, these commands report affected repositories in `repository_errors`.
+
 ### Writing for the Work Board
 
 - Give goals two to four short About points covering the outcome, why it matters,

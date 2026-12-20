@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { BoardScope } from "../shared/board";
 import { collectPages } from "../shared/pages";
@@ -58,7 +59,8 @@ export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<
 
 export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys: Set<string>, includeWorkspaces = false) {
   const locations = new Map<string, Location>();
-  if (!keys.size) return { locations, workspaces: [] };
+  const projectNames = new Map<string, string>();
+  if (!keys.size) return { locations, projectNames, workspaces: [] };
   const [directory, workspaces] = await Promise.all([
     projects(paseo),
     gitWorkspaceCheckouts(paseo),
@@ -102,8 +104,9 @@ export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys:
     if (eligible.length !== 1) continue;
     const { cwd, projectId } = eligible[0];
     locations.set(key, { cwd, projectId });
+    projectNames.set(key, basename(candidates.get(projectId)?.rootPath ?? cwd));
   }
-  return { locations, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
+  return { locations, projectNames, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
 }
 
 export async function resolveScope(paseo: Daemon, scope: Exclude<BoardScope, { kind: "global" }>): Promise<Location> {

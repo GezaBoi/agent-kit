@@ -1005,6 +1005,7 @@ def parser():
 
     listing = command('list', viewer=True, brief=True)
     listing.add_argument('--all', action='store_true', help='discover all known repositories, from any directory')
+    listing.add_argument('--allow-partial', action='store_true', help='with --all, report boards that could not be read')
     listing.add_argument('--deliverable', type=slug, help='return only this deliverable')
     projection = listing.add_mutually_exclusive_group()
     projection.add_argument('--attention-counts', action='store_true', help='with --all, return owner-attention counts only')
@@ -1111,6 +1112,7 @@ def parser():
     goals = verbs.add_parser('goal', allow_abbrev=False).add_subparsers(dest='goal', required=True)
     goal_list = command('list', goals, viewer=True)
     goal_list.add_argument('--all', action='store_true', help='discover all known repositories')
+    goal_list.add_argument('--allow-partial', action='store_true', help='with --all, report boards that could not be read')
     goal_create = command('create', goals)
     goal_create.add_argument('title', type=one_line)
     goal_create.add_argument('--id', type=slug)
@@ -1920,6 +1922,9 @@ def emit(result, as_json, *, show_history=False, brief=False, confirmation=None)
         print(json.dumps(result, ensure_ascii=False))
         return
     if 'repositories' in result:
+        for error in result.get('repository_errors', ()):
+            label = error.get('project') or error['repository_key']
+            print(f'Could not read the work board for {label}.', file=sys.stderr)
         for repository in result['repositories']:
             if 'project' in repository:
                 print(repository['project'])
@@ -2044,7 +2049,43 @@ def parse_cli(argv):
         cli.error(flag+' requires --all and cannot be combined with --deliverable')
     if args.verb == 'list' and args.include_outside_check_ins and not args.attention_counts:
         cli.error('--include-outside-check-ins requires --attention-counts')
+    if getattr(args, 'allow_partial', False) and not args.all:
+        cli.error('--allow-partial requires --all')
     return args
+
+
+def global_listing(directory, args, timestamp, configured_owner, *, goals):
+    errors = []
+
+    def unavailable(key, project=None):
+        errors.append({'repository_key': key, **({'project': project} if project else {})})
+
+    boards = store.discovery(directory, configured_owner=configured_owner,
+                             on_error=unavailable if args.allow_partial else None)
+    if goals:
+        boards = list(boards)
+        activities = read_agent_activity(
+            (item.get('owner') for data in boards for item in data['items'].values() if isinstance(item, dict)),
+            include_missing=True)
+    repository_matches = cache(store.same_repository)
+    repositories = []
+    for data in boards:
+        repo = data['repository']
+        try:
+            if goals:
+                row = goal_listing(store.migrate(data), repo, args, timestamp, activities)
+            elif args.attention_counts:
+                row = attention_count(data, args.viewer or repo['project_owner'], timestamp, repository_matches,
+                                      include_outside_check_ins=args.include_outside_check_ins)
+            else:
+                row = listing(data['items'], repo, args, timestamp)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            if not args.allow_partial:
+                raise
+            unavailable(repo['repository_key'], store.text(repo.get('project')))
+        else:
+            repositories.append(row)
+    return {'repositories': repositories, **({'repository_errors': errors} if errors else {})}
 
 
 def main(argv=None):
@@ -2101,23 +2142,8 @@ def main(argv=None):
         if checking_stale:
             sweep_previews()
             result = stale_report(directory, args, timestamp, configured_owner)
-        elif reading_goals and args.all:
-            boards = [store.migrate(data) for data in store.discovery(directory, configured_owner=configured_owner)]
-            activities = read_agent_activity((item.get('owner') for data in boards for item in data['items'].values()),
-                                             include_missing=True)
-            result = {'repositories': [goal_listing(data, data['repository'], args, timestamp, activities)
-                                       for data in boards]}
-        elif args.verb == 'list' and args.all:
-            boards = store.discovery(directory, configured_owner=configured_owner)
-            if args.attention_counts:
-                repository_matches = cache(store.same_repository)
-                result = {'repositories': [attention_count(data, args.viewer or data['repository']['project_owner'],
-                                                           timestamp, repository_matches,
-                                                           include_outside_check_ins=args.include_outside_check_ins)
-                                           for data in boards]}
-            else:
-                result = {'repositories': [listing(data['items'], data['repository'], args, timestamp)
-                                           for data in boards]}
+        elif (reading_goals or args.verb == 'list') and args.all:
+            result = global_listing(directory, args, timestamp, configured_owner, goals=reading_goals)
         else:
             root, common, repo = store.context(Path.cwd(), configured_owner=configured_owner)
             args.viewer = args.viewer or repo['project_owner']

@@ -16,6 +16,7 @@ import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
 import { StandaloneWait } from "./owner-wait-action";
 import { boardRefreshMs } from "./scope";
+import { BoardReadWarnings } from "./board-read-warnings";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useAppearance, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
 import { DeliverableView, scopedTarget } from "./views";
@@ -65,7 +66,8 @@ function GoalContent({ params, host, navigation, open }: Props) {
     </View>
     {list.isError && <Copy tone="warning">{errorText(list.error)}</Copy>}
     {list.isPending && <Copy tone="muted">Loading goals…</Copy>}
-    {list.data && !repo && <Copy tone="muted">This repository is no longer on the work board.</Copy>}
+    <BoardReadWarnings projects={list.data?.unavailableProjects} />
+    {list.data && !repo && !list.data.unavailableProjects?.length && <Copy tone="muted">This repository is no longer on the work board.</Copy>}
     {repo && params.goalId && !goal && <Copy tone="muted">This goal is no longer on the board.</Copy>}
     {repo && goal && (deliverable
       ? item ? <DeliverableView key={item.deliverable} repo={repo} item={item}

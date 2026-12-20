@@ -790,6 +790,41 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
 
+test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
+  const f = await fixture(t);
+  const scope = { kind: "global" } as const;
+  const healthy = f.target.repositoryKey;
+  const { repository_key: damaged } = boardRepository.parse(f.cli(f.foreign, "list"));
+  const file = join(f.base, "state", "agent-kit", "board", damaged + ".json");
+  const original = await readFile(file, "utf8");
+
+  const saved = JSON.parse(original);
+  for (const corrupt of [
+    "{not valid JSON",
+    JSON.stringify({ ...saved, items: { bad: null } }),
+    JSON.stringify({ ...saved, repository: { ...saved.repository, project: 42 } }),
+  ]) {
+    await writeFile(file, corrupt);
+    for (const result of [
+      await f.rpc(boardListRpc, { scope }),
+      await f.rpc(boardListRpc, { scope, queue: true }),
+      await f.rpc(boardGoalListRpc, { scope }),
+    ]) {
+      assert.deepEqual(result.repositories.map((repo) => repo.repository_key), [healthy]);
+      assert.deepEqual(result.unavailableProjects, [{ repositoryKey: damaged, project: "foreign" }]);
+    }
+    await f.rpc(boardAttentionRpc, {});
+  }
+  await writeFile(file, "{not valid JSON");
+  assert.throws(() => f.cli(f.foreign, "list"));
+  assert.throws(() => f.cli(f.repo, "list", "--all"));
+
+  await writeFile(file, original);
+  const recovered = await f.rpc(boardListRpc, { scope });
+  assert.equal(recovered.repositories.length, 2);
+  assert.equal(recovered.unavailableProjects, undefined);
+});
+
 test("the rehearsal fixture stops its background reminder worker during teardown", async (t) => {
   const f = await fixture(t, true, "", true);
   f.cli(f.repo, "ask", "work", "Confirm the venue?", "--by", "lead",

@@ -39,6 +39,15 @@ type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
+function unavailableBoardProjects(
+  errors: { repository_key: string; project?: string }[],
+  names: Map<string, string>,
+) {
+  return errors.length ? errors.map(({ repository_key: repositoryKey, project }) => ({
+    repositoryKey, project: names.get(repositoryKey) || project || `Repository ${repositoryKey.slice(0, 12)}`,
+  })) : undefined;
+}
+
 async function routedRepositories<T extends { repository_key: string }>(paseo: Daemon, cli: BoardCli, repositories: T[]) {
   const locations = await verifiedLocations(paseo, cli, new Set(repositories.map((row) => row.repository_key)));
   return routeRepositories(repositories, locations);
@@ -182,10 +191,11 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       const { projectId, cwd } = await resolveScope(paseo, scope);
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
     }
-    const { repositories } = await cli.listAll(deliverable, queue);
-    const keys = new Set(repositories.map((row) => row.repository_key));
-    const { locations, workspaces } = await verifiedBoardDirectory(paseo, cli, keys, !deliverable);
+    const { repositories, repository_errors: errors = [] } = await cli.listAll(deliverable, queue, true);
+    const keys = new Set([...repositories, ...errors].map((row) => row.repository_key));
+    const { locations, projectNames, workspaces } = await verifiedBoardDirectory(paseo, cli, keys, !deliverable);
     return { repositories: routeRepositories(repositories, locations),
+      unavailableProjects: unavailableBoardProjects(errors, projectNames),
       workspaces: deliverable ? undefined : workspaces, ownerTimezone: cli.ownerTimezone };
   });
 
@@ -266,10 +276,14 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const workspaceIds = (workspaces: Awaited<ReturnType<typeof verifiedWorkspaceRepositories>>, key: string) =>
       workspaces.filter(({ repositoryKey }) => repositoryKey === key).map(({ workspaceId }) => workspaceId);
     if (scope.kind === "global") {
-      const { repositories } = await cli.goalsAll();
-      const matching = repositories.filter((row) => !repositoryKey || row.repository_key === repositoryKey);
-      const verified = await verifiedBoardDirectory(paseo, cli, new Set(matching.map((row) => row.repository_key)), Boolean(roster));
-      return { repositories: routeRepositories(matching.map((repo) => ({
+      const { repositories, repository_errors: errors = [] } = await cli.goalsAll(true);
+      const matches = (row: { repository_key: string }) => !repositoryKey || row.repository_key === repositoryKey;
+      const matching = repositories.filter(matches);
+      const unavailable = errors.filter(matches);
+      const keys = new Set([...matching, ...unavailable].map((row) => row.repository_key));
+      const verified = await verifiedBoardDirectory(paseo, cli, keys, Boolean(roster));
+      return { unavailableProjects: unavailableBoardProjects(unavailable, verified.projectNames),
+        repositories: routeRepositories(matching.map((repo) => ({
         ...repo, goals: visible(repo.goals),
         ...(roster ? { workspaceIds: workspaceIds(verified.workspaces, repo.repository_key) } : {}),
       })), verified.locations) };
