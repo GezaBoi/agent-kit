@@ -2,7 +2,7 @@ import { usePaseo, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRef, useState } from "react";
 import { View } from "react-native";
 import { readableAgentName } from "./agent-name";
-import { boardKey, errorText, type Repository } from "./data";
+import { boardKey, boardReadError, errorText, type Repository } from "./data";
 import { listProjectOrchestrators, openOwnerOrchestrator, startOwnerWalkthrough, type RefreshProject } from "./orchestrators";
 import { useBoardQuery } from "./query";
 import { boardRefreshMs } from "./scope";
@@ -28,9 +28,10 @@ export function ProjectWalkthrough({ host, navigation, repo, refreshProject, com
   const inFlight = useRef(false);
   const candidates = orchestrators.data ?? [];
   const [first] = candidates;
+  const lookupError = boardReadError(orchestrators);
   const reason = !projectId ? "Open the board from the intended workspace to find its orchestrator."
     : !navigation ? "Agent chat navigation is unavailable on this client."
-    : orchestrators.isError ? `Could not find project orchestrators. ${errorText(orchestrators.error)}`
+    : lookupError ? `Could not find project orchestrators. ${errorText(lookupError)}`
     : orchestrators.isPending ? "Finding the project orchestrator…"
     : !first ? "No active orchestrator was found for this project."
     : undefined;

@@ -39,6 +39,15 @@ type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
 type Action = RpcInput<typeof boardActionRpc>;
 
+function unavailableBoardProjects(
+  errors: { repository_key: string; project?: string }[],
+  names: Map<string, string>,
+) {
+  return errors.length ? errors.map(({ repository_key: repositoryKey, project }) => ({
+    repositoryKey, project: names.get(repositoryKey) || project || `Repository ${repositoryKey.slice(0, 12)}`,
+  })) : undefined;
+}
+
 async function routedRepositories<T extends { repository_key: string }>(paseo: Daemon, cli: BoardCli, repositories: T[]) {
   const locations = await verifiedLocations(paseo, cli, new Set(repositories.map((row) => row.repository_key)));
   return routeRepositories(repositories, locations);
@@ -182,10 +191,11 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       const { projectId, cwd } = await resolveScope(paseo, scope);
       return { repositories: [{ ...await cli.list(cwd, deliverable), projectId }] };
     }
-    const { repositories } = await cli.listAll(deliverable, queue);
-    const keys = new Set(repositories.map((row) => row.repository_key));
-    const { locations, workspaces } = await verifiedBoardDirectory(paseo, cli, keys, !deliverable);
+    const { repositories, repository_errors: errors = [] } = await cli.listAll(deliverable, queue, true);
+    const keys = new Set([...repositories, ...errors].map((row) => row.repository_key));
+    const { locations, projectNames, workspaces } = await verifiedBoardDirectory(paseo, cli, keys, !deliverable);
     return { repositories: routeRepositories(repositories, locations),
+      unavailableProjects: unavailableBoardProjects(errors, projectNames),
       workspaces: deliverable ? undefined : workspaces, ownerTimezone: cli.ownerTimezone };
   });
 
@@ -266,10 +276,14 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const workspaceIds = (workspaces: Awaited<ReturnType<typeof verifiedWorkspaceRepositories>>, key: string) =>
       workspaces.filter(({ repositoryKey }) => repositoryKey === key).map(({ workspaceId }) => workspaceId);
     if (scope.kind === "global") {
-      const { repositories } = await cli.goalsAll();
-      const matching = repositories.filter((row) => !repositoryKey || row.repository_key === repositoryKey);
-      const verified = await verifiedBoardDirectory(paseo, cli, new Set(matching.map((row) => row.repository_key)), Boolean(roster));
-      return { repositories: routeRepositories(matching.map((repo) => ({
+      const { repositories, repository_errors: errors = [] } = await cli.goalsAll(true);
+      const matches = (row: { repository_key: string }) => !repositoryKey || row.repository_key === repositoryKey;
+      const matching = repositories.filter(matches);
+      const unavailable = errors.filter(matches);
+      const keys = new Set([...matching, ...unavailable].map((row) => row.repository_key));
+      const verified = await verifiedBoardDirectory(paseo, cli, keys, Boolean(roster));
+      return { unavailableProjects: unavailableBoardProjects(unavailable, verified.projectNames),
+        repositories: routeRepositories(matching.map((repo) => ({
         ...repo, goals: visible(repo.goals),
         ...(roster ? { workspaceIds: workspaceIds(verified.workspaces, repo.repository_key) } : {}),
       })), verified.locations) };
@@ -340,17 +354,20 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
     const message = wait ? ownerWaitDiscussionContext(item, wait) : discussionContext(item, question!);
     const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
-    const { receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
+    let waitRoute: Awaited<ReturnType<typeof resolveDiscussionRecipient>> | undefined;
+    if ("waitSince" in input) {
+      waitRoute = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
+      const current = await readTargetItem(cli, location.cwd, input);
+      if (current.updated_at !== input.revision || !standaloneOwnerRequest(current, input.waitSince)) {
+        throw new Error("This to-do changed before the context could be sent.");
+      }
+    }
+    // The guarded reservation rechecks the revision before recording a pending send.
+    const planned = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
     let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
     let agentId: string | null = null;
     try {
-      const route = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
-      if ("waitSince" in input) {
-        const current = await readTargetItem(cli, location.cwd, input);
-        if (!standaloneOwnerRequest(current, input.waitSince)) {
-          throw new Error("This to-do changed before the context could be sent.");
-        }
-      }
+      const route = waitRoute ?? await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
       agentId = route.agentId;
       status = "unconfirmed";
       await route.handle.send(message, { activeTurnBehavior: "queue" });
@@ -358,7 +375,12 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     } catch {
       // Only a failure before calling send can safely be retried.
     }
-    return { ...await writer.recordDelivery(location.cwd, input, receipt_id, recipient.agentId, status), agentId };
+    try {
+      return { ...await writer.recordDelivery(location.cwd, input, planned.receipt_id, recipient.agentId, status), agentId };
+    } catch {
+      // The persisted pending receipt allows the chat to reopen without sending the context again.
+      return { item: planned.item, agentId, unsavedDeliveryStatus: status };
+    }
   }));
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {
@@ -372,10 +394,10 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const approvals: RpcOutput<typeof boardMergeApprovalsRpc>["approvals"] = [];
     if (!approver) return { approvals, unavailable: false };
 
-    const { repositories } = await cli.listAll(undefined, true);
+    const { repositories, repository_errors } = await cli.listAll(undefined, true, true);
     const requested = repositories.filter(({ items }) => items.some(approvalNumber));
     const locations = await verifiedLocations(paseo, cli, new Set(requested.map(({ repository_key }) => repository_key)));
-    let unavailable = false;
+    let unavailable = Boolean(repository_errors?.length);
     let github: MergeApprovalGitHub | undefined;
     const defaultBranches = new Map<string, string>();
     for (const { repository_key: repositoryKey, items } of requested) {

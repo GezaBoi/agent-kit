@@ -152,7 +152,7 @@ test("Goal overview title links are siblings of the goal navigation control", as
   assert.equal(titleLink.props.text, goal.title);
   assert.deepEqual(titleLink.props.target, { scope, repositoryKey, goalId: goal.id });
   assert.equal(button.type, "Pressable");
-  assert.equal(button.props.accessibilityLabel, "Review Draft, Active, 0 needs you");
+  assert.equal(button.props.accessibilityLabel, "Review Draft, Active");
   assert.equal(button.props.children[0].props.children[0], false);
   button.props.onPress();
   assert.deepEqual(opened, [{ repositoryKey, goalId: goal.id }]);

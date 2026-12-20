@@ -1,5 +1,10 @@
 # Unreleased
 
+- Retry a transient file-creation error when concurrent friction writers initialize the directory index or project history.
+- Keep the original start date and replace the check-in when renewing a Work Board wait or blocker.
+- Keep healthy projects visible on the global Work Board and identify unreadable project boards.
+- Hide empty owner-attention counts, remove repeated text in Queue Later, and show scheduled dates with a time only when one was entered.
+- Let Work Board reads wait longer and retry quietly under load, and keep action failures tied to the action that failed.
 - Make Work Board question text selectable on desktop and phone, and let owners open or copy bare URLs, Markdown web links, and design previews from question cards.
 
 # 0.9.23

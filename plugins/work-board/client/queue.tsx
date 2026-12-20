@@ -12,7 +12,7 @@ import { Surface } from "./board";
 import { Disclosure } from "./board-summary";
 import { ChoiceNote } from "./choice-note";
 import { linkedDesignReview, openDesignReview } from "./design-review";
-import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
+import { boardKey, boardReadError, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
 import { deliverableAbout } from "./deliverable-data";
 import { goalLabelsByDeliverable } from "./goal-data";
 import { LaterRow } from "./later";
@@ -34,6 +34,7 @@ import {
 } from "./queue-layout";
 import { globalQueueScope, useQueueSource } from "./queue-source";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
+import { BoardReadWarnings } from "./board-read-warnings";
 import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
@@ -118,7 +119,13 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   const outsideRows = projection.outside.filter(({ project: rowProject }) => projectMatches(rowProject.key));
   const outsideDue = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) <= Date.now());
   const outsideUpcoming = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) > Date.now());
-  const connection = queueConnectionState(online, board, live);
+  const boardError = boardReadError(board);
+  const historyError = boardReadError(historyBoard);
+  const connection = queueConnectionState(online, {
+    isSuccess: board.data !== undefined && !boardError,
+    isPending: board.isPending,
+    isFetching: board.isFetching,
+  }, live);
   const pager: QueuePager = {
     index, size: available.length, disabled: pending,
     previous: index > 0 ? () => select(available[index - 1].key) : undefined,
@@ -140,7 +147,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   const today = board.data?.ownerTimezone
     ? queueToday(board.data.repositories, Date.now(), board.data.ownerTimezone) : null;
 
-  async function act(run: () => Promise<unknown>) {
+  async function act(label: string, run: () => Promise<unknown>) {
     if (!online || busy.current) return;
     busy.current = true;
     setPending(true);
@@ -148,7 +155,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
     try {
       await run();
     } catch (failure) {
-      setError(errorText(failure));
+      setError(`${label} failed. ${errorText(failure)}`);
     } finally {
       busy.current = false;
       setPending(false);
@@ -158,7 +165,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   function checkIn(row: QueueOutside, later: boolean) {
     const target = scopedTarget(row.repo, row.item);
     if (!target) return;
-    void act(async () => {
+    void act(later ? "Scheduling the check-in" : "Recording the follow-up", async () => {
       try {
         await cache.cancelQueries({ queryKey: [...boardKey(host.id), "list"] });
         const { item } = await updateOutside({ ...target, revision: row.item.updated_at, kind: "outside-check-in",
@@ -197,7 +204,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   }
 
   function approve(card: MergeApprovalCard) {
-    void act(async () => {
+    void act("Approving the merge", async () => {
       setApproved(undefined);
       try {
         await approveMerge({ ...card.approval, confirmed: true });
@@ -214,7 +221,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   function answerLive(target: LiveCard, answers: readonly LiveAnswer[]) {
     const signature = target.form?.signature;
     if (!signature || directory.submissionStatus(target) || directory.submissionBlock(target)) return;
-    void act(async () => {
+    void act("Sending the answer", async () => {
       const stillVisible = () => directory.snapshot().cards.some(({ key, form }) =>
         key === target.key && form?.signature === signature);
       let attempt: ReturnType<typeof directory.beginSubmission>;
@@ -284,9 +291,10 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
       {displayedProjects.length > 0 && (compact
         ? <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6, paddingVertical: 2 }}>{chips}</ScrollView>
         : <View style={styles.row}>{chips}</View>)}
-      {online && board.isError && <Copy tone="warning">{errorText(board.error)}</Copy>}
+      {online && boardError && <Copy tone="warning">{errorText(boardError)}</Copy>}
+      <BoardReadWarnings projects={(tab === "answers" ? historyBoard.data ?? board.data : board.data)?.unavailableProjects} />
       {online && live.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
-      {online && (approvals.isError || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
+      {online && (boardReadError(approvals) || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
       {approved && <View accessibilityLiveRegion="polite">
         <Copy tone="success">Merge approved for <BoardLinks text={approved.item.title} target={itemFileTarget(approved.item)} /></Copy>
         <Disclosure label="Review receipt">
@@ -298,10 +306,10 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
       {pending && <View accessibilityLiveRegion="polite"><Copy tone="muted">Saving…</Copy></View>}
       {tab === "waiting" && lastAnswer && <View accessibilityLiveRegion="polite"><AnswerStatus row={lastAnswer} /></View>}
       {tab === "answers" ? <>
-        {online && historyBoard.isError && <Copy tone="warning">{errorText(historyBoard.error)}</Copy>}
+        {online && historyError && <Copy tone="warning">{errorText(historyError)}</Copy>}
         {online && historyBoard.isPending && <Copy tone="muted">Loading answers…</Copy>}
         {!online && !historyBoard.data && <Copy tone="muted">Reconnect to load answers.</Copy>}
-        {historyBoard.isSuccess && !historyRows.length && <Copy tone="muted">No answers or closed questions</Copy>}
+        {historyBoard.data && !historyError && !historyRows.length && <Copy tone="muted">No answers or closed questions</Copy>}
         {historyRows.slice(0, historyLimit).map((row) => {
           const files = itemFileTarget(row.item);
           return <Card key={row.key} muted>
@@ -439,7 +447,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   navigation: PluginScreenProps["navigation"];
   busy: boolean;
   readOnly: boolean;
-  act: (run: () => Promise<unknown>) => Promise<void>;
+  act: (label: string, run: () => Promise<unknown>) => Promise<void>;
   skip: () => void;
   answering: () => void;
 }) {
@@ -497,7 +505,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
 
   function answer(text: string, other?: true, note?: string) {
     if (!accept || !actionTarget || !recipients || !question || !text.trim()) return;
-    void act(() => {
+    void act("Sending the answer", () => {
       answering();
       return delivery.mutateAsync({ ...actionTarget, kind: "answer", questionId: question.id,
         text, other, note, confirmedRecipients: recipients });
@@ -521,17 +529,17 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
     const input = card.kind === "question"
       ? { ...actionTarget, kind: "defer-question" as const, questionId: card.question.id, notBefore }
       : { ...actionTarget, kind: "defer-wait" as const, waitSince: card.wait.since, notBefore };
-    void act(() => action.mutateAsync(input));
+    void act("Scheduling the request", () => action.mutateAsync(input));
   }
 
   function markDone() {
     if (!actionTarget || card.kind !== "wait" || locked) return;
-    void act(() => action.mutateAsync({ ...actionTarget, kind: "done", waitSince: card.wait.since }));
+    void act("Marking the deliverable done", () => action.mutateAsync({ ...actionTarget, kind: "done", waitSince: card.wait.since }));
   }
 
   function reviewDesign() {
     if (!designReview || locked || !navigation?.openBrowser) return;
-    void act(async () => openDesignReview(navigation, designReview, hostId));
+    void act("Opening the design review", async () => openDesignReview(navigation, designReview, hostId));
   }
 
   return <Card>
@@ -587,7 +595,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
       </View>}
     </>}
     {plainWait && target && <OwnerWaitActions key={plainWait.since} item={item} target={target}
-      waitSince={plainWait.since} disabled={locked} run={act} />}
+      waitSince={plainWait.since} disabled={locked} run={(run) => act("Updating the owner wait", run)} />}
     {scheduling ? <View style={styles.stack}>
       <Copy tone="muted">Use the project’s owner time zone. A date alone starts at midnight.</Copy>
       <Input label="Not before" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM"

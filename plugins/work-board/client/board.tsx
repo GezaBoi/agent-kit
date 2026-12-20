@@ -8,8 +8,9 @@ import { useState, type ReactNode } from "react";
 import { View } from "react-native";
 import { repositoryKey } from "../shared/board";
 import { boardVersionsRpc } from "../shared/versions";
+import { BoardReadWarnings } from "./board-read-warnings";
 import { BoardActions } from "./actions";
-import { boardKey, errorText, useBoardList, useGoalList } from "./data";
+import { boardKey, boardReadError, errorText, useBoardList, useGoalList } from "./data";
 import { reviewWorkspaceFromParams, type ReviewWorkspace } from "./design-review";
 import { successorDeliverable } from "./goal-data";
 import { GoalScreen } from "./goal-screen";
@@ -56,6 +57,7 @@ export function BoardScreen(props: ScreenProps) {
     staleTime: 60_000,
   });
   const selected = catalog.data?.repositories.find((repo) => repo.repository_key === key);
+  const unavailable = catalog.data?.unavailableProjects?.filter((row) => !key || row.repositoryKey === key);
   // The poll timestamp advances question ages even when the data is unchanged.
   const now = catalog.dataUpdatedAt;
   const [width, setWidth] = useState(0);
@@ -74,14 +76,15 @@ export function BoardScreen(props: ScreenProps) {
         {!workspaceId && <Refresh refresh={() => {
           void catalog.refetch();
           if (!key) void versions.refetch();
-        }} loading={catalog.isFetching} error={catalog.error} />}
+        }} loading={catalog.isFetching} error={boardReadError(catalog)} />}
       </View>
+      {!workspaceId && <BoardReadWarnings projects={unavailable} />}
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
         compact={layout.compact || width < 720} />
         : selected ? <ProjectView key={key} repo={selected} now={now}
           refreshProject={async () => (await catalog.refetch({ throwOnError: true })).data}
           compact={layout.compact || width < 720} />
-        : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
+        : key && catalog.data ? !unavailable?.length && <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
         : catalog.data ? <Overview hostId={host.id} repositories={catalog.data.repositories}
           now={now} openProject={selectProject} versions={versions.data} />
         : catalog.isPending && <Copy tone="muted">Loading work board…</Copy>}
@@ -98,7 +101,7 @@ function WorkspaceProject({ host, workspaceId, expectedKey, compact }: {
   const matches = repo?.repository_key === expectedKey;
 
   return <>
-    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
+    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={boardReadError(board)} />
     {matches && repo ? <ProjectView repo={repo} scope={scope} now={board.dataUpdatedAt} compact={compact}
       refreshProject={async () => (await board.refetch({ throwOnError: true })).data} />
       : repo ? <Copy tone="warning">This workspace belongs to a different repository now.</Copy>
@@ -150,7 +153,7 @@ function ScopedBoard({ host, workspaceId, deliverable, highlight, openScreen }: 
   const successor = successorDeliverable(item, projectGoals);
   const empty = "No board entries yet. The board fills as the Orchestrator records project work and Leads record their deliverables.";
   return <>
-    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={board.error} />
+    <Refresh refresh={() => { void board.refetch(); }} loading={board.isFetching} error={boardReadError(board)} />
     {repo ? item ? <DeliverableView repo={repo} item={item} scope={scope} now={board.dataUpdatedAt} highlight={highlight} goal={goal}
       successor={successor && { title: successor.item.title,
         open: () => openScreen({ screenId: goalScreenId, params: { workspaceId,

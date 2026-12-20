@@ -121,13 +121,13 @@ export function QueueCountControl({ label, count, selected, press, projectKey, d
 }) {
   const colors = useColors();
   return <Pressable onPress={press} disabled={disabled} accessibilityRole="button"
-    accessibilityState={{ selected, disabled }} accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
+    accessibilityState={{ selected, disabled }} accessibilityLabel={count ? `${label}, ${count}` : label}
     style={({ pressed }) => ({ flexDirection: "row", flexShrink: 0, alignItems: "center", gap: 6,
       minHeight: 44, paddingHorizontal: 10, borderWidth: 1, borderRadius: 8,
       borderColor: selected ? colors.accent : colors.border, backgroundColor: selected || pressed ? colors.surface2 : colors.surface0 })}>
     {projectKey && <ProjectDot projectKey={projectKey} />}
     <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: selected ? "700" : "500" }}>{label}</Text>
-    {count !== undefined && <Count label="requests" count={count} />}
+    {!!count && <Count label="requests" count={count} />}
   </Pressable>;
 }
 

@@ -1,6 +1,6 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { linkedOwnerRequest, mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
-import { boardLinkLabels } from "../shared/board-links";
+import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
 import type { BoardList, Repository, QueueWorkspace } from "./data";
@@ -56,11 +56,6 @@ function recordedAnswer(row: AnswerRow): QueueAnswer {
   };
 }
 
-export function queueItemSummary(repo: Repository, item: BoardItem, labels?: ReturnType<typeof goalLabelsByDeliverable>) {
-  return [repo.project, item.title, labels?.get(`${repo.repository_key}/${item.deliverable}`)?.status]
-    .filter(Boolean).join(" · ");
-}
-
 export function projectQueue(repositories: readonly Repository[], goalLabels?: ReturnType<typeof goalLabelsByDeliverable>) {
   const questions: QueueQuestion[] = [];
   const checking: QueueQuestion[] = [];
@@ -105,7 +100,11 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         }
       }
       for (const row of laterRows(item)) {
-        later.push({ ...row, title: queueItemSummary(repo, item, goalLabels), project: boardProject(repo),
+        const status = goalLabels?.get(`${repo.repository_key}/${item.deliverable}`)?.status;
+        const title = [repo.project, !repeatsBoardText(row.headline, item.title) && item.title, status]
+          .filter(Boolean).join(" · ");
+        const details = repeatsBoardText(item.title, row.details) || repeatsBoardText(row.headline, row.details) ? "" : row.details;
+        later.push({ ...row, title, details, project: boardProject(repo),
           target: { scope: { kind: "global" }, repositoryKey: item.repository_key, deliverable: item.deliverable } });
       }
     }
