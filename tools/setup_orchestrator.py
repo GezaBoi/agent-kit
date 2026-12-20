@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / 'core/templates/main-orchestrator'
 KICKOFF = ROOT / 'core/templates/main-orchestrator-kickoff.md'
 RULE = ROOT / 'core/rules/machine/main-orchestrator.md'
+OWNER_QUESTIONS = ROOT / 'core/rules/owner-questions.md'
 TITLE = 'Main Orchestrator'
 ROLE = f'role={TITLE}'
 ATTEMPT = 'agent-kit.main-launch'
@@ -115,8 +116,7 @@ class Setup:
         self.args = args
         self.providers = providers
         self.files = list_files()
-        owner_questions = ROOT / 'core/rules/owner-questions.md'
-        self.files[Path('AGENTS.md')] = RULE.read_bytes() + b'\n' + owner_questions.read_bytes()
+        self.files[Path('AGENTS.md')] = RULE.read_bytes() + b'\n' + OWNER_QUESTIONS.read_bytes()
         if technical_level:
             self.files[Path('docs/decisions.md')] = (
                 f"# Decisions\n\nOwner's preferred level of technical detail is {technical_level}. "
@@ -376,8 +376,11 @@ class Setup:
             visit(relative, imports=relative.name.startswith('CLAUDE'))
         return [reviewed[path] for path in sorted(reviewed)]
 
+    def kickoff(self):
+        return KICKOFF.read_bytes() + b'\n' + OWNER_QUESTIONS.read_bytes()
+
     def checked_instructions(self, plan):
-        kickoff = KICKOFF.read_bytes()
+        kickoff = self.kickoff()
         if (hashlib.sha256(kickoff).hexdigest() != plan['kickoff_sha256']
                 or self.instruction_review() != plan['instructions']):
             raise ValueError('The workspace instructions changed during apply. Review a new plan before activating.')
@@ -388,7 +391,7 @@ class Setup:
             stage = self.scaffold_plan()
         else:
             stage = self.activation_plan()
-            stage['kickoff_sha256'] = hashlib.sha256(KICKOFF.read_bytes()).hexdigest()
+            stage['kickoff_sha256'] = hashlib.sha256(self.kickoff()).hexdigest()
             stage['instructions'] = self.instruction_review()
         plan = {'stage': self.args.stage, 'control_dir': str(self.control), 'details': stage}
         if self.args.stage == 'activate':

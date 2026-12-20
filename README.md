@@ -1114,11 +1114,11 @@ before following up. The plugin never automatically replays a delivery.
 Type `/o` in a project orchestrator's chat to go through the board with it. The
 orchestrator first checks every open goal, deliverable and question against
 live state (agents, PRs, branches), fixes stale entries and triages questions.
-The question agenda includes questions routed to the owner. It then asks
-about each item that needs the owner, one question per item, using Claude's
-question tool. A free-text answer works as a question back. It stays on the same
-item until the owner decides or skips, records each decision on the board, then
-moves on. Setup links the skill source at `core/skills/o/SKILL.md` through your
+The agenda uses the questions routed to the owner. When your own chat message
+started the turn, the orchestrator can present the filed question in a chat
+form. When Work Board starts the walk-through, the orchestrator points to
+the question and ends the turn. It stays on the same item until you decide or
+skip, records your decision on the board, then moves on. Setup links the skill source at `core/skills/o/SKILL.md` through your
 user-level Claude skills directory. See the [manual setup steps](docs/onboarding.md#install-the-work-board-and-link-the-skills)
 to link it yourself. `/o <deliverable>` starts with that item.
 
