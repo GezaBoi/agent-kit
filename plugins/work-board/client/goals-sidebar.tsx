@@ -190,6 +190,9 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
       {...walkthrough} repo={project} compact={layout.compact}
       refreshProject={async () => (await list.refetch({ throwOnError: true })).data} />}
     {list.isError && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
+    {list.data?.unavailableProjects?.map(({ repositoryKey: key, project: name }) => (
+      <RowText key={key} theme={theme} text={`Could not read the work board for ${name}.`} warning lines={0} />
+    ))}
     {list.isPending && <RowText theme={theme} text="Loading goals…" small muted />}
     {list.data && <>
       <View style={{ gap: 5 }}>
@@ -204,7 +207,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
         ...row, title: `${repo.project} · ${boardLinkLabels(item.title)}`, target: itemFileTarget(item, scope),
         open: () => openGoal({ repositoryKey: repo.repository_key, goalId: goal.id, deliverable: item.deliverable }),
       }))} />
-      {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
+      {!model.groups.length && !list.data.unavailableProjects?.length && <RowText theme={theme} text="No open goals." small muted />}
       {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
         group={group} theme={theme} open={openGoal} scope={scope} />)}
       {model.recent.length > 0 && <View style={{ gap: 4 }}>

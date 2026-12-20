@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { BoardScope } from "../shared/board";
 import { collectPages } from "../shared/pages";
@@ -27,7 +28,7 @@ export async function workspace(paseo: Daemon, id: string) {
 
 async function gitWorkspaceCheckouts(paseo: Daemon) {
   const workspaces = await collectPages((cursor) => paseo.workspaces.list({ page: { limit: 100, cursor } }));
-  return workspaces.flatMap((row) => row.projectKind === "git" && !row.archivingAt && row.workspaceDirectory
+  return workspaces.flatMap((row) => row.projectKind === "git" && row.projectId && !row.archivingAt && row.workspaceDirectory
     ? [{ workspaceId: row.id, projectId: row.projectId, cwd: row.workspaceDirectory }]
     : []);
 }
@@ -58,13 +59,15 @@ export async function verifiedLocations(paseo: Daemon, cli: BoardCli, keys: Set<
 
 export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys: Set<string>, includeWorkspaces = false) {
   const locations = new Map<string, Location>();
-  if (!keys.size) return { locations, workspaces: [] };
+  const projectNames = new Map<string, string>();
+  if (!keys.size) return { locations, projectNames, workspaces: [] };
   const [directory, workspaces] = await Promise.all([
     projects(paseo),
     gitWorkspaceCheckouts(paseo),
   ]);
-  const candidates = new Map(directory.map(({ projectId, projectRootPath }) => [
-    projectId, { rootPath: projectRootPath, paths: new Set([projectRootPath]) },
+  const candidates = new Map(directory.map(({ projectId, projectRootPath, projectDisplayName, projectCustomName }) => [
+    projectId, { rootPath: projectRootPath, paths: new Set([projectRootPath]),
+      name: projectCustomName || projectDisplayName || basename(projectRootPath) },
   ]));
   for (const { projectId, cwd } of workspaces) {
     candidates.get(projectId)?.paths.add(cwd);
@@ -102,14 +105,15 @@ export async function verifiedBoardDirectory(paseo: Daemon, cli: BoardCli, keys:
     if (eligible.length !== 1) continue;
     const { cwd, projectId } = eligible[0];
     locations.set(key, { cwd, projectId });
+    projectNames.set(key, candidates.get(projectId)?.name ?? basename(cwd));
   }
-  return { locations, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
+  return { locations, projectNames, workspaces: includeWorkspaces ? workspaceRepositories(workspaces, checked) : [] };
 }
 
 export async function resolveScope(paseo: Daemon, scope: Exclude<BoardScope, { kind: "global" }>): Promise<Location> {
   if (scope.kind === "workspace") {
     const row = await workspace(paseo, scope.workspaceId);
-    if (!row?.workspaceDirectory) throw new Error("A registered Git workspace is required.");
+    if (!row?.workspaceDirectory || !row.projectId) throw new Error("A registered Git workspace is required.");
     return { projectId: row.projectId, cwd: row.workspaceDirectory };
   }
   const row = (await projects(paseo)).find((candidate) => candidate.projectId === scope.projectId);

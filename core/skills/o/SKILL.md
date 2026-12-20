@@ -1,13 +1,13 @@
 ---
 name: o
-description: Owner walk-through of this project's work board. Validates every open goal, deliverable and question against live state, then goes through the items that need the owner one at a time with the question tool, iterating until each is decided.
+description: Owner walk-through of this project's work board. Validates every open goal, deliverable and question against live state, then goes through the items that need the owner one at a time, keeping open decisions on Work Board.
 disable-model-invocation: true
 argument-hint: "[goal or deliverable to start with]"
 ---
 
 # /o — owner walk-through
 
-The owner typed `/o` to go through everything open on this project's work board with you. Two phases: first make the board true, then walk the owner through what needs them, **one item at a time**.
+`/o` walks through the open items on this project's Work Board. First reconcile the board, then walk the owner through what needs them, **one item at a time**. The command can be sent by the plugin or by the owner.
 
 If `agent-kit` is unavailable on PATH, use the absolute launcher from the kickoff for every agent-kit command.
 After each successful CLI answer, send the asker or their Lead the question ID and decision once. Confirmed plugin answers already attempt delivery.
@@ -64,9 +64,11 @@ Do this quietly. Don't ask the owner anything yet.
 
 For the current item only:
 
-For the canonical guided-setup consent card `design-enrollment` / `q-design`, do not call the question tool or repeat the prompt in chat. Point the owner to that card, using a supported card link or the locator Work Board → Queue → project → `design-enrollment` → `q-design`. This applies in Phase 2 even when `owner_wait` contains the full prompt. Continue the existing question-tool walk-through for other items. This exception does not change first-goal discovery when the board is empty.
+For the canonical guided-setup consent card `design-enrollment` / `q-design`, do not call the question tool or repeat the prompt in chat. Point the owner to that card, using a supported card link or the locator Work Board → Queue → project → `design-enrollment` → `q-design`. This applies in Phase 2 even when `owner_wait` contains the full prompt. End the turn so the owner can answer it on Work Board.
 
-Write the brief as normal text **immediately** before the question tool call, with no other tool call in between, and make the question stand on its own too. A brief separated from its question by other tool work has shown up condensed in Paseo.
+Follow the Owner questions rule on each turn. Record each owner decision on its deliverable and route it with `board ask ... --with-owner` or `board with-owner` before presenting it. Reuse an existing question. Use a blocking question tool only when the question is filed and the turn's origin confirms that the owner's own chat message started it. A queued plugin prompt, the text `/o` alone, and an unclear origin are insufficient. Otherwise point to the Board question in your final message and end the turn. For informational steps without a Board question, use plain chat and end the turn.
+
+If the blocking question tool is available and allowed, write the brief as normal text immediately before calling it, with no intervening tool calls. Make the question stand on its own.
 
 1. Call the question tool with **exactly one question, about this item only**. Never put several agenda items in one call. Never ask several questions in one call.
    - The brief, at most 8 lines:

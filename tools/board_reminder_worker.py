@@ -114,7 +114,7 @@ def pending(directory):
     days, _, _ = reminders.settings()
     timestamp = store.now()
     return any(reminders.needs_worker(data, timestamp, days)
-               for data in store.discovery(directory, on_error=lambda: None))
+               for data in store.discovery(directory, on_error=lambda _key: None))
 
 
 def active(directory, home, generation):

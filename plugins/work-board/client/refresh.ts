@@ -34,10 +34,10 @@ type RefreshQuery = {
 const boundaryRetries = new WeakMap<RefreshQuery, { activation: number; dataUpdateCount: number }>();
 const boundaryRetryMs = 250;
 
-export function boardRefreshDelay(query: RefreshQuery, activation: number | undefined, now: number) {
+export function boardRefreshDelay(query: RefreshQuery, activation: number | undefined, now: number, interval = boardRefreshMs) {
   const { dataUpdatedAt, dataUpdateCount, errorUpdatedAt } = query.state;
   const lastRequest = Math.max(dataUpdatedAt, errorUpdatedAt);
-  const poll = lastRequest ? Math.max(1000, lastRequest + boardRefreshMs - now) : boardRefreshMs;
+  const poll = lastRequest ? Math.max(1000, lastRequest + interval - now) : interval;
   if (activation === undefined || query.state.fetchStatus !== "idle") return poll;
   if (activation > lastRequest) return Math.min(poll, Math.max(1, activation - now));
   if (errorUpdatedAt >= dataUpdatedAt) return poll;

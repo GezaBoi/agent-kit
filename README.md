@@ -662,6 +662,12 @@ takes precedence and requires no running deliverables. Reopen an explicitly clos
 starting or moving its deliverables, or adding work to it. Reopening retains
 earlier closure records.
 
+The global Work Board keeps healthy projects visible when a project board
+cannot be read. The warning identifies the project when its Paseo checkout
+can be verified. For the same behavior on the command line, use
+`board list --all --allow-partial` or `board goal list --all --allow-partial`.
+With `--json`, these commands report affected repositories in `repository_errors`.
+
 ### Writing for the Work Board
 
 - Give goals two to four short About points covering the outcome, why it matters,
@@ -817,6 +823,17 @@ Completed dependencies put the item back in the ready state and queue an
 orchestrator check-in. When an interval is omitted, the Board uses 24 hours
 and reports the default in lint.
 
+Run `board waiting` again for the same recipient and linked question or PR to
+update the reason or check-in while keeping the original start date and any
+scheduled activation. Pass `--not-before` to change the activation, or use
+`board start` before recording a new wait.
+When guarding `board done` or `board defer` with `--if-owner-wait-since`, include
+`--if-updated-at` from the same board read so the command detects a renewal.
+Run `board block` again with the same wait kind and dependency, PR, or
+unlinked reason to replace that blocker's check-in and retain its start date.
+For both commands, the new interval starts at the time of the update or the
+scheduled start, whichever is later.
+
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.
 A date alone starts at local midnight. Set `[work_board].owner_timezone` to
@@ -851,6 +868,17 @@ completed steps and how many decisions need you. Open a goal to see steps
 grouped by state and the deliverables working on them. Phase labels appear
 on their steps. The project board also shows agents working or waiting in
 that repository's checkout and worktrees.
+
+Agents file owner decisions on Work Board and end the turn so other messages
+can start new turns. A blocking question form is allowed only after the
+question is filed and only on a turn started by the owner’s own chat message.
+
+In Paseo 0.22 and later, open the agent’s chat to answer owner-routed questions
+on deliverables assigned to that agent. The card sits above the composer and
+shows the choices, recommendation, consequences, and any permitted Other
+answer. **Iterate with orchestrator** opens the same discussion as Work Board.
+**Send answer** uses Work Board’s delivery to the asking agent. If you answer in
+Work Board, the open chat updates to show the recorded answer.
 
 Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
 `request_user_input` forms visible in the selected host's agent directory.
@@ -1111,11 +1139,11 @@ before following up. The plugin never automatically replays a delivery.
 Type `/o` in a project orchestrator's chat to go through the board with it. The
 orchestrator first checks every open goal, deliverable and question against
 live state (agents, PRs, branches), fixes stale entries and triages questions.
-The question agenda includes questions routed to the owner. It then asks
-about each item that needs the owner, one question per item, using Claude's
-question tool. A free-text answer works as a question back. It stays on the same
-item until the owner decides or skips, records each decision on the board, then
-moves on. Setup links the skill source at `core/skills/o/SKILL.md` through your
+The agenda uses the questions routed to the owner. When your own chat message
+started the turn, the orchestrator can present the filed question in a chat
+form. When Work Board starts the walk-through, the orchestrator points to
+the question and ends the turn. It stays on the same item until you decide or
+skip, records your decision on the board, then moves on. Setup links the skill source at `core/skills/o/SKILL.md` through your
 user-level Claude skills directory. See the [manual setup steps](docs/onboarding.md#install-the-work-board-and-link-the-skills)
 to link it yourself. `/o <deliverable>` starts with that item.
 
