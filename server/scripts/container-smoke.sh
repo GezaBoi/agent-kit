@@ -91,6 +91,31 @@ request() {
             });
             assert.equal(response.status, 200, await response.text());
         }
+        const mirror = server + "/orgs/work-board/projects/work-board/mirrors/11111111-1111-4111-8111-111111111111";
+        const manage = { cookie: session, origin, "content-type": "application/json", "x-csrf-token": identity.csrf };
+        const issue = await fetch(server + "/mirror-grants", {
+            method: "POST", headers: manage, body: JSON.stringify({ label: "fixture", projects: ["work-board"] }),
+        });
+        assert.equal(issue.status, 201);
+        const grant = await issue.json();
+        const bearer = { authorization: "Bearer " + grant.token, "content-type": "application/json" };
+        if (process.argv[1] === "import") {
+            const push = revision => fetch(mirror, {
+                method: "PUT", headers: bearer, body: JSON.stringify({ board, machine: "fixture", revision }),
+            });
+            assert.equal((await (await push(0)).json()).revision, 1);
+            assert.equal((await (await push(1)).json()).revision, 1);
+            assert.equal((await push(0)).status, 409);
+            const revoked = await fetch(server + "/mirror-grants/" + grant.id, {
+                method: "DELETE", headers: { cookie: session, origin, "x-csrf-token": identity.csrf },
+            });
+            assert.equal(revoked.status, 204);
+            assert.equal((await push(1)).status, 401);
+        } else {
+            const stored = await fetch(mirror, { headers: bearer });
+            assert.equal(stored.status, 200);
+            assert.deepEqual((await stored.json()).board, board);
+        }
         const response = await fetch(url, { headers: { cookie: session } });
         assert.equal(response.status, 200);
         assert.deepEqual(await response.json(), board);

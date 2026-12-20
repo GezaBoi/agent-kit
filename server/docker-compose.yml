@@ -5,6 +5,7 @@ services:
       dockerfile: server/Dockerfile
     environment:
       AGENT_KIT_PUBLIC_ORIGIN: "${AGENT_KIT_PUBLIC_ORIGIN:?Set the public HTTPS origin}"
+      AGENT_KIT_MOCKUP_ORIGIN: "${AGENT_KIT_MOCKUP_ORIGIN:-}"
       AGENT_KIT_FIRST_OWNER_PROVIDER: "${AGENT_KIT_FIRST_OWNER_PROVIDER:?Set oidc or github}"
       AGENT_KIT_FIRST_OWNER_SUBJECT: "${AGENT_KIT_FIRST_OWNER_SUBJECT:?Set the verified provider subject}"
       AGENT_KIT_EXISTING_OWNER_ID: "${AGENT_KIT_EXISTING_OWNER_ID:-}"

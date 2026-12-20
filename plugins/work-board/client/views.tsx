@@ -20,6 +20,7 @@ import { boardLinkLabels } from "../shared/board-links";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 import { KitVersions, PaseoVersionNotice } from "./versions";
+import { MirrorStatus } from "./mirror-status";
 
 export const statusNames: Record<BoardItem["status"], string> = {
   planned: "Planned", in_progress: "In progress", in_review: "In review",
@@ -336,6 +337,7 @@ export function ProjectView({ repo, scope, now, compact, refreshProject }: {
       navigation={navigation} repo={repo} refreshProject={refreshProject} compact={compact} />
     <Copy tone="muted">{items.length} {items.length === 1 ? "deliverable" : "deliverables"}
       {items.length ? ` · Updated ${age(items[0].updated_at)}` : ""}</Copy>
+    <MirrorStatus hostId={host.id} repositoryKey={repo.repository_key} />
   </View>;
   const current = items.filter(hasCurrentWork);
   const groups = [...lanes, "other" as const].map((status) => {

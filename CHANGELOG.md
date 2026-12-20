@@ -2,6 +2,14 @@
 
 - Show answerable Work Board questions in the chats of agents assigned to the work on Paseo 0.22 and later.
 
+# 0.9.22
+
+- Link a local Work Board to a server with per-project opt-in, scoped machine tokens, automatic snapshot updates through Paseo, and a manual CLI fallback.
+- Answer mirrored questions from the server with local race protection and durable delivery through Paseo 0.21.6 or later.
+- Record optional actor, recorder and source provenance on answers relayed from the Work Board server.
+- Publish declared raster and HTML mock-ups with linked Work Boards and relay comments and pins through the existing answer delivery path.
+- Keep resumable Paseo agents assigned on Work Board when their status is closed.
+
 # 0.9.21
 
 - Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.

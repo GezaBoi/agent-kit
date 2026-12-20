@@ -6,11 +6,12 @@ import { BoardLinks } from "./board-links";
 import { QueueDisclosure } from "./queue-layout";
 import { Copy, styles, useColors } from "./ui";
 
-export function Disclosure({ label, children, initiallyExpanded = false }: {
-  label: string; children: ReactNode; initiallyExpanded?: boolean;
+export function Disclosure({ label, expandedLabel, children, initiallyExpanded = false }: {
+  label: string; expandedLabel?: string; children: ReactNode; initiallyExpanded?: boolean;
 }) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
-  return <QueueDisclosure label={label} expanded={expanded} press={() => setExpanded(!expanded)}>
+  return <QueueDisclosure label={expanded && expandedLabel ? expandedLabel : label} expanded={expanded}
+    expandedIcon={expandedLabel ? "ChevronUp" : undefined} press={() => setExpanded(!expanded)}>
     {children}
   </QueueDisclosure>;
 }

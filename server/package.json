@@ -19,11 +19,16 @@
   "dependencies": {
     "@fastify/rate-limit": "10.3.0",
     "ajv": "8.20.0",
+    "css-tree": "3.2.1",
     "fastify": "5.12.10",
     "openid-client": "6.9.1",
-    "pg": "8.23.1"
+    "parse5": "8.1.1",
+    "pg": "8.23.1",
+    "sharp": "0.35.6",
+    "tldts": "7.6.9"
   },
   "devDependencies": {
+    "@types/css-tree": "2.3.11",
     "@types/node": "24.19.5",
     "@types/pg": "8.23.1",
     "json-schema-to-typescript": "16.0.0",

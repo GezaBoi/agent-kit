@@ -1,6 +1,8 @@
 """Work-board contract tests through the public runner with isolated local state."""
 from concurrent.futures import ThreadPoolExecutor
+from base64 import b64decode
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -89,6 +91,24 @@ esac
         key = self.board('list')['repository_key']
         return self.state/'agent-kit'/'board'/(key+'.json')
 
+    def test_export_preserves_persisted_versions_in_linked_worktrees(self):
+        missing = self.run_cmd(CLI, 'board', 'export', ok=False)
+        self.assertIn('no persisted Work Board', missing.stderr)
+        self.board('add', 'Work', '--deliverable', 'work')
+        path = self.state_file()
+        v2 = json.loads(path.read_text())
+        v2['ext'] = {'x-fixture': {'value': ['kept', 2, None]}}
+        v1 = {**v2, 'version': 1}
+        del v1['goals']
+        linked = self.linked()
+        for state in (v1, v2):
+            with self.subTest(version=state['version']):
+                encoded = json.dumps(state)
+                path.write_text(encoded)
+                response = self.run_cmd(CLI, 'board', 'export', cwd=linked)
+                self.assertEqual(json.loads(response.stdout), state)
+                self.assertEqual(path.read_text(), encoded)
+
     def set_legacy_wait_recipient(self, deliverable, name):
         path = self.state_file()
         data = json.loads(path.read_text())
@@ -96,6 +116,140 @@ esac
         wait['for'] = name
         wait.pop('for_identity', None)
         path.write_text(json.dumps(data))
+
+    def test_server_answer_records_provenance_and_preserves_a_winning_local_answer(self):
+        source = '11111111-1111-4111-8111-111111111111'
+        actor = 'person-alpha'
+        for deliverable in ('remote', 'local'):
+            self.board('add', 'Work', '--deliverable', deliverable)
+            self.board('ask', deliverable, 'Proceed?', '--id', 'decision', '--choice', 'Yes', '--choice', 'No')
+            self.board('with-owner', deliverable, 'decision')
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        binding = path.parent.parent/'board-server'
+        binding.mkdir(mode=0o700)
+        config = binding/path.name
+        config.write_text(json.dumps({
+            'origin': 'https://board.example.test', 'org': 'org-alpha', 'project': 'project-beta',
+            'machine': 'machine-alpha', 'source': source, 'server_person': actor,
+            'account': 'a' * 64, 'storage': 'file', 'revision': 1,
+        }))
+        config.chmod(0o600)
+
+        def submission(deliverable, event):
+            stored_item = stored['items'][deliverable]
+            question = stored_item['questions'][0]
+            identity = ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')
+            parts = [question.get(key) for key in identity]
+            parts.append([choice.get('requires_note') is True for choice in question.get('choice_details', [])])
+            version = hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+            payload = json.dumps({
+                'by': 'Alex', 'text': 'Yes',
+                'remote': {'source': source, 'actor': actor, 'version': version, 'event': event},
+                'delivery_plan': [{'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+                                   'title': 'Orchestrator', 'message': 'Proceed.'}],
+            })
+            command = ('answer', deliverable, 'decision', '--payload-stdin', '--repository-key', path.stem,
+                       '--if-updated-at', stored_item['updated_at'])
+            return command, payload
+
+        command, payload = submission('remote', 'b' * 64)
+        accepted = self.board(*command, input=payload)
+        answer = accepted['question']['answer']
+        self.assertEqual(answer['answered_by'], {'kind': 'person', 'id': actor})
+        self.assertEqual(answer['recorded_by'], {'kind': 'agent', 'id': source})
+        self.assertEqual(answer['source'], {'channel': 'work-board-server', 'message_ref': 'b' * 64})
+        replay = self.board(*command, input=payload)
+        self.assertEqual(replay['receipt_id'], accepted['receipt_id'])
+        self.assertEqual(len(replay['item']['delivery_receipts']), 1)
+
+        command, payload = submission('local', 'c' * 64)
+        local = self.board('answer', 'local', 'decision', '--text', 'No')['question']['answer']
+        self.assertIn('deliverable changed', self.rejected(*command, input=payload))
+        retained = self.board('show', 'local')['item']['questions'][0]['answer']
+        self.assertEqual(retained, local)
+        self.assertNotIn('source', retained)
+
+    def test_server_mockup_feedback_is_idempotent_and_preserves_a_local_answer(self):
+        source = '11111111-1111-4111-8111-111111111111'
+        actor = 'person-alpha'
+        hash_on_server = 'b' * 64
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.board('ask', 'work', 'Proceed?', '--id', 'decision', '--choice', 'Yes', '--choice', 'No')
+        self.board('with-owner', 'work', 'decision')
+        self.board('link', 'work', '--design', 'layout')
+        design = self.repo / 'design' / 'layout'
+        design.mkdir(parents=True)
+        raster = design / 'layout.png'
+        raster.write_bytes(b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII='))
+        (design / 'design.json').write_text(json.dumps({'mockups': {'decision': ['layout.png']}}))
+        path = self.state_file()
+        stored = json.loads(path.read_text())['items']['work']
+        question = stored['questions'][0]
+        fields = ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')
+        parts = [question.get(key) for key in fields]
+        parts.append([choice.get('requires_note') is True for choice in question.get('choice_details', [])])
+        version = hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        binding = path.parent.parent / 'board-server'
+        binding.mkdir(mode=0o700)
+        config = binding / path.name
+        config.write_text(json.dumps({
+            'origin': 'https://board.example.test', 'org': 'org-alpha', 'project': 'project-beta',
+            'machine': 'machine-alpha', 'source': source, 'server_person': actor,
+            'account': 'a' * 64, 'storage': 'file', 'revision': 1, 'mockups': 'static',
+            'mockup_refs': [{'deliverable': 'work', 'question': 'decision', 'hash': hash_on_server,
+                             'input_hash': hashlib.sha256(raster.read_bytes()).hexdigest()}],
+        }))
+        config.chmod(0o600)
+        pins = [{'kind': 'raster', 'attachment_hash': hash_on_server, 'x': 0.25, 'y': 0.75}]
+        event = 'c' * 64
+        payload = {
+            'by': 'Alex',
+            'remote': {'source': source, 'actor': actor, 'version': version, 'event': event},
+            'feedback': {'comment': 'Increase the spacing', 'pins': pins},
+            'delivery_plan': [{'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
+                               'title': 'Orchestrator', 'message': 'Increase the spacing.'}],
+        }
+        command = ('answer', 'work', 'decision', '--payload-stdin', '--repository-key', path.stem,
+                   '--if-updated-at', stored['updated_at'])
+        applied = self.board(*command, input=json.dumps(payload))
+        self.assertIsNone(applied['question']['answer'])
+        note, = applied['question']['feedback_notes']
+        self.assertEqual(note['pins'], pins)
+        self.assertEqual(note['source'], {'channel': 'work-board-server', 'message_ref': event})
+        replay = self.board(*command, input=json.dumps(payload))
+        self.assertEqual(replay['receipt_id'], applied['receipt_id'])
+        self.assertEqual(len(replay['item']['delivery_receipts']), 1)
+        self.assertEqual(replay['item']['questions'][0]['feedback_notes'], [note])
+        reserve = ('server', 'internal', 'reserve', '--source', source, '--event', event)
+        self.assertTrue(self.board(*reserve)['reserved'])
+        self.assertFalse(self.board(*reserve, '--durable')['reserved'])
+        self.board('delivery', 'work', event, 'project-orchestrator', 'unconfirmed', '--repository-key', path.stem)
+        retry = 'd' * 64
+        resend = ('server', 'internal', 'resend', '--source', source, '--deliverable', 'work',
+                  '--event', retry, '--previous', event)
+        self.assertTrue(self.board(*resend)['recorded'])
+        self.assertTrue(self.board(*resend)['recorded'])
+        reserve_retry = ('server', 'internal', 'reserve', '--source', source, '--event', retry)
+        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
+        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
+        self.assertFalse(self.board(*reserve_retry)['reserved'])
+        receipts = self.board('show', 'work')['item']['delivery_receipts']
+        self.assertEqual([receipt['id'] for receipt in receipts], [event, retry])
+        self.assertEqual(receipts[1]['retry_of'], event)
+        self.board('delivery', 'work', retry, 'project-orchestrator', 'not_sent', '--repository-key', path.stem)
+        local = self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']
+        revision = self.board('show', 'work')['item']['updated_at']
+        next_command = (*command[:-1], revision)
+        payload['text'] = 'Yes'
+        payload['remote']['event'] = 'e' * 64
+        self.assertEqual(self.board(*next_command, input=json.dumps(payload))['question']['answer'], local)
+        raster.unlink()
+        payload['remote']['event'] = 'f' * 64
+        withdrawal = self.run_cmd(CLI, 'board', *next_command, '--json', input=json.dumps(payload), ok=False)
+        self.assertEqual(withdrawal.returncode, 3)
+        self.assertIn('mock-up', withdrawal.stderr)
 
     def set_legacy_outside_person(self, deliverable, name=None):
         path = self.state_file()
@@ -1279,18 +1433,24 @@ esac
         item = self.board('waiting', 'work', '--for', 'partner', '--reason', 'Verify', '--check-in', '1d')['item']
         self.assertEqual(item['waiting_on_others'][0]['person_id'], person['id'])
 
-    def test_closed_owner_and_legacy_blocker_are_visible_in_goal_rollup(self):
+    def test_archived_owner_and_legacy_blocker_are_visible_in_goal_rollup(self):
         self.board('add', 'Work', '--deliverable', 'work')
         self.board('block', 'work', '--text', 'Wait for rollout')
-        rows = Path(self.env['PASEO_HOME'])/'agents'/'codex'
-        rows.mkdir(parents=True)
-        (rows/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'closed'}))
+        self.agent_record('lead-full', status='closed', archivedAt='2026-01-01T00:00:00Z')
         projected = self.board('show', 'work')['item']
-        self.assertEqual(projected['derived']['needs_owner'], 'closed')
+        self.assertEqual(projected['derived']['needs_owner'], 'archived')
         self.assertEqual(projected['derived']['wait_reasons'][0]['kind'], 'legacy')
         goal = self.board('goal', 'list')['goals'][0]
         self.assertEqual(goal['needs_owner_count'], 1)
         self.assertEqual(goal['waiting_reasons'][0]['count'], 1)
+
+    def test_reminders_keep_closed_resumable_owner_assigned(self):
+        owner = 'project-orchestrator'
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
+        self.agent_record(owner, status='closed', labels={'role': 'Orchestrator'}, cwd=str(self.repo))
+        self.assertNotIn('needs_owner', self.board('show', 'work')['item']['derived'])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
 
     def test_partial_dependency_does_not_send_a_ready_prompt(self):
         agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'

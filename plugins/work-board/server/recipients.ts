@@ -135,6 +135,12 @@ export async function resolveRecipients(
   return ownerRoute(resolveAgent, item.owner);
 }
 
+export async function resolveFeedbackRecipient(paseo: Daemon, cli: BoardCli, item: BoardItem, askedBy: string) {
+  const asker = await agentResolver(paseo, cli, item.repository_key)(askedBy);
+  if (asker.agent.archivedAt) throw new Error("The asking agent is archived.");
+  return asker.route;
+}
+
 async function ownerRoute(resolveAgent: ResolveAgent, ownerId: string | null, chatOnly = false) {
   const owner = await resolveAgent(ownerId);
   if (chatOnly && !owner.agent.archivedAt) return { primary: owner.route, notice: undefined, ownerTitle: owner.route.title };
