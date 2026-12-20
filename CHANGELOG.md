@@ -4,6 +4,7 @@
 - Answer mirrored questions from the server with local race protection and durable delivery through Paseo 0.21.6 or later.
 - Record optional actor, recorder and source provenance on answers relayed from the Work Board server.
 - Publish declared raster and HTML mock-ups with linked Work Boards and relay comments and pins through the existing answer delivery path.
+- Keep resumable Paseo agents assigned on Work Board when their status is closed.
 
 # 0.9.21
 
