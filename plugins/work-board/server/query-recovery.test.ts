@@ -72,7 +72,7 @@ test("a saturated Work Board refresh retries quietly and keeps the cached result
       return "refreshed board";
     },
   });
-  const visibleErrors: Error[] = [];
+  const visibleErrors: unknown[] = [];
   t.after(observer.subscribe(({ error }) => { if (error) visibleErrors.push(error); }));
   t.after(() => cache.clear());
 
