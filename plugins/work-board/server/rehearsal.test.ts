@@ -2900,21 +2900,26 @@ test("the shared CLI gate bounds running work and backlog, including after a fai
 test("a board read outlasts the write queue deadline and recovers when a slot opens", async (t) => {
   const f = await fixture(t);
   const cli = await BoardCli.forRequest();
-  t.mock.timers.enable({ apis: ["setTimeout"] });
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   const slots = Promise.all(Array.from({ length: 4 }, () => runBoardProcess(() => held)));
-  const read = cli.show(f.repo, "work");
-  const recovered = read.then(() => null, (error: unknown) => error);
+  const timer = t.mock.method(globalThis, "setTimeout");
   const write = runBoardProcess(async () => assert.fail("An expired write reached the CLI"));
   const expired = assert.rejects(write, /The work board is busy/);
+  const read = cli.show(f.repo, "work");
+  const recovered = read.then(() => null, (error: unknown) => error);
+  const deadlines = timer.mock.calls;
+  timer.mock.restore();
   try {
-    t.mock.timers.tick(5_001);
+    // Fire the real write expiry callback while the read and all four slots are still waiting.
+    const writeDeadline = deadlines[0];
+    clearTimeout(writeDeadline.result);
+    writeDeadline.arguments[0](undefined);
     await expired;
+    assert.deepEqual(deadlines.map(({ arguments: [, milliseconds] }) => milliseconds), [5_000, 10_000]);
   } finally {
     release();
     await slots;
-    t.mock.timers.reset();
   }
   assert.ifError(await recovered);
   assert.equal((await read).item.deliverable, "work");
