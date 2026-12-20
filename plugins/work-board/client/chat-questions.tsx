@@ -9,6 +9,7 @@ import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } f
 import { BoardLinks, Choice, itemFileTarget } from "./board-links";
 import { chatQuestions } from "./chat-question-data";
 import { errorText, useBoardList, type Target } from "./data";
+import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
 import { RequestPoints } from "./question-details";
 import { BoardAppearance, Button, Card, Copy, Input, styles } from "./ui";
@@ -26,7 +27,7 @@ export function ChatQuestions(props: PluginChatFooterItemProps) {
 function WorkspaceChatQuestions({ host, agentId, workspaceId, theme, layout, openScreen }:
   PluginChatFooterItemProps & { workspaceId: string }) {
   const isProject = useWorkspace(workspaceId, (workspace) =>
-    workspace.projectKind === "git" && !workspace.archivingAt);
+    workspace.projectKind === "git" && Boolean(workspace.projectId) && !workspace.archivingAt);
   const online = useHosts().some((entry) => entry.serverId === host.id && entry.status === "online");
   const scope = { kind: "workspace", workspaceId } as const;
   const { data, isError } = useBoardList(host.id, scope, undefined, { enabled: !!isProject && online, refreshMs: 5_000 });
@@ -86,6 +87,7 @@ function ChatQuestionCard({ host, navigation, item, question, target, readOnly }
     && (!needsNote || Boolean(explanation));
   const { headline, parts, details } = questionCopy(question);
   const files = itemFileTarget(item, target.scope);
+  const review = linkedDesignReview(question.id, item.owner_wait);
 
   function send() {
     if (!input || !recipients || !canSend || !text) return;
@@ -106,6 +108,9 @@ function ChatQuestionCard({ host, navigation, item, question, target, readOnly }
     </View> : <>
       <RequestPoints parts={parts} target={files} />
       {details && <Copy><BoardLinks text={details} target={files} /></Copy>}
+      {review && <Copy><BoardLinks text={`[Review design](${review.url})`} /></Copy>}
+      {item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
+        <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
       {question.choices.length > 0 && <View accessibilityRole="radiogroup" accessibilityLabel="Your answer" style={styles.stack}>
         {question.choices.map((choice, index) => <Choice key={index} text={choice} target={files}
           selected={selected === index} disabled={disabled} radio androidTouchTarget press={() => setSelected(index)}

@@ -27,7 +27,9 @@ import {
 } from "../client/queue-data";
 import { linkedDesignReview, openDesignReview, reviewWorkspaceFromParams } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
+import { messageIdentity } from "./answer-delivery";
 import { BoardCli, runBoardProcess } from "./cli";
+import { registerBoardHandlers } from "./handlers";
 import contribute from "../index.server";
 import {
   boardActionRpc,
@@ -701,6 +703,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
 
   const messages: [string, string][] = [];
   const deliveryBehaviors: (string | undefined)[] = [];
+  const deliveryMessageIds: (string | undefined)[] = [];
   const sendFailures = new Set<string>();
   const hooks = {
     onRefresh: (_id: string) => {},
@@ -739,10 +742,11 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
             },
           };
         },
-        send: async (message: string, options?: { activeTurnBehavior?: string }) => {
+        send: async (message: string, options?: { activeTurnBehavior?: string; messageId?: string }) => {
           await hooks.onSend(id);
           messages.push([id, message]);
           deliveryBehaviors.push(options?.activeTurnBehavior);
+          deliveryMessageIds.push(options?.messageId);
           if (sendFailures.has(id)) throw new Error("Uncertain send acknowledgement");
         },
       }),
@@ -787,7 +791,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     const { recipients } = await rpc(boardPreviewRpc, preview);
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
-  return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, hooks, sendFailures, rpc, target, actionTarget,
+  const enableDurableAnswers = () => registerBoardHandlers(stub as unknown as PluginServerContext,
+    async (serverId) => serverId === "fixture");
+  return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
+    enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
 
@@ -2028,6 +2035,7 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
 
 test("chat shows only its owner's routed questions and delivers a single wake-up for each provider", async (t) => {
   const f = await fixture(t);
+  f.enableDurableAnswers();
   f.agents.get("lead")!.provider = "codex";
   f.agents.get("reviewer")!.provider = "claude";
   f.cli(f.repo, "add", "Claude work", "--deliverable", "claude-work", "--owner", "reviewer");
@@ -2064,7 +2072,11 @@ test("chat shows only its owner's routed questions and delivers a single wake-up
     const input = { ...preview, text: "Ship", confirmedRecipients: await f.confirmation(preview) };
     const submit = () => f.rpc(boardActionRpc, input);
     const outcomes = await Promise.allSettled([submit(), submit()]);
-    assert.equal(outcomes.filter(({ status }) => status === "fulfilled").length, 1);
+    const successes = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
+    assert.equal(successes.length, 1);
+    const version = successes[0].item.questions.find(({ id }) => id === card.question.id)?.answer?.at;
+    assert.ok(version);
+    assert.equal(f.deliveryMessageIds.at(-1), messageIdentity(item.repository_key, item.deliverable, card.question.id, version));
     assert.deepEqual(f.messages.filter(([id]) => id === agentId).map(([id]) => id), [agentId]);
     assert.equal(f.agents.get(agentId)!.status, "idle");
   }
