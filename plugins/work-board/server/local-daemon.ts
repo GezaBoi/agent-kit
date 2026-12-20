@@ -1,10 +1,34 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { createPaseoApi } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 const exec = promisify(execFile);
+
+type HostClient = {
+  connect(): Promise<void>;
+  close(): Promise<void>;
+  getLastServerInfoMessage(): { serverId: string; version?: string | null } | null;
+};
+
+type HostClientOptions = {
+  clientId: string;
+  clientType: "cli";
+  connectTimeoutMs: number;
+  reconnect: { enabled: false };
+};
+
+async function loadDaemonClient() {
+  // Paseo evaluates server bundles with its own require. Load the client from
+  // that runtime so the plugin can compile without a local node_modules.
+  // Native ESM rehearsals use ordinary package resolution.
+  const load = typeof require === "function" ? require : (specifier: string) => import(specifier);
+  const api: { createPaseoApi(client: HostClient): PluginHandlerContext["paseo"] } =
+    await load("@getpaseo/client");
+  const node: { createHostClient(endpoint: string, options: HostClientOptions): HostClient } =
+    await load("@getpaseo/client/node");
+  return { createPaseoApi: api.createPaseoApi, createHostClient: node.createHostClient };
+}
 
 export function durableQueue(version: string | null | undefined) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/u.exec(version ?? "");
@@ -25,6 +49,7 @@ export async function connectLocalDaemon() {
       !/^(?:127\.0\.0\.1:[0-9]+|\[::1\]:[0-9]+|\/[^\r\n]+)$/u.test(result.listen)) {
     throw new Error("Work Board answers require the local Paseo daemon.");
   }
+  const { createPaseoApi, createHostClient } = await loadDaemonClient();
   const client = createHostClient(result.listen, {
     clientId: "work-board-mirror:" + randomUUID(),
     clientType: "cli",
