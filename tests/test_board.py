@@ -1295,17 +1295,20 @@ esac
         self.assertEqual(goal['needs_owner_count'], 1)
         self.assertEqual(goal['waiting_reasons'][0]['count'], 1)
 
-    def test_reminders_keep_owners_with_inconclusive_paseo_activity(self):
+    def test_reminders_keep_unclaimed_work_assigned_to_the_project_orchestrator(self):
         owner = 'project-orchestrator'
         self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
-        for status in ('closed', 'stopped', 'unknown', None):
+        for status in ('running', 'closed', 'stopped', 'unknown', None):
             with self.subTest(status=status):
                 if status is None:
                     record.unlink()
                 else:
                     record = self.agent_record(owner, status=status, labels={'role': 'Orchestrator'},
                                                cwd=str(self.repo), updatedAt='2020-01-01T00:00:00Z')
-                self.assertNotIn('needs_owner', self.board('show', 'work')['item']['derived'])
+                item = self.board('show', 'work')['item']
+                self.assertEqual(item['owner'], owner)
+                self.assertIsNone(item['claim'])
+                self.assertNotIn('needs_owner', item['derived'])
                 self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
                 self.assertFalse(self.sends.exists())
 
