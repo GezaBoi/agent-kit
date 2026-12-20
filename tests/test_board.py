@@ -948,7 +948,7 @@ esac
         self.assertEqual((scheduled['status'], scheduled['activation_at']), ('scheduled', '2099-12-15T23:00:00.000000Z'))
         self.assertIn('scheduled (2099-12-15T23:00:00.000000Z)', self.run_cmd(CLI, 'board', 'goal', 'list').stdout)
         self.board('block', 'work', '--text', 'Need access')
-        self.board('waiting', 'second', '--reason', 'Review now')
+        self.board('waiting', 'second', '--reason', 'Review now', '--not-before', '2000-01-01')
         self.assertEqual(team()['status'], 'waiting_on_owner')
         record = self.agent_record('lead-full', lastStatus='running')
         self.assertEqual(team()['status'], 'active')
