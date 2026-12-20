@@ -45,3 +45,14 @@ For SQLite, stop the service before copying the named volume or use SQLite's onl
 To enable login on a database created before login support, set `AGENT_KIT_ORG` and `AGENT_KIT_PROJECT` to the stored IDs and set `AGENT_KIT_EXISTING_OWNER_ID` to the existing owner GlobalId. That person must already be an active org owner and a member of the configured project. The configured provider subject can bind to that person once after a successful login. Remove `AGENT_KIT_EXISTING_OWNER_ID` after the binding. Existing registry verification flags do not confer login. Previously issued provisional sessions and invites must be recreated, and eligible existing members enroll through a fresh invite. Existing admins can be temporarily changed to members for their enrollment and have their role restored after signing in. The application records provider-challenge enrollment separately from linked-account verification. A separate account-recovery procedure is required for changing the initial owner's login identity.
 
 For an upgrade, stop writes, take a backup, check out the reviewed revision, then rebuild and restart with the same volume or database. Migrations run before the service starts. Restore the matching backup if a rollback requires the previous schema.
+
+## Optional interactive mock-up origin
+
+Without a viewer origin, the server provides raster feedback and static
+HTML previews. To enable interactive HTML, set `AGENT_KIT_MOCKUP_ORIGIN`
+to a dedicated HTTPS origin on a different registrable site from
+`AGENT_KIT_PUBLIC_ORIGIN`, for example `https://viewer.preview.test` for
+a dashboard at `https://board.example.test`. Route that host to the same
+backend with its original Host header and allow only `/mockup-viewer/`.
+Keep the viewer site dedicated to these routes. The dashboard owns the
+session and authorizes each viewer launch.

@@ -23,12 +23,17 @@ import {
 import { choiceNeedsNote, discussionContext, ownerWaitDiscussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
 import { boardVersionsRpc } from "../shared/versions";
-import { BoardCli } from "./cli";
+import { BoardCli, MirrorFeedbackWithdrawn } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
-import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
+import { openQuestion, resolveBoardChat, resolveDiscussionRecipient, resolveFeedbackRecipient, resolveGoalLead, resolveRecipients, verifyRecipientCheckout } from "./recipients";
 import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorkspaceRepositories, workspace, type Daemon } from "./scope";
+
+import { deliverRecordedAnswer, messageIdentity } from "./answer-delivery";
+import { connectLocalDaemon } from "./local-daemon";
+import type { MirrorEvent, MirrorLink } from "../shared/mirror";
+import { slug } from "../shared/board";
 
 type Target = RpcInput<typeof boardShowRpc>;
 type Preview = RpcInput<typeof boardPreviewRpc>;
@@ -151,7 +156,9 @@ function messages(item: BoardItem, action: Action, actorName: string, ownerTitle
   };
 }
 
-export function registerBoardHandlers(server: Pick<PluginServerContext, "handle">) {
+export function registerBoardHandlers(server: Pick<PluginServerContext, "handle">,
+  supportsDurableAnswers: (serverId: string) => Promise<boolean> = async () => false,
+) {
   // The pinned SDK supplies no RPC caller principal. Capture the host's decision at registration.
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const pending = new Set<string>();
@@ -480,22 +487,123 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const deliveries: RpcOutput<typeof boardActionRpc>["deliveries"] = [];
     for (const [index, { handle, ...recipient }] of routes.entries()) {
       let status: "accepted" | "unconfirmed" = "unconfirmed";
-      try {
-        // Paseo 0.20.0 has separate refresh and enqueue calls, so an archive can
-        // still race between this liveness check and the daemon accepting the send.
-        const agent = (await handle.refresh())?.agent;
-        if (agent?.id === recipient.agentId && agent.workspaceId === recipient.workspaceId
-          && !agent.internal && !agent.archivedAt) {
-          await verifyRecipientCheckout(paseo, cli, item.repository_key, recipient.workspaceId, agent.cwd);
-          await handle.send(plan[index].message, { activeTurnBehavior: "queue" });
-          status = "accepted";
+      if (action.kind === "answer") {
+        const version = result.item.questions.find(question => question.id === action.questionId)?.answer?.at;
+        const id = version && await supportsDurableAnswers(handle.address.serverId) ?
+          messageIdentity(item.repository_key, item.deliverable, action.questionId, version) : undefined;
+        const outcome = await deliverRecordedAnswer(paseo, cli, item.repository_key, { handle, ...recipient },
+          plan[index].message, id);
+        status = outcome === "accepted" ? outcome : "unconfirmed";
+      } else {
+        try {
+          const agent = (await handle.refresh())?.agent;
+          if (agent?.id === recipient.agentId && agent.workspaceId === recipient.workspaceId
+            && !agent.internal && !agent.archivedAt) {
+            await verifyRecipientCheckout(paseo, cli, item.repository_key, recipient.workspaceId, agent.cwd);
+            await handle.send(plan[index].message, { activeTurnBehavior: "queue" });
+            status = "accepted";
+          }
+        } catch {
+          // A failed refresh or send leaves the saved delivery unconfirmed.
         }
-      } catch {
-        // A failed refresh or send leaves the saved delivery unconfirmed.
       }
       ({ item: updated } = await cli.recordDelivery(location.cwd, input, result.receipt_id, recipient.agentId, status));
       deliveries.push({ ...recipient, status });
     }
     return { item: updated, deliveries };
   }));
+}
+
+
+export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, expectedActor: string) {
+  const deliverable = slug.safeParse(event.deliverable);
+  const questionId = slug.safeParse(event.question);
+  if (!deliverable.success || !questionId.success || (!event.text && !event.feedback) || !event.questionVersion ||
+      event.actor !== expectedActor) return "blocked" as const;
+  const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
+  const cli = await BoardCli.forRequest(legacySend);
+  const daemon = await connectLocalDaemon();
+  try {
+    const { paseo, durable } = daemon;
+    const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
+    const target = { repositoryKey: link.key, deliverable: deliverable.data, scope: { kind: "global" as const } };
+    let saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+    if (!saved && event.retryOf) {
+      const previous = messageIdentity(link.origin, link.key, link.source, event.retryOf);
+      await cli.recordMirrorResend(link, deliverable.data, eventId, previous);
+      saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+    }
+    if (!saved) {
+      const current = await readTarget(paseo, cli, target);
+      const question = current.item.questions.find(row => row.id === questionId.data);
+      if (!question || question.resolution) return "withdrawn" as const;
+      if (question.answer && !event.feedback) return "answered_locally" as const;
+      if (question.outside_wait || question.agent_check?.state === "checking") return "blocked" as const;
+      const ownerName = (await cli.list(current.location.cwd, deliverable.data)).project_owner;
+      const choice = question.answer ? "" : event.text ?? "";
+      const action: Action = {
+        ...target, revision: current.item.updated_at, kind: "answer", questionId: questionId.data,
+        text: choice, note: choice && event.note || undefined,
+        other: choice && event.other && question.choices.length ? true : undefined, confirmedRecipients: [],
+      };
+      let prepared;
+      try {
+        prepared = choice ? await prepare(paseo, cli, action) : {
+          ...current, routes: [{ kind: "primary" as const,
+            ...await resolveFeedbackRecipient(paseo, cli, current.item, question.asked_by) }],
+        };
+      } catch {
+        const latest = (await cli.show(current.location.cwd, deliverable.data)).item;
+        const fresh = latest.questions.find(row => row.id === questionId.data);
+        if (!fresh || fresh.resolution) return "withdrawn" as const;
+        if (fresh.answer && !event.feedback) return "answered_locally" as const;
+        if (latest.updated_at !== current.item.updated_at) throw new Error("Work Board changed while resolving the recipient.");
+        return "blocked" as const;
+      }
+      const { handle: _handle, ...recipient } = prepared.routes[0];
+      const answerMessage = choice ? messages(prepared.item, action, ownerName).primary : "";
+      const feedbackMessage = event.feedback ? [
+        `Mock-up feedback — ${deliverable.data}, ${question.id}: ${quote(event.feedback.comment)}`,
+        ...(question.answer && event.text ? ["The board already has a local answer; only the feedback was recorded."] : []),
+        ...event.feedback.pins.map(pin => `Pin ${pin.attachment_hash} (${pin.x}, ${pin.y})` +
+          (pin.kind === "html" ? ` on ${quote(pin.screen)} at ${pin.viewport_width}×${pin.viewport_height}` +
+            (pin.element_path ? ` · ${quote(pin.element_path)}` : "") : "")),
+      ].join("\n") : "";
+      const message = [answerMessage, feedbackMessage].filter(Boolean).join("\n\n");
+      try {
+        await cli.mutate(prepared.location.cwd, action, [{ ...recipient, message }], ownerName, {
+          event: eventId, source: link.source, actor: expectedActor, version: event.questionVersion,
+        }, event.feedback);
+      } catch (error) {
+        if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
+        const latest = (await cli.show(prepared.location.cwd, deliverable.data)).item;
+        const fresh = latest.questions.find(row => row.id === questionId.data);
+        if (!fresh || fresh.resolution) return "withdrawn" as const;
+        saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+        if (!saved && fresh.answer && !event.feedback) return "answered_locally" as const;
+        if (!saved && latest.updated_at !== prepared.item.updated_at) throw new Error("Work Board changed before the answer was saved.");
+        if (!saved) return "blocked" as const;
+      }
+      saved ??= (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+    }
+    const recipient = saved?.recipients[0];
+    if (!recipient) throw new Error("Work Board answer has no delivery receipt.");
+    if (recipient.status === "accepted") return "delivered" as const;
+    if (recipient.status === "unconfirmed") return "uncertain" as const;
+    if (recipient.status === "not_sent") return "blocked" as const;
+    const { reserved } = await cli.reserveMirrorAttempt(link, eventId, durable);
+    const outcome = reserved ? await deliverRecordedAnswer(paseo, cli, link.key,
+      { ...recipient, handle: paseo.agents.ref(recipient.agentId) }, recipient.message, durable ? eventId : undefined)
+      : "unconfirmed";
+    if (outcome === "unconfirmed" && durable && reserved) {
+      throw new Error("Work Board delivery will resume with the same message ID.");
+    }
+    await cli.recordDelivery(link.checkout, target, eventId, recipient.agentId, outcome);
+    return outcome === "accepted" ? "delivered" as const : outcome === "not_sent" ? "blocked" as const : "uncertain" as const;
+  } catch (error) {
+    if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
+    throw error;
+  } finally {
+    await daemon.close();
+  }
 }

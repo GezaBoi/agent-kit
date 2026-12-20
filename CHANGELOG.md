@@ -1,6 +1,20 @@
 # Unreleased
 
-- Keep resumable Paseo agents assigned on Work Board and send each orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.
+- Honor current owner claims and send each Work Board orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.
+
+# 0.9.23
+
+- Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.
+- File owner decisions on Work Board and end the turn. Allow a blocking chat question only in an owner-started turn after filing the Board question.
+- Show answerable Work Board questions in the chats of agents assigned to the work on Paseo 0.22 and later.
+
+# 0.9.22
+
+- Link a local Work Board to a server with per-project opt-in, scoped machine tokens, automatic snapshot updates through Paseo, and a manual CLI fallback.
+- Answer mirrored questions from the server with local race protection and durable delivery through Paseo 0.21.6 or later.
+- Record optional actor, recorder and source provenance on answers relayed from the Work Board server.
+- Publish declared raster and HTML mock-ups with linked Work Boards and relay comments and pins through the existing answer delivery path.
+- Keep resumable Paseo agents assigned on Work Board when their status is closed.
 
 # 0.9.21
 

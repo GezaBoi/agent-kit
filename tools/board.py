@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, board_waits, preview
+from . import board_export, board_server, board_server_answer
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment, reserved_actions
@@ -551,6 +552,8 @@ def question_answer(item, question, args, stamp, by):
         recorded['other'] = True
     if note:
         recorded['note'] = note
+    if remote := getattr(args, 'remote_answer', None):
+        recorded.update(board_server_answer.provenance(remote, question))
     return recorded
 
 
@@ -559,6 +562,17 @@ def answer(item, args, stamp, by):
     if len(set(identifiers)) != len(identifiers):
         raise ValueError('each question can appear only once in a bundled answer')
     questions = [find(item['questions'], identifier, 'question') for identifier in identifiers]
+    if feedback := getattr(args, 'remote_feedback', None):
+        question = questions[0]
+        if question.get('resolution') is not None:
+            raise ValueError('question is already closed')
+        metadata = board_server_answer.provenance(args.remote_answer, question)
+        if args.text and question.get('answer') is None:
+            question['answer'] = question_answer(item, question, args, stamp, by)
+        question.setdefault('feedback_notes', []).append({
+            'text': feedback['comment'], 'recorded_at': stamp, **metadata, 'pins': feedback['pins'],
+        })
+        return 'Recorded mock-up feedback', {'question': question}
     answers = [question_answer(item, question, args, stamp, by) for question in questions]
     for question, recorded in zip(questions, answers):
         question['answer'] = recorded
@@ -852,7 +866,13 @@ def load_plugin_payload(args):
         if args.verb != 'discuss':
             fields.add(field)
         if args.verb == 'answer':
-            fields.update(('other', 'note'))
+            fields.update(('other', 'note', 'remote', 'feedback'))
+            if 'remote' in payload:
+                args.remote_answer = board_server_answer.validate(payload['remote'])
+            if 'feedback' in payload:
+                if not getattr(args, 'remote_answer', None):
+                    raise ValueError
+                args.remote_feedback = board_server_answer.feedback(payload['feedback'])
             if (args.other_text is not None or args.note is not None
                     or ('other' in payload and payload['other'] is not True)):
                 raise ValueError
@@ -860,7 +880,8 @@ def load_plugin_payload(args):
             if 'note' in payload:
                 args.note = payload_text(payload['note']).strip()
         if (getattr(args, field, None) is not None or not payload.keys() <= fields or 'by' not in payload
-                or 'delivery_plan' not in payload or (field == 'text' and field not in payload)):
+                or 'delivery_plan' not in payload
+                or (field == 'text' and field not in payload and not getattr(args, 'remote_feedback', None))):
             raise ValueError
         actor = payload_text(payload['by'])
         if len(actor) > 256:
@@ -877,8 +898,17 @@ def load_plugin_payload(args):
 
 
 def record_delivery(item, args):
-    receipt = find(item.get('delivery_receipts', []), args.receipt_id, 'delivery receipt')
-    if args.outcome == 'not_sent' and receipt['kind'] != 'discuss':
+    receipts = item.get('delivery_receipts', [])
+    receipt = find(receipts, args.receipt_id, 'delivery receipt')
+    original = board_server_answer.original_receipt_id(receipt, receipts)
+    remote_answer = receipt['kind'] == 'answer' and any(
+        question['id'] == receipt.get('question_id') and (
+            (question.get('answer') or {}).get('source', {}).get('channel') == 'work-board-server'
+            or any(note.get('source', {}).get('message_ref') == original
+                   for note in question.get('feedback_notes', ())))
+        for question in item['questions']
+    )
+    if args.outcome == 'not_sent' and receipt['kind'] != 'discuss' and not remote_answer:
         raise ValueError('not_sent is only supported for discussion delivery')
     recipient = next((row for row in receipt['recipients'] if row['agentId'] == args.agent_id), None)
     if recipient is None:
@@ -983,6 +1013,8 @@ def parser():
                          help='with --attention-counts, include due and upcoming outside check-ins')
     command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
     command('identity')
+    verbs.add_parser('export', help='emit the complete persisted Work Board as JSON', allow_abbrev=False)
+    board_server.add_parser(verbs)
     lint = command('lint')
     lint.add_argument('--all', action='store_true', help='lint all known repositories, from any directory')
 
@@ -1650,6 +1682,23 @@ def mutate(args, directory, root, common, repo):
                 store.implicit_goal(data['goals'], item)
         else:
             item = locate(items, deliverable)
+            remote = getattr(args, 'remote_answer', None)
+            if remote:
+                binding = board_server_answer.authorize(remote, directory, repo['repository_key'])
+                if by != args.project_owner or args.also:
+                    raise ValueError('server answer requires the configured local project owner')
+                previous = next((receipt for receipt in item.get('delivery_receipts', ())
+                                 if receipt['id'] == remote['event'] and receipt['kind'] == 'answer'), None)
+                if previous:
+                    return {'item': store.project_item(item, repo, store.now(), args.viewer),
+                            'receipt_id': previous['id']}
+                question = find(item['questions'], args.question_id, 'question')
+                if feedback := getattr(args, 'remote_feedback', None):
+                    board_server_answer.authorize_feedback(binding, data, deliverable, question['id'], feedback['pins'])
+                if (store.unanswered_question_workflow(data, deliverable, question)
+                        or (deliverable == design_enrollment.ITEM_ID
+                            and args.question_id == design_enrollment.QUESTION_ID)):
+                    raise ValueError('this question requires its local approval workflow')
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
@@ -1727,9 +1776,10 @@ def mutate(args, directory, root, common, repo):
             if deliverable_moved(before, item, note, by, args.verb):
                 goal['updated_at'] = stamp
             if plan:
-                receipt = {'id': uuid4().hex, 'kind': args.verb, 'recipients': plan,
+                receipt_id = remote['event'] if remote else uuid4().hex
+                receipt = {'id': receipt_id, 'kind': args.verb, 'recipients': plan,
                            'question_id': getattr(args, 'question_id', None)}
-                if args.verb == 'answer' and 'approval_subject' in extras['question']:
+                if args.verb == 'answer' and 'approval_subject' in extras['question'] and not getattr(args, 'remote_feedback', None):
                     receipt['approval_binding'] = reserved_actions.answer_binding(extras['question'])
                 if args.verb == 'discuss' and wait_since is not None:
                     receipt['wait_since'] = wait_since
@@ -2002,7 +2052,7 @@ def main(argv=None):
     try:
         if getattr(args, 'payload_stdin', False):
             load_plugin_payload(args)
-        if args.verb == 'answer' and args.text is None:
+        if args.verb == 'answer' and args.text is None and not getattr(args, 'remote_feedback', None):
             args._answer_parser.error('answer requires --text or --other')
         if args.verb == 'delivery' and (args.agent_id is None or args.outcome is None):
             raise ValueError('delivery requires a recipient and outcome')
@@ -2011,6 +2061,13 @@ def main(argv=None):
             emit({'repository_key': store.repository_key(common)}, args.json)
             return 0
         directory = store.board_directory()
+        if args.verb == 'export':
+            _, common = store.identity(Path.cwd())
+            board_export.emit(directory, store.repository_key(common))
+            return 0
+        if args.verb == 'server':
+            board_server.run(args, directory)
+            return 0
         timestamp = store.now()
         if args.verb == 'reminders':
             if args.stop_for is not None:
@@ -2105,6 +2162,9 @@ def main(argv=None):
             emit(result, args.json or checking_stale, show_history=args.verb == 'show', brief=brief,
                  confirmation=getattr(args, 'confirmation', None))
         return 0
+    except board_server_answer.FeedbackWithdrawn as exc:
+        print(f'agent-kit board: {exc}', file=sys.stderr)
+        return 3
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'agent-kit board: {exc}', file=sys.stderr)
         return 2

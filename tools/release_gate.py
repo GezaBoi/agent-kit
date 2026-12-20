@@ -30,6 +30,7 @@ CANDIDATE_CHECKS = (
     ('Work Board dependencies', 'plugins/work-board', ('npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund')),
     ('Work Board rehearsal', 'plugins/work-board', ('npm', 'run', 'rehearse')),
     ('Work Board typecheck', 'plugins/work-board', ('npm', 'run', 'typecheck')),
+    ('Work Board clean load', '.', ('sh', 'tests/test-work-board-clean-load.sh')),
     ('dev-insights dependencies', 'plugins/dev-insights', ('npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund')),
     ('dev-insights tests', 'plugins/dev-insights', ('npm', 'test')),
     ('dev-insights typecheck', 'plugins/dev-insights', ('npm', 'run', 'typecheck')),

@@ -180,12 +180,13 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn(f'For first-time machine setup before the link exists, use '
                       f'`{shlex.quote(str(ROOT/"agent-kit"))}`.', out)
         dry_run = out.index(f'`env PASEO_HOME={home} agent-kit machine-setup --json`')
-        approval = out.index('ask the person authorized to change this machine')
+        approval = out.index('file a Board question for the person authorized to approve that exact plan')
         apply = out.index(f'`env PASEO_HOME={home} agent-kit machine-setup --apply --expect-plan PLAN_ID --json`')
         reload = out.index(f'`paseo reload --home {home} --json`')
         doctor = out.index(f'`agent-kit doctor {shlex.quote(str(repo.resolve()))}`')
         self.assertTrue(dry_run < approval < apply < reload < doctor)
         for text in ('orchestrator for Fresh Project', 'in one plain sentence', '`changed_files`',
+                     'End this turn without a blocking question tool', 'file the Board question first',
                      'without asking or applying', 'apply result says `reload_required` is true',
                      'unenrolled', 'separate project change requiring explicit owner authorization',
                      'Discover repository instructions', 'route the merge to the owner', 'are authoritative',
