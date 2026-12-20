@@ -113,6 +113,7 @@ def render(repo, predecessor=None, note=None, *, setup_complete=False, context=N
     rules_source = 'are installed in this checkout' if enrolled else 'are available in the agent-kit checkout'
     prompt = (common + (operator if nontechnical else technical)).format(
         project=context['name'], repo=root, version=version, rules_source=rules_source,
+        owner_questions=(ROOT/'core/rules/owner-questions.md').read_text().strip(),
         bootstrap_fallback=bootstrap_fallback, repo_arg=shlex.quote(root), design_enrollment=design_enrollment,
         owner=(options.get('owner') or 'the project owner').strip(),
         safety_prelude=overlay['safety_prelude'], workflow=overlay['workflow'], deploy_rules=overlay['deploy_rules'],

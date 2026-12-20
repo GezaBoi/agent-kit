@@ -12,7 +12,8 @@ import { Button, Chip, Copy, styles } from "./ui";
 const unconfirmed = "Context delivery could not be confirmed. Check the orchestrator’s chat before sending it yourself.";
 const notSent = "The orchestrator changed before the context could be sent. Try again.";
 
-type DiscussionProps = Pick<PluginScreenProps, "host" | "navigation"> & {
+type DiscussionProps = Pick<PluginScreenProps, "host"> & {
+  navigation?: Pick<NonNullable<PluginScreenProps["navigation"]>, "openAgent">;
   target: Target; item: BoardItem; disabled?: boolean;
 };
 
@@ -54,7 +55,7 @@ function BoardDiscussion({ target, item, subject, disabled, host, navigation, ch
       if (!agentId) toast.error("waitSince" in subject && !standaloneOwnerRequest(updated, subject.waitSince)
         ? "This to-do changed before the context could be sent." : notSent);
       else if (receipt(updated)?.status === "unconfirmed") toast.error(unconfirmed);
-      if (agentId) navigation?.openAgent({ agentId, serverId: host.id });
+      if (agentId) await navigation?.openAgent({ agentId, serverId: host.id });
       return updated;
     },
     onError: (error) => { toast.error(errorText(error)); },

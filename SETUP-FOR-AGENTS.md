@@ -1,9 +1,11 @@
 # Set up agent-kit with an owner
 
 This guide is for an agent helping an owner set up agent-kit on the owner's
-machine. Ask one question at a time, explain each proposed change, and wait for
-the owner's affirmative reply before applying each step. The owner chooses the
-scope and controls the machine.
+machine. Ask one question at a time and explain each proposed change. File
+decisions on Work Board once it is available. Before enrollment, put the
+question in your final message and resume when the owner replies. Use plain
+chat for setup and apply each step only after the owner's affirmative reply.
+The owner chooses the scope and controls the machine.
 
 ## 1. Confirm this is the setup agent context
 
@@ -19,7 +21,7 @@ Paste this repository’s URL into a new agent chat in Paseo. Ask the owner to
 approve the clone location before creating it. Use a durable location readable
 by the local Paseo daemon, and retain the checkout and its release tags for
 maintenance. Do not clone into a temporary task worktree. If the owner has not
-chosen a location, ask one question and wait. Do not guess account names,
+chosen a location, ask in your final message and end the turn. Do not guess account names,
 private repository URLs, or credentials.
 
 ```sh
@@ -40,7 +42,7 @@ If preflight fails, stop and help resolve the reported issue before continuing.
 
 ## 4. Interview one question at a time
 
-Ask the owner one question at a time and wait for each answer. Start with
+Ask the owner one question per turn and resume on their reply. Start with
 technical level because it changes how every later question, preview, and
 explanation should be phrased. Use the owner's preference consistently.
 
