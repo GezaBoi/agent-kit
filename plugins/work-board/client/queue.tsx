@@ -7,7 +7,7 @@ import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueu
 import { repeatsBoardText } from "../shared/board-links";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { readableAgentName } from "./agent-name";
-import { BoardLinks, itemFileTarget } from "./board-links";
+import { BoardLinks, BoardText, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
 import { Disclosure } from "./board-summary";
 import { ChoiceNote } from "./choice-note";
@@ -21,7 +21,7 @@ import { LiveQuestionCard } from "./live-question-card";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
 import { choiceNeedsNote, ownerRequestCopy } from "../shared/question-copy";
-import { OutsideAnswers, QuestionBlocks, QuestionSummary, QuestionDetails, RequestPoints } from "./question-details";
+import { OutsideAnswers, QuestionBlocks, QuestionSummary, QuestionDetails, QuestionPreviewLinks, RequestPoints } from "./question-details";
 import { QuestionDiscussion } from "./question-discussion";
 import {
   checkOutcome, choiceActions, mergeQueue, projectQueue, queueActionScope, queueConnectionState,
@@ -305,16 +305,13 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
         {historyRows.slice(0, historyLimit).map((row) => {
           const files = itemFileTarget(row.item);
           return <Card key={row.key} muted>
-            <QuestionSummary question={row.question} itemTitle={row.item.title} target={files} />
+            <QuestionSummary question={row.question} itemTitle={row.item.title} target={files}
+              reviewUrl={linkedDesignReview(row.question.id, row.item.owner_wait)?.url} />
             <Copy tone="muted">for <BoardLinks text={row.item.title} target={files} /> · {row.repo.project}</Copy>
-            {row.question.answer && <Copy>
-              {row.question.answer.other && "Other: "}
-              <BoardLinks text={row.question.answer.text} target={files} />
-            </Copy>}
-            {row.question.answer?.note && <Copy><BoardLinks text={row.question.answer.note} target={files} /></Copy>}
-            {row.question.resolution && <Copy tone="muted">
-              <BoardLinks text={row.question.resolution.note} target={files} />
-            </Copy>}
+            {row.question.answer && <BoardText prefix={row.question.answer.other ? "Other: " : undefined}
+              text={row.question.answer.text} target={files} />}
+            {row.question.answer?.note && <BoardText text={row.question.answer.note} target={files} />}
+            {row.question.resolution && <BoardText tone="muted" text={row.question.resolution.note} target={files} />}
             <QuestionDetails question={row.question} target={files} />
             {"delivery" in row && <AnswerStatus row={row} />}
           </Card>;
@@ -359,7 +356,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
       {tab === "waiting" && projection.checking.some(({ repo }) => projectMatches(repo.repository_key)) && <QueueDisclosure
         label="Being checked" expanded={showChecking} press={() => setShowChecking(!showChecking)}>
         {projection.checking.filter(({ repo }) => projectMatches(repo.repository_key)).map(({ key, repo, item, question }) => <Card key={key} muted>
-          <QuestionSummary question={question} itemTitle={item.title} target={itemFileTarget(item)} />
+          <QuestionSummary question={question} itemTitle={item.title} target={itemFileTarget(item)}
+            reviewUrl={linkedDesignReview(question.id, item.owner_wait)?.url} />
           <Copy tone="muted">for <BoardLinks text={item.title} target={itemFileTarget(item)} /> · {repo.project}</Copy>
         </Card>)}
       </QueueDisclosure>}
@@ -537,7 +535,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   }
 
   return <Card>
-    <Copy heading="section"><BoardLinks text={headline} target={files} /></Copy>
+    <BoardText heading="section" text={headline} target={files} />
     {!repeatsBoardText(headline, item.title) &&
       <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
     <QueueCardHeader project={project} pager={pager}>
@@ -550,13 +548,14 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
       <Copy heading="item">About</Copy>
       {about.map((point, index) => <Copy key={index}><BoardLinks text={point} target={files} /></Copy>)}
     </View>}
-    {why?.headline && <Copy tone="muted">Why · <BoardLinks text={why.headline} target={files} /></Copy>}
+    {why?.headline && <BoardText tone="muted" prefix="Why · " text={why.headline} target={files} />}
     {(question?.discussion_started_at || check) && <View style={styles.row}>
       {question?.discussion_started_at && <Chip tone="warning">Discussing with orchestrator</Chip>}
       {check && <Chip tone={check.state === "confirmed" ? "success" : "warning"}>{checkOutcome[check.state]}</Chip>}
     </View>}
     {item.owner_wait?.design_preview_status && question?.id === item.owner_wait.question_id &&
       <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
+    <QuestionPreviewLinks preview={question?.preview} reviewUrl={designReview?.url} />
     {designReview && !navigation?.openBrowser &&
       <Copy tone="warning">Workspace browser is unavailable on this platform.</Copy>}
     {!target && <Copy tone="warning">Open this project in its Paseo workspace to act on this card.</Copy>}
@@ -609,7 +608,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
     </View>}
     {(context.length > 0 || goal || question || !!item.outside_answers?.length) &&
       <QueueDisclosure label="Background" expanded={showBackground} press={() => setShowBackground(!showBackground)}>
-        {context.map((text) => <Copy key={text}><BoardLinks text={text} target={files} /></Copy>)}
+        {context.map((text) => <BoardText key={text} text={text} target={files} />)}
         {goal && <Copy tone="muted">Goal · <BoardLinks text={goal.title}
           target={{ scope: globalQueueScope, goalId: goal.goalId, repositoryKey: goal.repositoryKey }} /></Copy>}
         {question ? <QuestionDetails question={question} target={files} />

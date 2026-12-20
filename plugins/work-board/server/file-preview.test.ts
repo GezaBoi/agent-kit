@@ -34,6 +34,29 @@ test("board links make unsupported and malformed destinations inert", () => {
   }
 });
 
+test("bare question URLs preserve sentence punctuation and balanced URL delimiters", () => {
+  const text = "Preview https://preview.example.test:8483/. Or (http://docs.example.test/part_(two)?v=1), then [open](guide.md).";
+  assert.deepEqual(parseBoardLinks(text), [
+    { text: "Preview " },
+    { text: "https://preview.example.test:8483/", href: "https://preview.example.test:8483/" },
+    { text: ". Or (" },
+    { text: "http://docs.example.test/part_(two)?v=1", href: "http://docs.example.test/part_(two)?v=1" },
+    { text: "), then " },
+    { text: "open", path: "guide.md" },
+    { text: "." },
+  ]);
+  assert.equal(boardLinkLabels(text), text.replace("[open](guide.md)", "open"));
+});
+
+test("bare web links do not change Markdown destinations or literal code", () => {
+  const text = "`https://code.example.test/` <https://web.example.test/page> [Read](https://docs.example.test/end.)";
+  assert.deepEqual(parseBoardLinks(text).filter(({ href }) => href), [
+    { text: "https://web.example.test/page", href: "https://web.example.test/page" },
+    { text: "Read", href: "https://docs.example.test/end." },
+  ]);
+  assert.deepEqual(parseBoardLinks("https://user:pass@web.example.test/"), [{ text: "https://user:pass@web.example.test/" }]);
+});
+
 test("malformed escaped links remain plain text", () => {
   const damaged = "[" + "\\".repeat(16_384);
   assert.deepEqual(parseBoardLinks(damaged), [{ text: damaged }]);

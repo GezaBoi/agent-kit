@@ -1,4 +1,4 @@
-import { BoardLinks, Choice, itemFileTarget } from "./board-links";
+import { BoardLinks, BoardText, Choice, itemFileTarget } from "./board-links";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -150,7 +150,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const checking = question.agent_check?.state === "checking";
   const outside = question.outside_wait;
   const closed = Boolean(question.answer || question.resolution);
-  const review = !closed && linkedDesignReview(question.id, item.owner_wait);
+  const review = linkedDesignReview(question.id, item.owner_wait);
   const input = target && !closed && !checking && !outside && !question.derived?.scheduled
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
@@ -177,7 +177,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   }
 
   return <Card muted={Boolean(question.answer)}>
-    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} />
+    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} reviewUrl={review?.url} />
     <View style={styles.row}>
       {overview && !hideSummary && <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
       {!hideSummary && <Copy tone="muted">Asked {age(question.asked_at, now)}</Copy>}
@@ -193,7 +193,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     </View>
     {!closed && item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
       <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
-    {review && navigation?.openBrowser && <Button label="Review design" press={() => {
+    {!closed && review && navigation?.openBrowser && <Button label="Review design" press={() => {
       try {
         openDesignReview(navigation, review, host.id, reviewWorkspace);
         setReviewError(undefined);
@@ -205,9 +205,9 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     <QuestionBlocks text={question.blocks} target={files} />
     {outside && <Copy tone="muted">{outside.person} · Check-in {new Date(outside.next_check_in_at).toLocaleString()}</Copy>}
     {question.answer && <>
-      <Copy tone="muted">{answeredBy} · {question.answer.other && "Other: "}
-        <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
-      {question.answer.note && <Copy><BoardLinks text={question.answer.note} target={files} /></Copy>}
+      <BoardText tone="muted" prefix={`${answeredBy} · ${question.answer.other ? "Other: " : ""}`}
+        text={question.answer.text} target={files} suffix={` · Answered ${age(question.answer.at, now)}`} />
+      {question.answer.note && <BoardText text={question.answer.note} target={files} />}
     </>}
     {input && <>
       <Recipients preview={preview} />
@@ -237,7 +237,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
         host={host} navigation={navigation} />}
     </>}
     {!target && !closed && !checking && !outside && <Copy tone="muted">Open the work board from the intended workspace to answer.</Copy>}
-    {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
+    {question.resolution && <BoardText text={question.resolution.note} target={files} />}
     <QuestionDetails question={question} target={files} />
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
     <DeliveryStatus item={item} questionId={question.id} />
@@ -249,7 +249,7 @@ function FollowedUpQuestion({ item, question, target, now }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   return <View style={styles.stack}>
-    <Button label={`${questionCopy(question).headline} · Followed up`} selected={expanded}
+    <Button label={`${questionCopy(question).headline} · Followed up`} selected={expanded} selectable
       press={() => setExpanded(!expanded)} />
     {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
       : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}

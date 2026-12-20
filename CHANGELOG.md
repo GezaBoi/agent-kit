@@ -1,3 +1,7 @@
+# Unreleased
+
+- Make Work Board question text selectable on desktop and phone, and let owners open or copy bare URLs, Markdown web links, and design previews from question cards.
+
 # 0.9.23
 
 - Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.

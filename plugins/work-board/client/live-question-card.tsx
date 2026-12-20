@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { View } from "react-native";
-import { BoardLinks, Choice } from "./board-links";
+import { BoardText, Choice } from "./board-links";
 import { boardLinkLabels } from "../shared/board-links";
 import { ownerRequestCopy } from "../shared/question-copy";
 import type { LiveSubmissionBlock } from "./live-question-directory";
@@ -46,15 +46,15 @@ export function LiveQuestionCard({ card, project, pager, busy, compact, status, 
     <QueueCardHeader project={project} pager={pager}>
       <Copy tone="muted">{card.agent}{card.role && card.role !== card.agent && ` · ${card.role}`}</Copy>
     </QueueCardHeader>
-    {!form && <Copy heading="section"><BoardLinks text={title.headline} target={target} /></Copy>}
+    {!form && <BoardText heading="section" text={title.headline} target={target} />}
     {form ? form.fields.map((field, index) => {
       const fieldAnswer = answers[index];
       const { headline, details } = ownerRequestCopy(field.question, "Review the live question");
       return <View style={styles.stack} key={index}>
-        <Copy heading={index === 0 ? "section" : "item"}><BoardLinks text={headline} target={target} /></Copy>
+        <BoardText heading={index === 0 ? "section" : "item"} text={headline} target={target} />
         {details && <QueueDisclosure label="Question background" expanded={index === expanded}
           press={() => setExpanded(index === expanded ? undefined : index)}>
-          <Copy><BoardLinks text={details} target={target} /></Copy>
+          <BoardText text={details} target={target} />
         </QueueDisclosure>}
         {field.multiSelect && field.options.length > 0 && <Copy tone="muted">Select one or more options.</Copy>}
         {field.options.map(({ label, description }, optionIndex) => {
@@ -67,7 +67,7 @@ export function LiveQuestionCard({ card, project, pager, busy, compact, status, 
                   : [...fieldAnswer.choices, optionIndex];
                 change(index, { choices, text: field.multiSelect ? fieldAnswer.text : "" });
               }} />
-            {description && <Copy tone="muted"><BoardLinks text={description} target={target} /></Copy>}
+            {description && <BoardText tone="muted" text={description} target={target} />}
           </View>;
         })}
         {field.freeText && <Input label={`Answer for ${boardLinkLabels(field.header)}`}
@@ -79,7 +79,7 @@ export function LiveQuestionCard({ card, project, pager, busy, compact, status, 
     }) : <Copy tone="muted">Open chat to review and respond.</Copy>}
     {!form && title.details && <QueueDisclosure label="Background" expanded={expanded === 0}
       press={() => setExpanded(expanded === 0 ? undefined : 0)}>
-      <Copy><BoardLinks text={title.details} target={target} /></Copy>
+      <BoardText text={title.details} target={target} />
     </QueueDisclosure>}
     {status && <View accessibilityLiveRegion="polite">
       <Copy tone={status === "unconfirmed" ? "warning" : "muted"}>

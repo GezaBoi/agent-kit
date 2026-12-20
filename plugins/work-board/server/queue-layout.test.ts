@@ -22,6 +22,11 @@ const pluginMock = `
   export function useAgents() { return []; }
   export function useWorkspaces() { return []; }
 `;
+const pluginUiMock = `
+  export const Icon = "Icon";
+  export function useToast() {}
+  export async function copyText() {}
+`;
 const loader = `
   export function resolve(specifier, context, next) {
     if (specifier === "react-native") {
@@ -29,7 +34,7 @@ const loader = `
     }
     if (specifier === "@getpaseo/plugin/client/ui") {
       return {
-        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent('export const Icon = "Icon"; export function useToast() {}'))},
+        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(pluginUiMock))},
         shortCircuit: true,
       };
     }
@@ -98,16 +103,17 @@ test("Later navigation has a plain title while non-navigable titles keep their f
 
 test("expanded Board requests retain linked evidence even with the summary hidden", async () => {
   const { QuestionSummary } = await import("../client/question-details");
-  const { BoardLinks } = await import("../client/board-links");
+  const { BoardText } = await import("../client/board-links");
   const question = boardQuestion.parse({
     id: "q-review", text: "Approve [the design](design.md)?", choices: ["Accept"], answer: null,
     free_text_allowed: false, asked_by: "agent", asked_at: "2026-01-01T00:00:00Z",
   });
   const target = { scope: { kind: "global" } as const, repositoryKey: "a".repeat(64), deliverable: "work" };
   const background = QuestionSummary({ question, target, hideSummary: true }).props.children[2];
-  const link = background.props.children[0][0].props.children;
-  assert.equal(link.type, BoardLinks);
+  const link = background.props.children[0][0];
+  assert.equal(link.type, BoardText);
   assert.equal(link.props.text, question.text);
+  assert.deepEqual(link.props.target, target);
 });
 
 test("expanded standalone Board waits retain their linked evidence", async () => {

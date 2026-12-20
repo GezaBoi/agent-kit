@@ -106,6 +106,7 @@ export function laterRows(item: BoardItem) {
     const schedule = question.derived;
     if (!question.outside_wait && question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
       rows.push({ key: questionKey(item, question.id), ...questionCopy(question, "Review the scheduled question"),
+        preview: question.preview, reviewUrl: item.owner_wait?.question_id === question.id ? item.owner_wait.design_url : undefined,
         at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
     }
   }
