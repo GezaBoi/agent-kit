@@ -70,6 +70,17 @@ test("compact Queue wraps the numbered answer form in one column", async () => {
   assert.equal(first.props.note, "Start the rollout");
 });
 
+test("shared radio exposes checked and unchecked states to native and web accessibility", async () => {
+  const { radioAccessibility } = await import("../client/ui");
+  for (const [selected, checked] of [[true, true], [false, false], [undefined, false]] as const) {
+    assert.deepEqual(radioAccessibility(selected, true), {
+      accessibilityRole: "radio",
+      accessibilityState: { checked, disabled: true },
+      "aria-checked": checked,
+    });
+  }
+});
+
 function fixtureQuestion() {
   return boardQuestion.parse({
     id: "q-review", text: "Proceed with the rollout?", choices: ["Approve", "Request changes"], answer: null,
