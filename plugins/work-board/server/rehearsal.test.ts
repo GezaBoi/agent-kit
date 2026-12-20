@@ -1421,6 +1421,14 @@ for (const [mode, providers] of [
     assert.ok(projectQueue(deferred.repositories).later.some(({ headline }) => headline === "Work through a setup together"));
     await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
 
+    f.cli(f.repo, "waiting", "work", "--reason", "Review the updated setup", "--check-in", "2h");
+    const renewed = await f.rpc(boardShowRpc, f.target);
+    assert.equal(renewed.item.owner_wait?.since, input.waitSince);
+    assert.equal(renewed.item.owner_wait?.not_before_input, "2099-01-02");
+    await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
+    assert.equal(f.messages.length, 1);
+
+    f.cli(f.repo, "start", "work", "--next", "Prepare the next setup");
     f.cli(f.repo, "waiting", "work", "--reason", "Work through a different setup together");
     await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
     const fresh = await f.rpc(boardShowRpc, f.target);
@@ -1433,7 +1441,7 @@ for (const [mode, providers] of [
   });
 }
 
-test("standalone owner wait replacement during recipient verification prevents the old send", async (t) => {
+test("standalone owner wait renewal during recipient verification prevents the old send", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "waiting", "work", "--reason", "Start the original setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
@@ -1447,8 +1455,13 @@ test("standalone owner wait replacement during recipient verification prevents t
   const replaced = await f.rpc(boardDiscussionRpc, input);
   assert.equal(replaced.agentId, null);
   assert.equal(replaced.item.owner_wait?.reason, "Start the replacement setup");
+  assert.equal(replaced.item.owner_wait?.since, input.waitSince);
   assert.equal(replaced.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
   assert.equal(f.messages.length, 0);
+  const retry = await f.rpc(boardDiscussionRpc, { ...input, revision: replaced.item.updated_at });
+  assert.equal(retry.agentId, "parent");
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0][1], /Reason: "Start the replacement setup"/);
 });
 
 test("standalone owner wait reopens persisted pending and unconfirmed receipts without resending", async (t) => {

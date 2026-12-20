@@ -281,11 +281,14 @@ def waiting(item, args, stamp, by):
                    and store.owner_wait_matches(previous, args.repository, args.wait_identity['name']))
     transition(item, 'waiting_on_owner', stamp)
     interval = args.check_in or board_waits.DEFAULT_CHECK_IN
-    active_from = max(stamp, args.schedule.get('not_before', stamp))
+    schedule = args.schedule
+    if same_target and not schedule:
+        schedule = {key: previous[key] for key in ('not_before', 'not_before_input') if key in previous}
+    active_from = max(stamp, schedule.get('not_before', stamp))
     item['owner_wait'] = {'for': args.recipient or args.project_owner, 'for_identity': args.wait_identity,
                           'reason': args.reason,
                           'since': previous['since'] if same_target else stamp, 'interval_seconds': interval,
-                          'next_check_in_at': board_waits.deadline(active_from, interval), **args.schedule}
+                          'next_check_in_at': board_waits.deadline(active_from, interval), **schedule}
     if args.check_in is None:
         item['owner_wait']['default_check_in'] = True
     if args.question:
@@ -2043,6 +2046,8 @@ def parse_cli(argv):
         if args.waiting_on and (args.not_before or any(getattr(args, field, None) is not None for field in
                 ('recipient', 'pr', 'design_url', 'design_workspace', 'preview_port', 'preview_helper_port'))):
             outside_parser.error('outside waits cannot be combined with owner, preview, PR or activation options')
+    if args.verb in ('done', 'defer') and args.if_owner_wait_since is not None and args.if_updated_at is None:
+        cli.error('--if-owner-wait-since requires --if-updated-at')
     if args.verb == 'list' and (args.attention_counts or args.queue) and (not args.all or args.deliverable):
         flag = '--queue' if args.queue else '--attention-counts'
         cli.error(flag+' requires --all and cannot be combined with --deliverable')

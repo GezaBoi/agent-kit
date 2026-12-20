@@ -340,14 +340,14 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
     const message = wait ? ownerWaitDiscussionContext(item, wait) : discussionContext(item, question!);
     const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
-    const { receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
+    const { item: recorded, receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
     let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
     let agentId: string | null = null;
     try {
       const route = await resolveDiscussionRecipient(paseo, cli, location, item, recipient);
       if ("waitSince" in input) {
         const current = await readTargetItem(cli, location.cwd, input);
-        if (!standaloneOwnerRequest(current, input.waitSince)) {
+        if (current.updated_at !== recorded.updated_at || !standaloneOwnerRequest(current, input.waitSince)) {
           throw new Error("This to-do changed before the context could be sent.");
         }
       }

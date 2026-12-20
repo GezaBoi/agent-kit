@@ -818,7 +818,11 @@ orchestrator check-in. When an interval is omitted, the Board uses 24 hours
 and reports the default in lint.
 
 Run `board waiting` again for the same recipient and linked question or PR to
-update the reason or check-in while keeping the original start date.
+update the reason or check-in while keeping the original start date and any
+scheduled activation. Pass `--not-before` to change the activation, or use
+`board start` before recording a new wait.
+When guarding `board done` or `board defer` with `--if-owner-wait-since`, include
+`--if-updated-at` from the same board read so the command detects a renewal.
 Run `board block` again with the same wait kind and dependency, PR, or
 unlinked reason to replace that blocker's check-in and retain its start date.
 For both commands, the new interval starts at the time of the update or the

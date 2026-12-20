@@ -1352,6 +1352,30 @@ esac
                                  '--reason', 'Approve the draft')['item']
         self.assertEqual(replacement['owner_wait']['since'], replacement['updated_at'])
 
+    def test_deferred_wait_renewal_retains_schedule_and_rejects_stale_actions(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        original = self.board('waiting', 'work', '--reason', 'Review initial draft',
+                              '--not-before', '2099-01-02')['item']
+        renewed = self.board('waiting', 'work', '--reason', 'Review updated draft', '--check-in', '2h')['item']
+        first, current = original['owner_wait'], renewed['owner_wait']
+        for field in ('since', 'not_before', 'not_before_input'):
+            self.assertEqual(current[field], first[field])
+        self.assertTrue(renewed['derived']['scheduled'])
+        self.assertFalse(renewed['derived']['waiting_on_you'])
+        self.assertEqual(datetime.fromisoformat(current['next_check_in_at'])
+                         - datetime.fromisoformat(current['not_before']), timedelta(hours=2))
+        replacement = self.board('waiting', 'work', '--reason', 'Review updated draft',
+                                 '--not-before', '2099-01-03')['item']['owner_wait']
+        self.assertEqual(replacement['not_before_input'], '2099-01-03')
+        self.assertEqual(replacement['since'], first['since'])
+
+        for verb, options in (('done', ()), ('defer', ('--not-before', '2099-01-04'))):
+            with self.subTest(verb=verb):
+                command = (verb, 'work', '--if-owner-wait-since', first['since'], *options)
+                self.assertIn('requires --if-updated-at', self.rejected(*command))
+                self.assertIn('deliverable changed',
+                              self.rejected(*command, '--if-updated-at', original['updated_at']))
+
     def test_outside_wait_renewal_keeps_start_for_the_same_person(self):
         self.board('add', 'Review', '--deliverable', 'work')
         original = self.board('waiting', 'work', '--waiting-on', 'Venue coordinator',
