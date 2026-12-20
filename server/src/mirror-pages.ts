@@ -97,7 +97,7 @@ function answerFields(question: JsonObject, draft: Form, linkedReview: boolean) 
   const option = (value: string, label: string) =>
     `<option value="${escape(value)}"${draft.selection === value ? ' selected' : ''}>${escape(label)}</option>`;
   const choice = options.length ?
-    `<label>Choice <select name="selection"><option value="">Select a choice</option>${
+    `<label for="answer-choice">Choice</label><select id="answer-choice" name="selection"><option value="">Select a choice</option>${
       options.map((value, index) => {
         const detail = Array.isArray(question.choice_details) ? question.choice_details[index] : undefined;
         const required = choiceRequiresNote(question, index, linkedReview);
@@ -105,7 +105,7 @@ function answerFields(question: JsonObject, draft: Form, linkedReview: boolean) 
         return option('choice:' + value, value + (recommended ? ' (recommended)' : '') +
           (required ? ' (reason required)' : ''));
       }).join('')
-    }${question.free_text_allowed === true ? option('write-in', 'Other') : ''}</select></label>
+    }${question.free_text_allowed === true ? option('write-in', 'Other') : ''}</select>
     <label data-decision-reason>${question.intent === 'input' ? 'Reason for this suggestion' : 'Reason for my decision'}
       <textarea name="note" maxlength="4000">${escape(draft.note ?? '')}</textarea></label>` : '';
   const custom = question.free_text_allowed === true ?

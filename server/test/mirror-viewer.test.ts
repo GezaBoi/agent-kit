@@ -52,6 +52,9 @@ for (const backend of backends) {
       const item = board.items['deliverable-beta'];
       assert.ok(object(item) && Array.isArray(item.questions) && object(item.questions[0]));
       item.questions[0].requester_identity = { kind: 'person', id: person.id };
+      item.questions[0].answer = null;
+      item.questions[0].choices = ['CSV', 'JSON'];
+      item.questions[0].choice_details = [{ requires_note: true }, {}];
       const pushed = await app.inject({ method: 'PUT', url: api, headers: bearer, payload: {
         revision: 0, board, machine: 'machine-alpha', routingVersion: 2, sourcePerson: person.id,
         attachments: [{ deliverable: 'deliverable-beta', question: 'q-1', hash }],
@@ -67,8 +70,11 @@ for (const backend of backends) {
         browser.stdin.end(JSON.stringify({ fixtureServer, dashboard: origin.origin, viewer: viewer.origin, wrapper, token, mode }));
         assert.deepEqual(await result, [0, null]);
         const feedback = (await store.mirrorEvents.inbox(scope.org, person.id)).entries;
-        assert.equal(feedback.length, 2);
+        assert.equal(feedback.length, 4);
+        assert.deepEqual(await store.mirrorEvents.read({ ...scope, source }, grant.token, 0, 2), []);
         for (const viewport of [390, 1280]) {
+          assert.ok(feedback.some(entry => entry.intent === 'input' &&
+            entry.feedback?.comment === 'Keep my private draft at ' + viewport));
           const entry = feedback.find(row => row.feedback?.comment === 'Align the heading at ' + viewport);
           assert.ok(entry?.intent === 'input' && entry.feedback);
           assert.equal(entry.feedback.comment, 'Align the heading at ' + viewport);
