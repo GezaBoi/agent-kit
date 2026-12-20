@@ -1473,6 +1473,33 @@ test("standalone owner wait reopens persisted pending and unconfirmed receipts w
   assert.equal(f.messages.length, 0);
 });
 
+test("discussion reports an accepted send when the receipt write hits a full process queue", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "waiting", "work", "Start the setup");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let processes: Promise<PromiseSettledResult<void>[]> | undefined;
+  f.hooks.onSend = async () => {
+    processes = Promise.allSettled(Array.from({ length: 36 }, () => runBoardProcess(() => held)));
+  };
+  try {
+    const sent = await f.rpc(boardDiscussionRpc, input);
+    assert.equal(sent.agentId, "parent");
+    assert.equal(sent.unsavedDeliveryStatus, "accepted");
+    assert.equal(sent.item.delivery_receipts.at(-1)?.recipients[0].status, "pending");
+    assert.equal(f.messages.length, 1);
+  } finally {
+    release();
+    await processes;
+  }
+  const reopened = await f.rpc(boardDiscussionRpc, input);
+  assert.equal(reopened.agentId, "parent");
+  assert.equal(reopened.item.delivery_receipts.at(-1)?.recipients[0].status, "pending");
+  assert.equal(f.messages.length, 1);
+});
+
 test("standalone owner wait retries a persisted not_sent receipt", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "waiting", "work", "--reason", "Start the setup");

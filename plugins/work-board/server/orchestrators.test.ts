@@ -168,3 +168,13 @@ test("a failed send does not open the orchestrator chat", async () => {
     send: async () => { throw new Error("Send failed"); },
   }), /Send failed/);
 });
+
+test("walkthrough buttons require a fresh recipient read before sending or opening chat", async () => {
+  const failure = new Error("Transport closed (code 1006)");
+  const options = {
+    ...walkthroughOptions(),
+    refreshOrchestrators: async () => { throw failure; },
+  };
+  await assert.rejects(startOwnerWalkthrough(options), failure);
+  await assert.rejects(openOwnerOrchestrator(options), failure);
+});

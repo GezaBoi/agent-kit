@@ -340,7 +340,7 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     const { handle: _handle, ...recipient } = await resolveBoardChat(paseo, writer, location, item, { kind: "orchestrator" });
     const message = wait ? ownerWaitDiscussionContext(item, wait) : discussionContext(item, question!);
     const ownerName = (await writer.list(location.cwd, item.deliverable)).project_owner;
-    const { receipt_id } = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
+    const planned = await writer.discuss(location.cwd, input, [{ ...recipient, kind: "primary", message }], ownerName);
     let status: "accepted" | "unconfirmed" | "not_sent" = "not_sent";
     let agentId: string | null = null;
     try {
@@ -358,7 +358,12 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
     } catch {
       // Only a failure before calling send can safely be retried.
     }
-    return { ...await writer.recordDelivery(location.cwd, input, receipt_id, recipient.agentId, status), agentId };
+    try {
+      return { ...await writer.recordDelivery(location.cwd, input, planned.receipt_id, recipient.agentId, status), agentId };
+    } catch {
+      // The persisted pending receipt allows the chat to reopen without sending the context again.
+      return { item: planned.item, agentId, unsavedDeliveryStatus: status };
+    }
   }));
 
   server.handle(boardPreviewRpc, async (input, { paseo }) => {

@@ -4,13 +4,18 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, type ReactNode } from "react";
 import { View } from "react-native";
 import { boardChatRpc, boardDiscussionRpc, discussionReceipt, standaloneOwnerRequest, type BoardItem, type DiscussionSubject } from "../shared/board";
-import { boardKey, errorText, refreshBoardLists, updateBoardItem, type Target } from "./data";
+import { boardKey, boardReadError, errorText, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
 import { boardRefreshMs } from "./scope";
 import { Button, Chip, Copy, styles } from "./ui";
 
 const unconfirmed = "Context delivery could not be confirmed. Check the orchestrator’s chat before sending it yourself.";
 const notSent = "The orchestrator changed before the context could be sent. Try again.";
+const receiptWarning = {
+  accepted: "Paseo accepted the context. The Work Board could not confirm that the delivery receipt was saved.",
+  unconfirmed: "The Work Board could not confirm delivery or whether the delivery receipt was saved. Check the orchestrator’s chat for the message.",
+  not_sent: "The context was not sent, and the Work Board could not confirm that the delivery receipt was saved.",
+};
 
 type DiscussionProps = Pick<PluginScreenProps, "host" | "navigation"> & {
   target: Target; item: BoardItem; disabled?: boolean;
@@ -49,13 +54,21 @@ function BoardDiscussion({ target, item, subject, disabled, host, navigation, ch
     retry: false,
     networkMode: "always",
     mutationFn: async () => {
-      const { item: updated, agentId } = await discuss({ ...target, revision: item.updated_at, ...subject });
+      const result = await discuss({ ...target, revision: item.updated_at, ...subject });
+      const { item: updated, agentId, unsavedDeliveryStatus } = result;
       updateBoardItem(cache, host.id, updated);
-      if (!agentId) toast.error("waitSince" in subject && !standaloneOwnerRequest(updated, subject.waitSince)
+      if (unsavedDeliveryStatus) toast.show(receiptWarning[unsavedDeliveryStatus], { variant: "warning" });
+      else if (!agentId) toast.error("waitSince" in subject && !standaloneOwnerRequest(updated, subject.waitSince)
         ? "This to-do changed before the context could be sent." : notSent);
       else if (receipt(updated)?.status === "unconfirmed") toast.error(unconfirmed);
-      if (agentId) navigation?.openAgent({ agentId, serverId: host.id });
-      return updated;
+      if (agentId) {
+        try {
+          navigation?.openAgent({ agentId, serverId: host.id });
+        } catch {
+          toast.show("The orchestrator’s chat could not open.", { variant: "warning" });
+        }
+      }
+      return result;
     },
     onError: (error) => { toast.error(errorText(error)); },
     onSettled: () => {
@@ -63,9 +76,11 @@ function BoardDiscussion({ target, item, subject, disabled, host, navigation, ch
       refreshBoardLists(cache, host.id);
     },
   });
-  const delivery = receipt(action.data && action.data.updated_at >= item.updated_at ? action.data : item);
+  const updated = action.data?.item;
+  const delivery = receipt(updated && updated.updated_at >= item.updated_at ? updated : item);
+  const unsavedStatus = delivery?.status === "pending" ? action.data?.unsavedDeliveryStatus : undefined;
   const canReopen = delivery && delivery.status !== "not_sent";
-  const button = (!wait || canReopen || orchestrator.isSuccess) && <Button
+  const button = (!wait || canReopen || (orchestrator.data && !boardReadError(orchestrator))) && <Button
     label={action.isPending ? "Opening orchestrator chat…"
       : canReopen ? "Open orchestrator chat" : wait ? "Start with orchestrator" : "Iterate with orchestrator"}
     primary={wait} androidTouchTarget={wait} disabled={disabled || action.isPending || !navigation || !online} press={() => {
@@ -74,11 +89,12 @@ function BoardDiscussion({ target, item, subject, disabled, host, navigation, ch
       action.mutate();
     }} />;
   return <>
-    {wait && delivery?.status === "accepted" && <Chip tone="success">Started</Chip>}
+    {wait && (delivery?.status === "accepted" || unsavedStatus === "accepted") && <Chip tone="success">Started</Chip>}
     {wait ? <View style={styles.row}>{button}{children?.(action.isPending)}</View> : button}
     <View accessibilityLiveRegion="polite">
       {action.isError && <Copy tone="warning">{errorText(action.error)}</Copy>}
-      {delivery?.status === "pending" && <Copy tone="muted">Context delivery is pending. Check the orchestrator’s chat for the message.</Copy>}
+      {unsavedStatus ? <Copy tone="warning">{receiptWarning[unsavedStatus]}</Copy>
+        : delivery?.status === "pending" && <Copy tone="muted">The delivery receipt is pending. Check the orchestrator’s chat for the message.</Copy>}
       {delivery?.status === "unconfirmed" && <Copy tone="warning">{unconfirmed}</Copy>}
       {delivery?.status === "not_sent" && <Copy tone="warning">{notSent}</Copy>}
     </View>

@@ -216,7 +216,11 @@ export const boardDiscussionRpc = defineRpc({
     z.strictObject({ ...actionTarget, questionId: slug }),
     z.strictObject({ ...actionTarget, waitSince: timestamp }),
   ]),
-  output: z.object({ item: boardItem, agentId: id.nullable() }),
+  output: z.object({
+    item: boardItem,
+    agentId: id.nullable(),
+    unsavedDeliveryStatus: z.enum(["accepted", "unconfirmed", "not_sent"]).optional(),
+  }),
 });
 
 export function discussionReceipt(item: BoardItem, subject: DiscussionSubject) {
