@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
-import type { ReactElement } from "react";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
-import type { BoardGoal } from "../shared/board";
+import type { BoardGoal, BoardItem } from "../shared/board";
 import { boardQuestion } from "../shared/board";
 import type { GoalAsk } from "../client/goal-data";
 
@@ -45,38 +44,103 @@ const loader = `
 
 register("data:text/javascript," + encodeURIComponent(loader));
 
-test("compact Queue renders one column with numbered choices and disables unavailable options", async () => {
-  const { QueueBody, QueueChoices, QueueLayout } = await import("../client/queue-layout");
+test("compact Queue wraps the numbered answer form in one column", async () => {
+  const { QueueBody, QueueLayout } = await import("../client/queue-layout");
   const { Button } = await import("../client/ui");
   const { Choice } = await import("../client/board-links");
-  const selected: number[] = [];
-  const renderChoices = (disabled: boolean) => QueueChoices({
-    choices: ["Approve", "Request changes"],
-    details: [{ recommended: true, consequence: "Start the rollout" }, {}],
-    disabled,
-    answer: (choice) => selected.push(choice),
+  const { createElement } = await import("react");
+  const { AnswerForm } = await import("../client/answer-form");
+  const question = fixtureQuestion();
+  const choices = createElement(AnswerForm, {
+    item: fixtureItem(question), question, target: { scope: { kind: "global" }, repositoryKey: "a".repeat(64), deliverable: "work" },
+    disabled: false, busy: false, submit: () => assert.fail("Rendered answer form submitted"), queue: true, compact: true,
   });
-  const choices = renderChoices(false);
-  assert.ok(choices);
   const compact = QueueLayout({ compact: true, children: choices });
   assert.equal(compact.type, "View");
   assert.deepEqual(compact.props.style, { width: "100%", maxWidth: 620, alignSelf: "center", gap: 12 });
   assert.equal(compact.props.children, choices);
   assert.equal(QueueBody({ compact: true, index: "Requests", children: choices }).props.style.flexDirection, "column");
   assert.equal(QueueBody({ compact: false, index: "Requests", children: choices }).props.style.flexDirection, "row");
-  type ChoiceProps = Parameters<typeof Choice>[0];
-  const options = choices.props.children as ReactElement<ChoiceProps>[];
-  assert.deepEqual(options.map((option) => option.type), [Choice, Choice]);
-  const buttons = options.map(({ props }) => Choice(props));
-  assert.deepEqual(buttons.map(({ type }) => type), [Button, Button]);
-  assert.deepEqual(buttons.map(({ props }) => props.label), ["1. Approve", "2. Request changes"]);
-  assert.deepEqual(buttons.map(({ props }) => [props.badge, props.note]), [
-    ["Recommended", "Start the rollout"], [undefined, undefined],
-  ]);
-  buttons[1].props.press();
-  assert.deepEqual(selected, [1]);
-  assert.ok((renderChoices(true)!.props.children as ReactElement<ChoiceProps>[])
-    .every(({ props }) => Choice(props).props.disabled));
+  const first = Choice({ text: "Approve", index: 0, radio: true, selected: false, disabled: true,
+    recommended: true, consequence: "Start the rollout", press: () => {} });
+  assert.equal(first.type, Button);
+  assert.equal(first.props.label, "1. Approve");
+  assert.equal(first.props.disabled, true);
+  assert.equal(first.props.badge, "Recommended");
+  assert.equal(first.props.note, "Start the rollout");
+});
+
+function fixtureQuestion() {
+  return boardQuestion.parse({
+    id: "q-review", text: "Proceed with the rollout?", choices: ["Approve", "Request changes"], answer: null,
+    choice_details: [{}, { requires_note: true }], free_text_allowed: true, asked_by: "agent", asked_at: "2026-01-01T00:00:00Z",
+  });
+}
+
+function fixtureItem(question: ReturnType<typeof fixtureQuestion>) {
+  return { repository_key: "a".repeat(64), deliverable: "work", questions: [question], delivery_receipts: [] } as unknown as BoardItem;
+}
+
+test("selection sends nothing until a valid draft is explicitly sent in its focused form", async () => {
+  const { answerControls, emptyAnswerDraft, selectAnswerChoice } = await import("../client/answer-draft");
+  const { answerFormKey } = await import("../client/web-keyboard");
+  const question = fixtureQuestion();
+  let draft = emptyAnswerDraft;
+  const sends: unknown[][] = [];
+  const controls = (disabled = false) => answerControls(question, null, draft, disabled, (...args) => sends.push(args));
+  const select = (index: number) => { draft = selectAnswerChoice(draft, index); };
+  let prevented = 0;
+  const key = (key: string, focused: boolean, editing = false, modifier?: "ctrlKey" | "metaKey") => {
+    answerFormKey({
+      key, keyCode: 0, isComposing: false, defaultPrevented: false, repeat: false,
+      ctrlKey: modifier === "ctrlKey", metaKey: modifier === "metaKey", altKey: false, shiftKey: false,
+      preventDefault: () => { prevented++; },
+    }, focused, editing, select, controls().canSend ? controls().send : undefined);
+  };
+  select(0);
+  key("2", true);
+  assert.equal(draft.selected, 1);
+  assert.equal(controls().canSend, false);
+  key("1", true, true);
+  assert.equal(draft.selected, 1);
+  draft = { ...draft, note: "Run the checks first" };
+  key("Enter", false, false, "metaKey");
+  key("Enter", false, true, "ctrlKey");
+  key("Enter", true);
+  assert.deepEqual(sends, []);
+  assert.equal(prevented, 0);
+  key("Enter", true, true, "ctrlKey");
+  assert.deepEqual(sends, [["Request changes", undefined, "Run the checks first"]]);
+  assert.equal(prevented, 1);
+  controls(true).send();
+  assert.equal(sends.length, 1);
+  controls().send();
+  assert.equal(sends.length, 2);
+});
+
+test("Queue draft identity restores choice, Other text and note only for the same question version", async () => {
+  const { answerDraftKey, emptyAnswerDraft } = await import("../client/answer-draft");
+  const question = fixtureQuestion();
+  const item = fixtureItem(question);
+  const draft = { selected: "other", text: "Use the backup", note: "Confirm the schedule" };
+  const key = (host = "host", row = item, request = question) => answerDraftKey(host, row, request);
+  const drafts = new Map([[key(), draft]]);
+  for (const otherKey of [
+    key("different-host"), key("host", { ...item, repository_key: "b".repeat(64) }),
+    key("host", { ...item, deliverable: "another" }), key("host", item, { ...question, id: "q-another" }),
+    key("host", item, { ...question, text: "Proceed without the backup?" }),
+    key("host", item, { ...question, choices: [...question.choices].reverse() }),
+  ]) assert.equal(drafts.get(otherKey) ?? emptyAnswerDraft, emptyAnswerDraft);
+  assert.deepEqual(drafts.get(key("host", { ...item, updated_at: "2026-01-02T00:00:00Z" })), draft);
+});
+
+test("historical answer without a receipt shows only the saved status", async () => {
+  const { DeliveryStatus } = await import("../client/actions");
+  const question = { ...fixtureQuestion(), answer: { text: "Approve", by: "owner", at: "2026-01-01T00:00:00Z" } };
+  const status = DeliveryStatus({ item: fixtureItem(question), questionId: question.id });
+  assert.ok(status);
+  assert.deepEqual(status.props.children[0].props.children, ["Saved to the board", " · No delivery receipt"]);
+  assert.deepEqual(status.props.children[1], []);
 });
 
 test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {

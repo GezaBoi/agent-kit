@@ -1,4 +1,5 @@
-import { AnswerForm, answerVersion } from "./answer-form";
+import { AnswerForm } from "./answer-form";
+import { answerVersion } from "./answer-draft";
 import {
   openExternalUrl, useAgent, useHosts, useWorkspace, type PluginChatFooterItemProps,
 } from "@getpaseo/plugin/client";

@@ -26,3 +26,20 @@ export function submitShortcutLabel() {
   if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (mac && touchPoints > 1)) return null;
   return mac ? "⌘↩" : "Ctrl+Enter";
 }
+
+export function answerFormKey(
+  event: Pick<KeyboardEvent, "key" | "keyCode" | "isComposing" | "repeat" | "defaultPrevented" |
+    "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "preventDefault">,
+  focused: boolean,
+  editing: boolean,
+  select?: (index: number) => void,
+  send?: () => void,
+) {
+  if (!focused || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter") {
+    submitOnModifiedEnter({ nativeEvent: event, preventDefault: () => event.preventDefault() }, send);
+  } else if (select && !editing && !event.repeat && !event.ctrlKey && !event.metaKey
+    && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+    select(Number(event.key) - 1);
+  }
+}

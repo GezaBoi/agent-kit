@@ -10,7 +10,8 @@ import { readableAgentName } from "./agent-name";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
 import { Disclosure } from "./board-summary";
-import { AnswerForm, answerVersion, emptyAnswerDraft, type AnswerDraft } from "./answer-form";
+import { AnswerForm } from "./answer-form";
+import { answerDraftKey, emptyAnswerDraft, selectAnswerChoice, type AnswerDraft } from "./answer-draft";
 import { linkedDesignReview, openDesignReview } from "./design-review";
 import { boardKey, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
 import { deliverableAbout } from "./deliverable-data";
@@ -135,7 +136,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   if (project && !displayedProjects.some((row) => row.key === project.key)) {
     displayedProjects.push({ ...project, count: undefined });
   }
-  const draftKey = card?.kind === "question" ? JSON.stringify([card.key, answerVersion(card.question, card.item.owner_wait)]) : undefined;
+  const draftKey = card?.kind === "question" ? answerDraftKey(host.id, card.item, card.question) : undefined;
   const currentGoal = card?.kind === "question" || card?.kind === "wait"
     ? goalLabels.get(`${card.repo.repository_key}/${card.item.deliverable}`) : undefined;
   const lastAnswer = projection.answers.find(({ key }) => key === lastAnswerKey);
@@ -509,7 +510,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   }
 
   function choose(index: number) {
-    if (accept && question) changeDraft({ ...draft, selected: index });
+    if (accept && question?.choices[index] !== undefined) changeDraft(selectAnswerChoice(draft, index));
   }
 
   function saveLater() {
