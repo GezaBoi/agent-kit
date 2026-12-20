@@ -16,6 +16,7 @@
     "react-native": "0.84.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
-    "zod": "^4.4.3"
+    "zod": "^4.4.3",
+    "zod-aot": "https://github.com/getpaseo/zod-aot/releases/download/v0.21.9-paseo.1/zod-aot-0.21.9-paseo.1.tgz"
   }
 }

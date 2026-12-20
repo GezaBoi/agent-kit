@@ -157,9 +157,12 @@ paseo daemon config set pluginsEnabled true
 paseo reload
 ```
 
-Run these commands from the agent-kit clone on the daemon host.
+Run these commands from the agent-kit clone on the daemon host. Install the
+locked dependencies before the first path install and after a plugin dependency
+update.
 
 ```sh
+npm ci --prefix plugins/work-board --ignore-scripts --no-audit --no-fund
 paseo plugin install "$(pwd -P)/plugins/work-board"
 paseo plugin reload work-board
 paseo plugin ls work-board
