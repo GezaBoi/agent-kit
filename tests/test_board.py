@@ -41,7 +41,7 @@ case "$2" in
   lead|lead-full)
     [ -z "${BOARD_TEST_PROBE_FAILURE:-}" ] && [ -z "${PASEO_HOST:-}" ] || exit 99
     printf '{"Id":"lead-full","Provider":"codex","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "$BOARD_TEST_AGENT_CWD" ;;
-  project-orchestrator) printf '%s' '{"Id":"project-orchestrator","Provider":"claude"}' ;;
+  project-orchestrator) printf '{"Id":"project-orchestrator","Provider":"claude","Cwd":"%s"}' "${BOARD_TEST_ORCHESTRATOR_CWD:-$BOARD_TEST_AGENT_CWD}" ;;
   reviewer|reviewer-full) printf '{"Id":"reviewer-full","Cwd":"%s","Labels":{"role":"Reviewer","deliverable":"work"}}' "${BOARD_TEST_WATCHER_CWD:-}" ;;
   slow) sleep 5 ;;
   malformed) printf 'not json' ;;
@@ -1304,16 +1304,53 @@ esac
                 self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
                 self.assertFalse(self.sends.exists())
 
-    def test_reminders_notify_archived_owners_orchestrator_once(self):
+    def test_reminders_notify_archived_owners_orchestrator_once_across_activity(self):
         self.board('add', 'Work', '--deliverable', 'work')
-        self.agent_record('lead-full', status='closed', archivedAt='2026-01-01T00:00:00Z',
-                          labels={'role': 'Lead'})
+        archived = {'status': 'closed', 'archivedAt': '2026-01-01T00:00:00Z', 'labels': {'role': 'Lead'}}
+        self.agent_record('lead-full', **archived, updatedAt='2026-01-01T00:00:01Z')
         self.agent_record('project-orchestrator', status='closed', labels={'role': 'Orchestrator'})
         self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.agent_record('lead-full', **archived, updatedAt='2026-01-01T00:00:02Z')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        saved['items']['work']['_orphan_notice'] = 'lead-full/archived/2026-01-01 00:00:01+00:00'
+        path.write_text(json.dumps(saved))
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.assertEqual(self.sends.read_text().splitlines(), [
             'project-orchestrator\tWork Board work needs an owner. Assign an active agent to resume it.',
         ])
+
+    def test_reminders_route_only_to_the_same_repository(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.agent_record('lead-full', archived=True, labels={'role': 'Lead'})
+        self.agent_record('project-orchestrator', labels={'role': 'Orchestrator'})
+        self.env['BOARD_TEST_ORCHESTRATOR_CWD'] = str(self.make_repo('other'))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+
+        self.env['BOARD_TEST_WATCHER_CWD'] = str(self.linked())
+        self.agent_record('reviewer-full', labels={'role': 'Orchestrator'})
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertEqual(self.sends.read_text().splitlines(), [
+            'reviewer-full\tWork Board work needs an owner. Assign an active agent to resume it.',
+        ])
+
+    def test_reminders_honor_current_claim_by_assigned_owner(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        claimed = self.board('claim', 'work')['item']
+        self.assertEqual(claimed['claim']['by_identity'], {'kind': 'agent', 'id': 'lead-full'})
+        self.agent_record('lead-full', archived=True, labels={'role': 'Lead'})
+        self.agent_record('project-orchestrator', labels={'role': 'Orchestrator'})
+        self.assertNotIn('needs_owner', self.board('show', 'work')['item']['derived'])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+
+        self.board('resume', 'work')
+        self.board('claim', 'work', env={**self.env, 'PASEO_AGENT_ID': 'reviewer'})
+        self.assertEqual(self.board('show', 'work')['item']['derived']['needs_owner'], 'archived')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
 
     def test_reminders_exclude_owner_from_parent_and_fallback_routing(self):
         owner = 'project-orchestrator'

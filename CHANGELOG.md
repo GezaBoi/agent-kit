@@ -1,6 +1,6 @@
 # Unreleased
 
-- Keep resumable Paseo agents assigned on Work Board and route orphan reminders to a different orchestrator.
+- Keep resumable Paseo agents assigned on Work Board and send each orphan reminder once to a different orchestrator in the same repository.
 
 # 0.9.21
 

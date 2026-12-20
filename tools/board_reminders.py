@@ -119,7 +119,7 @@ def local_agent_labels(identifier):
     return labels if isinstance(labels, dict) else {}
 
 
-def orchestrator(owner, inspect, agent_labels, local_server, *, exclude=None):
+def orchestrator(owner, inspect, agent_labels, local_server, *, exclude=None, eligible=None):
     visited = set()
     while owner and owner not in visited and len(visited) < 12:
         visited.add(owner)
@@ -130,7 +130,8 @@ def orchestrator(owner, inspect, agent_labels, local_server, *, exclude=None):
         if labels is None:
             break
         if (owner != exclude and not notifications.archived(record)
-                and store.text(labels.get('role')).casefold() in ORCHESTRATORS):
+                and store.text(labels.get('role')).casefold() in ORCHESTRATORS
+                and (eligible is None or eligible(record))):
             return owner
         if (parent_server := labels.get('paseo.parent-server-id')) and parent_server != local_server():
             return None
@@ -149,6 +150,10 @@ def send(recipient, message, cwd):
         return 'unconfirmed'
 
 
+def in_repository(cwd, repo):
+    return isinstance(cwd, str) and Path(cwd).is_absolute() and store.same_repository(Path(cwd), repo['repository_key'])
+
+
 def project_orchestrator(repo, inspect, *, exclude=None):
     """Fall back only to a unique, verified orchestrator in the same checkout."""
     candidates = []
@@ -164,8 +169,7 @@ def project_orchestrator(repo, inspect, *, exclude=None):
             continue
         if candidate := inspect(path.stem):
             cwd = candidate.get('cwd') or record.get('cwd')
-            if (isinstance(cwd, str) and Path(cwd).is_absolute() and not notifications.archived(candidate)
-                    and store.same_repository(Path(cwd), repo['repository_key'])):
+            if not notifications.archived(candidate) and in_repository(cwd, repo):
                 candidates.append(path.stem)
     return candidates[0] if len(candidates) == 1 else None
 
@@ -175,19 +179,19 @@ def orphan_notice(item, activities):
     if not issue:
         return None
     owner = item.get('owner') or ''
-    activity = activities.get(owner) or {}
-    key = f"{owner}/{issue}/{activity.get('last_activity_at') or ''}"
-    return key if item.get('_orphan_notice') != key else None
+    key = f'{owner}/{issue}/'
+    # Previously saved keys ended with an activity timestamp.
+    return None if (item.get('_orphan_notice') or '').startswith(key) else key
 
 
-def notify_orphan(directory, repo, path, item, key, recipient):
+def notify_orphan(directory, repo, path, item, key, recipient, activities):
     if not recipient or recipient == notifications.agent_id(item.get('owner')):
         return False
     root, common = path
     slug = item['deliverable']
     saved = store.read_board(directory, repo['repository_key'])
     current = saved['items'].get(slug) if saved else None
-    if not current or current.get('owner') != item.get('owner') or current['status'] == 'done':
+    if not current or orphan_notice(current, activities) != key:
         return False
     if send(recipient, f'Work Board {slug} needs an owner. Assign an active agent to resume it.', root) != 'queued':
         return False
@@ -372,7 +376,7 @@ def eligible_in_repo(identifier, repo, inspect, activity):
     if status in ('closed', 'archived', 'stopped', 'unknown'):
         return False
     cwd = record.get('cwd')
-    return isinstance(cwd, str) and Path(cwd).is_absolute() and store.same_repository(Path(cwd), repo['repository_key'])
+    return in_repository(cwd, repo)
 
 
 def deliver_due(directory):
@@ -424,8 +428,10 @@ def deliver_due(directory):
             deliverable = item['deliverable']
             if notice := orphan_notice(item, activities):
                 owner = notifications.agent_id(item.get('owner'))
-                recipient = orchestrator(owner, inspect, labels, local_server, exclude=owner) or fallback(owner)
-                check_ins += notify_orphan(directory, repo, (root, common), item, notice, recipient)
+                recipient = orchestrator(owner, inspect, labels, local_server, exclude=owner,
+                                         eligible=lambda record: in_repository(record.get('cwd'), repo))
+                check_ins += notify_orphan(directory, repo, (root, common), item, notice,
+                                           recipient or fallback(owner), activities)
             for kind, row in board_waits.pending(item):
                 due = board_waits.check_in_at(row, item)
                 target = data['items'].get(row.get('depends_on'))
