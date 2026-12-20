@@ -110,6 +110,9 @@ export const goalRepository = goalListResultSchema.extend({
   goals: z.array(boardGoal),
 });
 
+const unavailableProjects = z.array(z.object({ repositoryKey, project: z.string() })).optional();
+export type UnavailableProjects = z.output<typeof unavailableProjects>;
+
 export const boardGoalListRpc = defineRpc({
   name: "board.goals",
   input: z.strictObject({
@@ -117,7 +120,7 @@ export const boardGoalListRpc = defineRpc({
   }),
   output: z.object({ repositories: z.array(goalRepository.extend({
     projectId: id.nullable(), workspaceIds: z.array(id).optional(),
-  })) }),
+  })), unavailableProjects }),
 });
 
 export const boardGoalLeadRpc = defineRpc({
@@ -164,6 +167,7 @@ export const boardListRpc = defineRpc({
     repositories: z.array(boardRepository.extend({ projectId: id.nullable() })),
     workspaces: z.array(z.object({ workspaceId: id, repositoryKey, cwd: z.string() })).optional(),
     ownerTimezone: z.string().nullable().optional(),
+    unavailableProjects,
   }),
 });
 

@@ -36,11 +36,11 @@ export function useGoalList(input: RpcInput<typeof boardGoalListRpc>, hostId?: s
 }
 
 type BoardListInput = RpcInput<typeof boardListRpc>;
-type BoardListOptions = { queue?: true; enabled?: boolean };
+type BoardListOptions = { queue?: true; enabled?: boolean; refreshMs?: number };
 
 export function boardListOptions(
   hostId: string, list: (input: BoardListInput) => Promise<BoardList>, scope: BoardListInput["scope"], deliverable?: string,
-  { queue, enabled }: BoardListOptions = {},
+  { queue, enabled, refreshMs }: BoardListOptions = {},
 ) {
   return queryOptions({
     queryKey: [...boardKey(hostId), "list", scope, deliverable, queue ? "queue" : "full"],
@@ -49,7 +49,7 @@ export function boardListOptions(
     staleTime: scope.kind === "global" ? boardRefreshMs : 0,
     refetchInterval: (query) => boardRefreshDelay(query, earliestActivation(query.state.data?.repositories.flatMap(
       (repo) => itemActivationTimes(repo.items),
-    ) ?? []), Date.now()),
+    ) ?? []), Date.now(), refreshMs),
   });
 }
 

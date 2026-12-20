@@ -18,12 +18,34 @@ import {
 } from "../shared/board";
 
 import {
-  allGoalListResultSchema, allListResultSchema, attentionResultSchema, itemResultSchema,
+  allGoalListResultSchema, allListResultSchema, attentionResultSchema, boardReadErrorSchema, itemResultSchema,
 } from "../shared/board.generated";
 
 import { mirrorBindings, mirrorEvents, mirrorStatus, type MirrorEvent, type MirrorLink } from "../shared/mirror";
 
 const exec = promisify(execFile);
+function partialReadSchema<Schema extends z.ZodType>(repository: Schema) {
+  return z.object({
+    repositories: z.array(z.unknown()), repository_errors: z.array(boardReadErrorSchema).optional(),
+  }).transform(({ repositories: raw, repository_errors }, ctx) => {
+    const repositories: z.output<Schema>[] = [];
+    const errors = [...repository_errors ?? []];
+    for (const row of raw) {
+      const parsed = repository.safeParse(row);
+      if (parsed.success) {
+        repositories.push(parsed.data);
+        continue;
+      }
+      const identity = boardReadErrorSchema.pick({ repository_key: true }).safeParse(row);
+      if (!identity.success) {
+        ctx.issues.push({ code: "custom", message: "Invalid repository identity.", input: row });
+        return z.NEVER;
+      }
+      errors.push(identity.data);
+    }
+    return { repositories, repository_errors: errors.length ? errors : undefined };
+  });
+}
 const itemResult = itemResultSchema.extend({ item: boardItem });
 const plannedResult = itemResult.extend({ receipt_id: slug });
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
@@ -32,7 +54,9 @@ type CheckoutIdentity = {
   checkoutRoot: string | null;
   isMainWorktree: boolean | null;
 };
-class UnsupportedListFlag extends Error {}
+class UnsupportedListFlag extends Error {
+  constructor(readonly rejected: string[]) { super("Unsupported Work Board list flag."); }
+}
 export class MirrorFeedbackWithdrawn extends Error {}
 
 const invalidExecutable = "machine.toml work_board.agent_kit must be an absolute path to an executable file.";
@@ -303,9 +327,9 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
-    fallbackFlag?: string,
+    fallbackFlags: string[] = [],
   ): Promise<z.output<Schema>> {
-    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, fallbackFlag);
+    return this.runJson(cwd, ["board", ...args, "--json"], schema, failure, payload, fallbackFlags);
   }
 
   private async runJson<Schema extends z.ZodType>(
@@ -314,7 +338,7 @@ export class BoardCli {
     schema: Schema,
     failure: string,
     payload?: object,
-    fallbackFlag?: string,
+    fallbackFlags: string[] = [],
   ): Promise<z.output<Schema>> {
     if (!isAbsolute(cwd)) throw new Error("Paseo did not provide an absolute repository directory.");
     const read = readCommands.some((command) => command.every((arg, index) => arg === args[index]));
@@ -341,9 +365,12 @@ export class BoardCli {
             (args[1] === "answer" || (args[1] === "server" && args[3] === "resend"))) {
           throw new MirrorFeedbackWithdrawn("The mock-up feedback was withdrawn.");
         }
-        if (fallbackFlag && rejected.code === 2 && typeof rejected.stderr === "string"
-          && rejected.stderr.trimEnd().endsWith(`\nagent-kit board: error: unrecognized arguments: ${fallbackFlag}`)) {
-          throw new UnsupportedListFlag();
+        if (fallbackFlags.length && rejected.code === 2 && typeof rejected.stderr === "string") {
+          const line = rejected.stderr.trimEnd().split("\n").at(-1);
+          const prefix = "agent-kit board: error: unrecognized arguments: ";
+          const flags = line?.startsWith(prefix) ? line.slice(prefix.length).split(" ") : [];
+          const unsupported = fallbackFlags.filter((flag) => flags.includes(flag));
+          if (unsupported.length) throw new UnsupportedListFlag(unsupported);
         }
         // CLI errors can contain private paths or input.
         throw new Error(failure);
@@ -429,18 +456,34 @@ export class BoardCli {
       "Could not read the local kit versions.");
   }
 
-  async listAll(deliverable?: string, queue = false) {
+  private async globalRead<Schema extends z.ZodType>(
+    args: string[], schema: Schema, failure: string, allowPartial: boolean, fallbackFlag?: string,
+  ): Promise<z.output<Schema>> {
+    const fallbacks = fallbackFlag ? [fallbackFlag] : [];
+    if (allowPartial) {
+      const partial = "--allow-partial";
+      try {
+        return await this.run(homedir(), [...args, partial], schema, failure, undefined, [partial, ...fallbacks]);
+      } catch (error) {
+        if (!(error instanceof UnsupportedListFlag) || !error.rejected.includes(partial)) throw error;
+      }
+    }
+    return this.run(homedir(), args, schema, failure, undefined, fallbacks);
+  }
+
+  async listAll(deliverable?: string, queue = false, allowPartial = false) {
     const args = ["list", "--all", ...deliverableFilter(deliverable)];
-    const schema = allListResultSchema.extend({ repositories: z.array(boardRepository) });
+    const schema = allowPartial ? partialReadSchema(boardRepository)
+      : allListResultSchema.extend({ repositories: z.array(boardRepository) });
     const failure = "Could not read the work board.";
     if (queue) {
       try {
-        return await this.run(homedir(), [...args, "--queue"], schema, failure, undefined, "--queue");
+        return await this.globalRead([...args, "--queue"], schema, failure, allowPartial, "--queue");
       } catch (error) {
         if (!(error instanceof UnsupportedListFlag)) throw error;
       }
     }
-    return this.run(homedir(), args, schema, failure);
+    return this.globalRead(args, schema, failure, allowPartial);
   }
 
   async attentionCounts() {
@@ -448,11 +491,11 @@ export class BoardCli {
     const checkIns = "--include-outside-check-ins";
     const failure = "Could not read Work Board attention counts.";
     try {
-      return await this.run(homedir(), [...args, checkIns], attentionResultSchema, failure, undefined, checkIns);
+      return await this.globalRead([...args, checkIns], attentionResultSchema, failure, true, checkIns);
     } catch (error) {
       if (!(error instanceof UnsupportedListFlag)) throw error;
     }
-    return this.run(homedir(), args, attentionResultSchema, failure);
+    return this.globalRead(args, attentionResultSchema, failure, true);
   }
 
   list(cwd: string, deliverable?: string) {
@@ -464,9 +507,11 @@ export class BoardCli {
     return this.run(cwd, ["goal", "list"], goalRepository, "Could not read the goals for this repository.");
   }
 
-  goalsAll() {
-    return this.run(homedir(), ["goal", "list", "--all"], allGoalListResultSchema.extend({ repositories: z.array(goalRepository) }),
-      "Could not read work board goals.");
+  goalsAll(allowPartial = false) {
+    return this.globalRead(["goal", "list", "--all"],
+      allowPartial ? partialReadSchema(goalRepository)
+        : allGoalListResultSchema.extend({ repositories: z.array(goalRepository) }),
+      "Could not read work board goals.", allowPartial);
   }
 
   show(cwd: string, deliverable: string) {

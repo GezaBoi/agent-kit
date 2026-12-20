@@ -8,6 +8,7 @@ import { useState, type ReactNode } from "react";
 import { View } from "react-native";
 import { repositoryKey } from "../shared/board";
 import { boardVersionsRpc } from "../shared/versions";
+import { BoardReadWarnings } from "./board-read-warnings";
 import { BoardActions } from "./actions";
 import { boardKey, boardReadError, errorText, useBoardList, useGoalList } from "./data";
 import { reviewWorkspaceFromParams, type ReviewWorkspace } from "./design-review";
@@ -56,6 +57,7 @@ export function BoardScreen(props: ScreenProps) {
     staleTime: 60_000,
   });
   const selected = catalog.data?.repositories.find((repo) => repo.repository_key === key);
+  const unavailable = catalog.data?.unavailableProjects?.filter((row) => !key || row.repositoryKey === key);
   // The poll timestamp advances question ages even when the data is unchanged.
   const now = catalog.dataUpdatedAt;
   const [width, setWidth] = useState(0);
@@ -76,12 +78,13 @@ export function BoardScreen(props: ScreenProps) {
           if (!key) void versions.refetch();
         }} loading={catalog.isFetching} error={boardReadError(catalog)} />}
       </View>
+      {!workspaceId && <BoardReadWarnings projects={unavailable} />}
       {workspaceId && key ? <WorkspaceProject host={host} workspaceId={workspaceId} expectedKey={key}
         compact={layout.compact || width < 720} />
         : selected ? <ProjectView key={key} repo={selected} now={now}
           refreshProject={async () => (await catalog.refetch({ throwOnError: true })).data}
           compact={layout.compact || width < 720} />
-        : key && catalog.data ? <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
+        : key && catalog.data ? !unavailable?.length && <Copy tone="muted">This repository is no longer on the work board. Choose a project above.</Copy>
         : catalog.data ? <Overview hostId={host.id} repositories={catalog.data.repositories}
           now={now} openProject={selectProject} versions={versions.data} />
         : catalog.isPending && <Copy tone="muted">Loading work board…</Copy>}

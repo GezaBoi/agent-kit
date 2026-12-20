@@ -383,7 +383,7 @@ def deliver_due(directory):
     inspect = cache(inspect_local)
     labels = cache(local_agent_labels)
     local_server = cache(lambda: paseo_json(['status', '--json'], env=local_environment()).get('serverId'))
-    for data in store.discovery(directory, on_error=lambda: None):
+    for data in store.discovery(directory, on_error=lambda _key: None):
         outside_due += sum(timestamp >= board_outside.date(wait['next_check_in_at'])
                            for item in data['items'].values() for _, wait in board_outside.pending(item))
         if not needs_worker(data, timestamp, days):

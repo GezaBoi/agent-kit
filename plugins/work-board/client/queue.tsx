@@ -34,6 +34,7 @@ import {
 } from "./queue-layout";
 import { globalQueueScope, useQueueSource } from "./queue-source";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
+import { BoardReadWarnings } from "./board-read-warnings";
 import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
@@ -291,6 +292,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
         ? <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6, paddingVertical: 2 }}>{chips}</ScrollView>
         : <View style={styles.row}>{chips}</View>)}
       {online && boardError && <Copy tone="warning">{errorText(boardError)}</Copy>}
+      <BoardReadWarnings projects={(tab === "answers" ? historyBoard.data ?? board.data : board.data)?.unavailableProjects} />
       {online && live.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
       {online && (boardReadError(approvals) || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
       {approved && <View accessibilityLiveRegion="polite">

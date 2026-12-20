@@ -2,6 +2,7 @@
 import concurrent.futures
 from contextlib import chdir
 from datetime import datetime, timedelta, timezone
+import errno
 import importlib.util
 import json
 import os
@@ -13,7 +14,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 
-from tools import weekly_usage
+from tools import friction_store, weekly_usage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -177,11 +178,37 @@ class FrictionTests(unittest.TestCase):
         expected = {f'run-{index}' for index in range(24)}
         self.assertEqual({row['id'] for row in item['occurrences']}, expected)
         paths=list(directory.glob('*.jsonl'))
+        self.assertEqual(paths, [directory/'alpha.jsonl'])
         events=[json.loads(x) for x in paths[0].read_text().splitlines()]
         self.assertEqual(len(events),24)
         self.assertEqual([event['item']['count'] for event in events], list(range(1, 25)))
         self.assertEqual({event['item']['occurrences'][-1]['id'] for event in events}, expected)
         self.assertEqual(paths[0].stat().st_mode & 0o777,0o600)
+    def test_create_recovers_when_a_concurrent_writer_publishes_the_file(self):
+        directory = (self.base/'friction').resolve()
+        path = directory/'alpha.jsonl'
+        pending = {'.directories', path.name}
+        real_open = os.open
+
+        def open_during_publication(name, flags, mode=0o777, *, dir_fd=None):
+            if name in pending and flags & os.O_CREAT:
+                # Reproduce the first create reporting ENOENT after a peer publishes the file.
+                pending.remove(name)
+                os.close(real_open(name, flags, mode, dir_fd=dir_fd))
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+            return real_open(name, flags, mode, dir_fd=dir_fd)
+
+        store = friction_store.Store(path, 'alpha')
+        with patch.object(os, 'open', side_effect=open_during_publication):
+            with self.subTest(file='.directories'):
+                self.assertEqual(friction_store.known_directories(directory, directory), [directory])
+                self.assertEqual((directory/'.directories').read_text().splitlines(),
+                                 [json.dumps(str(directory))])
+            with self.subTest(file=path.name):
+                store.add({'what': 'Queue blocked delivery', 'occurrence_id': 'started'})
+                self.assertEqual([row['id'] for row in store.items()[0]['occurrences']], ['started'])
+        self.assertFalse(pending)
+
     def test_table_import_preserves_cost_text_history_and_is_idempotent(self):
         table=self.base/'FRICTION.md'
         table.write_text('| # | First seen | What | Cost | Kind | Cause | Fix idea | Count | State |\n'

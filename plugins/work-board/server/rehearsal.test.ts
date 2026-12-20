@@ -11,6 +11,7 @@ import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenIn
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
+import { chatQuestions } from "../client/chat-question-data";
 import { submitOnModifiedEnter } from "../client/web-keyboard";
 import { boardFileRpc } from "../shared/file-preview";
 import { collectPages } from "../shared/pages";
@@ -26,7 +27,9 @@ import {
 } from "../client/queue-data";
 import { linkedDesignReview, openDesignReview, reviewWorkspaceFromParams } from "../client/design-review";
 import { liveCards } from "../client/live-questions";
+import { messageIdentity } from "./answer-delivery";
 import { BoardCli, runBoardProcess } from "./cli";
+import { registerBoardHandlers } from "./handlers";
 import contribute from "../index.server";
 import {
   boardActionRpc,
@@ -700,6 +703,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
 
   const messages: [string, string][] = [];
   const deliveryBehaviors: (string | undefined)[] = [];
+  const deliveryMessageIds: (string | undefined)[] = [];
   const sendFailures = new Set<string>();
   const hooks = {
     onRefresh: (_id: string) => {},
@@ -710,7 +714,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   };
   const directory = [
     { projectId: "project", projectRootPath: repo, projectKind: "git" },
-    { projectId: "foreign", projectRootPath: foreign, projectKind: "git" },
+    { projectId: "foreign", projectRootPath: foreign, projectKind: "git", projectDisplayName: "Foreign project" },
   ];
   const paseo = {
     agents: {
@@ -738,10 +742,11 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
             },
           };
         },
-        send: async (message: string, options?: { activeTurnBehavior?: string }) => {
+        send: async (message: string, options?: { activeTurnBehavior?: string; messageId?: string }) => {
           await hooks.onSend(id);
           messages.push([id, message]);
           deliveryBehaviors.push(options?.activeTurnBehavior);
+          deliveryMessageIds.push(options?.messageId);
           if (sendFailures.has(id)) throw new Error("Uncertain send acknowledgement");
         },
       }),
@@ -786,9 +791,65 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     const { recipients } = await rpc(boardPreviewRpc, preview);
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
-  return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, hooks, sendFailures, rpc, target, actionTarget,
+  const enableDurableAnswers = () => registerBoardHandlers(stub as unknown as PluginServerContext,
+    async (serverId) => serverId === "fixture");
+  return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
+    enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
 }
+
+test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
+  const f = await fixture(t);
+  const scope = { kind: "global" } as const;
+  const healthy = f.target.repositoryKey;
+  const { repository_key: damaged } = boardRepository.parse(f.cli(f.foreign, "list"));
+  const file = join(f.base, "state", "agent-kit", "board", damaged + ".json");
+  const original = await readFile(file, "utf8");
+
+  const saved = JSON.parse(original);
+  for (const corrupt of [
+    "{not valid JSON",
+    JSON.stringify({ ...saved, items: { bad: null } }),
+    JSON.stringify({ ...saved, repository: { ...saved.repository, project: 42 } }),
+    JSON.stringify({ ...saved, repository: { ...saved.repository, project: "\ud800" } }),
+  ]) {
+    await writeFile(file, corrupt);
+    for (const result of [
+      await f.rpc(boardListRpc, { scope }),
+      await f.rpc(boardListRpc, { scope, queue: true }),
+      await f.rpc(boardGoalListRpc, { scope }),
+    ]) {
+      assert.deepEqual(result.repositories.map((repo) => repo.repository_key), [healthy]);
+      assert.deepEqual(result.unavailableProjects, [{ repositoryKey: damaged, project: "Foreign project" }]);
+    }
+    await f.rpc(boardAttentionRpc, {});
+  }
+  await writeFile(file, "{not valid JSON");
+  assert.throws(() => f.cli(f.foreign, "list"));
+  assert.throws(() => f.cli(f.repo, "list", "--all"));
+
+  await writeFile(file, original);
+  const recovered = await f.rpc(boardListRpc, { scope });
+  assert.equal(recovered.repositories.length, 2);
+  assert.equal(recovered.unavailableProjects, undefined);
+
+  await writeFile(join(f.bin, "agent-kit"), [
+    "#!/bin/sh",
+    'unknown=""',
+    'for flag in "$@"; do',
+    '  case "$flag" in --allow-partial|--queue|--include-outside-check-ins) unknown="$unknown $flag";; esac',
+    'done',
+    'if [ -n "$unknown" ]; then',
+    '  printf "agent-kit board: error: unrecognized arguments:%s\\n" "$unknown" >&2',
+    '  exit 2',
+    'fi',
+    'exec "$WORK_BOARD_TEST_CLI" "$@"',
+    "",
+  ].join("\n"));
+  assert.equal((await f.rpc(boardListRpc, { scope, queue: true })).repositories.length, 2);
+  assert.equal((await f.rpc(boardGoalListRpc, { scope })).repositories.length, 2);
+  await f.rpc(boardAttentionRpc, {});
+});
 
 test("the rehearsal fixture stops its background reminder worker during teardown", async (t) => {
   const f = await fixture(t, true, "", true);
@@ -975,6 +1036,18 @@ if (JSON.stringify(args) === JSON.stringify(["auth", "token", "--hostname", "git
   }
   return { ...f, settings, review, endpoint, optIn, setPolicy, setGitHub, calls, reviewsPosted, listApprovals, queue, confirmation, request };
 }
+
+test("Queue still discovers healthy merge approvals when another board is corrupt", async (t) => {
+  const f = await approvalFixture(t);
+  const { repository_key: damaged } = boardRepository.parse(f.cli(f.foreign, "list"));
+  await writeFile(join(f.base, "state", "agent-kit", "board", damaged + ".json"), "{not valid JSON");
+  const { approvals, unavailable } = await f.listApprovals();
+  assert.equal(unavailable, true);
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].repositoryKey, f.target.repositoryKey);
+  assert.equal(approvals[0].head, oldHead);
+  assert.deepEqual(await f.reviewsPosted(), []);
+});
 
 for (const [mode, providers] of [
   ["Claude-only", ["claude", "claude"]],
@@ -1421,6 +1494,14 @@ for (const [mode, providers] of [
     assert.ok(projectQueue(deferred.repositories).later.some(({ headline }) => headline === "Work through a setup together"));
     await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
 
+    f.cli(f.repo, "waiting", "work", "--reason", "Review the updated setup", "--check-in", "2h");
+    const renewed = await f.rpc(boardShowRpc, f.target);
+    assert.equal(renewed.item.owner_wait?.since, input.waitSince);
+    assert.equal(renewed.item.owner_wait?.not_before_input, "2099-01-02");
+    await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
+    assert.equal(f.messages.length, 1);
+
+    f.cli(f.repo, "start", "work", "--next", "Prepare the next setup");
     f.cli(f.repo, "waiting", "work", "--reason", "Work through a different setup together");
     await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
     const fresh = await f.rpc(boardShowRpc, f.target);
@@ -1433,7 +1514,7 @@ for (const [mode, providers] of [
   });
 }
 
-test("standalone owner wait replacement during recipient verification prevents the old send", async (t) => {
+test("standalone owner wait renewal during recipient verification prevents the old send", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "waiting", "work", "--reason", "Start the original setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
@@ -1447,8 +1528,13 @@ test("standalone owner wait replacement during recipient verification prevents t
   const replaced = await f.rpc(boardDiscussionRpc, input);
   assert.equal(replaced.agentId, null);
   assert.equal(replaced.item.owner_wait?.reason, "Start the replacement setup");
+  assert.equal(replaced.item.owner_wait?.since, input.waitSince);
   assert.equal(replaced.item.delivery_receipts.at(-1)?.recipients[0].status, "not_sent");
   assert.equal(f.messages.length, 0);
+  const retry = await f.rpc(boardDiscussionRpc, { ...input, revision: replaced.item.updated_at });
+  assert.equal(retry.agentId, "parent");
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0][1], /Reason: "Start the replacement setup"/);
 });
 
 test("standalone owner wait reopens persisted pending and unconfirmed receipts without resending", async (t) => {
@@ -2052,6 +2138,64 @@ test("scoped reads and exact answer, claim and resume sends", async (t) => {
   }
 });
 
+test("chat shows only its owner's routed questions and delivers a single wake-up for each provider", async (t) => {
+  const f = await fixture(t);
+  f.enableDurableAnswers();
+  f.agents.get("lead")!.provider = "codex";
+  f.agents.get("reviewer")!.provider = "claude";
+  f.cli(f.repo, "add", "Claude work", "--deliverable", "claude-work", "--owner", "reviewer");
+  f.cli(f.repo, "ask", "work", "Codex decision?", "--id", "q-codex", "--by", "lead",
+    "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "ask", "claude-work", "Claude decision?", "--id", "q-claude", "--by", "reviewer",
+    "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "ask", "claude-work", "Answer elsewhere?", "--id", "q-elsewhere", "--by", "reviewer",
+    "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "ask", "work", "Later decision?", "--id", "q-later", "--by", "lead",
+    "--with-owner", "--not-before", "2099-01-01");
+  f.cli(f.foreign, "ask", "work", "Foreign decision?", "--id", "q-foreign", "--by", "foreign", "--with-owner");
+
+  const list = async () => (await f.rpc(boardListRpc, { scope: f.target.scope })).repositories[0].items;
+  const before = await list();
+  const codex = chatQuestions(before, "lead", new Set());
+  const claude = chatQuestions(before, "reviewer", new Set());
+  assert.deepEqual(codex.map(({ question }) => question.id), ["q-codex"]);
+  assert.deepEqual(claude.map(({ question }) => question.id).sort(), ["q-claude", "q-elsewhere"]);
+  assert.equal(chatQuestions(before, "foreign", new Set()).length, 0);
+  assert.equal(chatQuestions(before, "parent", new Set()).length, 0);
+
+  const wakes: string[] = [];
+  f.hooks.onSend = async (id) => {
+    const agent = f.agents.get(id)!;
+    assert.equal(agent.status, "closed");
+    agent.status = "idle";
+    wakes.push(id);
+  };
+  for (const [agentId, card] of [["lead", codex[0]], ["reviewer", claude.find(({ question }) => question.id === "q-claude")!]] as const) {
+    const { item } = (await f.rpc(boardShowRpc, { ...f.target, deliverable: card.item.deliverable }));
+    const preview = { ...f.target, deliverable: item.deliverable, revision: item.updated_at,
+      kind: "answer", questionId: card.question.id } as const;
+    const input = { ...preview, text: "Ship", confirmedRecipients: await f.confirmation(preview) };
+    const submit = () => f.rpc(boardActionRpc, input);
+    const outcomes = await Promise.allSettled([submit(), submit()]);
+    const successes = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
+    assert.equal(successes.length, 1);
+    const version = successes[0].item.questions.find(({ id }) => id === card.question.id)?.answer?.at;
+    assert.ok(version);
+    assert.equal(f.deliveryMessageIds.at(-1), messageIdentity(item.repository_key, item.deliverable, card.question.id, version));
+    assert.deepEqual(f.messages.filter(([id]) => id === agentId).map(([id]) => id), [agentId]);
+    assert.equal(f.agents.get(agentId)!.status, "idle");
+  }
+  assert.deepEqual(wakes, ["lead", "reviewer"]);
+  assert.deepEqual(f.deliveryBehaviors, ["queue", "queue"]);
+  assert.equal(chatQuestions(await list(), "lead", new Set()).length, 0);
+
+  f.cli(f.repo, "answer", "claude-work", "q-elsewhere", "--text", "Ship", "--by", "Casey");
+  const refreshed = chatQuestions(await list(), "reviewer", new Set(claude.map(({ key }) => key)));
+  assert.deepEqual(refreshed.map(({ question }) => [question.id, question.state]).sort(),
+    [["q-claude", "answered"], ["q-elsewhere", "answered"]]);
+  assert.equal(f.messages.length, 2);
+});
+
 test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "with-owner", "work", "q-rate");
@@ -2361,9 +2505,13 @@ test("scheduled-only goals show their activation and explicit next work stays vi
   assert.equal(hasCurrentWork(goal.deliverables[0]), false);
   assert.equal(goal.status, "scheduled");
   assert.equal(goal.activation_at, "2099-12-15T23:00:00.000000Z");
-  assert.match(goalStatusLabel(goal), /^Scheduled · /);
+  assert.equal(goalStatusLabel(goal), "Scheduled · from Wed 16 Dec 2099");
   const badge = await f.rpc(boardAttentionRpc, {});
   assert.deepEqual(badge, { workspaces: [], next_activation: "2099-12-15T23:00:00.000000Z" });
+  f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", `${date}T00:00`, "--question", "q-rate");
+  goal = await current();
+  assert.equal(goal.activation_at, "2099-12-15T23:00:00.000000Z");
+  assert.equal(goalStatusLabel(goal), "Scheduled · from Wed 16 Dec 2099 at 00:00");
   f.cli(f.repo, "start", "work", "--next", "Implement validation");
   f.cli(f.repo, "waiting", "work", "--reason", "Wait for review", "--not-before", date, "--question", "q-rate");
   goal = await current();
@@ -2392,7 +2540,7 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   const [original] = before.repositories[0].goals;
   f.cli(f.repo, "add", "Second delivery", "--goal", original.title, "--deliverable", "second");
   f.cli(f.repo, "waiting", "work", "--reason", "First review", "--question", "q-rate", "--not-before", "2099-12-16");
-  f.cli(f.repo, "waiting", "second", "--reason", "Second review", "--not-before", "2099-12-17");
+  f.cli(f.repo, "waiting", "second", "--reason", "Second delivery\nCheck the release notes.", "--not-before", "2099-12-17T00:00");
   f.cli(f.repo, "goal", "step", "add", original.id, "Ship second", "--deliverable", "second");
   const scoped = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
   const [group] = scoped.repositories[0].goals;
@@ -2408,11 +2556,16 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   assert.equal(goalLabel?.title, group.title);
   assert.equal(goalLabel?.goalId, group.id);
   assert.equal(goalLabel?.repositoryKey, repositoryKey);
-  assert.match(goalLabel?.status ?? "", /^Scheduled · .+ · 1 needs an owner$/);
+  assert.equal(goalLabel?.status, "Scheduled · 1 needs an owner");
   const { repositories } = await f.rpc(boardListRpc, { scope });
   const queue = projectQueue(repositories, labels);
   assert.ok(queue.later[0].title.includes(` · ${title} · Scheduled`));
-  assert.ok(queue.later[1].title.includes(" · Second delivery · Scheduled"));
+  assert.equal(queue.later[0].label, "from Wed 16 Dec");
+  assert.doesNotMatch(queue.later[0].title, /Dec|2099/);
+  assert.doesNotMatch(queue.later[1].title, /Second delivery/);
+  assert.equal(queue.later[1].headline, "Second delivery");
+  assert.equal(queue.later[1].details, "Check the release notes.");
+  assert.equal(queue.later[1].label, "from Thu 17 Dec at 00:00");
   assert.equal(goalStatusSummary(scoped.repositories), "Scheduled 1");
   assert.equal(goalStatusSummary([{ ...scoped.repositories[0], goals: [
     group, { ...group, status: "blocked" }, { ...group, status: "idle" },

@@ -1,6 +1,16 @@
 # Unreleased
 
+- Retry a transient file-creation error when concurrent friction writers initialize the directory index or project history.
+- Keep the original start date and replace the check-in when renewing a Work Board wait or blocker.
+- Keep healthy projects visible on the global Work Board and identify unreadable project boards.
+- Hide empty owner-attention counts, remove repeated text in Queue Later, and show scheduled dates with a time only when one was entered.
 - Let Work Board reads wait longer and retry quietly under load, and keep action failures tied to the action that failed.
+
+# 0.9.23
+
+- Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.
+- File owner decisions on Work Board and end the turn. Allow a blocking chat question only in an owner-started turn after filing the Board question.
+- Show answerable Work Board questions in the chats of agents assigned to the work on Paseo 0.22 and later.
 
 # 0.9.22
 

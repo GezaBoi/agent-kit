@@ -17,7 +17,8 @@ const receiptWarning = {
   not_sent: "The context was not sent, and the Work Board could not confirm that the delivery receipt was saved.",
 };
 
-type DiscussionProps = Pick<PluginScreenProps, "host" | "navigation"> & {
+type DiscussionProps = Pick<PluginScreenProps, "host"> & {
+  navigation?: Pick<NonNullable<PluginScreenProps["navigation"]>, "openAgent">;
   target: Target; item: BoardItem; disabled?: boolean;
 };
 
@@ -63,7 +64,7 @@ function BoardDiscussion({ target, item, subject, disabled, host, navigation, ch
       else if (receipt(updated)?.status === "unconfirmed") toast.error(unconfirmed);
       if (agentId) {
         try {
-          navigation?.openAgent({ agentId, serverId: host.id });
+          await navigation?.openAgent({ agentId, serverId: host.id });
         } catch {
           toast.show("The orchestrator’s chat could not open.", { variant: "warning" });
         }
