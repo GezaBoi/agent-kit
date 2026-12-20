@@ -1,5 +1,5 @@
 import { object } from './contract.ts';
-import type { JsonObject } from './contract.ts';
+import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import type { Sql } from './sql.ts';
 import { StoreError } from './store-error.ts';
@@ -11,7 +11,7 @@ export function personId(value: unknown): string | undefined {
   return typeof value === 'string' && personPattern.test(value) ? value : undefined;
 }
 
-export function questionPerson(value: unknown) {
+export function questionPerson(value: Json | undefined) {
   return object(value) && value.kind === 'person' ? personId(value.id) : undefined;
 }
 

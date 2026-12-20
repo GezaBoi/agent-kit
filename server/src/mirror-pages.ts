@@ -250,7 +250,8 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     const inbox = await store.mirrorEvents.inbox(viewer.org, viewer.id, request.query.before);
     const entries = inbox.entries.map(entry => {
       const feedback = object(entry.feedback) ? entry.feedback : null;
-      const pins = Array.isArray(feedback?.pins) ? feedback.pins.filter(isFeedbackPin) : [];
+      const pins = Array.isArray(feedback?.pins) ?
+        feedback.pins.flatMap(pin => isFeedbackPin(pin) ? [pin] : []) : [];
       const status = entry.intent === 'input' ? 'Available to requester' : ({
         delivered: 'Delivered to asking agent', pending: 'Awaiting local delivery',
         uncertain: 'Delivery uncertain', answered_locally: 'Answered locally', withdrawn: 'Withdrawn',

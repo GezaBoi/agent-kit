@@ -59,7 +59,9 @@ for (const backend of backends) {
         assert.doesNotMatch(JSON.stringify(bRead.board), /Changed in first project/);
         await assert.rejects(firstStore.mirrors.read(a, { token: second.grant.token }), /invalid_token/);
         await assert.rejects(secondStore.mirrors.read(b, { token: first.grant.token }), /invalid_token/);
-        await secondStore.mirrors.push(b, second.grant.token, { board: fixture(), machine: 'machine-beta', revision: 1 });
+        const competingSnapshot = { board: fixture(), machine: 'machine-beta', revision: 1 };
+        await assert.rejects(secondStore.mirrors.push(b, second.grant.token, competingSnapshot), /forbidden/);
+        await secondStore.mirrors.push(b, second.grant.token, { ...competingSnapshot, routingVersion: 2 });
         driver.stdin.write('conflict\n');
         assert.equal((await lines.next()).value, 'ok', failure);
         await firstStore.mirrorGrants.revoke(first.scope.org, first.person, first.grant.id);

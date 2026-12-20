@@ -89,8 +89,10 @@ for (const backend of backends) {
     const ownDecision = { ...decision, id: 'q-3', global_id: 'holder-id', decision_recipient_identity: identity(member),
       decision_authority: 'source_holder' };
     item.questions = [decision, input, ownDecision];
-    await store.mirrors.push(scope, grant.token, { board, machine: 'fixture', revision: 0,
-      routingVersion: 2, sourcePerson: member });
+    const snapshot = { board, machine: 'fixture', routingVersion: 2, sourcePerson: member };
+    const published = await store.mirrors.push(scope, grant.token, { ...snapshot, revision: 0 });
+    await assert.rejects(store.mirrors.push(scope, grant.token,
+      { ...snapshot, revision: published.revision, sourcePerson: other }), /forbidden/);
     assert.deepEqual(await store.mirrorEvents.decisionAuthority(scope, grant.token),
       { projectOwner: owner, sourceHolder: member });
     const submitDecision = (person: string, comment?: string) =>
