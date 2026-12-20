@@ -178,7 +178,7 @@ def project_orchestrator(repo, inspect, *, exclude=None):
 
 def orphan_notice(item, activities):
     issue = board_waits.ownership_issue(item, activities)
-    if not issue:
+    if issue not in ('archived', 'unassigned'):
         return None
     owner = item.get('owner') or ''
     key = f'{owner}/{issue}/'

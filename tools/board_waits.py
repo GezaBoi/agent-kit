@@ -129,7 +129,9 @@ def ownership_issue(item, activities):
     claim = (item.get('claim') or {}).get('by_identity') or {}
     if claim.get('kind') == 'agent' and claim.get('id') == owner:
         return None
-    # Runtime status and absence from the local record store are inconclusive.
-    if (activity := activities.get(owner)) and activity['archived']:
-        return 'archived'
+    if activity := activities.get(owner):
+        if activity['archived']:
+            return 'archived'
+        if activity.get('missing'):
+            return 'unknown'
     return None

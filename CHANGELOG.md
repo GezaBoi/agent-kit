@@ -1,6 +1,6 @@
 # Unreleased
 
-- Honor current owner claims and send each Work Board orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.
+- Honor current owner claims, flag missing local owners in the Work Board, and send each orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.
 - Retry a transient file-creation error when concurrent friction writers initialize the directory index or project history.
 - Keep the original start date and replace the check-in when renewing a Work Board wait or blocker.
 - Keep healthy projects visible on the global Work Board and identify unreadable project boards.

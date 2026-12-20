@@ -1530,19 +1530,40 @@ esac
     def test_reminders_keep_unclaimed_work_assigned_to_the_project_orchestrator(self):
         owner = 'project-orchestrator'
         self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
-        for status in ('running', 'closed', 'stopped', 'unknown', None):
+        for status in ('running', 'closed', 'stopped', 'unknown'):
             with self.subTest(status=status):
-                if status is None:
-                    record.unlink()
-                else:
-                    record = self.agent_record(owner, status=status, labels={'role': 'Orchestrator'},
-                                               cwd=str(self.repo), updatedAt='2020-01-01T00:00:00Z')
+                self.agent_record(owner, status=status, labels={'role': 'Orchestrator'},
+                                  cwd=str(self.repo), updatedAt='2020-01-01T00:00:00Z')
                 item = self.board('show', 'work')['item']
                 self.assertEqual(item['owner'], owner)
                 self.assertIsNone(item['claim'])
                 self.assertNotIn('needs_owner', item['derived'])
+                self.assertNotIn('needs_owner_count', self.board('goal', 'list')['goals'][0])
                 self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
                 self.assertFalse(self.sends.exists())
+
+    def test_missing_owner_is_visible_only_after_a_complete_local_scan(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        agents = Path(self.env['PASEO_HOME'])/'agents'
+        agents.parent.mkdir(exist_ok=True)
+        agents.touch()  # The configured store cannot be scanned as a directory.
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['owner'], 'lead-full')
+        self.assertNotIn('needs_owner', item['derived'])
+        self.assertNotIn('needs_owner_count', self.board('goal', 'list')['goals'][0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+
+        agents.unlink()
+        self.agent_record('project-orchestrator', status='idle', labels={'role': 'Orchestrator'})
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['owner'], 'lead-full')
+        self.assertEqual(item['derived']['needs_owner'], 'unknown')
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['needs_owner_count'], 1)
+        repositories = self.board('goal', 'list', '--all')['repositories']
+        self.assertEqual(repositories[0]['goals'][0]['needs_owner_count'], 1)
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
 
     def test_reminders_notify_archived_owners_orchestrator_once_across_activity(self):
         self.board('add', 'Work', '--deliverable', 'work')
