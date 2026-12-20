@@ -104,9 +104,7 @@ def ownership_issue(item, activities):
     owner = item.get('owner')
     if not owner:
         return 'unassigned'
-    if activity := activities.get(owner):
-        if activity['archived']:
-            return 'archived'
-        if activity['status'] in {'closed', 'stopped', 'unknown'}:
-            return activity['status']
+    # Runtime status and absence from the local record store are inconclusive.
+    if (activity := activities.get(owner)) and activity['archived']:
+        return 'archived'
     return None

@@ -1226,7 +1226,7 @@ def listing(items, repo, args, timestamp):
     matches = (item for key, item in items.items() if not args.deliverable or key == args.deliverable)
     viewer = args.viewer or repo['project_owner']
     queue = getattr(args, 'queue', False)
-    activities = {} if queue else read_agent_activity((item.get('owner') for item in items.values()), include_missing=True)
+    activities = {} if queue else read_agent_activity((item.get('owner') for item in items.values()))
     merged_wait = None if queue else board_lint.PullRequests(repo['cwd'], repo['repository_key'],
                                                             deadline=args.pr_read_deadline).merged_wait
     projected = (store.project_item(item, repo, timestamp, viewer, discover_design=args.all and not queue,
@@ -2046,8 +2046,7 @@ def main(argv=None):
             result = stale_report(directory, args, timestamp, configured_owner)
         elif reading_goals and args.all:
             boards = [store.migrate(data) for data in store.discovery(directory, configured_owner=configured_owner)]
-            activities = read_agent_activity((item.get('owner') for data in boards for item in data['items'].values()),
-                                             include_missing=True)
+            activities = read_agent_activity((item.get('owner') for data in boards for item in data['items'].values()))
             result = {'repositories': [goal_listing(data, data['repository'], args, timestamp, activities)
                                        for data in boards]}
         elif args.verb == 'list' and args.all:
@@ -2066,8 +2065,7 @@ def main(argv=None):
             args.viewer = args.viewer or repo['project_owner']
             if reading_goals:
                 data = store.local_goals(directory, repo, root, common)
-                activities = read_agent_activity((item.get('owner') for item in data['items'].values()),
-                                                 include_missing=True)
+                activities = read_agent_activity((item.get('owner') for item in data['items'].values()))
                 result = goal_listing(data, repo, args, timestamp, activities)
                 result['workspace_root'] = str(root)
             elif args.verb == 'reconcile-action':
@@ -2095,7 +2093,7 @@ def main(argv=None):
                     item = locate(items, deliverable)
                     merged_wait = board_lint.PullRequests(repo['cwd'], repo['repository_key'],
                                                           deadline=args.pr_read_deadline).merged_wait
-                    activities = read_agent_activity([item.get('owner')], include_missing=True)
+                    activities = read_agent_activity([item.get('owner')])
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer, merged_wait=merged_wait,
                                                          agent_activity=activities)}
             else:

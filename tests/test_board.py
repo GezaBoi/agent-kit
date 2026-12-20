@@ -1279,18 +1279,56 @@ esac
         item = self.board('waiting', 'work', '--for', 'partner', '--reason', 'Verify', '--check-in', '1d')['item']
         self.assertEqual(item['waiting_on_others'][0]['person_id'], person['id'])
 
-    def test_closed_owner_and_legacy_blocker_are_visible_in_goal_rollup(self):
+    def test_archived_owner_and_legacy_blocker_are_visible_in_goal_rollup(self):
         self.board('add', 'Work', '--deliverable', 'work')
         self.board('block', 'work', '--text', 'Wait for rollout')
-        rows = Path(self.env['PASEO_HOME'])/'agents'/'codex'
-        rows.mkdir(parents=True)
-        (rows/'lead-full.json').write_text(json.dumps({'id': 'lead-full', 'status': 'closed'}))
+        self.agent_record('lead-full', status='closed', archivedAt='2026-01-01T00:00:00Z')
         projected = self.board('show', 'work')['item']
-        self.assertEqual(projected['derived']['needs_owner'], 'closed')
+        self.assertEqual(projected['derived']['needs_owner'], 'archived')
         self.assertEqual(projected['derived']['wait_reasons'][0]['kind'], 'legacy')
         goal = self.board('goal', 'list')['goals'][0]
         self.assertEqual(goal['needs_owner_count'], 1)
         self.assertEqual(goal['waiting_reasons'][0]['count'], 1)
+
+    def test_reminders_keep_owners_with_inconclusive_paseo_activity(self):
+        owner = 'project-orchestrator'
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
+        for status in ('closed', 'stopped', 'unknown', None):
+            with self.subTest(status=status):
+                if status is None:
+                    record.unlink()
+                else:
+                    record = self.agent_record(owner, status=status, labels={'role': 'Orchestrator'},
+                                               cwd=str(self.repo), updatedAt='2020-01-01T00:00:00Z')
+                self.assertNotIn('needs_owner', self.board('show', 'work')['item']['derived'])
+                self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+                self.assertFalse(self.sends.exists())
+
+    def test_reminders_notify_archived_owners_orchestrator_once(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.agent_record('lead-full', status='closed', archivedAt='2026-01-01T00:00:00Z',
+                          labels={'role': 'Lead'})
+        self.agent_record('project-orchestrator', status='closed', labels={'role': 'Orchestrator'})
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertEqual(self.sends.read_text().splitlines(), [
+            'project-orchestrator\tWork Board work needs an owner. Assign an active agent to resume it.',
+        ])
+
+    def test_reminders_exclude_owner_from_parent_and_fallback_routing(self):
+        owner = 'project-orchestrator'
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
+        # Simulate inspect still reporting the owner as unarchived after the local record changed.
+        self.agent_record(owner, archivedAt='2026-01-01T00:00:00Z', labels={'role': 'Orchestrator'},
+                          cwd=str(self.repo))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+        self.env['BOARD_TEST_WATCHER_CWD'] = str(self.repo)
+        self.agent_record('reviewer-full', status='idle', labels={'role': 'Orchestrator'})
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertEqual(self.sends.read_text().splitlines(), [
+            'reviewer-full\tWork Board work needs an owner. Assign an active agent to resume it.',
+        ])
 
     def test_partial_dependency_does_not_send_a_ready_prompt(self):
         agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'

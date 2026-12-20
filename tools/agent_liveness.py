@@ -118,16 +118,15 @@ def read_record(path, identifier):
     }
 
 
-def read_agent_activity(identifiers, *, include_missing=False):
-    """Resolve exact IDs once across providers. Ambiguous and unreadable IDs are omitted."""
+def read_agent_activity(identifiers):
+    """Resolve exact IDs across providers, omitting missing, ambiguous and unreadable records."""
     identifiers = {identifier for identifier in identifiers if isinstance(identifier, str) and identifier}
     if not identifiers:
         return {}
     directory = agent_directory()
-    errors = []
     seen = set()
     result = {}
-    for root, _, files in os.walk(directory, onerror=errors.append):
+    for root, _, files in os.walk(directory):
         for name in files:
             path = Path(root)/name
             identifier = path.stem
@@ -140,7 +139,4 @@ def read_agent_activity(identifiers, *, include_missing=False):
             row = read_record(path, identifier)
             if row is not None:
                 result[identifier] = row
-    if include_missing and not errors and directory.is_dir():
-        for identifier in identifiers - seen:
-            result[identifier] = {'status': 'unknown', 'archived': False, 'last_activity_at': None}
     return result

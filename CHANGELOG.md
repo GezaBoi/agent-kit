@@ -1,3 +1,7 @@
+# Unreleased
+
+- Keep resumable Paseo agents assigned on Work Board and route orphan reminders to a different orchestrator.
+
 # 0.9.21
 
 - Give Work Board waits typed reasons, fallback check-ins and dependency wake-ups. Surface overdue outside check-ins as owner to-dos and show deliverables that need an owner.

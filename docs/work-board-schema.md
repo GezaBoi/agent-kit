@@ -21,6 +21,8 @@ Owner waits retain their `for` display label and can carry a `for_identity` refe
 
 Typed blockers carry a kind, interval and due date. A dependency names a local deliverable or a PR on the repository origin. Its saved resolution and delivery dates let the reminder worker retry notification after the dependency is satisfied. Legacy text-only blockers project a fallback reason and check-in. Item projections expose `wait_reasons` and `needs_owner`; goals expose their reason and ownership counts.
 
+An unfinished deliverable needs an owner when it is unassigned or its assigned owner's Paseo record is marked archived. A closed session is resumable and stopping a turn preserves the assignment. Unknown status and a missing local record provide too little evidence to infer that an agent is gone. Time since last activity does not change this rule. The reminder worker routes notices to an unarchived orchestrator in the owner's local parent chain or to a unique eligible orchestrator in the same repository. Both routes exclude the assigned owner.
+
 An outside person entry contains a display name and opaque ID. Contact details have no place in Board records or free text. The outside-answer shape reserves optional `answered_by`, `recorded_by`, and `source` with an opaque `message_ref`. The existing outside-answer command uses the recorded wait to establish the outside person and applies the answer to that wait alone.
 
 An owner follow-up advances an overdue outside wait by its saved interval and

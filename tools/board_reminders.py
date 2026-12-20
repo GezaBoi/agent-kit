@@ -75,7 +75,7 @@ def needs_worker(data, timestamp, days):
     if any(any(board_waits.pending(item)) or (days and any(candidate(item, q, timestamp, days)
            for q in item['questions'])) for item in items):
         return True
-    activities = read_agent_activity((item.get('owner') for item in items), include_missing=True)
+    activities = read_agent_activity((item.get('owner') for item in items))
     return any(orphan_notice(item, activities) for item in items)
 
 
@@ -119,7 +119,7 @@ def local_agent_labels(identifier):
     return labels if isinstance(labels, dict) else {}
 
 
-def orchestrator(owner, inspect, agent_labels, local_server):
+def orchestrator(owner, inspect, agent_labels, local_server, *, exclude=None):
     visited = set()
     while owner and owner not in visited and len(visited) < 12:
         visited.add(owner)
@@ -129,7 +129,8 @@ def orchestrator(owner, inspect, agent_labels, local_server):
         labels = agent_labels(owner)
         if labels is None:
             break
-        if not notifications.archived(record) and store.text(labels.get('role')).casefold() in ORCHESTRATORS:
+        if (owner != exclude and not notifications.archived(record)
+                and store.text(labels.get('role')).casefold() in ORCHESTRATORS):
             return owner
         if (parent_server := labels.get('paseo.parent-server-id')) and parent_server != local_server():
             return None
@@ -148,13 +149,15 @@ def send(recipient, message, cwd):
         return 'unconfirmed'
 
 
-def project_orchestrator(repo, inspect):
+def project_orchestrator(repo, inspect, *, exclude=None):
     """Fall back only to a unique, verified orchestrator in the same checkout."""
     candidates = []
     records = list(islice(agent_directory().glob('*/*.json'), 257))
     if len(records) > 256:
         return None
     for path in records:
+        if path.stem == exclude:
+            continue
         record = raw_record(path, path.stem) or {}
         labels = record.get('labels')
         if not isinstance(labels, dict) or store.text(labels.get('role')).casefold() not in ORCHESTRATORS:
@@ -178,7 +181,7 @@ def orphan_notice(item, activities):
 
 
 def notify_orphan(directory, repo, path, item, key, recipient):
-    if not recipient:
+    if not recipient or recipient == notifications.agent_id(item.get('owner')):
         return False
     root, common = path
     slug = item['deliverable']
@@ -404,11 +407,10 @@ def deliver_due(directory):
             except (OSError, ValueError, AttributeError, ZoneInfoNotFoundError, TypeError):
                 pass
         merged_dependency = poll_pr_dependency(directory, repo, (root, common), data)
-        fallback = cache(lambda: project_orchestrator(repo, inspect))
+        fallback = cache(lambda exclude=None: project_orchestrator(repo, inspect, exclude=exclude))
         owners = [item.get('owner') for item in data['items'].values()]
         watchers = [row.get('watcher') for item in data['items'].values() for row in item['blockers']]
-        activities = read_agent_activity([*owners, *(notifications.agent_id(watcher) for watcher in watchers)],
-                                         include_missing=True)
+        activities = read_agent_activity([*owners, *(notifications.agent_id(watcher) for watcher in watchers)])
 
         def route(owner, watcher):
             assigned = notifications.agent_id(owner)
@@ -421,8 +423,9 @@ def deliver_due(directory):
         for item in data['items'].values():
             deliverable = item['deliverable']
             if notice := orphan_notice(item, activities):
-                recipient = orchestrator(notifications.agent_id(item.get('owner')), inspect, labels, local_server)
-                check_ins += notify_orphan(directory, repo, (root, common), item, notice, recipient or fallback())
+                owner = notifications.agent_id(item.get('owner'))
+                recipient = orchestrator(owner, inspect, labels, local_server, exclude=owner) or fallback(owner)
+                check_ins += notify_orphan(directory, repo, (root, common), item, notice, recipient)
             for kind, row in board_waits.pending(item):
                 due = board_waits.check_in_at(row, item)
                 target = data['items'].get(row.get('depends_on'))
