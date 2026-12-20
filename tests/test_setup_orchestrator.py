@@ -181,6 +181,11 @@ class SetupOrchestratorTests(unittest.TestCase):
         claude_rules = str(self.control / 'CLAUDE.md')
         self.assertEqual(by_path[claude_rules]['source'], 'kit-default')
         self.assertRegex(by_path[str(rules)]['sha256'], r'^[0-9a-f]{64}$')
+        current_plan = self.call(*args, '--plan')
+        result = self.call(*args, '--apply', current_plan['plan_id'])
+        self.assertIn('Never call a blocking question tool', result['kickoff'])
+        self.assertIn('file the Board question first', result['kickoff'])
+        self.assertEqual(rules.read_text(), content + 'Changed after preview.\n')
 
     def test_transfer_rejects_instruction_symlink_added_after_preview(self):
         self.scaffold()
