@@ -1,5 +1,6 @@
 # Unreleased
 
+- Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.
 - Show answerable Work Board questions in the chats of agents assigned to the work on Paseo 0.22 and later.
 
 # 0.9.22
