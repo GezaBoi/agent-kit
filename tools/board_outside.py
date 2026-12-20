@@ -47,12 +47,15 @@ def start(row, person, seconds, reason, stamp, repository_key):
 
     if not valid_person_name(person):
         raise ValueError('outside person requires a display name without contact details')
-    previous = row.get('outside_wait') or {}
-    legacy = (previous.get('person', '').casefold() == person.casefold()
-              and (previous.get('legacy_person') or not previous.get('person_id')))
+    previous = active(row)
+    same_person = previous and previous['person'].casefold() == person.casefold()
+    legacy = same_person and (previous.get('legacy_person') or not previous.get('person_id'))
     row['outside_wait'] = {'person': person, 'person_id': outside_person_id(person, repository_key),
-                           'reason': reason, 'since': stamp, 'interval_seconds': seconds,
+                           'reason': reason, 'since': previous['since'] if same_person else stamp,
+                           'interval_seconds': seconds,
                            'next_check_in_at': iso(datetime.fromisoformat(stamp) + timedelta(seconds=seconds))}
+    if same_person and 'last_check_in' in previous:
+        row['outside_wait']['last_check_in'] = previous['last_check_in']
     if legacy:
         row['outside_wait']['legacy_person'] = True
     if 'id' in row:

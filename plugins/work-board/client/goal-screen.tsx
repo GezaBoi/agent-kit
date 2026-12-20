@@ -6,7 +6,7 @@ import { boardGoalLeadRpc, repositoryKey, slug, type BoardGoal, type BoardScope,
 import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { BoardActions, QuestionCard } from "./actions";
-import { errorText, goalKey, useGoalList } from "./data";
+import { boardReadError, errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
@@ -16,6 +16,7 @@ import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
 import { StandaloneWait } from "./owner-wait-action";
 import { boardRefreshMs } from "./scope";
+import { BoardReadWarnings } from "./board-read-warnings";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useAppearance, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
 import { DeliverableView, scopedTarget } from "./views";
@@ -63,9 +64,10 @@ function GoalContent({ params, host, navigation, open }: Props) {
         press={() => open(deliverable ? parent : scope.kind === "workspace" ? { workspaceId: scope.workspaceId } : {})} />
       {repo && goal && !deliverable && <LeadChat repo={repo} goal={goal} scope={scope} host={host} navigation={navigation} />}
     </View>
-    {list.isError && <Copy tone="warning">{errorText(list.error)}</Copy>}
+    {boardReadError(list) && <Copy tone="warning">{errorText(list.error)}</Copy>}
     {list.isPending && <Copy tone="muted">Loading goals…</Copy>}
-    {list.data && !repo && <Copy tone="muted">This repository is no longer on the work board.</Copy>}
+    <BoardReadWarnings projects={list.data?.unavailableProjects} />
+    {list.data && !repo && !list.data.unavailableProjects?.length && <Copy tone="muted">This repository is no longer on the work board.</Copy>}
     {repo && params.goalId && !goal && <Copy tone="muted">This goal is no longer on the board.</Copy>}
     {repo && goal && (deliverable
       ? item ? <DeliverableView key={item.deliverable} repo={repo} item={item}
@@ -192,10 +194,10 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           }).length}</Copy>
           <Copy tone="muted">{progress.total ? "steps underway" : "deliverables underway"}</Copy>
         </View>
-        <View style={{ ...styles.stack, flex: 1 }}>
-          <Copy heading="item" tone={asks.length ? "warning" : "normal"}>{asks.length}</Copy>
-          <Copy tone={asks.length ? "warning" : "muted"}>needs you</Copy>
-        </View>
+        {asks.length > 0 && <View style={{ ...styles.stack, flex: 1 }}>
+          <Copy heading="item" tone="warning">{asks.length}</Copy>
+          <Copy tone="warning">needs you</Copy>
+        </View>}
       </View>
       {readyToClose(goal) && <Copy tone="success">All steps and deliverables are finished. The owner or orchestrator can record closure.</Copy>}
     </View>

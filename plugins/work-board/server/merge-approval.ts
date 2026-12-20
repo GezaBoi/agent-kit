@@ -101,7 +101,7 @@ export class MergeApprovalGitHub {
       } catch {
         throw new Error(unavailableGitHub);
       }
-    });
+    }, "read");
   }
 
   private static async run(env: NodeJS.ProcessEnv, args: string[], maxBuffer = 8 * 1024 * 1024) {
@@ -128,7 +128,7 @@ export class MergeApprovalGitHub {
       const repo = await this.api(repoSchema, `repos/${repository}`);
       if (repo.full_name.toLowerCase() !== repository) throw new Error(unavailableGitHub);
       return repo.default_branch;
-    });
+    }, "read");
   }
 
   private async candidate(pr: Pull, policy: Policy, base: string) {
@@ -176,14 +176,14 @@ export class MergeApprovalGitHub {
       const current = await this.inspectCandidate(pr, policy, base);
       return current && !current.approved && !current.reserved
         && !this.attempts.has(mergeApprovalKey(current.target)) ? current.target : null;
-    });
+    }, "read");
   }
 
   approvalPending(pr: Pull, policy: Policy, base: string) {
     return runBoardProcess(async () => {
       const current = await this.inspectCandidate(pr, policy, base);
       return current !== null && !current.approved;
-    });
+    }, "read");
   }
 
   private async postReview(pr: ReviewTarget) {

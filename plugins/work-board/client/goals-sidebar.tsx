@@ -5,7 +5,7 @@ import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import type { FileTarget } from "../shared/file-preview";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { discussionReceipt, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
-import { errorText, useGoalList } from "./data";
+import { boardReadError, errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, goalStatusLabel, sinceLabel, type GoalAsk } from "./goal-data";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
 import { ProjectAgents } from "./project-agents";
@@ -42,7 +42,7 @@ export function GoalRow({ theme, repo, goal, asks, open, scope }: {
   const { colors } = theme;
   const progress = goalProgress(goal, asks);
   const muted = goal.status === "idle" || goal.status === "scheduled" || goal.status === "done";
-  const pointer = `${asks.length} needs you`;
+  const pointer = asks.length ? `${asks.length} needs you` : "";
   const summary = goal.status === "waiting_on_owner" && asks.length ? "" : goalStatusLabel(goal);
   const counts = progress.total ? `${progress.done} of ${progress.total} steps done` : "";
   const files = { scope, repositoryKey: repo.repository_key, goalId: goal.id };
@@ -189,12 +189,15 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
     {project && walkthrough && <ProjectWalkthrough key={`${walkthrough.host.id}/${project.repository_key}/${project.projectId}`}
       {...walkthrough} repo={project} compact={layout.compact}
       refreshProject={async () => (await list.refetch({ throwOnError: true })).data} />}
-    {list.isError && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
+    {boardReadError(list) && <RowText theme={theme} text={errorText(list.error)} warning lines={3} />}
+    {list.data?.unavailableProjects?.map(({ repositoryKey: key, project: name }) => (
+      <RowText key={key} theme={theme} text={`Could not read the work board for ${name}.`} warning lines={0} />
+    ))}
     {list.isPending && <RowText theme={theme} text="Loading goals…" small muted />}
     {list.data && <>
       <View style={{ gap: 5 }}>
         <Text accessibilityRole="header" style={{ color: theme.colors.statusWarning, fontWeight: "700",
-          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you ({model.waiting.length})</Text>
+          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you{model.waiting.length ? ` (${model.waiting.length})` : ""}</Text>
         {model.waiting.length > 0 && <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 7, overflow: "hidden" }}>
           {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal}
             compact={layout.compact} scope={scope} inline={Boolean(walkthrough)} />)}
@@ -204,7 +207,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
         ...row, title: `${repo.project} · ${boardLinkLabels(item.title)}`, target: itemFileTarget(item, scope),
         open: () => openGoal({ repositoryKey: repo.repository_key, goalId: goal.id, deliverable: item.deliverable }),
       }))} />
-      {!model.groups.length && <RowText theme={theme} text="No open goals." small muted />}
+      {!model.groups.length && !list.data.unavailableProjects?.length && <RowText theme={theme} text="No open goals." small muted />}
       {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
         group={group} theme={theme} open={openGoal} scope={scope} />)}
       {model.recent.length > 0 && <View style={{ gap: 4 }}>

@@ -7,6 +7,8 @@ import { useBoardQuery } from "./query";
 import { boardRefreshDelay, earliestActivation, itemActivationTimes } from "./refresh";
 import { boardRefreshMs } from "./scope";
 
+export { boardReadError, errorText } from "./query-recovery";
+
 export type BoardList = output<typeof boardListRpc.output>;
 export type Repository = BoardList["repositories"][number];
 export type QueueWorkspace = NonNullable<BoardList["workspaces"]>[number];
@@ -65,8 +67,4 @@ export function updateBoardItem(cache: QueryClient, hostId: string, item: BoardI
       } : repo),
     }
   ));
-}
-
-export function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "The board request failed.";
 }

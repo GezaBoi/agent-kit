@@ -662,6 +662,12 @@ takes precedence and requires no running deliverables. Reopen an explicitly clos
 starting or moving its deliverables, or adding work to it. Reopening retains
 earlier closure records.
 
+The global Work Board keeps healthy projects visible when a project board
+cannot be read. The warning identifies the project when its Paseo checkout
+can be verified. For the same behavior on the command line, use
+`board list --all --allow-partial` or `board goal list --all --allow-partial`.
+With `--json`, these commands report affected repositories in `repository_errors`.
+
 ### Writing for the Work Board
 
 - Give goals two to four short About points covering the outcome, why it matters,
@@ -817,6 +823,17 @@ Completed dependencies put the item back in the ready state and queue an
 orchestrator check-in. When an interval is omitted, the Board uses 24 hours
 and reports the default in lint.
 
+Run `board waiting` again for the same recipient and linked question or PR to
+update the reason or check-in while keeping the original start date and any
+scheduled activation. Pass `--not-before` to change the activation, or use
+`board start` before recording a new wait.
+When guarding `board done` or `board defer` with `--if-owner-wait-since`, include
+`--if-updated-at` from the same board read so the command detects a renewal.
+Run `board block` again with the same wait kind and dependency, PR, or
+unlinked reason to replace that blocker's check-in and retain its start date.
+For both commands, the new interval starts at the time of the update or the
+scheduled start, whichever is later.
+
 Add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` to
 `board waiting` or `board ask` when the owner names an earliest date or time.
 A date alone starts at local midnight. Set `[work_board].owner_timezone` to
@@ -824,8 +841,9 @@ an IANA time zone in the project overlay or in `machine.toml`. The project takes
 precedence and the default is `Europe/Berlin`. During a daylight-saving overlap
 the first occurrence is used. A time in a daylight-saving gap is rejected.
 JSON records the UTC `not_before` and the original `not_before_input`.
-Work Board shows scheduled entries in **Later**. They enter attention counts and
-the `/o` agenda at activation if otherwise eligible. Linked waits and unanswered
+Work Board shows scheduled entries in **Later** with a “from” date. It shows an
+explicitly entered time, including midnight. Scheduled entries enter attention
+counts and the `/o` agenda at activation if otherwise eligible. Linked waits and unanswered
 questions activate at the later of their two dates. A goal with only scheduled
 deliverables skips stale escalation until activation. Remaining goal steps and
 independent deliverable work, including explicit next actions, retain normal
