@@ -45,27 +45,35 @@ PY
 
 paseo daemon run --home "$PASEO_HOME" >"$scratch/daemon.log" 2>&1 &
 daemon_pid=$!
-for attempt in $(seq 1 50); do
-    if paseo plugin ls work-board --home "$PASEO_HOME" --json >"$scratch/plugin.json" 2>/dev/null; then
-        break
-    fi
-    if ! kill -0 "$daemon_pid" 2>/dev/null; then
-        cat "$scratch/daemon.log" >&2
-        exit 1
-    fi
-    sleep 0.3
-done
-if ! paseo plugin reload work-board --home "$PASEO_HOME" --json; then
-    cat "$scratch/plugin.json" "$scratch/daemon.log" >&2
-    exit 1
-fi
-paseo plugin ls work-board --home "$PASEO_HOME" --json >"$scratch/plugin.json"
-python3 - "$scratch/plugin.json" <<'PY'
+
+plugin_status() {
+    python3 - "$scratch/plugin.json" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 result = json.loads(Path(sys.argv[1]).read_text())
-assert isinstance(result, list) and len(result) == 1 and result[0]['status'] == 'running', result
+print(result[0]['status'])
 PY
+}
+
+require_running() {
+    for attempt in $(seq 1 50); do
+        if paseo plugin ls work-board --home "$PASEO_HOME" --json >"$scratch/plugin.json" 2>/dev/null; then
+            case "$(plugin_status)" in
+                running) return 0 ;;
+                failed) break ;;
+            esac
+        fi
+        kill -0 "$daemon_pid" 2>/dev/null || break
+        sleep 0.3
+    done
+    printf 'Work Board did not reach running status %s.\n' "$1" >&2
+    cat "$scratch/plugin.json" "$scratch/daemon.log" >&2
+    return 1
+}
+
+require_running 'after startup'
+paseo plugin reload work-board --home "$PASEO_HOME" --json
+require_running 'after reload'
 test ! -e "$plugin/node_modules"
