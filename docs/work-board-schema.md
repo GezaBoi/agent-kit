@@ -23,7 +23,7 @@ Typed blockers carry a kind, interval and due date. A dependency names a local d
 
 An unfinished deliverable needs an owner when it is unassigned or its assigned owner's Paseo record is marked archived. A current claim recorded under the assigned agent's identity confirms ownership until the claim is cleared. A closed session is resumable and stopping a turn preserves the assignment. Unknown status and a missing local record provide too little evidence to infer that an agent is gone.
 
-The reminder worker routes notices to an unarchived orchestrator in the same repository. It prefers the owner's local parent chain and falls back to a unique eligible repository orchestrator. Both routes exclude the assigned owner. The saved notice key uses the owner and reason, so activity timestamps alone cannot rearm the notice.
+The reminder worker routes notices to an unarchived orchestrator in the same repository. It prefers the owner's local parent chain and falls back to a unique eligible repository orchestrator. Both routes exclude the assigned owner. The saved notice key uses the owner and reason, so activity timestamps alone cannot rearm the notice. All automated Work Board reminders are sent without a Paseo source agent ID, regardless of which agent starts the worker or runs the reminder command.
 
 An outside person entry contains a display name and opaque ID. Contact details have no place in Board records or free text. The outside-answer shape reserves optional `answered_by`, `recorded_by`, and `source` with an opaque `message_ref`. The existing outside-answer command uses the recorded wait to establish the outside person and applies the answer to that wait alone.
 

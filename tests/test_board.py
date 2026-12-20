@@ -33,6 +33,7 @@ class BoardTest(unittest.TestCase):
         paseo.write_text("""#!/bin/sh
 if [ "$1" = send ]; then
   [ "$4" = --behavior ] && [ "$5" = queue ] && [ "$6" = --no-wait ] || exit 99
+  printf '%s\n' "${PASEO_AGENT_ID-unattributed}" >> "$BOARD_TEST_SENDERS"
   printf '%s\t%s\n' "$2" "$3" >> "$BOARD_TEST_SENDS"
   exit 0
 fi
@@ -51,6 +52,8 @@ esac
 """)
         self.sends = self.base/'sends'
         self.env['BOARD_TEST_SENDS'] = str(self.sends)
+        self.senders = self.base/'senders'
+        self.env['BOARD_TEST_SENDERS'] = str(self.senders)
         paseo.chmod(0o700)
         self.repo = self.make_repo('repo')
         self.env['BOARD_TEST_AGENT_CWD'] = str(self.repo)
@@ -1245,8 +1248,10 @@ esac
                                              '--depends-on', 'dependent', '--reason', 'Wait for result'))
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.board('done', 'dependency')
-        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        foreign = {**self.env, 'PASEO_AGENT_ID': 'foreign-orchestrator'}
+        self.assertEqual(self.board('reminders', env=foreign)['check_ins_queued'], 1)
         sends = self.wait_for_sends(1)
+        self.assertEqual(self.senders.read_text().splitlines(), ['unattributed'])
         self.assertIn('project-orchestrator\t', sends[0])
         self.assertIn('dependent is ready after dependency completed', sends[0])
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
@@ -1379,8 +1384,10 @@ esac
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.assertEqual(self.board('show', 'work')['item']['status'], 'blocked')
         self.addCleanup(self.board, 'reminders', '--stop-for', self.env['PASEO_HOME'])
-        self.board('done', 'second', env={**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'})
+        self.board('done', 'second', env={**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1',
+                                          'PASEO_AGENT_ID': 'foreign-orchestrator'})
         self.assertIn('work is ready after second completed', self.wait_for_sends(1)[0])
+        self.assertEqual(self.senders.read_text().splitlines(), ['unattributed'])
 
     def test_completed_dependency_does_not_announce_readiness_during_owner_wait(self):
         self.agent_record('lead-full', status='idle')

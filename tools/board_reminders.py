@@ -94,7 +94,9 @@ def lock(directory, name, *, blocking=False):
 
 
 def local_environment():
-    return {key: value for key, value in os.environ.items() if key != 'PASEO_HOST'}
+    # Paseo send uses PASEO_AGENT_ID as the source agent. Reminder delivery is
+    # a system action, including when a worker was started by another project.
+    return {key: value for key, value in os.environ.items() if key not in ('PASEO_HOST', 'PASEO_AGENT_ID')}
 
 
 def inspect_local(identifier):
