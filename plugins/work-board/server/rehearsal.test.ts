@@ -425,14 +425,14 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "check", "flag", "running", "findings", "--note", "Review running");
   const refreshed = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
   const updated = goalOverview(refreshed.repositories, Date.now());
-  assert.deepEqual(updated.waiting.map(({ text }) => text), ["Approve the release notes", "Foreign ask"]);
+  assert.deepEqual(updated.waiting.map(({ text }) => text), ["Approve the release notes", "Review the sketch", "Foreign ask"]);
   const reviewed = updated.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(reviewed.goal.status, "active");
   assert.equal(reviewed.goal.live_running_status, "in_review");
   const reviewedSummary = goalStatusLabel(reviewed.goal).split(" · ");
   assert.ok(reviewedSummary.includes("1 waiting on Vendor"));
   assert.ok(reviewedSummary.includes("1 waiting on Casey"));
-  assert.equal(reviewed.asks.length, 1);
+  assert.equal(reviewed.asks.length, 2);
 
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
     updated_at: new Date(now).toISOString(), deliverables: [], owner_waits: [], wait_since: null };
@@ -1341,6 +1341,39 @@ test("Queue puts linked owner decisions first and separates questions being chec
   const updatedLive = queueSourceModel(board, { ...directory, cards: [] });
   assert.equal(updatedLive.projection, first.projection);
   assert.equal(updatedLive.attention.waiting, 1);
+});
+
+test("workspace badge, Queue and Goals count the same open owner requests", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "waiting", "work", "--question", "q-rate", "--reason", "Decide rollout policy");
+  f.cli(f.repo, "ask", "work", "Do we still need this?", "--id", "q-withdrawn", "--by", "reviewer");
+  f.cli(f.repo, "with-owner", "work", "q-withdrawn");
+  f.cli(f.repo, "withdraw", "work", "q-withdrawn", "--reason", "Question replaced by a release note");
+
+  f.cli(f.linked, "add", "Design", "--deliverable", "design", "--goal-id", "release");
+  f.cli(f.linked, "waiting", "design", "--reason", "Review the design");
+  f.cli(f.linked, "claim", "design", "--by", "lead");
+  f.cli(f.linked, "add", "Changelog", "--deliverable", "changelog", "--goal-id", "release");
+  f.cli(f.linked, "waiting", "changelog", "--reason", "Review the changelog");
+  f.cli(f.linked, "start", "changelog", "--next", "Finish the notes");
+
+  const board = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
+  const { boardCards, attention } = queueSourceModel(board, { cards: [], complete: true });
+  const { repositories } = await f.rpc(boardGoalListRpc, { scope: { kind: "global" } });
+  const goals = goalOverview(repositories, Date.now());
+  const release = goals.groups.flatMap(({ rows }) => rows).find(({ goal }) => goal.id === "release")!;
+
+  assert.deepEqual(boardCards.map((card) => card.kind === "question" ? card.question.id : card.item.deliverable),
+    ["q-rate", "design"]);
+  assert.deepEqual(release.asks.map(({ question, item }) => question?.id ?? item.deliverable), ["q-rate", "design"]);
+  assert.equal(attention.byWorkspace.get("linked"), 2);
+  assert.equal(attention.waiting, 2);
+  assert.equal(attention.projects.find(({ key }) => key === f.target.repositoryKey)?.waiting, 2);
+  assert.equal(goals.waiting.length, 2);
 });
 
 test("offline Queue keeps cached standalone waits without stale live requests or false empty states", async (t) => {

@@ -1,3 +1,7 @@
+# Unreleased
+
+- Keep Work Board workspace badges and goal counts in sync for owner requests, including requests from claimed work.
+
 # 0.9.24
 
 - Honor current owner claims, flag missing local owners in the Work Board, and send each orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.

@@ -2,6 +2,9 @@ import { linkedOwnerRequest, type BoardItem } from "../shared/board";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 
 type Question = BoardItem["questions"][number];
+type OwnerRequest = { text: string; since: string } & (
+  { question: Question } | { question: null; wait: NonNullable<BoardItem["owner_wait"]> }
+);
 const waitingWarningMs = 2 * 60 * 60_000;
 
 export function projectItems(items: BoardItem[]) {
@@ -23,8 +26,7 @@ export function questionState(question: Question, now: number, followedUp = fals
 }
 
 export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state, derived, agent_check, outside_wait }) =>
-    state === "with_owner" && !outside_wait && !derived?.scheduled && agent_check?.state !== "checking");
+  return item.questions.filter((question) => question.state === "with_owner" && decisionOpen(question));
 }
 
 export function visibleOwnerWait(item: BoardItem) {
@@ -42,19 +44,21 @@ export function activeDeliverableWait(item: BoardItem) {
   return linked && !item.questions.some((question) => question.id === linked && decisionOpen(question)) ? null : wait;
 }
 
-export function ownerRequests(item: BoardItem) {
-  const requests: { question: Question | null; text: string; since: string }[] = [];
-  if (item.status === "done") return requests;
-  for (const question of ownerQuestions(item)) {
-    requests.push({ question, text: question.text, since: ownerQuestionSince(question) });
-  }
+export function ownerRequests(item: BoardItem): OwnerRequest[] {
+  if (item.status === "done") return [];
+  const requests: OwnerRequest[] = ownerQuestions(item).map((question) => ({
+    question, text: question.text, since: ownerQuestionSince(question),
+  }));
   const wait = activeDeliverableWait(item);
-  if (!wait || item.claim || !item.derived.waiting_on_you) return requests;
+  if (!wait || !item.derived.waiting_on_you) return requests;
+  const since = activeSince(wait.since, wait.derived?.activation_at);
   const linked = wait.question_id ?? wait.derived?.linked_question_id;
-  if (linked && requests.some(({ question }) => question?.id === linked)) return requests;
-  if (wait.question_id && !linkedOwnerRequest(item, wait.question_id)) return requests;
-  const question = linked ? item.questions.find(({ id }) => id === linked) ?? null : null;
-  requests.push({ question, text: question?.text ?? wait.reason, since: activeSince(wait.since, wait.derived?.activation_at) });
+  if (!linked) {
+    requests.push({ question: null, wait, text: wait.reason, since });
+  } else if (linkedOwnerRequest(item, linked) && !requests.some(({ question }) => question?.id === linked)) {
+    const question = item.questions.find(({ id }) => id === linked);
+    if (question) requests.push({ question, text: question.text, since });
+  }
   return requests;
 }
 
