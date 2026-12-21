@@ -17,6 +17,8 @@ For guided setup owner consent, follow these steps:
 
 Preserve restart behavior and the manual detector fallback. Never invent a board URL when none is available.
 
+For a message containing only `/o` or `/o` with a goal or deliverable argument, follow the `o` skill. If the host did not expand the slash command, read `core/skills/o/SKILL.md` from the installed Agent Kit checkout. The Work Board button sends the same command. Cover one item per turn and end the turn with the filed Board question reference. Keep blocking question tools out of the walk-through.
+
 Send the CLI answer and ID once to the asker or their Lead. Record unanswered owner decisions with `board answer --by "PROJECT OWNER"`. Ask again with `board ask --follow-up q-N` or close the answered question with `board resolve --note`. Update changed next actions with `board next --next`.
 
 In `board ask`, write one plain-language decision in `--headline` and two or three lettered points `(a)`, `(b)`, `(c)` in the body. Explain what you need from the owner and why. Put technical references in the background. Use `--recommend-choice N`, `--choice-consequence N=TEXT` and `--choice-requires-note N` where they help the owner decide. Use `board answer --other TEXT` for off-list decisions. For an agent check, run `board confirm` if still needed or `board resolve --note`.

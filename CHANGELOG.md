@@ -3,6 +3,7 @@
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
 - Show active workers, recorded prerequisites and the next milestone on Work Board goals. Group completed goals for owner review and let owners close or reopen them from Work Board.
 - Keep owner attention consistent across Queue, Goals and workspace badges. Show when a recorded Next action is stale, refers to a shipped release or awaits an answer already recorded.
+- Walk through one Work Board item per turn with `/o` from chat or the Work Board button. The filed question appears inline in the orchestrator’s chat and stays answerable after the turn ends.
 
 # 0.9.25
 

@@ -70,10 +70,10 @@ work.
 ## Meet your orchestrator
 
 Open the orchestrator chat in Paseo. On the first launch for a new project, the
-orchestrator starts the tour automatically. Prefer Claude when it’s available and
-signed in so you can also use the native `/tour` and `/o` skills. With Codex, answer
-the same tour in chat. If you need to start the tour manually or replay it, type
-`/tour` in Claude or ask for the first-run tour in Codex chat.
+orchestrator starts the tour automatically. If you need to start the tour manually
+or replay it, type `/tour` in Claude or ask for the first-run tour in Codex chat.
+In either provider, type `/o` or use **Walk me through open items** in Work Board
+to review one owner item per turn.
 
 For guided setup owner consent, the orchestrator creates or reuses one question on Work
 Board. Chat points to the same card without
@@ -170,8 +170,9 @@ link is outside the daemon’s `PATH`, set `[work_board].agent_kit` in the daemo
 user’s `machine.toml` to the absolute path of the link. See the
 [configuration and delivery settings](../README.md#work-board).
 
-Create the user-level skill links. The loop preserves any entries already in your
-Claude skills directory.
+Create the user-level skill links for the providers you use. This example sets
+the Claude path. For Codex, set `skills_dir="$HOME/.agents/skills"` and run the same
+loop. Existing links and files are preserved.
 
 ```sh
 skills_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"

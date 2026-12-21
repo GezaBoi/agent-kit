@@ -128,7 +128,9 @@ test("a timeline question keeps its answer available when a cached refresh exhau
     item: { data: { repositoryKey: item.repository_key, deliverable: item.deliverable, questionId: question.id } },
   } as Parameters<typeof TimelineQuestionContent>[0];
   const render = (board: Pick<typeof result, "data" | "error" | "isError">, online = true) => {
-    const body = TimelineQuestionContent({ ...props, online, board }).props.children.props.children;
+    const root = TimelineQuestionContent({ ...props, online, board });
+    assert.ok(root);
+    const body = root.props.children.props.children;
     return Array.isArray(body) ? body : [body];
   };
   const [cached, cachedNotice] = render(result);
@@ -144,6 +146,18 @@ test("a timeline question keeps its answer available when a cached refresh exhau
   const [offline, offlineNotice] = render(result, false);
   assert.equal(offline.props.readOnly, true);
   assert.equal(offlineNotice.props.children, "Reconnect to Work Board to answer.");
+});
+
+test("a persisted guided setup consent row stays hidden in chat", async () => {
+  const { TimelineQuestionContent } = await import("../client/timeline-question");
+  const question = { ...fixtureQuestion(), id: "q-design", state: "with_owner" as const };
+  const item = { ...fixtureItem(question), deliverable: "design-enrollment", owner: "agent", status: "in_progress" as const };
+  const props = {
+    host: { id: "host" }, agentId: "agent", workspaceId: "workspace", orchestrator: true, online: true,
+    item: { data: { repositoryKey: item.repository_key, deliverable: item.deliverable, questionId: question.id } },
+    board: { data: { repositories: [{ repository_key: item.repository_key, items: [item] }] } as BoardList, error: null },
+  } as Parameters<typeof TimelineQuestionContent>[0];
+  assert.equal(TimelineQuestionContent(props), null);
 });
 
 test("selection sends nothing until a valid draft is explicitly sent in its focused form", async () => {

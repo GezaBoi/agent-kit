@@ -7,9 +7,10 @@ import type { z } from "zod";
 import { View } from "react-native";
 import type { BoardItem } from "../shared/board";
 import { questionCopy } from "../shared/question-copy";
+import { isOrchestratorRole } from "../shared/roles";
 import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
 import { BoardText, itemFileTarget } from "./board-links";
-import { ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
+import { isQueueOnlyQuestion, ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
 import { boardReadError, errorText, useBoardList, type Target } from "./data";
 import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
@@ -23,10 +24,11 @@ export function TimelineQuestion(props: TimelineProps) {
   const { agentId, host } = props;
   const workspaceId = useAgent(agentId, (agent) =>
     agent.background || agent.hostId !== host.id ? null : agent.workspaceId);
-  return workspaceId ? <WorkspaceTimelineQuestion {...props} workspaceId={workspaceId} /> : null;
+  const orchestrator = useAgent(agentId, (agent) => agent.hostId === host.id && isOrchestratorRole(agent.labels.role));
+  return workspaceId ? <WorkspaceTimelineQuestion {...props} workspaceId={workspaceId} orchestrator={!!orchestrator} /> : null;
 }
 
-type WorkspaceTimelineProps = TimelineProps & { workspaceId: string };
+type WorkspaceTimelineProps = TimelineProps & { workspaceId: string; orchestrator: boolean };
 
 function WorkspaceTimelineQuestion({ host, workspaceId, item, ...props }: WorkspaceTimelineProps) {
   const isProject = useWorkspace(workspaceId, (workspace) =>
@@ -38,8 +40,9 @@ function WorkspaceTimelineQuestion({ host, workspaceId, item, ...props }: Worksp
   return <TimelineQuestionContent {...props} host={host} workspaceId={workspaceId} item={item} online={online} board={board} />;
 }
 
-export function TimelineQuestionContent({ host, agentId, workspaceId, theme, layout, openScreen, item: { data: ref },
+export function TimelineQuestionContent({ host, agentId, workspaceId, orchestrator, theme, layout, openScreen, item: { data: ref },
   online, board }: WorkspaceTimelineProps & { online: boolean; board: Pick<ReturnType<typeof useBoardList>, "data" | "error"> }) {
+  if (isQueueOnlyQuestion(ref.deliverable, ref.questionId)) return null;
   const scope = { kind: "workspace", workspaceId } as const;
   const { data } = board;
   const readError = boardReadError(board);
@@ -54,7 +57,8 @@ export function TimelineQuestionContent({ host, agentId, workspaceId, theme, lay
     openAgent: ({ agentId, serverId = host.id }: { agentId: string; serverId?: string }) =>
       openExternalUrl(`paseo://h/${encodeURIComponent(serverId)}/agent/${encodeURIComponent(agentId)}`),
   };
-  const canAnswer = item?.owner === agentId && item.status !== "done" && question && ownerQuestions(item).includes(question);
+  const canAnswer = item && (item.owner === agentId || orchestrator) && item.status !== "done"
+    && question && ownerQuestions(item).includes(question);
   return <BoardAppearance.Provider value={{ theme, layout, openScreen }}>
     <BoardActions.Provider value={{ host }}>
       {item && question ? <TimelineQuestionCard item={item} question={question}

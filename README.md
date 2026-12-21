@@ -1142,16 +1142,18 @@ before following up. The plugin never automatically replays a delivery.
 
 ### Owner walk-through (`/o`)
 
-Type `/o` in a project orchestrator's chat to go through the board with it. The
-orchestrator first checks every open goal, deliverable and question against
-live state (agents, PRs, branches), fixes stale entries and triages questions.
-The agenda uses the questions routed to the owner. When your own chat message
-started the turn, the orchestrator can present the filed question in a chat
-form. When Work Board starts the walk-through, the orchestrator points to
-the question and ends the turn. It stays on the same item until you decide or
-skip, records your decision on the board, then moves on. Setup links the skill source at `core/skills/o/SKILL.md` through your
-user-level Claude skills directory. See the [manual setup steps](docs/onboarding.md#install-the-work-board-and-link-the-skills)
-to link it yourself. `/o <deliverable>` starts with that item.
+Type `/o` in the project orchestrator's chat or choose **Walk me through open
+items** in Work Board. The orchestrator checks live state, fixes stale entries
+and walks through one owner item per turn. The filed Board question appears as
+an inline row in that chat when the turn ends. You can answer there or in Queue,
+ask a follow-up in chat, or skip the item. Say `continue` after answering a
+question filed by another agent. The orchestrator reads the recorded decision
+before it advances. Informational items use plain chat, and
+guided-setup consent stays in Queue. `/o <deliverable>` starts with that item.
+
+Guided setup links the skill from `core/skills/o/SKILL.md` for the installed
+providers. See the [manual setup steps](docs/onboarding.md#install-the-work-board-and-link-the-skills)
+to link it yourself.
 
 ## Worktree cleanup
 
