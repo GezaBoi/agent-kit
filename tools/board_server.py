@@ -774,7 +774,7 @@ def run(args, board_directory):
                     if binding.get('pending_since'):
                         print(f"Copy out of date since {binding['pending_since']} ({binding['pending_reason']}).")
             elif action == 'internal':
-                if args.operation in ('events', 'ack', 'reserve', 'receipt', 'resend'):
+                if args.operation in ('events', 'ack', 'authorize', 'reserve', 'receipt', 'resend'):
                     if not path:
                         raise ValueError('this Work Board is not linked')
                     _event_action(args, directory, path, binding)

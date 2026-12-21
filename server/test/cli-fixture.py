@@ -88,6 +88,14 @@ def answer_race(repo, env, binding, repository_key):
     event, = events['events']
     assert event['intent'] == 'decision' and event['question'] == 'race'
     assert 'feedback' not in event
+    authorize = ('server', 'internal', 'authorize', '--source', binding['source'],
+                 '--sequence', str(event['sequence']))
+    assert json.loads(command(repo, env, *authorize, '--json')) == {
+        'authorized': True, 'consentRevision': event['consentRevision'],
+    }
+    assert json.loads(command(repo, env, *authorize, '--deliverable', 'work', '--event', 'a' * 64, '--json')) == {
+        'authorized': False,
+    }
     revision = json.loads(command(repo, env, 'show', 'work', '--json'))['item']['updated_at']
     command(repo, env, 'answer', 'work', 'race', '--text', 'Local choice', '--by', 'Fixture owner')
     payload = json.dumps({
