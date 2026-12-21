@@ -790,6 +790,8 @@ def execute(repo, plan, published, state, state_file, skip, rows, controller):
 
     state['skip_smoke'] = skip
     state.setdefault('gate_controller', controller)
+    rollout = state.setdefault('rollout', {'projects': {}})
+    rollout['complete'] = False
     save()
     tag = plan['tag']
     if published:
@@ -799,8 +801,8 @@ def execute(repo, plan, published, state, state_file, skip, rows, controller):
                      ('Local tag', 'verified'), ('Atomic publish', 'verified')])
     else:
         commit = publish(repo, plan, state, save, rows)
-        state['published'] = True
-        save()
+    state['published'] = True
+    save()
 
     if skip or plan['plugin']:
         result = f'override: {skip}' if skip else f'evidence verified at {str(evidence_path(repo, plan)[1])!r}'
@@ -817,30 +819,42 @@ def execute(repo, plan, published, state, state_file, skip, rows, controller):
         if mode == 'shared':
             rows.append((f'Adopt shared repository {path!r}', 'adopt via your own flow; release skipped'))
             continue
-        action = f'Sync {path!r}'
-        rows.append((action, 'failed'))
-        result = capture(repo, (str(ROOT/'agent-kit'), 'sync', '--version', tag, path,
-                                '--source', str(repo), '--release-guard', key, mode, old_pin, commit),
-                         action, allowed=(0, 3), timeout=600, output=False)
-        if result.returncode == 3:
-            rows[-1] = (action, 'skipped: dirty managed files')
-            return False
-        rows[-1] = (action, 'done or already pinned')
-        target = Path(path)
-        worktrees = list(existing_worktrees(target)) if mode == 'private' else [target]
-        for worktree in worktrees:
-            action = f'Doctor {str(worktree)!r}'
+        project = {'status': 'checking', 'check': 'sync', 'worktree': path}
+        rollout['projects'][key] = project
+        save()
+        try:
+            action = f'Sync {path!r}'
             rows.append((action, 'failed'))
-            if identity(worktree) != (worktree, Path(key)):
-                raise ReleaseError('rollout worktree identity changed')
-            capture(repo, (str(ROOT/'agent-kit'), 'doctor', str(worktree)), action, output=False)
-            rows[-1] = (action, 'passed')
+            result = capture(repo, (str(ROOT/'agent-kit'), 'sync', '--version', tag, path,
+                                    '--source', str(repo), '--release-guard', key, mode, old_pin, commit),
+                             action, allowed=(0, 3), timeout=600, output=False)
+            if result.returncode == 3:
+                project['status'] = 'repair'
+                rows[-1] = (action, 'skipped: dirty managed files')
+                return False
+            rows[-1] = (action, 'done or already pinned')
+            for worktree in list(existing_worktrees(Path(path))):
+                project.update(check='doctor', worktree=str(worktree))
+                action = f'Doctor {str(worktree)!r}'
+                rows.append((action, 'failed'))
+                if identity(worktree) != (worktree, Path(key)):
+                    raise ReleaseError('rollout worktree identity changed')
+                capture(repo, (str(ROOT/'agent-kit'), 'doctor', str(worktree)), action, output=False)
+                rows[-1] = (action, 'passed')
+            rollout['projects'][key] = {'status': 'verified'}
+        except (ValueError, OSError, subprocess.CalledProcessError):
+            project['status'] = 'repair'
+            raise
+        finally:
+            save()
     if all(mode == 'shared' for _, _, mode, _ in plan['targets']):
         action = 'Refresh Board reminders'
         rows.append((action, 'failed'))
         capture(repo, (str(repo/'agent-kit'), '_refresh-published-board-reminders', tag, commit),
                 action, output=False)
         rows[-1] = (action, 'done')
+    rollout['complete'] = True
+    save()
     return True
 
 
@@ -913,7 +927,8 @@ def main(argv=None):
         if not args.yes:
             if not sys.stdin.isatty():
                 raise ReleaseError('interactive approval requires a terminal; use --apply --yes for explicit noninteractive approval')
-            if input('Apply this release plan? Type yes to continue: ').strip() != 'yes':
+            prompt = ('Resume this published release’s rollout?' if published else 'Apply this release plan?')
+            if input(prompt + ' Type yes to continue: ').strip() != 'yes':
                 print('Release declined.')
                 return 1
         with release_lock(common/'agent-kit-release.lock'):

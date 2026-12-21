@@ -292,6 +292,9 @@ fi
         self.assertNotEqual(downgraded, released)
         self.assertEqual(json.loads((state/'reminder-target').read_text())['install'],
                          next(iter(self.registry().values()))['kit'])
+        versions = json.loads(self.cli('versions', '--json').stdout)
+        self.assertEqual(versions['machine_version'], TAG[1:])
+        self.assertEqual(versions['reminder_worker'], {'status': 'running', 'version': OLD[1:]})
         self.cli('board', 'reminders', '--stop-for', self.env['PASEO_HOME'], cwd=repo)
         self.assertIsNone(self.reminder_holder())
         with (state/'reminder-worker.lock').open() as stream:
@@ -1881,6 +1884,13 @@ exec {real_git} "$@"
                              '--apply', '--yes', code=2)
         self.assertIn('skipped: dirty managed files', dirty.stdout)
         self.assertEqual(self.pins(), [OLD])
+        versions = json.loads(self.cli('versions', '--json').stdout)
+        self.assertEqual(versions['release'], {'tag': TAG, 'approved': True, 'published': True, 'complete': False,
+                                               'resume_command': f'agent-kit release {TAG} --apply'})
+        [project] = versions['projects']
+        self.assertEqual(project['version'], OLD)
+        self.assertEqual(project['rollout']['status'], 'repair')
+        self.assertEqual(project['rollout']['check'], 'sync')
         self.assertEqual(local.read_bytes(), original + b'\nlocal amendment\n')
         local.unlink()
         self.assertIn('skipped: dirty managed', self.release('--apply', '--yes', code=2).stdout)
@@ -1909,6 +1919,12 @@ exec {real_git} "$@"
         self.assertEqual(local.read_bytes(), original)
         local.write_text('doctor must catch this edit')
         self.assertIn('Doctor', self.release('--apply', '--yes', code=2).stderr)
+        failed = json.loads(self.cli('versions', '--json').stdout)
+        [project] = failed['projects']
+        self.assertEqual(project['version'], TAG)
+        self.assertEqual(project['rollout'],
+                         {'status': 'repair', 'check': 'doctor', 'worktree': linked.name,
+                          'responsible_role': 'Release orchestrator'})
         self.assertEqual(self.seen(), ['gate', 'paseo plugin reload work-board'])
 
     def test_s4_retries_hook_install_after_single_tree_and_registry_are_pinned(self):
@@ -2006,6 +2022,11 @@ exec {real_git} "$@"
         self.assertIn('adopt via your own flow', applied.stdout)
         self.assertNotIn('Sync ', applied.stdout)
         self.assertNotIn('Doctor ', applied.stdout)
+        versions = json.loads(self.cli('versions', '--json').stdout)
+        self.assertTrue(versions['release']['complete'])
+        projects = {row['repo']: row for row in versions['projects']}
+        self.assertEqual(projects[str(clean)]['rollout'],
+                         {'status': 'adoption_due', 'responsible_role': 'Project owner'})
         self.assertEqual((self.config/'repos.toml').read_bytes(), before_registry)
         for repo, snapshot in before_trees.items():
             self.assertEqual(self.tree_bytes(repo, timestamps=True), snapshot)

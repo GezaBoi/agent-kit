@@ -117,7 +117,10 @@ def display_name(overlay, repo):
 
 
 def project_versions(kit, registry):
+    from tools.version_rollout import project_rollout, release_record, reminder_version
+
     installed = (kit/'VERSION').read_text().strip()
+    release, progress = release_record(kit)
     projects = []
     for common, entry in sorted(registry.items()):
         mode = entry.get('mode')
@@ -131,15 +134,24 @@ def project_versions(kit, registry):
             verified = git.verify()
             overlay = repo/'agent-kit.toml' if verified else None
             version = committed_version(git) if verified else None
-        projects.append({'project': display_name(overlay, repo),
-                         'repo': str(repo), 'mode': mode, 'version': version if version_key(version) else None,
-                         'comparison': relation(version, installed)})
+        project = {'project': display_name(overlay, repo),
+                   'repo': str(repo), 'mode': mode, 'version': version if version_key(version) else None,
+                   'comparison': relation(version, installed)}
+        if release and (rollout := project_rollout(common, entry, version, release, progress)):
+            project['rollout'] = rollout
+        projects.append(project)
     projects.sort(key=lambda project: (project['project'].casefold(), project['repo']))
-    return {'machine_version': installed, 'projects': projects}
+    return {'machine_version': installed, 'projects': projects, 'release': release, 'reminder_worker': reminder_version()}
 
 
 def print_project_versions(report):
     print(f"Machine agent-kit {report['machine_version']}")
+    if release := report.get('release'):
+        publication = 'published' if release['published'] else 'approved'
+        print(f"Release {release['tag']} · {publication}")
+    if reminder := report.get('reminder_worker'):
+        version = f" {reminder['version']}" if reminder['version'] else ''
+        print(f"Board reminders{version} · {reminder['status']}")
     if not report['projects']:
         print('No registered projects.')
     for project in report['projects']:
@@ -148,3 +160,9 @@ def print_project_versions(report):
                       'newer': 'ahead of machine', 'unknown': 'comparison unavailable'}
         print(f"{project['project']} ({project['mode']})  {version}  ·  "
               f"{comparison[project['comparison']]}  ·  {project['repo']}")
+        if rollout := project.get('rollout'):
+            status = rollout['status'].replace('_', ' ')
+            worktree = f" · {rollout['worktree']}" if rollout.get('worktree') else ''
+            print(f"  {status}{worktree} · {rollout['responsible_role']}")
+    if release and release['resume_command']:
+        print(f"Resume project rollout from the release checkout: {release['resume_command']}")
