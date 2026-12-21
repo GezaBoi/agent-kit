@@ -83,6 +83,14 @@ projects show the manifest committed in the primary checkout. Use
 `agent-kit versions --json` for structured output. The command only reads
 local data.
 
+When a local release record is available, `agent-kit versions` shows whether
+the release is approved or published alongside each project's rollout status.
+Shared projects adopt the published version through their own workflow. The
+reminder worker version describes the worker selected for the local Paseo
+daemon and may differ from the machine install. For an incomplete published
+rollout, the command shows the recorded release checkout and a resume command
+when that checkout is verified and no rollout is in progress.
+
 Doctor checks the installed Paseo CLI and macOS desktop app against Work
 Board's declared minimums when their versions are available. An older version
 adds an upgrade hint to doctor without changing its exit status.
