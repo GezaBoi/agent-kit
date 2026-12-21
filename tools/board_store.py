@@ -755,6 +755,7 @@ def visible_owner_wait(item, repository, viewer, *, synthesized):
 
 def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
                  repository_matches=same_repository, merged_wait=None, agent_activity=None):
+    from . import board_question_context
     from .board_question_check import project as project_question_check
     from .preview import link_lines, migrate_question_preview, project_question_preview, project_review_url
     item = deepcopy({key: value for key, value in saved.items() if not key.startswith('_')})
@@ -763,6 +764,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     if isinstance(item.get('owner'), str) and 'owner_identity' not in item:
         item['owner_identity'] = owner_identity(item['owner'])
     for question in item['questions']:
+        if 'context' in question and not board_question_context.current(question):
+            question.pop('context')
         global_id = question.get('global_id')
         if global_id is None:
             key = [repository['repository_key'], item['deliverable'], question['id'],

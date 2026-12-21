@@ -120,6 +120,70 @@ esac
         wait.pop('for_identity', None)
         path.write_text(json.dumps(data))
 
+    def test_explicit_question_routes_and_follow_up_inheritance(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        path = self.state_file()
+        binding = path.parent.parent/'board-server'
+        binding.mkdir(mode=0o700)
+        config = binding/path.name
+        config.write_text(json.dumps({
+            'origin': 'https://board.example.test', 'org': 'org-alpha', 'project': 'project-beta',
+            'machine': 'machine-alpha', 'source': '11111111-1111-4111-8111-111111111111',
+            'server_person': 'person-holder', 'account': 'a' * 64, 'storage': 'file', 'revision': 1,
+        }))
+        config.chmod(0o600)
+        legacy = self.board('ask', 'work', 'Legacy decision?', '--with-owner')['question']
+        self.assertNotIn('intent', legacy)
+        self.assertEqual(legacy['state'], 'with_owner')
+        question = self.board('ask', 'work', 'Choose scope', '--intent', 'decision', '--requester',
+                              'person-requester', '--to', 'person-holder')['question']
+        policy = {
+            'intent': 'decision',
+            'requester_identity': {'kind': 'person', 'id': 'person-requester'},
+            'decision_recipient_identity': {'kind': 'person', 'id': 'person-holder'},
+            'decision_authority': 'source_holder',
+        }
+        self.assertEqual({key: question[key] for key in policy}, policy)
+        self.assertEqual(question['state'], 'open')
+        self.assertIn('submit the routed Decision on the linked Work Board server card', self.rejected(
+            'answer', 'work', question['id'], '--text', 'Agreed'))
+        saved = json.loads(path.read_text())
+        saved['items']['work']['questions'][-1]['answer'] = {
+            'text': 'Agreed', 'by': 'Remote owner', 'at': question['asked_at'], 'intent': 'decision',
+        }
+        path.write_text(json.dumps(saved))
+        follow_up = self.board('ask', 'work', 'Choose timing', '--follow-up', question['id'])['question']
+        self.assertEqual({key: follow_up[key] for key in policy}, policy)
+        request = self.board('ask', 'work', 'Any suggestions?', '--intent', 'input',
+                             '--requester', 'person-requester')['question']
+        self.assertEqual(request['intent'], 'input')
+        self.assertEqual(request['requester_identity'], policy['requester_identity'])
+        self.assertNotIn('decision_recipient_identity', request)
+        self.assertNotIn('decision_authority', request)
+        self.assertIn('server card', self.rejected('with-owner', 'work', request['id']))
+        self.assertIn('server card', self.rejected('answer', 'work', request['id'], '--text', 'Good'))
+        legacy_wait = self.board('ask', 'work', 'Confirm timing?', '--waiting-on', 'Vendor',
+                                 '--check-in', '1d')['question']
+        before = path.read_bytes()
+        for routed in (follow_up, request):
+            for recipient in ('--waiting-on', '--for'):
+                with self.subTest(intent=routed['intent'], recipient=recipient):
+                    self.assertIn('cannot have an outside wait', self.rejected(
+                        'waiting', 'work', '--question', routed['id'], recipient, 'Vendor',
+                        '--reason', 'Check timing', '--check-in', '1d'))
+                    self.assertEqual(path.read_bytes(), before)
+        saved = json.loads(before)
+        questions = {row['id']: row for row in saved['items']['work']['questions']}
+        questions[request['id']]['outside_wait'] = questions[legacy_wait['id']]['outside_wait']
+        path.write_text(json.dumps(saved))
+        self.assertIn('no active outside wait', self.rejected(
+            'outside-answer', 'work', request['id'], '--text', 'Confirmed'))
+        self.board('outside-answer', 'work', legacy_wait['id'], '--text', 'Confirmed')
+        self.assertIn('requires --with-owner or --to', self.rejected(
+            'ask', 'work', 'New decision?', '--intent', 'decision', '--requester', 'person-requester'))
+        self.assertIn('server person ID', self.rejected(
+            'ask', 'work', 'Invalid ID?', '--intent', 'input', '--requester', 'person-requester\n'))
+
     def test_server_answer_records_provenance_and_preserves_a_winning_local_answer(self):
         source = '11111111-1111-4111-8111-111111111111'
         actor = 'person-alpha'
