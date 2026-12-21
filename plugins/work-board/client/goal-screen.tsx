@@ -17,7 +17,7 @@ import { reviewWorkspaceFromParams } from "./design-review";
 import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
 import { StandaloneWait } from "./owner-wait-action";
-import { boardRefreshMs } from "./scope";
+import { boardRefreshMs, queueScreenId } from "./scope";
 import { BoardReadWarnings } from "./board-read-warnings";
 import { age, BoardAppearance, Button, Card, Chip, Copy, Page, styles, useAppearance, useColors } from "./ui";
 import { overviewAnswerMutationKey, questionKey } from "./view-data";
@@ -43,6 +43,7 @@ export function GoalScreen(props: Props) {
       {props.params.goalId ? <Page><GoalContent key={props.host.id} {...props} /></Page>
         : <GoalsOverview {...props} scope={goalScope(props.params)}
           repositoryKey={repositoryKey.safeParse(props.params.repositoryKey).data}
+          openQueue={(params) => props.openScreen({ screenId: queueScreenId, params })}
           walkthrough={{ host: props.host, navigation: props.navigation }} />}
     </BoardActions.Provider>
   </BoardAppearance.Provider>;

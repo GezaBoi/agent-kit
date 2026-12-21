@@ -3,7 +3,7 @@ import { useActionHandler, useActionScope, useAgent, usePaseo, useRpc, type Plug
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
-import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
+import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey, repositoryKey } from "../shared/board";
 import { repeatsBoardText } from "../shared/board-links";
 import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
 import { readableAgentName } from "./agent-name";
@@ -12,7 +12,7 @@ import { Surface } from "./board";
 import { Disclosure } from "./board-summary";
 import { ChoiceNote } from "./choice-note";
 import { linkedDesignReview, openDesignReview } from "./design-review";
-import { boardKey, boardReadError, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
+import { boardKey, boardReadError, errorText, refreshBoardLists, updateBoardItem, useBoardList } from "./data";
 import { deliverableAbout } from "./deliverable-data";
 import { goalLabelsByDeliverable } from "./goal-data";
 import { LaterRow } from "./later";
@@ -38,7 +38,7 @@ import { BoardReadWarnings } from "./board-read-warnings";
 import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
-import { activeSince } from "./view-data";
+import { activeSince, outsideCheckInDue } from "./view-data";
 
 
 const liveVerificationDelayMs = 4_000;
@@ -51,8 +51,7 @@ export function QueueScreen(props: PluginScreenProps) {
 }
 
 function QueueContent({ host, layout, theme, openScreen, navigation, params }: PluginScreenProps) {
-  const { board, boardCards, directory, live, online, projection, attention } = useQueueSource(host.id);
-  const goals = useGoalList({ scope: globalQueueScope }, host.id, online);
+  const { board, boardCards, directory, goals, live, online, projection, attention, reviews } = useQueueSource(host.id);
   const cache = useQueryClient();
   const updateOutside = useRpc(boardQueueActionRpc);
   const { agents } = usePaseo();
@@ -60,10 +59,16 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   const [width, setWidth] = useState(0);
   const compact = layout.compact || (width > 0 && width < 720);
   const [tab, setTab] = useState<QueueTab>("waiting");
-  const [project, setProject] = useState<QueueProject | null>(null);
+  const [projectFilter, setProject] = useState<QueueProject | null>();
+  const initialProjectKey = repositoryKey.safeParse(params.projectFilter).data;
+  const initialProject = initialProjectKey && (board.data?.repositories.find((repo) => repo.repository_key === initialProjectKey)
+    ?? goals.data?.repositories.find((repo) => repo.repository_key === initialProjectKey));
+  const project = projectFilter === undefined
+    ? initialProject ? { key: initialProject.repository_key, label: initialProject.project } : null : projectFilter;
   const [selected, setSelected] = useState<string>();
   const [showChecking, setShowChecking] = useState(false);
   const [showOutside, setShowOutside] = useState(false);
+  const [showReviews, setShowReviews] = useState(false);
   const [skipped, setSkipped] = useState<ReadonlySet<string>>(() => new Set());
   const [lastAnswerKey, setLastAnswerKey] = useState<string>();
   const [historyLimit, setHistoryLimit] = useState(10);
@@ -101,6 +106,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
 
   const allCards = mergeQueue(boardCards, live.cards, online ? approvals.data?.approvals : undefined);
   const projectMatches = (key: string) => !project || key === project.key;
+  const filteredReviews = reviews.filter(({ repo }) => projectMatches(repo.repository_key));
   const filtered = allCards.filter((row) => projectMatches(queueProjectFor(row, attention.projectForCard).key));
   const available = filtered.filter(({ key }) => !skipped.has(key));
   const requested = selected === undefined && params.repositoryKey && params.deliverable && params.prNumber
@@ -117,8 +123,8 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   [tab, board.data, goalLabels, projection.later]);
   const laterRows = scheduledRows.filter(({ project: rowProject }) => projectMatches(rowProject.key));
   const outsideRows = projection.outside.filter(({ project: rowProject }) => projectMatches(rowProject.key));
-  const outsideDue = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) <= Date.now());
-  const outsideUpcoming = outsideRows.filter(({ wait }) => Date.parse(wait.next_check_in_at) > Date.now());
+  const outsideDue = outsideRows.filter(({ wait }) => outsideCheckInDue(wait, board.dataUpdatedAt));
+  const outsideUpcoming = outsideRows.filter(({ wait }) => !outsideCheckInDue(wait, board.dataUpdatedAt));
   const boardError = boardReadError(board);
   const historyError = boardReadError(historyBoard);
   const connection = queueConnectionState(online, {
@@ -293,6 +299,10 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
         : <View style={styles.row}>{chips}</View>)}
       {online && boardError && <Copy tone="warning">{errorText(boardError)}</Copy>}
       <BoardReadWarnings projects={(tab === "answers" ? historyBoard.data ?? board.data : board.data)?.unavailableProjects} />
+      {tab === "waiting" && online && boardReadError(goals) &&
+        <Copy tone="warning">Completed work could not be loaded.</Copy>}
+      {tab === "waiting" && <BoardReadWarnings projects={goals.data?.unavailableProjects?.filter(({ repositoryKey }) =>
+        !board.data?.unavailableProjects?.some((project) => project.repositoryKey === repositoryKey))} />}
       {online && live.error && <Copy tone="warning">{errorText(live.error)}</Copy>}
       {online && (boardReadError(approvals) || approvals.data?.unavailable) && <Copy tone="warning">Some merge approvals could not be verified.</Copy>}
       {approved && <View accessibilityLiveRegion="polite">
@@ -348,7 +358,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
             : board.isFetching || approvals.isFetching ? "Checking this approval…"
             : "This approval is unavailable"}</Copy>
           <Button label="Show all requests" quiet press={() => select()} />
-        </Card> : outsideDue.length ? null : <QueueEmpty connection={connection}
+        </Card> : outsideDue.length || filteredReviews.length ? null : <QueueEmpty connection={connection}
           label={skippedCount ? "You’ve reached the end of Queue" : projection.checking.some(({ repo }) => projectMatches(repo.repository_key))
             ? "No decisions ready while agents check these questions" : "Nothing needs you"} />}
       {tab === "waiting" && outsideDue.length > 0 && <View style={styles.stack}>
@@ -356,6 +366,16 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
         {outsideDue.map((row) => <OutsideRow key={row.key} row={row} compact={compact} due
           disabled={pending || !online} act={row.repo.projectId ? (later) => checkIn(row, later) : undefined} />)}
       </View>}
+      {tab === "waiting" && filteredReviews.length > 0 && <QueueDisclosure
+        label={`Review completed work (${filteredReviews.length})`} expanded={showReviews}
+        press={() => setShowReviews(!showReviews)}>
+        {filteredReviews.map(({ repo, goal }) => <Card key={`${repo.repository_key}/${goal.id}`}>
+          <Copy heading="item">{goal.title}</Copy>
+          <Copy tone="muted">{repo.project}</Copy>
+          <Button label="Review outcome" disabled={pending} press={() =>
+            openScreen({ screenId: goalScreenId, params: { repositoryKey: repo.repository_key, goalId: goal.id } })} />
+        </Card>)}
+      </QueueDisclosure>}
       {tab === "waiting" && skippedCount > 0 && <View style={styles.row}>
         <Button label={`Revisit skipped (${skippedCount})`} quiet disabled={pending}
           press={() => { select(); setSkipped(new Set()); }} />
@@ -442,7 +462,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   card: QueueCard;
   project: QueueProject;
   pager: QueuePager;
-  goal?: { title: string; goalId: string; repositoryKey: string };
+  goal?: { title: string; goalId: string; repositoryKey: string; unlocks?: string };
   host: PluginScreenProps["host"];
   desktop: boolean;
   compact: boolean;
@@ -559,6 +579,7 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
       {about.map((point, index) => <Copy key={index}><BoardLinks text={point} target={files} /></Copy>)}
     </View>}
     {why?.headline && <Copy tone="muted">Why · <BoardLinks text={why.headline} target={files} /></Copy>}
+    {goal?.unlocks && <Copy tone="muted">{goal.unlocks}</Copy>}
     {(question?.discussion_started_at || check) && <View style={styles.row}>
       {question?.discussion_started_at && <Chip tone="warning">Discussing with orchestrator</Chip>}
       {check && <Chip tone={check.state === "confirmed" ? "success" : "warning"}>{checkOutcome[check.state]}</Chip>}

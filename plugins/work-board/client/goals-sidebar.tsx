@@ -6,7 +6,7 @@ import type { FileTarget } from "../shared/file-preview";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { discussionReceipt, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
 import { boardReadError, errorText, useGoalList } from "./data";
-import { goalMilestoneSummary, goalOverview, goalProgress, goalStatusLabel, readyToClose, sinceLabel, type GoalAsk } from "./goal-data";
+import { goalMilestoneSummary, goalOutsideDue, goalOverview, goalProgress, goalStatusLabel, readyToClose, sinceLabel, type GoalAsk } from "./goal-data";
 import { goalWork } from "./goal-dependencies";
 import { GoalReviewAction } from "./goal-review";
 import { ProjectAgents } from "./project-agents";
@@ -16,6 +16,7 @@ import { ProjectWalkthrough } from "./walkthrough";
 import { QuestionCard } from "./actions";
 import { StandaloneWait } from "./owner-wait-action";
 import { scopedTarget } from "./views";
+import { useQueueSource } from "./queue-source";
 
 // The SDK's theme type omits the typography tokens exposed by newer clients.
 type Theme = PluginSidebarViewProps["theme"] & { fontSize?: { sm?: number; base?: number } };
@@ -36,18 +37,20 @@ function hasLinks(text: string) {
   return parseBoardLinks(text).some(({ path, href }) => path || href);
 }
 
-export function GoalRow({ theme, repo, goal, asks, open, scope, hostId, onReviewed }: {
+export function GoalRow({ theme, repo, goal, asks, open, scope, hostId, now = Date.now(), onReviewed }: {
   theme: Theme; repo: Pick<GoalRepository, "repository_key"> & Partial<Pick<GoalRepository, "goals">>;
   goal: BoardGoal; asks: GoalAsk[]; scope: BoardScope;
   open: OpenGoal;
   hostId?: string;
+  now?: number;
   onReviewed?: (updated: BoardGoal) => void;
 }) {
   const { colors } = theme;
   const progress = goalProgress(goal, asks);
   const muted = goal.status === "idle" || goal.status === "scheduled" || goal.status === "done";
-  const pointer = asks.length ? `${asks.length} needs you` : "";
-  const work = goalWork(goal, repo.goals ?? [goal]);
+  const attention = asks.length + goalOutsideDue(goal, repo.repository_key, now) + Number(readyToClose(goal));
+  const pointer = attention ? `${attention} needs you` : "";
+  const work = goalWork(goal, repo.goals ?? [goal], now);
   const summary = asks.length ? "" : goalStatusLabel(goal, true, work);
   const counts = progress.total ? `${progress.done} of ${progress.total} steps done` : "";
   const workers = asks.length && work.workers.length ? `${work.workers.length} working` : "";
@@ -76,7 +79,7 @@ export function GoalRow({ theme, repo, goal, asks, open, scope, hostId, onReview
         {!titleLinks && <RowText theme={theme} text={title} muted={muted} lines={2} />}
         {about && <RowText theme={theme} text={boardLinkLabels(about)} small lines={0} />}
         <RowText theme={theme} text={[summary, counts, workers, pointer].filter(Boolean).join(" · ")} small muted
-          warning={asks.length > 0} lines={0} />
+          warning={attention > 0} lines={0} />
         {next && <RowText theme={theme} text={next} small muted lines={0} />}
         {parked && !parkedLinks && <RowText theme={theme} text={parked} small muted lines={0} />}
       </View>
@@ -119,6 +122,7 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
       <Text accessible={false} style={{ color: colors.foregroundMuted }}>{inline && expanded ? "⌄" : "›"}</Text>
     </Pressable>
     <RowText theme={theme} text={where} lines={0} small muted />
+    {ask.unlocks && <RowText theme={theme} text={ask.unlocks} lines={0} small muted />}
     {parts.map((part, index) => <RowText key={index} theme={theme}
       text={`• ${boardLinkLabels(part)}`} lines={0} small />)}
     {compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
@@ -138,33 +142,49 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
   </View>;
 }
 
-function ProjectGoals({ group, theme, open, scope }: {
-  group: ReturnType<typeof goalOverview>["groups"][number]; theme: Theme; open: OpenGoal; scope: BoardScope;
+function ProjectGoals({ group, theme, open, scope, now }: {
+  group: ReturnType<typeof goalOverview>["groups"][number]; theme: Theme; open: OpenGoal; scope: BoardScope; now: number;
 }) {
   const { repo, rows, parked } = group;
   const [showParked, setShowParked] = useState(false);
   return <View style={{ gap: 4 }}>
     <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontWeight: "700",
       fontSize: theme.fontSize?.sm ?? 12 }}>{repo.project} · {rows.length} {rows.length === 1 ? "goal" : "goals"}</Text>
-    {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} open={open} scope={scope} />)}
+    {rows.map((row) => <GoalRow key={row.goal.id} {...row} repo={repo} theme={theme} open={open} scope={scope} now={now} />)}
     {parked.length > 0 && <>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: showParked }}
         style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setShowParked((shown) => !shown)}>
         <RowText theme={theme} text={`Parked (${parked.length}) · ${showParked ? "Hide" : "Show"}`} small muted />
       </Pressable>
       {showParked && parked.map((row) => <GoalRow key={row.goal.id} {...row}
-        repo={repo} theme={theme} open={open} scope={scope} />)}
+        repo={repo} theme={theme} open={open} scope={scope} now={now} />)}
     </>}
   </View>;
 }
 
-export function GoalsOverview({ theme, layout, open, openDeliverables, projectOnly, scope = { kind: "global" }, repositoryKey, walkthrough }: {
+type OverviewProps = {
   theme: Theme; layout: PluginSidebarViewProps["layout"]; open: OpenGoal;
-  openDeliverables?: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
+  openDeliverables?: OpenGoal; openQueue: OpenGoal; projectOnly?: boolean; scope?: BoardScope; repositoryKey?: string;
+  hostId?: string;
   walkthrough?: Pick<PluginScreenProps, "host" | "navigation">;
-}) {
+};
+
+export function GoalsOverview(props: OverviewProps) {
+  const hostId = props.walkthrough?.host.id ?? props.hostId;
+  return hostId ? <HostGoalsOverview {...props} hostId={hostId} /> : <GoalsOverviewContent {...props} />;
+}
+
+function HostGoalsOverview(props: OverviewProps & { hostId: string }) {
+  const source = useQueueSource(props.hostId);
+  return <GoalsOverviewContent {...props} source={source} />;
+}
+
+function GoalsOverviewContent({ theme, layout, open, openDeliverables, openQueue, projectOnly,
+  scope = { kind: "global" }, repositoryKey, hostId, walkthrough, source }: OverviewProps & { source?: ReturnType<typeof useQueueSource> }) {
   const projectScoped = scope.kind !== "global" || Boolean(repositoryKey);
-  const list = useGoalList({ scope, repositoryKey, ...(projectScoped && walkthrough ? { roster: true } : {}) }, walkthrough?.host.id);
+  const scopedList = useGoalList({ scope, repositoryKey, ...(projectScoped && walkthrough ? { roster: true } : {}) },
+    hostId, projectScoped || !source);
+  const list = projectScoped ? scopedList : source?.goals ?? scopedList;
   const now = list.dataUpdatedAt;
   const model = goalOverview(list.data?.repositories ?? [], now);
   const [showDone, setShowDone] = useState(false);
@@ -172,6 +192,14 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
   const [lastClosed, setLastClosed] = useState<{ repositoryKey: string; goal: BoardGoal }>();
   const workspaceId = scope.kind === "workspace" ? scope.workspaceId : undefined;
   const project = projectScoped ? list.data?.repositories[0] : undefined;
+  const liveCards = source?.live.cards ?? [];
+  const liveCount = projectScoped
+    ? project ? liveCards.filter(({ key }) => source?.attention.projectForCard.get(key)?.key === project.repository_key).length : 0
+    : liveCards.length;
+  const total = projectScoped
+    ? source?.attention.projects.find(({ key }) => key === project?.repository_key)?.waiting : source?.attention.waiting;
+  const waitingCount = total ?? model.attention;
+  const openQueueHere = () => openQueue(project ? { projectFilter: project.repository_key } : {});
   const openGoal: OpenGoal = (params) => open(workspaceId ? { ...params, workspaceId } : params);
   return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
     contentContainerStyle={{ padding: layout.compact ? 8 : 12, paddingBottom: 22, gap: 14 }}>
@@ -205,17 +233,24 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
     {list.data && <>
       <View style={{ gap: 5 }}>
         <Text accessibilityRole="header" style={{ color: theme.colors.statusWarning, fontWeight: "700",
-          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you{model.waiting.length || model.review.length
-            ? ` (${model.waiting.length + Number(model.review.length > 0)})` : ""}</Text>
+          fontSize: theme.fontSize?.sm ?? 12 }}>Waiting on you{waitingCount ? ` (${waitingCount})` : ""}</Text>
         {model.waiting.length > 0 && <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 7, overflow: "hidden" }}>
           {model.waiting.map((ask) => <WaitRow key={ask.key} ask={ask} theme={theme} now={now} open={openGoal}
-            compact={layout.compact} scope={scope} inline={Boolean(walkthrough)} />)}
+          compact={layout.compact} scope={scope} inline={Boolean(walkthrough)} />)}
         </View>}
+        {liveCount > 0 && <Pressable accessibilityRole="link" onPress={openQueueHere}
+          style={{ minHeight: 44, justifyContent: "center" }}>
+          <RowText theme={theme} text={`Paseo requests (${liveCount}) · Open Queue ›`} />
+        </Pressable>}
+        {model.outside > 0 && <Pressable accessibilityRole="link" onPress={openQueueHere}
+          style={{ minHeight: 44, justifyContent: "center" }}>
+          <RowText theme={theme} text={`Outside check-ins (${model.outside}) · Open Queue ›`} />
+        </Pressable>}
       </View>
       {lastClosed && <View style={{ gap: 5 }}>
         <RowText theme={theme} text={`Closed ${boardLinkLabels(lastClosed.goal.title)}`} small />
         <GoalReviewAction scope={scope} repositoryKey={lastClosed.repositoryKey} goal={lastClosed.goal}
-          hostId={walkthrough?.host.id} undo onReviewed={() => setLastClosed(undefined)} />
+          hostId={hostId} undo onReviewed={() => setLastClosed(undefined)} />
       </View>}
       {model.review.length > 0 && <View style={{ gap: 5 }}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: showReview }}
@@ -224,7 +259,7 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
         </Pressable>
         {showReview && model.review.map(({ repo, goal }) =>
           <GoalRow key={`${repo.repository_key}/${goal.id}`} repo={repo} goal={goal} asks={[]}
-            theme={theme} open={openGoal} scope={scope} hostId={walkthrough?.host.id}
+            theme={theme} open={openGoal} scope={scope} hostId={hostId} now={now}
             onReviewed={(updated) => setLastClosed(updated.closure ? { repositoryKey: repo.repository_key, goal: updated } : undefined)} />)}
       </View>}
       <Later theme={theme} rows={model.later.map(({ repo, goal, item, ...row }) => ({
@@ -234,14 +269,14 @@ export function GoalsOverview({ theme, layout, open, openDeliverables, projectOn
       {!model.groups.length && !model.review.length && !list.data.unavailableProjects?.length
         && <RowText theme={theme} text="No open goals." small muted />}
       {model.groups.map((group) => <ProjectGoals key={group.repo.repository_key}
-        group={group} theme={theme} open={openGoal} scope={scope} />)}
+        group={group} theme={theme} open={openGoal} scope={scope} now={now} />)}
       {model.recent.length > 0 && <View style={{ gap: 4 }}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: showDone }}
           style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setShowDone(!showDone)}>
           <RowText theme={theme} text={`${model.recent.length} done this week · ${showDone ? "Hide" : "Show ›"}`} small muted />
         </Pressable>
         {showDone && model.recent.map(({ repo, goal }) => <GoalRow key={`${repo.repository_key}/${goal.id}`}
-          repo={repo} goal={goal} asks={[]} theme={theme} open={openGoal} scope={scope} hostId={walkthrough?.host.id} />)}
+          repo={repo} goal={goal} asks={[]} theme={theme} open={openGoal} scope={scope} hostId={hostId} now={now} />)}
       </View>}
       {project?.projectId && walkthrough && <ProjectAgents key={project.projectId}
         {...walkthrough} repo={project} theme={theme} now={now} />}

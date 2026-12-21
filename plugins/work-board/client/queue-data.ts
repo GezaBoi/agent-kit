@@ -1,13 +1,13 @@
 import type { RpcOutput } from "@getpaseo/plugin";
-import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem, type GoalRepository } from "../shared/board";
 import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
 import type { BoardList, Repository, QueueWorkspace } from "./data";
-import type { goalLabelsByDeliverable } from "./goal-data";
+import { goalReviews, type goalLabelsByDeliverable } from "./goal-data";
 import type { LiveDirectory } from "./live-question-directory";
 import type { LiveCard } from "./live-questions";
-import { laterRows, ownerRequests, ownerQuestionSince, questionKey, urgentItemOrder } from "./view-data";
+import { laterRows, outsideCheckInDue, ownerAttentionCount, ownerRequests, ownerQuestionSince, questionKey, urgentItemOrder } from "./view-data";
 
 export { questionCopy } from "../shared/question-copy";
 
@@ -150,6 +150,7 @@ export function queueAttention(
   later: ReturnType<typeof projectQueue>["later"],
   outside: readonly QueueOutside[] = [],
   now = Date.now(),
+  reviews: ReturnType<typeof goalReviews> = [],
 ) {
   const byWorkspace = new Map<string, number>();
   const byKey = new Map(repositories.map((repo) => [repo.repository_key, repo]));
@@ -194,17 +195,25 @@ export function queueAttention(
   let dueOutside = 0;
   for (const { project, repo, item, wait } of outside) {
     count(project, "outside");
-    if (Date.parse(wait.next_check_in_at) > now) continue;
+    if (!outsideCheckInDue(wait, now)) continue;
     count(project, "waiting");
     dueOutside++;
     const workspace = byCheckout.get(checkoutKey(repo.repository_key, item.worktree));
     if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
   }
-  return { waiting: cards.length + dueOutside, later: later.length, projects: [...projects.values()],
+  const reviewedProjects = new Map(reviews.map(({ repo }) => [repo.repository_key, repo]));
+  for (const repo of reviewedProjects.values()) {
+    count({ key: repo.repository_key, label: repo.project }, "waiting");
+    const workspace = byCheckout.get(checkoutKey(repo.repository_key, repo.cwd));
+    if (workspace) byWorkspace.set(workspace, (byWorkspace.get(workspace) ?? 0) + 1);
+  }
+  return { waiting: ownerAttentionCount(cards.length, dueOutside, reviews.length),
+    later: later.length, projects: [...projects.values()],
     projectForCard, byWorkspace };
 }
 
 const emptyBoard: BoardList = { repositories: [] };
+const emptyGoals: readonly GoalRepository[] = [];
 export const offlineLive: LiveDirectory = { cards: [], complete: false };
 
 export function queueConnectionState(
@@ -221,13 +230,17 @@ type QueueModel = {
   boardCards: readonly QueueCard[];
   attention: ReturnType<typeof queueAttention>;
   nextOutsideAt: number;
+  goalRepos: readonly GoalRepository[];
+  reviews: ReturnType<typeof goalReviews>;
 };
 
 const boardProjections = new WeakMap<BoardList, ReturnType<typeof projectQueue>>();
 const sourceModels = new WeakMap<BoardList, WeakMap<LiveDirectory, QueueModel>>();
 
 // All rows on a host receive the same immutable query response and live snapshot.
-export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirectory, online = true, now = Date.now()): QueueModel {
+export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirectory, online = true, now = Date.now(),
+  goalRepos: readonly GoalRepository[] = emptyGoals,
+): QueueModel {
   if (!online) live = offlineLive;
   let byLive = sourceModels.get(board);
   if (!byLive) {
@@ -235,18 +248,19 @@ export function queueSourceModel(board: BoardList = emptyBoard, live: LiveDirect
     sourceModels.set(board, byLive);
   }
   const cached = byLive.get(live);
-  if (cached && now < cached.nextOutsideAt) return cached;
+  if (cached && cached.goalRepos === goalRepos && now < cached.nextOutsideAt) return cached;
   let projection = boardProjections.get(board);
   if (!projection) {
     projection = projectQueue(board.repositories);
     boardProjections.set(board, projection);
   }
   const boardCards = projection.cards;
+  const reviews = goalReviews(goalRepos);
   const attention = queueAttention(board.repositories, board.workspaces ?? [], mergeQueue(boardCards, live.cards),
-    projection.later, projection.outside, now);
+    projection.later, projection.outside, now, reviews);
   const nextOutsideAt = projection.outside.map(({ wait }) => Date.parse(wait.next_check_in_at))
     .find((at) => at > now) ?? Infinity;
-  const model = { projection, boardCards, attention, nextOutsideAt };
+  const model = { projection, boardCards, attention, nextOutsideAt, goalRepos, reviews };
   byLive.set(live, model);
   return model;
 }

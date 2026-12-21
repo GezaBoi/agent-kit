@@ -1424,6 +1424,38 @@ test("workspace badge, Queue and Goals count the same open owner requests", asyn
   assert.equal(goals.waiting.length, 2);
 });
 
+test("Queue, workspace and Goals count one review group alongside due check-ins", async (t) => {
+  const { goalOverview } = await import("../client/goal-data");
+  const f = await fixture(t);
+  const scope = { kind: "global" } as const;
+  const board = await BoardCli.forRequest();
+  for (const id of ["first", "second"]) {
+    f.cli(f.repo, "goal", "create", id, "--id", id, "--step", "Confirm outcome");
+    const goal = (await board.goals(f.repo)).goals.find((row) => row.id === id)!;
+    f.cli(f.repo, "goal", "step", "complete", id, goal.steps[0].id);
+  }
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "add", "Ship change", "--deliverable", "ship");
+  f.cli(f.repo, "start-after", "ship", "--item", "work");
+  f.cli(f.repo, "waiting", "ship", "--waiting-on", "Vendor", "--check-in", "1d", "--reason", "Confirm timings");
+
+  const data = await f.rpc(boardListRpc, { scope, queue: true });
+  const { repositories } = await f.rpc(boardGoalListRpc, { scope });
+  const live = { cards: [], complete: true };
+  const before = queueSourceModel(data, live, true, Date.now());
+  const at = Date.parse(before.projection.outside[0].wait.next_check_in_at);
+  const due = queueSourceModel(data, live, true, at, repositories);
+  const goals = goalOverview(repositories, at);
+  assert.deepEqual(due.reviews.map(({ goal }) => goal.id).sort(), ["first", "second"]);
+  assert.equal(goals.review.length, 2);
+  assert.equal(goals.outside, 1);
+  assert.equal(goals.waiting[0].unlocks, "This item holds up Ship change");
+  assert.equal(goals.attention, 3);
+  assert.equal(due.attention.waiting, goals.attention);
+  assert.equal(due.attention.projects.find(({ key }) => key === f.target.repositoryKey)?.waiting, goals.attention);
+  assert.equal([...due.attention.byWorkspace.values()].reduce((sum, count) => sum + count, 0), goals.attention);
+});
+
 test("offline Queue keeps cached standalone waits without stale live requests or false empty states", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Confirm the rollout");

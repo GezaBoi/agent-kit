@@ -138,7 +138,18 @@ export function goalWork(goal: BoardGoal, goals: readonly BoardGoal[], now = Dat
     return { text: item ? "Status needs updating" : "Not started", tone: "muted" as const };
   }
 
+  const dependents = new Map<string, Set<string>>();
+  for (const node of new Set([...items.values(), ...steps.values()])) {
+    for (const { target } of waits(node)) {
+      if (!target) continue;
+      const titles = dependents.get(target.key) ?? new Set<string>();
+      titles.add(node.title);
+      dependents.set(target.key, titles);
+    }
+  }
+
   return { nodes, waits, state, nextNode, nextTitle, blockers: blockers(nextNode ? [nextNode] : nodes),
+    dependents,
     workers: activeGoalWorkers(goal), job: goal.deliverables.filter(({ status }) => status !== "done")
       .map(liveJob).find((job) => job !== undefined) };
 }

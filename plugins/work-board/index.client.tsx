@@ -64,7 +64,8 @@ export default function contribute(client: PluginClientContext) {
           dismiss();
         };
         return <BoardAppearance.Provider value={{ theme: props.theme, layout: props.layout, openScreen }}>
-          <GoalsOverview {...props} open={(params) => openScreen({ screenId: goalScreenId, params: active.workspace
+          <GoalsOverview {...props} openQueue={(params) => openScreen({ screenId: queueScreenId, params })}
+            open={(params) => openScreen({ screenId: goalScreenId, params: active.workspace
             ? { ...params, reviewWorkspaceId: active.workspace.id, reviewServerId: active.workspace.hostId }
             : params })} />
         </BoardAppearance.Provider>;

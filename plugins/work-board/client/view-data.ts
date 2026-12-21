@@ -62,6 +62,14 @@ export function ownerRequests(item: BoardItem): OwnerRequest[] {
   return requests;
 }
 
+export function outsideCheckInDue(wait: { next_check_in_at: string }, now: number) {
+  return Date.parse(wait.next_check_in_at) <= now;
+}
+
+export function ownerAttentionCount(requests: number, outside: number, reviews: number) {
+  return requests + outside + Number(reviews > 0);
+}
+
 export function hasCurrentWork(item: BoardItem) {
   return !item.derived.scheduled_only;
 }

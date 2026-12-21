@@ -1,7 +1,7 @@
 import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/board";
 import { emptyImplicitGoal } from "../shared/board";
 import { deliverableProgress } from "./deliverable-data";
-import { laterRows, ownerRequests, scheduledFromLabel } from "./view-data";
+import { laterRows, outsideCheckInDue, ownerAttentionCount, ownerRequests, scheduledFromLabel } from "./view-data";
 import { goalWork } from "./goal-dependencies";
 
 const dayMs = 86_400_000;
@@ -52,6 +52,21 @@ export function readyToClose(goal: BoardGoal) {
   return !goal.implicit && !goal.closure && !goal.parked && Boolean(goal.ready_to_close_at);
 }
 
+export function goalReviews(repos: readonly GoalRepository[]) {
+  return repos.flatMap((repo) => repo.goals.filter(readyToClose).map((goal) => ({ repo, goal })));
+}
+
+export function goalOutsideDue(goal: BoardGoal, repositoryKey: string, now: number) {
+  if (goal.status === "done") return 0;
+  return goal.deliverables.reduce((count, item) => item.status !== "done" && item.repository_key === repositoryKey
+    ? count + (item.waiting_on_others ?? []).filter((wait) => outsideCheckInDue(wait, now)).length : count, 0);
+}
+
+export function answerUnlocks(work: ReturnType<typeof goalWork>, deliverable: string) {
+  const [first, ...others] = work.dependents.get(`item/${deliverable}`) ?? [];
+  return first && `This item holds up ${first}${others.length ? ` and ${others.length} more` : ""}`;
+}
+
 export type GoalAsk = {
   key: string;
   repo: GoalRepository;
@@ -61,6 +76,7 @@ export type GoalAsk = {
   text: string;
   since: string;
   aged: boolean;
+  unlocks?: string;
 };
 
 export function goalAsks(repo: GoalRepository, goal: BoardGoal, now: number): GoalAsk[] {
@@ -149,13 +165,16 @@ export function findGoal(goals: readonly BoardGoal[], goalId: string | undefined
 }
 
 export function goalLabelsByDeliverable(repos: readonly GoalRepository[]) {
-  const labels = new Map<string, { title: string; status: string; goalId: string; repositoryKey: string }>();
+  const labels = new Map<string, { title: string; status: string; goalId: string; repositoryKey: string; unlocks?: string }>();
   for (const repo of repos) {
     for (const goal of repo.goals) {
-      const label = { title: goal.title, status: goalStatusLabel(goal, false, goalWork(goal, repo.goals)),
+      const work = goalWork(goal, repo.goals);
+      const label = { title: goal.title, status: goalStatusLabel(goal, false, work),
         goalId: goal.id, repositoryKey: repo.repository_key };
       for (const item of goal.deliverables) {
-        if (item.repository_key === repo.repository_key) labels.set(`${repo.repository_key}/${item.deliverable}`, label);
+        if (item.repository_key === repo.repository_key) {
+          labels.set(`${repo.repository_key}/${item.deliverable}`, { ...label, unlocks: answerUnlocks(work, item.deliverable) });
+        }
       }
     }
   }
@@ -176,7 +195,8 @@ export function goalStatusSummary(repos: readonly GoalRepository[]) {
 
 export function goalOverview(repos: readonly GoalRepository[], now: number) {
   const waiting: GoalAsk[] = [];
-  const review = repos.flatMap((repo) => repo.goals.filter(readyToClose).map((goal) => ({ repo, goal })));
+  const review = goalReviews(repos);
+  let outside = 0;
   const later = repos.flatMap((repo) => repo.goals.flatMap((goal) => goal.status === "done" ? []
     : goal.deliverables.flatMap((item) => item.repository_key !== repo.repository_key ? []
       : laterRows(item).map((row) => ({ ...row, repo, goal, item })))))
@@ -191,7 +211,12 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
         return [];
       }
       const asks = goalAsks(repo, goal, now);
+      if (asks.length) {
+        const work = goalWork(goal, repo.goals, now);
+        for (const ask of asks) ask.unlocks = answerUnlocks(work, ask.item.deliverable);
+      }
       waiting.push(...asks);
+      outside += goalOutsideDue(goal, repo.repository_key, now);
       if (goal.parked && !readyToClose(goal)) {
         parked.push({ goal, asks });
         return [];
@@ -207,7 +232,8 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
   });
   groups.sort((a, b) => b.updated - a.updated || a.repo.project.localeCompare(b.repo.project));
   recent.sort((a, b) => Date.parse(b.goal.done_at!) - Date.parse(a.goal.done_at!));
-  return { waiting: waiting.sort(oldestFirst), review, later, groups, recent };
+  return { waiting: waiting.sort(oldestFirst), review, outside,
+    attention: ownerAttentionCount(waiting.length, outside, review.length), later, groups, recent };
 }
 
 function newestGoalFirst(a: { goal: BoardGoal }, b: { goal: BoardGoal }) {
