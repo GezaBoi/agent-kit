@@ -2365,8 +2365,45 @@ test("the orchestrator walkthrough presents one source question on each complete
   assert.equal(f.messages[0][0], "reviewer");
   await turn("parent", "next", "Continue", second);
   assert.deepEqual(published(), ["q-rate", "q-next"]);
-  await turn("parent", "closed", "/o", first);
-  assert.deepEqual(published(), ["q-rate", "q-next"]);
+});
+
+test("guided setup consent stays in Queue after the assigned agent completes an ordinary turn", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "add", "Design setup", "--deliverable", "design-enrollment", "--owner", "lead");
+  f.cli(f.repo, "ask", "design-enrollment", "Enable the detector?", "--id", "q-design",
+    "--by", "reviewer", "--choice", "Enable", "--with-owner");
+  await f.finishTurn("lead");
+  assert.deepEqual(f.timelineRows.get("lead") ?? [], []);
+  const { item } = await f.rpc(boardShowRpc, { ...f.target, deliverable: "design-enrollment" });
+  assert.equal(item.questions[0].state, "with_owner");
+});
+
+test("invalid orchestrator walkthrough references publish no rows", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "add", "Orchestrator work", "--deliverable", "other", "--owner", "parent");
+  f.cli(f.repo, "ask", "other", "Other decision?", "--id", "q-other", "--by", "parent", "--choice", "Yes", "--with-owner");
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "ask", "work", "Future decision?", "--id", "q-future", "--by", "reviewer",
+    "--choice", "Yes", "--with-owner", "--not-before", "2099-01-01");
+  f.cli(f.repo, "ask", "work", "Closed decision?", "--id", "q-closed", "--by", "reviewer", "--choice", "Yes", "--with-owner");
+  f.cli(f.repo, "withdraw", "work", "q-closed", "--reason", "No longer needed");
+  for (const [turnId, reference] of [
+    ["malformed", "work / q-rate"], ["scheduled", "work/q-future"], ["closed", "work/q-closed"],
+  ] as const) {
+    f.turnMessages.set("parent", [
+      { turnId, item: { type: "assistant_message", text: "Work Board walk-through · " + reference } },
+    ]);
+    await f.finishTurn("parent", turnId);
+    assert.deepEqual(f.timelineRows.get("parent")?.map(({ id }) => id.split("/").at(-1)) ?? [], [], turnId);
+  }
+});
+
+test("assigned timeline questions publish when the optional walkthrough role lookup fails", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.hooks.onRefresh = () => { throw new Error("Agent profile temporarily unavailable"); };
+  await f.finishTurn("lead");
+  assert.deepEqual(f.timelineRows.get("lead")?.map(({ id }) => id.split("/").at(-1)) ?? [], ["q-rate"]);
 });
 
 test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {

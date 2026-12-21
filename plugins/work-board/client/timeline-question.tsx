@@ -10,7 +10,7 @@ import { questionCopy } from "../shared/question-copy";
 import { isOrchestratorRole } from "../shared/roles";
 import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
 import { BoardText, itemFileTarget } from "./board-links";
-import { ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
+import { isQueueOnlyQuestion, ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
 import { boardReadError, errorText, useBoardList, type Target } from "./data";
 import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
@@ -42,6 +42,7 @@ function WorkspaceTimelineQuestion({ host, workspaceId, item, ...props }: Worksp
 
 export function TimelineQuestionContent({ host, agentId, workspaceId, orchestrator, theme, layout, openScreen, item: { data: ref },
   online, board }: WorkspaceTimelineProps & { online: boolean; board: Pick<ReturnType<typeof useBoardList>, "data" | "error"> }) {
+  if (isQueueOnlyQuestion(ref.deliverable, ref.questionId)) return null;
   const scope = { kind: "workspace", workspaceId } as const;
   const { data } = board;
   const readError = boardReadError(board);

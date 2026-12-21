@@ -13,8 +13,9 @@ async function walkthroughSelection(timeline: Timeline, turnId: string) {
     id === turnId && item.type === "assistant_message" && item.text.trim() ? [item.text] : []).at(-1);
   const lastLine = finalMessage?.trimEnd().split("\n").at(-1)?.trim();
   if (lastLine === "Say continue for the next Work Board item.") return null;
-  const match = lastLine?.match(/^Work Board walk-through · ([a-z0-9][a-z0-9_-]{0,99})\/([a-z0-9][a-z0-9_-]{0,99})$/);
-  return match ? { deliverable: match[1], questionId: match[2] } : undefined;
+  if (!lastLine || !/^Work Board walk-through\s*·/.test(lastLine)) return undefined;
+  const match = lastLine.match(/^Work Board walk-through · ([a-z0-9][a-z0-9_-]{0,99})\/([a-z0-9][a-z0-9_-]{0,99})$/);
+  return match ? { deliverable: match[1], questionId: match[2] } : null;
 }
 
 export async function publishQuestions(timeline: Timeline, rows: ReturnType<typeof timelineQuestions>) {
@@ -55,7 +56,7 @@ export function registerQuestionTimeline(server: PluginServerContext) {
       let rows = timelineQuestions(board.items, board.repository_key, agent.id);
       if (turnId && outcome.kind === "completed" && typeof handle.timeline?.append === "function"
         && board.items.some((item) => item.questions.some(({ state }) => state === "with_owner"))) {
-        const verified = await handle.refresh();
+        const verified = await handle.refresh().catch(() => null);
         if (verified?.agent.id === agent.id && verified.agent.workspaceId === agent.workspaceId
           && !verified.agent.archivedAt && !verified.agent.internal && verified.project?.projectKey === projectId
           && isOrchestratorRole(verified.agent.labels.role)) {
