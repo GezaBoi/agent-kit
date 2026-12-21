@@ -34,7 +34,11 @@ class BoardTest(unittest.TestCase):
         paseo = self.bin/'paseo'
         paseo.write_text("""#!/bin/sh
 if [ "$1" = send ]; then
-  [ "$4" = --behavior ] && [ "$5" = queue ] && [ "$6" = --no-wait ] || exit 99
+  if [ "${BOARD_TEST_HEAVY:-}" = 1 ]; then
+    [ "$4" = --no-wait ] && [ "$#" = 4 ] || exit 99
+  else
+    [ "$4" = --behavior ] && [ "$5" = queue ] && [ "$6" = --no-wait ] || exit 99
+  fi
   printf '%s\n' "${PASEO_AGENT_ID-unattributed}" >> "$BOARD_TEST_SENDERS"
   printf '%s\t%s\n' "$2" "$3" >> "$BOARD_TEST_SENDS"
   exit 0
@@ -43,7 +47,7 @@ fi
 case "$2" in
   lead|lead-full)
     [ -z "${BOARD_TEST_PROBE_FAILURE:-}" ] && [ -z "${PASEO_HOST:-}" ] || exit 99
-    printf '{"Id":"lead-full","Provider":"codex","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "$BOARD_TEST_AGENT_CWD" ;;
+    printf '{"Id":"lead-full","Provider":"codex","Status":"idle","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "$BOARD_TEST_AGENT_CWD" ;;
   project-orchestrator) printf '{"Id":"project-orchestrator","Provider":"claude","Cwd":"%s"}' "${BOARD_TEST_ORCHESTRATOR_CWD:-$BOARD_TEST_AGENT_CWD}" ;;
   reviewer|reviewer-full) printf '{"Id":"reviewer-full","Cwd":"%s","Labels":{"role":"Reviewer","deliverable":"work"}}' "${BOARD_TEST_WATCHER_CWD:-}" ;;
   slow) sleep 5 ;;
@@ -146,7 +150,9 @@ esac
 
     def test_heavy_attaches_failed_job_to_the_item_before_notification(self):
         self.board('add', 'Verify the guide', '--deliverable', 'work')
-        env = {**self.env, 'HEAVY_SCHEDULER': '', 'HEAVY_LOG_DIR': str(self.base/'heavy-logs')}
+        env = {**self.env, 'HEAVY_SCHEDULER': '', 'HEAVY_LOG_DIR': str(self.base/'heavy-logs'),
+               'HEAVY_STATE_DIR': str(self.base/'heavy-state'), 'BOARD_TEST_HEAVY': '1',
+               'AGENT_KIT_NOTIFY_PROBE_WINDOW': '0', 'AGENT_KIT_NOTIFY_RESUME_WAIT': '0'}
         process = self.run_cmd(CLI, 'heavy', 'unit-test', '--background', '--notify', 'lead-full',
                                '--deliverable', 'work', '--label', 'Documentation tests',
                                '--', sys.executable, '-c', 'raise SystemExit(4)', env=env)
