@@ -78,7 +78,7 @@ for (const backend of backends) {
         driver.stdin.write('answer-race\n');
         assert.equal((await lines.next()).value, 'ok', failure);
         const results = await firstStore.mirrorEvents.status(a, first.person);
-        assert.ok(results.statuses.some(row => row.sequence === reply.sequence && row.status === 'answered_locally'));
+        assert.equal(results.statuses.find(row => Number(row.sequence) === reply.sequence)?.status, 'answered_locally');
         const inbox = await firstStore.mirrorEvents.inbox(a.org, first.person);
         assert.equal(inbox.entries.find(entry => entry.id === reply.inputId)?.feedback?.comment, 'Keep this advisory note');
 
