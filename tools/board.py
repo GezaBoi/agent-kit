@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, board_waits, preview
-from . import board_export, board_server, board_server_answer
+from . import board_export, board_question_context, board_server, board_server_answer
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment, reserved_actions
@@ -426,6 +426,18 @@ def ask(item, args, stamp, by, *, with_owner=False):
     question = new_question(identifier, args.text, agent_id(by), stamp, args.project_owner,
                             choices=list(dict.fromkeys(args.choice)),
                             free_text_allowed=args.free_text or not args.choice, **args.schedule)
+    parent = answered_question(item, args.follow_up) if args.follow_up else None
+    if args.question_routing:
+        question.update(args.question_routing)
+    elif parent:
+        question.update({key: parent[key] for key in ('intent', 'requester_identity', 'decision_recipient_identity',
+                                                     'decision_authority') if key in parent})
+    if question.get('intent') == 'input' and (with_owner or args.waiting_on):
+        raise ValueError('Input uses the server card and cannot have a Decision recipient or outside wait')
+    if question.get('decision_recipient_identity') and args.waiting_on:
+        raise ValueError('a routed Decision cannot have an outside wait')
+    if args.context_stdin:
+        board_question_context.publish(question, args.context_input, stamp, {'kind': 'agent', 'id': agent_id(by)})
     if with_owner:
         require_active(item)
         question.update(seen_at=stamp, with_owner_at=stamp)
@@ -455,8 +467,7 @@ def ask(item, args, stamp, by, *, with_owner=False):
     helper_port = getattr(args, 'preview_helper_port', None)
     if helper_port is not None and preview_port is None:
         raise ValueError('--preview-helper-port requires --preview-port')
-    if args.follow_up:
-        parent = answered_question(item, args.follow_up)
+    if parent:
         question['follow_up_to'] = parent['id']
         parent['resolution'] = {'note': 'follow-up '+identifier, 'at': stamp}
     if supersedes := getattr(args, 'supersedes', None):
@@ -491,6 +502,14 @@ def ask(item, args, stamp, by, *, with_owner=False):
 
 def ask_from_cli(item, args, stamp, by):
     return ask(item, args, stamp, by, with_owner=args.with_owner)
+
+
+def question_context(item, args, stamp, by):
+    question = find(item['questions'], args.question_id, 'question')
+    if not by or agent_id(store.text(question.get('asked_by'))) != by:
+        raise ValueError('only the asking agent can publish this question context')
+    board_question_context.publish(question, args.context_input, stamp, args.actor_identity)
+    return 'Published context on '+question['id'], {'question': question}
 
 
 def triage_question(item, args, stamp, by):
@@ -629,6 +648,8 @@ def discuss(item, args, stamp, by):
 
 
 def require_owner_question(question):
+    if question.get('intent') == 'input':
+        raise ValueError('submit Input on the linked Work Board server card')
     if board_outside.active(question):
         raise ValueError('question is waiting on an outside person; record the outside answer first')
 
@@ -1160,6 +1181,9 @@ def parser():
     question.add_argument('--preview-helper-port', type=preview.port_number,
                           help='check an Impeccable live helper used only on a subpage')
     question.add_argument('--by', type=nonempty, help='agent ID of the asker (defaults to the current agent)')
+    question.add_argument('--intent', choices=('decision', 'input'))
+    question.add_argument('--requester', type=board_server.routing_person_id, metavar='PERSON_ID')
+    question.add_argument('--context-stdin', action='store_true', help='read optional question context as JSON')
     question.add_argument('--not-before', help=schedule_help)
     question.add_argument('--choice', type=nonempty, action='append', default=[])
     question.add_argument('--headline', type=one_line, help='short question separate from the full text')
@@ -1168,6 +1192,8 @@ def parser():
     audience.add_argument('--waiting-on', type=one_line, metavar='PERSON')
     audience.add_argument('--with-owner', action='store_true',
                           help='route to the project owner without a separate triage step')
+    audience.add_argument('--to', type=board_server.routing_person_id, metavar='PERSON_ID',
+                          help='address a Decision to a verified server person')
     question.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
     question.set_defaults(_outside_parser=question)
     question.add_argument('--recommend-choice', type=positive_int, metavar='N',
@@ -1182,6 +1208,9 @@ def parser():
                              help='ask a new question and close this answered question')
     replacement.add_argument('--supersedes', type=question_reference, metavar='QUESTION_ID',
                              help='replace this question and keep it in history')
+    context = mutation('question-context', question_context)
+    context.description = 'Publish updated question context from JSON on standard input.'
+    context.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     for verb in ('seen', 'with-owner'):
         mutation(verb, triage_question).add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     discussion = mutation('discuss', discuss)
@@ -1649,10 +1678,35 @@ def guard_workflow_question(data, item, args):
             raise ValueError(f'an unanswered {workflow} question requires a decision through its workflow')
 
 
+def question_routing(args, directory, repository_key):
+    if args.intent is None and args.requester is None and args.to is None:
+        return {}
+    if args.requester is None:
+        raise ValueError('explicit question routing requires --requester PERSON_ID')
+    intent = args.intent or 'decision'
+    routing = {'intent': intent, 'requester_identity': {'kind': 'person', 'id': args.requester}}
+    if intent == 'input':
+        if args.to or args.with_owner or args.waiting_on:
+            raise ValueError('Input uses the server card and cannot have a Decision recipient or outside wait')
+        return routing
+    if args.to is None and not args.with_owner:
+        raise ValueError('a server Decision requires --with-owner or --to PERSON_ID')
+    recipient, authority = board_server.decision_route(directory, repository_key, args.to)
+    return {**routing, 'decision_recipient_identity': {'kind': 'person', 'id': recipient},
+            'decision_authority': authority}
+
+
 def mutate(args, directory, root, common, repo):
     expected = getattr(args, 'repository_key', None)
     if expected is not None and expected != repo['repository_key']:
         raise ValueError('repository key does not match the current worktree')
+    if args.verb == 'question-context' or getattr(args, 'context_stdin', False):
+        try:
+            args.context_input = read_payload()
+        except (ValueError, RecursionError):
+            raise ValueError('could not read question context JSON from stdin') from None
+    if args.verb == 'ask':
+        args.question_routing = question_routing(args, directory, repo['repository_key'])
     if args.verb == 'delivery':
         with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
             item = locate(data['items'], args.deliverable)

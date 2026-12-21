@@ -24,6 +24,7 @@ _SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}\Z')
 _TOKEN = re.compile(rb'akm_[A-Za-z0-9_-]{43}\Z')
 _ACCOUNT = re.compile(r'[a-f0-9]{64}\Z')
 _SOURCE = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z')
+_PERSON_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
 
 
 
@@ -277,6 +278,34 @@ def _response(directory, binding, method, target, body=None, *, content_type=Non
         raise MirrorRequestError('server request failed. Check the bound server and retry.', 'offline') from None
     finally:
         connection.close()
+
+
+def routing_person_id(value):
+    if not isinstance(value, str) or not _PERSON_ID.fullmatch(value):
+        raise argparse.ArgumentTypeError('expected a server person ID of 1–128 ASCII letters, digits, underscores or hyphens')
+    return value
+
+
+def decision_route(board_directory, repository_key, recipient=None):
+    directory = board_directory.parent / 'board-server'
+    binding = _load(directory / (repository_key + '.json'))
+    if binding is None or not binding.get('server_person'):
+        raise ValueError('link this board to a verified server person before routing Decisions')
+    if recipient is not None:
+        return recipient, 'source_holder' if recipient == binding['server_person'] else 'project_owner'
+    status, content = _response(directory, binding, 'GET', _mirror_path(binding) + '/decision-authority')
+    if status != 200 or len(content) > _LIMIT:
+        raise ValueError('could not verify the project owner. Use --to with the verified person ID.')
+    try:
+        route = json.loads(content)
+    except (ValueError, RecursionError):
+        raise ValueError('the linked server returned an invalid Decision route') from None
+    if not isinstance(route, dict) or route.get('sourceHolder') != binding['server_person']:
+        raise ValueError('the linked server does not recognize this source holder')
+    owner = route.get('projectOwner')
+    if not isinstance(owner, str) or not _PERSON_ID.fullmatch(owner):
+        raise ValueError('the linked project has no verified owner')
+    return owner, 'project_owner'
 
 
 def _request(directory, binding, method, body):
