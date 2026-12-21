@@ -102,8 +102,8 @@ class InstructionsProposalsTest(unittest.TestCase):
         journal = saved['instruction_proposals'][first]['journal_answer']
         stored = saved['items']['review']['questions'][0]['answer']
         self.assertEqual(journal, stored)
-        self.assertNotIn('by_identity', journal)
-        self.assertNotEqual(journal, projected)
+        self.assertEqual(journal, projected)
+        self.assertEqual(journal['by_identity']['kind'], 'person')
         self.assertEqual((self.root/'AGENTS.md').read_text(), 'Updated\n')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
 

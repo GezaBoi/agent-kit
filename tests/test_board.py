@@ -399,7 +399,9 @@ raise SystemExit(4)
         accepted = self.board(*command, input=payload)
         answer = accepted['question']['answer']
         self.assertEqual(answer['answered_by'], {'kind': 'person', 'id': actor})
-        self.assertEqual(answer['recorded_by'], {'kind': 'agent', 'id': source})
+        self.assertEqual(answer['recorded_by'],
+                         {'kind': 'agent', 'id': source, 'host': accepted['question']['origin_host']})
+        self.assertEqual(answer['by_identity'], answer['answered_by'])
         self.assertEqual(answer['source'], {'channel': 'work-board-server', 'message_ref': 'b' * 64})
         replay = self.board(*command, input=payload)
         self.assertEqual(replay['receipt_id'], accepted['receipt_id'])
@@ -584,7 +586,8 @@ raise SystemExit(4)
         def goal():
             return self.board('goal', 'list')['goals'][0]
 
-        self.board('claim', 'work', '--by', worker_id)
+        claimed = self.board('claim', 'work', '--by', worker_id)
+        host = claimed['item']['claim']['by_identity']['host']
         for owner_provider, worker_provider in (('claude', 'claude'), ('codex', 'codex'), ('claude', 'codex')):
             with self.subTest(owner_provider=owner_provider, worker_provider=worker_provider):
                 admin = self.agent_record('lead-full', owner_provider, status='running',
@@ -597,7 +600,7 @@ raise SystemExit(4)
                 working = goal()
                 self.assertEqual(working['status'], 'active')
                 self.assertEqual(working['deliverables'][0]['derived']['worker'], {
-                    'agent': {'kind': 'agent', 'id': worker_id, 'name': 'Release worker'},
+                    'agent': {'kind': 'agent', 'id': worker_id, 'host': host, 'name': 'Release worker'},
                     'status': 'running', 'last_activity_at': activity_at,
                 })
                 self.agent_record(worker_id, worker_provider, status='running', cwd=str(other_repo))
@@ -1140,7 +1143,8 @@ esac
         self.assertEqual(self.board(*close)['goal'], closed)
         self.assertNotIn('_owner_review', closed)
         self.assertNotIn('ready_to_close_at', closed)
-        self.assertEqual(closed['closure']['by_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(closed['closure']['by_identity']['kind'], 'person')
+        self.assertEqual(closed['closure']['by_identity']['name'], 'Alex')
         self.assertEqual(closed['closure']['role'], 'owner')
         reopen = action('reopen', closed, closed['closure']['at'])
         self.assertIn('requires a reason', self.rejected(*reopen))
@@ -1450,7 +1454,8 @@ esac
         question = self.board('ask', 'work', 'Choose a time', '--blocks', 'Booking the room')['question']
         self.assertEqual(question['id'], 'q-1')
         self.assertRegex(question['global_id'], r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
-        self.assertEqual(question['asker_identity'], {'kind': 'agent', 'id': question['asked_by']})
+        self.assertEqual(question['asker_identity'],
+                         {'kind': 'agent', 'id': question['asked_by'], 'host': question['origin_host']})
         self.assertEqual(question['recipient_identity'], {'kind': 'owner', 'name': 'Alex'})
         self.assertTrue(question['origin_host'])
         self.assertEqual(question['blocks'], 'Booking the room')
@@ -1979,7 +1984,9 @@ esac
     def test_reminders_honor_current_claim_by_assigned_owner(self):
         self.board('add', 'Work', '--deliverable', 'work')
         claimed = self.board('claim', 'work')['item']
-        self.assertEqual(claimed['claim']['by_identity'], {'kind': 'agent', 'id': 'lead-full'})
+        self.assertEqual(claimed['claim']['by_identity'],
+                         {'kind': 'agent', 'id': 'lead-full',
+                          'host': (self.state_file().parent/'origin-host').read_text().strip()})
         self.agent_record('lead-full', archived=True, labels={'role': 'Lead'})
         self.agent_record('project-orchestrator', labels={'role': 'Orchestrator'})
         self.assertNotIn('needs_owner', self.board('show', 'work')['item']['derived'])

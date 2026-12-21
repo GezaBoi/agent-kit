@@ -266,8 +266,11 @@ def publish(options, result, home):
                              None, 'Model freshness', root, stamp, slug)
             item['updated_at'] = stamp
             board.transition(item, 'waiting_on_owner', stamp)
-            item['owner_wait'] = {'for': data['repository']['project_owner'], 'reason': reason, 'since': stamp}
-            board_store.record_activity(item, 'Model freshness report', stamp, None)
+            owner = data['repository']['project_owner']
+            item['owner_wait'] = {'for': owner, 'reason': reason, 'since': stamp,
+                                  'for_identity': {'kind': 'owner', 'name': owner}}
+            actor = board_store.local_agent('agent-kit', board_store.origin_host(directory))
+            board_store.record_activity(item, 'Model freshness report', stamp, None, actor)
             board_store.implicit_goal(data['goals'], item)
             data['items'][slug] = item
     return 'Work Board checked for held upgrades and table gaps.'

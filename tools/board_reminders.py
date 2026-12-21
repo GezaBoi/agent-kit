@@ -326,7 +326,8 @@ def update_for_check_in(directory, repo, path, deliverable, kind, seen, remote_s
                 item.update(status='planned', updated_at=stamp, _status_at=stamp)
             if goal := data['goals'].get(store.goal_id(item)):
                 goal['updated_at'] = stamp
-            store.record_activity(item, 'Dependency completed · ' + board_waits.blocker_subject(row), stamp, None)
+            actor = store.local_agent('agent-kit', store.origin_host(directory))
+            store.record_activity(item, 'Dependency completed · ' + board_waits.blocker_subject(row), stamp, None, actor)
         elif due is None or timestamp < due:
             return None
         if row.get('resolved_at') and still_blocked(item):

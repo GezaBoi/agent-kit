@@ -614,7 +614,8 @@ def project_question_preview(reference, scope, timestamp, review):
     except (OSError, ValueError):
         pass
     return {'port': port, 'local_url': local, 'tailnet_url': url, 'view_only': bool(url),
-            'reason': reason, 'live_editing': notes}
+            'reason': reason, 'live_editing': notes,
+            **({'origin': reference['origin']} if 'origin' in reference else {})}
 
 
 def question_editing_notes(port, share):

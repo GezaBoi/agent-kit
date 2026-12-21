@@ -1,4 +1,5 @@
 """Resolve the agent doing the work from the board and local Paseo evidence."""
+from contextlib import suppress
 from pathlib import Path
 
 from .agent_liveness import LIVE_STATUSES, read_agent_activity
@@ -39,7 +40,12 @@ def project(item, activity, repository_key, repository_matches):
     ):
         return None
     if host and record.get('host') != host:
-        record = {}
+        from .board_store import board_directory, origin_host
+        local = None
+        with suppress(OSError, ValueError):
+            local = origin_host(board_directory(), create=False)
+        if host != local:
+            record = {}
     if cwd := record.get('cwd'):
         if not Path(cwd).is_absolute() or not repository_matches(Path(cwd), repository_key):
             record = {}

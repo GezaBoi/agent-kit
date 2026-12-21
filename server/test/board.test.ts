@@ -3,10 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { normalize } from '../src/contract.ts';
+import { isBoard, normalize } from '../src/contract.ts';
 import type { JsonObject } from '../src/contract.ts';
 import { BoardStore } from '../src/database.ts';
-import { fixture } from './fixture.ts';
+import { fixture, historicalActors } from './fixture.ts';
 import { backends, openTestStore } from './storage.ts';
 
 const scope = { org: 'org-alpha', project: 'project-beta' };
@@ -19,6 +19,16 @@ async function setup(store: BoardStore) {
 function item(board: JsonObject): JsonObject {
   return (board.items as Record<string, JsonObject>)['deliverable-beta'];
 }
+
+test('Board read contract accepts historical actors and validates preview origin when present', () => {
+  const board = historicalActors();
+  assert.ok(isBoard(board));
+  const preview = (item(board).questions as JsonObject[])[0].preview as JsonObject;
+  preview.origin = { host: 'fixture-install', repository: 'fixture-repository' };
+  assert.ok(isBoard(board));
+  preview.origin = { host: 'fixture-install' };
+  assert.equal(isBoard(board), false);
+});
 
 for (const backend of backends) {
   test(backend + ': round trips across board styles and source idempotence', async t => {

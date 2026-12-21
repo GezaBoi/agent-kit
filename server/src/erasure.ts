@@ -6,10 +6,11 @@ const twins: Readonly<Record<string, readonly string[]>> = {
   completed_by_identity: ['completed_by'], asked_by_identity: ['asked_by'], asker_identity: ['asked_by'],
   for_identity: ['for', 'person'], recipient_identity: ['for', 'person'], approved_by_identity: ['approved_by'],
   answered_by_identity: ['answered_by'], recorded_by_identity: ['recorded_by'],
+  actor_identity: ['agent'], flagged_by_identity: ['flagged_by'], assignee_identity: ['assignee'],
 };
 const displayFields = new Set([
   'name', 'owner', 'project_owner', 'by', 'for', 'person', 'raw', 'asked_by', 'answered_by',
-  'recorded_by', 'approved_by', 'completed_by', 'agent',
+  'recorded_by', 'approved_by', 'completed_by', 'agent', 'flagged_by', 'assignee',
 ]);
 const structuralObjects = new Set(['origin', 'project_ref']);
 const deleted = 'deleted person';

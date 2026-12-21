@@ -155,7 +155,7 @@ def attribution(identifier):
 def actor_context(args):
     specified_by = getattr(args, 'payload_by', None) or getattr(args, 'by', None)
     if specified_by and args.deliverable and args.verb in ('answer', 'claim', 'resume'):
-        args.actor_identity = store.owner_identity(specified_by)
+        args.actor_agent = explicit_agent(specified_by, args.project_repository)
         return specified_by, None, None, None
     caller_env = os.environ.get('PASEO_AGENT_ID', '')
     caller = agent_id(caller_env)
@@ -174,14 +174,29 @@ def actor_context(args):
     else:
         owner_id = caller_id
     by = caller_id if args.verb == 'ask' and caller else specified_by or caller_id
-    args.actor_identity = None
-    if by:
-        args.actor_identity = ({'kind': 'agent', 'id': caller_id} if by == caller_id
-                               else store.owner_identity(by))
+    args.actor_agent = (agent_id(by) if by and (by == caller_id or args.verb == 'ask')
+                        else explicit_agent(by, args.project_repository) if by else None)
     if not by and args.verb in ('answer', 'claim', 'resume', 'outside-check-in'):
         by = args.project_owner
-        args.actor_identity = {'kind': 'owner', 'name': by}
     return by, owner_id, role, deliverable
+
+
+def explicit_agent(value, repository):
+    role = value.casefold().replace(' ', '-')
+    caller = agent_id(os.environ.get('PASEO_AGENT_ID', ''))
+    identifier = agent_id(value)
+    if identifier and value.casefold() != 'owner' and not store.owner_recipient(value, repository):
+        if value.startswith('paseo:') or identifier == caller or store.owner_identity(identifier)['kind'] == 'agent':
+            return identifier
+        resolved = inspect(identifier).get('id')
+        if isinstance(resolved, str) and agent_id(resolved):
+            return agent_id(resolved)
+    if role in board_workers.ORCHESTRATOR_ROLES:
+        concrete, caller_role, _ = attribution(caller)
+        if concrete and caller_role and caller_role.casefold().replace(' ', '-') == role:
+            return concrete
+        raise ValueError('--by requires a concrete person or agent ID for an orchestrator role')
+    return None
 
 
 def add(args, owner, role, root, stamp, deliverable):
@@ -196,6 +211,9 @@ def add(args, owner, role, root, stamp, deliverable):
         'questions': [], 'claim': None, 'design': None, 'created_at': stamp, 'activity': [],
         '_explicit_goal': args.goal is not None, '_next_at': stamp if args.next else None,
     }
+    if owner:
+        identity = store.owner_identity(owner)
+        item['owner_identity'] = identity if identity['kind'] == 'role' else store.local_agent(owner, args.origin['host'])
     set_about(item, args.about)
     return item
 
@@ -327,7 +345,7 @@ def block(item, args, stamp, by):
         item['superseded'] = {'target_kind': 'deliverable' if args.superseded_by else 'question',
                               'target': args.superseded_by or args.superseded_by_question,
                               'reason': args.text, 'at': stamp,
-                              'by': args.actor_identity or {'kind': 'owner', 'name': args.project_owner}}
+                              'by': args.actor_identity}
         return 'Superseded: ' + args.text, {}
     transition(item, 'blocked', stamp)
     blocker = board_waits.record_blocker(item['blockers'], args, stamp)
@@ -369,7 +387,7 @@ def waiting(item, args, stamp, by):
         preview_check = preview.require_review_url(args.design_url, {'repository': args.preview_repository,
                                                                      'deliverable': item['deliverable'],
                                                                      'question': args.question})
-        question['preview'] = {'port': urlsplit(args.design_url).port or 443}
+        question['preview'] = {'port': urlsplit(args.design_url).port or 443, 'origin': args.origin}
     previous = item['owner_wait']
     same_target = (previous and item['status'] == 'waiting_on_owner'
                    and previous.get('question_id') == args.question
@@ -381,10 +399,13 @@ def waiting(item, args, stamp, by):
     if same_target and not schedule:
         schedule = {key: previous[key] for key in ('not_before', 'not_before_input') if key in previous}
     active_from = max(stamp, schedule.get('not_before', stamp))
-    item['owner_wait'] = {'for': args.recipient or args.project_owner, 'for_identity': args.wait_identity,
+    recipient = previous.get('for_identity', args.wait_identity) if same_target else args.wait_identity
+    item['owner_wait'] = {'for': args.recipient or args.project_owner, 'for_identity': recipient,
                           'reason': args.reason,
                           'since': previous['since'] if same_target else stamp, 'interval_seconds': interval,
                           'next_check_in_at': board_waits.deadline(active_from, interval), **schedule}
+    if same_target and 'recipient_identity' in previous:
+        item['owner_wait']['recipient_identity'] = previous['recipient_identity']
     if args.check_in is None:
         item['owner_wait']['default_check_in'] = True
     if args.question:
@@ -461,8 +482,17 @@ def check_add(item, args, stamp, by):
     named = re.match(r'^([a-z]+\d+)\b', args.text, flags=re.IGNORECASE)
     identifier = args.id or (named[1].lower() if named else next_id(item['checklist'], 'c-'))
     unique_id(item['checklist'], identifier, 'check')
-    item['checklist'].append({'id': identifier, 'kind': args.kind, 'text': args.text,
-                              'status': 'open', 'assignee': args.assignee})
+    check = {'id': identifier, 'kind': args.kind, 'text': args.text, 'status': 'open', 'assignee': args.assignee}
+    if args.assignee:
+        role = args.assignee.casefold().replace(' ', '-')
+        if role in board_workers.ORCHESTRATOR_ROLES:
+            identity = {'kind': 'role', 'role': role}
+        else:
+            agent = explicit_agent(args.assignee, args.project_repository)
+            identity = (store.local_agent(agent, args.origin['host']) if agent
+                        else store.local_person(args.assignee, args.project_repository))
+        check['assignee_identity'] = identity
+    item['checklist'].append(check)
     return 'Added check '+identifier, {}
 
 
@@ -471,7 +501,7 @@ def check_done(item, args, stamp, by):
     check['status'] = 'done'
     if by:
         check['completed_by'] = by
-        check['completed_by_identity'] = args.actor_identity
+    check['completed_by_identity'] = args.actor_identity
     return 'Completed check '+check['id'], {}
 
 
@@ -482,6 +512,7 @@ def check_flag(item, args, stamp, by):
         check = {'id': args.check_id, 'kind': 'finding', 'text': args.note, 'assignee': None}
         item['checklist'].append(check)
     check.update(status='flagged', note=args.note, since=stamp, flagged_by=by)
+    check['flagged_by_identity'] = args.actor_identity
     transition(item, 'in_review', stamp)
     return 'Flagged '+check['id']+': '+args.note, {}
 
@@ -510,7 +541,9 @@ def warn_duplicate_question(item, question):
 
 def new_question(identifier, text, by, stamp, owner, **fields):
     question = {'id': identifier, 'text': text, 'asked_by': by, 'asked_at': stamp, 'answer': None, **fields}
-    store.question_identity(question, owner, str(uuid4()), store.origin_host(store.board_directory()))
+    host = store.origin_host(store.board_directory())
+    question['asker_identity'] = store.local_agent(by, host)
+    store.question_identity(question, owner, str(uuid4()), host)
     question['asked_by_identity'] = question['asker_identity'].copy()
     return question
 
@@ -558,7 +591,7 @@ def ask(item, args, stamp, by, *, with_owner=False):
             raise ValueError(f'choice detail refers to a nonexistent choice; valid numbers: {valid or "none"}')
         question['choice_details'] = [details.get(index, {}) for index in range(1, len(args.choice)+1)]
     if getattr(args, 'context_stdin', False):
-        board_question_context.publish(question, args.context_input, stamp, {'kind': 'agent', 'id': agent_id(by)})
+        board_question_context.publish(question, args.context_input, stamp, question['asker_identity'])
     extras = {'question': question}
     preview_port = getattr(args, 'preview_port', None)
     helper_port = getattr(args, 'preview_helper_port', None)
@@ -587,7 +620,7 @@ def ask(item, args, stamp, by, *, with_owner=False):
                                      {'repository': args.preview_repository,
                                       'deliverable': item['deliverable'], 'question': identifier},
                                      helper_hint=helper_port, pending_question=True)
-        question['preview'] = {'port': preview_port, 'reason': share['reason']}
+        question['preview'] = {'port': preview_port, 'reason': share['reason'], 'origin': args.origin}
         for warning in share['warnings']:
             print(f'agent-kit preview: {warning}', file=sys.stderr)
         extras['preview'] = share
@@ -672,13 +705,14 @@ def question_answer(item, question, args, stamp, by):
         raise ValueError('an answer note requires a recorded choice')
     if note and (len(note) > 4000 or '\0' in note):
         raise ValueError('answer note must contain at most 4000 characters')
-    recorded = {'text': args.text, 'by': by, 'at': stamp}
+    recorded = {'text': args.text, 'by': by, 'at': stamp, 'by_identity': args.actor_identity}
     if other:
         recorded['other'] = True
     if note:
         recorded['note'] = note
     if remote := getattr(args, 'remote_answer', None):
-        recorded.update(board_server_answer.provenance(remote, question))
+        recorded.update(board_server_answer.provenance(remote, question, args.origin['host']))
+        recorded['by_identity'] = recorded['answered_by']
         if 'source_person' in remote:
             recorded['intent'] = 'decision'
     return recorded
@@ -693,7 +727,7 @@ def answer(item, args, stamp, by):
         question = questions[0]
         if question.get('resolution') is not None:
             raise ValueError('question is already closed')
-        metadata = board_server_answer.provenance(args.remote_answer, question)
+        metadata = board_server_answer.provenance(args.remote_answer, question, args.origin['host'])
         if args.text and question.get('answer') is None:
             question['answer'] = question_answer(item, question, args, stamp, by)
         question.setdefault('feedback_notes', []).append({
@@ -825,7 +859,7 @@ def outside_answer(item, args, stamp, by):
         if not asker or not store.AGENT_ID.fullmatch(asker):
             raise ValueError('handing off an additional owner question requires an agent ID')
     actor = by or args.project_owner
-    identity = args.actor_identity or {'kind': 'owner', 'name': actor}
+    identity = args.actor_identity
     board_outside.answer(target, wait, args.text, actor, stamp, identity, args.preview_repository)
     if args.question_id:
         if args.handoff:
@@ -849,7 +883,7 @@ def outside_answer(item, args, stamp, by):
 def question_note(item, args, stamp, by):
     question = unanswered_question(item, args.question_id)
     actor = by or args.project_owner
-    identity = args.actor_identity or {'kind': 'owner', 'name': actor}
+    identity = args.actor_identity
     question.setdefault('notes', []).append({'text': args.note, 'by': actor, 'at': stamp,
                                              'by_identity': identity})
     return 'Added note to '+question['id'], {'question': question}
@@ -860,7 +894,7 @@ def withdraw_question(item, args, stamp, by):
     actor = by or args.project_owner
     if actor not in (question.get('asked_by'), agent_id(store.text(item.get('owner'))), args.project_owner):
         raise ValueError('only the asker, deliverable owner agent, or project owner can withdraw a question')
-    identity = args.actor_identity or {'kind': 'owner', 'name': actor}
+    identity = args.actor_identity
     question['withdrawal'] = {'reason': args.reason, 'by': actor, 'at': stamp, 'by_identity': identity}
     question['resolution'] = {'note': 'Withdrawn: '+args.reason, 'at': stamp}
     if (item['owner_wait'] or {}).get('question_id') == question['id']:
@@ -1533,7 +1567,7 @@ def goal_step(description, stamp, phase=None):
 
 def closure(args, repo, stamp):
     owner = repo['project_owner']
-    owner_ref = repo['project_owner_identity']
+    owner_ref = store.local_person(owner, repo)
     if args.as_owner:
         if args.by:
             raise ValueError('--by applies to --owner-approval')
@@ -1542,7 +1576,9 @@ def closure(args, repo, stamp):
     by = args.by or agent_id(os.environ.get('PASEO_AGENT_ID', ''))
     if not by:
         raise ValueError('orchestrator closure requires --by or PASEO_AGENT_ID')
-    identity = store.owner_identity(by) if args.by else {'kind': 'agent', 'id': by}
+    agent = explicit_agent(by, repo) if args.by else by
+    identity = (store.local_agent(agent, store.origin_host(store.board_directory())) if agent
+                else store.local_person(by, repo))
     return {'at': stamp, 'by': by, 'role': 'orchestrator', 'by_identity': identity,
             'approved_by': owner, 'approved_by_identity': owner_ref, 'approval': args.owner_approval}
 
@@ -1917,6 +1953,9 @@ def mutate(args, directory, root, common, repo):
     share_lock = preview.ledger(args.preview_path) if args.preview_path else nullcontext()
     pending_checks = False
     with share_lock as args.preview_entries, store.transaction(directory, repo, root, common) as data:
+        args.origin = store.local_origin(directory, repo['repository_key'])
+        args.actor_identity = (store.local_agent(args.actor_agent, args.origin['host']) if args.actor_agent
+                               else store.local_person(by or args.project_owner, repo))
         items = data['items']
         stamp = store.iso(store.now())
         if args.verb == 'add':
@@ -1940,6 +1979,7 @@ def mutate(args, directory, root, common, repo):
                 binding = board_server_answer.authorize(remote, directory, repo['repository_key'])
                 if by != args.project_owner or args.also:
                     raise ValueError('server answer requires the configured local project owner')
+                args.actor_identity = store.local_agent(remote['source'], args.origin['host'])
                 previous = next((receipt for receipt in item.get('delivery_receipts', ())
                                  if receipt['id'] == remote['event'] and receipt['kind'] == 'answer'), None)
                 if previous:
@@ -2059,7 +2099,8 @@ def mutate(args, directory, root, common, repo):
                           and store.pr_review_key(before['pr']) != store.pr_review_key(item['pr']))
             review_started = (args.verb != 'add' and item['status'] == 'in_review'
                               and before.get('_status_at') != item.get('_status_at'))
-            store.record_activity(item, note, stamp, by, pr_updated=pr_updated, review_started=review_started)
+            store.record_activity(item, note, stamp, by, args.actor_identity,
+                                  pr_updated=pr_updated, review_started=review_started)
     if pending_checks:
         launch_question_checks(root, repo['repository_key'])
     changed_next = args.verb == 'next' and before.get('_next_at') != item.get('_next_at')
@@ -2133,13 +2174,17 @@ def emit_questions(questions, *, details=False):
 def emit_question_details(question):
     if blocks := question.get('blocks'):
         print('    Blocks: '+blocks)
-    asker = question['asker_identity'].get('id') or 'Unknown asker'
-    recipient = question['recipient_identity']['name']
+    asker = identity_label(question['asker_identity']) or 'Unknown asker'
+    recipient = identity_label(question['recipient_identity']) or 'Unknown recipient'
     host = question['origin_host'] or 'Unknown host'
     print(f"    Global ID: {question['global_id']} · From: {asker} · To: {recipient} · Origin: {host}")
     for note in question.get('notes', ()):
         print(f"    Note · {note['by']} · {note['at']} · {note['text']}")
     emit_outside_answers(question)
+
+
+def identity_label(identity):
+    return next((identity[key] for key in ('name', 'id', 'role', 'raw') if identity.get(key)), None)
 
 
 def emit_outside_answers(row):

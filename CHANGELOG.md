@@ -1,3 +1,7 @@
+# Unreleased
+
+- Record concrete people and hosted agents on new Work Board actions and include the installation and repository origin on new question previews. Existing board history and message and preview records remain readable.
+
 # 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.

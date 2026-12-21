@@ -9,13 +9,15 @@ Goal mutations return `goal: BoardGoal`, and step mutations also return the chan
 `step: GoalStep`. Stale reports omit empty `goals` and `findings`. Readers can default
 missing collections to empty arrays.
 
-Run `python3 tools/generate_board_schema.py` for the plugin schemas and Python types. Run `npm run generate` from `server/` for the server types. The contract checks validate real CLI responses from isolated boards. Python uses its existing file and command checks at runtime.
+Run `python3 tools/generate_board_schema.py` for the plugin schemas and Python types. Run `npm run generate` from `server/` for the server types. The contract checks validate real CLI responses from isolated boards.
 
 ## Compatibility
 
 This is contract version 1. The board file’s existing `version` selects its disk format. Both formats 1 and 2 are represented. The optional `schema_version` is reserved for explicit contract identification and defaults conceptually to 1 when absent. Make compatible changes additive. Add new fields as optional and keep their meanings stable. Readers tolerate unfamiliar non-secret fields. Writers preserve them when rewriting surviving records. An incompatible contract change requires a new major version.
 
-Writers retain display strings and local IDs. Structured actor references accompany them when available. Legacy labels keep their original text and can project as a `legacy` identity. Questions retain their existing `asker_identity` and `recipient_identity` fields.
+Writers retain display strings and local IDs alongside structured references. An `ActorIdentity` names a person or an agent with a nonempty host. An agent can include a person in `on_behalf_of`. Local agent references use the installation's opaque origin host. Local person references use opaque IDs scoped to the board. An `AddressIdentity` also accepts an owner or role when routing a question, assigning work, or recording a wait.
+
+The stored and projected schemas accept historical owner, role, legacy and hostless agent references in actor fields, along with older question identity forms. The local store validates new or changed references under the write lock against the migrated record at the same location. Unrelated edits preserve the historical values. Reopening a goal carries its closure into history with the original attribution. Legacy text can still project as a `legacy` identity.
 
 For questions addressed through a linked server, use `board ask --intent decision --requester PERSON_ID`. Add `--with-owner` to select the linked project's verified owner and mark the question for owner triage, or `--to PERSON_ID` to propose the named owner or source holder and keep ordinary triage. The server verifies the proposed recipient. Use `--intent input --requester PERSON_ID` for advisory input submitted on the server card. The requester is a server person ID, and `--by` still identifies the asking agent. Follow-ups inherit intent, requester, recipient and authority together unless explicitly replaced. Existing unflagged asks use the legacy Decision flow.
 
@@ -68,15 +70,15 @@ outcome, note, time and actor through `board reconcile-action`.
 ## Reserved fields
 
 - `global_id` is opaque to readers. A future writer assigns a UUID or ULID independently of local slugs and paths. Existing local IDs remain in place. A legacy question’s projected compatibility ID is already in use and remains stable.
-- Identity refs use `kind` as a discriminator. An agent ref can identify a host and include a person in `on_behalf_of`. A project ref identifies a project independently of its orchestrator. Questions can carry `asked_by_identity`. Notes, withdrawals, goal closures and claims can carry `by_identity`. Goal closures can also carry `approved_by_identity`, checklist entries `completed_by_identity`, and repositories `project_owner_identity`.
-- `origin` records opaque host and repository identifiers. A remote record can identify its source instance with `instance` and its record identifier there with `remote_id`. Local records omit those two fields. Withdrawals, resolutions and goal parking support `origin` and `global_id`.
+- Identity refs use `kind` as a discriminator. A project ref identifies a project independently of its orchestrator. Fields for actors include activity, check-ins, question askers and publishers, answers, notes, withdrawals, checklist actions, approval attempts, goal closures and claim lease holders.
+- `origin` records opaque host and repository identifiers. A remote record can identify its source instance with `instance` and its record identifier there with `remote_id`. Local records omit those two fields. New stored question previews include their installation and repository origin. Older previews remain readable without an origin.
 - A claim lease records its holder, creation time as `acquired_at`, and expiration time as `expires_at`. It can carry `scope`, `reason`, `released_at` and an `outcome` of `fixed`, `released` or `expired`.
 - Design references can carry `preview_id` and a `content_hash` with the `sha256:` prefix and 64 hexadecimal digits. Existing slug-based references and local design URLs remain valid.
 - The board root, items, questions and goals can each carry an `ext` object. Its keys use a `v2.` or `x-` prefix followed by an alphanumeric character and may continue with letters, digits, dots, underscores or hyphens. Values can be any JSON value. Readers ignore unfamiliar keys and writers preserve those keys and values when rewriting surviving records.
 
 ## Message shapes
 
-The schema reserves message shapes for future delivery. Message kinds are `question`, `answer`, `request`, `notice`, `broadcast`, `claim`, `review_request` and `preview`. Urgency defaults to `queue` and also supports `steer`. An envelope can refer to an earlier message with `reply_to`, include deliverable, PR and commit references in `refs`, and carry an `idempotency_key`. Delivery recipients support optional `queued_at`, `delivered_at`, `read_at` and `acted_at` timestamps.
+The schema reserves `MessageEnvelope` for future delivery. Current Paseo sends use the Paseo transport and do not produce this envelope. An envelope supports `origin` with the same shape as other board records, and readers also accept envelopes without it. Message kinds are `question`, `answer`, `request`, `notice`, `broadcast`, `claim`, `review_request` and `preview`. Urgency defaults to `queue` and also supports `steer`. An envelope can refer to an earlier message with `reply_to`, include deliverable, PR and commit references in `refs`, and carry an `idempotency_key`. Delivery recipients support optional `queued_at`, `delivered_at`, `read_at` and `acted_at` timestamps.
 
 Request dispositions use `new`, `accepted`, `declined` or `converted` status and can link to deliverable, PR and commit references. A preview version records its number, content hash, size in bytes, creator identity and creation time, with an optional feedback question ID.
 

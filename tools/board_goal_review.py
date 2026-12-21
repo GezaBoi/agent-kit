@@ -69,7 +69,7 @@ def record(members, items, repository, timestamp, interval, args):
         raise ValueError('goal changed; refresh Work Board before acting')
     at = store.iso(timestamp)
     owner = repository['project_owner']
-    identity = repository['project_owner_identity']
+    identity = store.local_person(owner, repository)
     if args.review_action == 'close':
         if args.reason:
             raise ValueError('only reopening a goal accepts a reason')

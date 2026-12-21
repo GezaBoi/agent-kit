@@ -1,4 +1,5 @@
 """Exercise the published Board contract through the public runner."""
+from copy import deepcopy
 import json
 import re
 import shutil
@@ -7,10 +8,194 @@ import sys
 
 from board_schema_validation import InvalidValue, Validator
 import test_board
+from tools import board_store
 
 
 class BoardSchemaTest(test_board.BoardTest):
     # Reuse the isolated runner fixture without rerunning its other scenarios.
+    def test_strict_actor_contract_and_compatible_origins(self):
+        validator = Validator(json.loads((test_board.ROOT/'schemas'/'work-board.schema.json').read_text()))
+        person = {'kind': 'person', 'id': 'example-person'}
+        agent = {'kind': 'agent', 'id': 'example-agent', 'host': 'example-install', 'on_behalf_of': person}
+        validator.validate(person, 'ActorIdentity')
+        validator.validate(agent, 'ActorIdentity')
+        for historic in ({'kind': 'owner', 'name': 'Owner'}, {'kind': 'role', 'role': 'lead'},
+                         {'kind': 'legacy', 'raw': 'Operator'}, {'kind': 'agent', 'id': 'old-agent'},
+                         {'kind': 'person', 'id': ''}, {**agent, 'host': ' '}, {**agent, 'id': ' '}):
+            validator.validate(historic, 'StoredActorIdentity')
+            with self.assertRaises(InvalidValue):
+                validator.validate(historic, 'ActorIdentity')
+        for record, definition in (({'kind': 'notice'}, 'MessageEnvelope'), ({'port': 4100}, 'StoredPreview')):
+            validator.validate(record, definition)
+            validator.validate({**record, 'origin': {'host': 'example-host', 'repository': 'example-repo'}}, definition)
+            with self.assertRaises(InvalidValue):
+                validator.validate({**record, 'origin': {'host': 'example-host'}}, definition)
+
+    def test_each_actor_field_keeps_its_historical_read_shape(self):
+        validator = Validator(json.loads((test_board.ROOT/'schemas'/'work-board.schema.json').read_text()))
+        definitions = validator.schema['$defs']
+        role = {'kind': 'role', 'role': 'lead'}
+        owner = {'kind': 'owner', 'name': 'Example owner'}
+        legacy = {'kind': 'legacy', 'raw': 'Example attribution'}
+        agent = {'kind': 'agent', 'id': 'example-agent'}
+        fixtures = {
+            'Activity': {'actor_identity': role},
+            'Lifecycle': {'actor_identity': owner},
+            'Lease': {'holder': legacy},
+            'BoardClaim': {'by_identity': agent},
+            'CheckIn': {'by': owner},
+            'OutsideAnswer': {'by_identity': legacy, 'recorded_by': agent},
+            'BoardAnswer': {'by_identity': role, 'recorded_by': owner},
+            'QuestionNote': {'by_identity': legacy},
+            'Withdrawal': {'by_identity': owner},
+            'ChecklistEntry': {'completed_by_identity': role, 'flagged_by_identity': agent},
+            'ApprovalAttempt': {'started_by': owner, 'finished_by': agent},
+            'ApprovalReconciliation': {'by_identity': legacy},
+            'GoalClosure': {'by_identity': role, 'approved_by_identity': owner},
+            'GoalReopen': {'by': agent},
+            'FeedbackNote': {'recorded_by': legacy},
+            'QuestionContext': {'publishedBy': agent},
+            'QuestionFields': {'asker_identity': {'kind': 'agent', 'id': None}, 'asked_by_identity': role},
+            'Superseded': {'by': owner},
+            'PreviewVersion': {'created_by': legacy},
+        }
+        for definition, fields in fixtures.items():
+            for name, old in fields.items():
+                with self.subTest(definition=definition, field=name):
+                    validator.check(old, definitions[definition]['properties'][name], f'{definition}.{name}')
+                    with self.assertRaises(InvalidValue):
+                        validator.validate(old, 'ActorIdentity')
+
+    def test_cli_writes_hosted_agents_and_concrete_people(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Ready?')['question']
+        saved = json.loads(self.state_file().read_text())
+        host = (self.state_file().parent/'origin-host').read_text().strip()
+        actor = {'kind': 'agent', 'id': 'lead-full', 'host': host}
+        self.assertEqual(question['asker_identity'], actor)
+        self.assertEqual(saved['items']['work']['activity'][0]['actor_identity'], actor)
+        answer = self.board('answer', 'work', question['id'], '--text', 'Yes', '--by', 'Alex')['question']['answer']
+        self.assertEqual(answer['by_identity']['kind'], 'person')
+        self.assertEqual(answer['by'], 'Alex')
+        claim = self.board('claim', 'work', '--by', 'owner')['item']['claim']
+        self.assertEqual(claim['by'], 'owner')
+        self.assertEqual(claim['by_identity'], answer['by_identity'])
+
+    def test_explicit_role_labels_cannot_act_as_people(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Ready?')['question']
+        path = self.state_file()
+        paseo = self.bin/'paseo'
+        probe = paseo.read_text()
+        paseo.write_text('#!/bin/sh\nexit 99\n')
+        before = path.read_bytes()
+        for role in ('main-orchestrator', 'project-orchestrator'):
+            for command in (('answer', 'work', question['id'], '--text', 'Yes'), ('claim', 'work')):
+                with self.subTest(role=role, command=command):
+                    error = self.rejected(*command, '--by', role, env={**self.env, 'PASEO_AGENT_ID': ''})
+                    self.assertIn('requires a concrete person or agent ID', error)
+                    self.assertEqual(path.read_bytes(), before)
+        check = self.board('check', 'add', 'work', 'Review', '--kind', 'finding',
+                           '--assignee', 'project-orchestrator')['item']['checklist'][0]
+        self.assertEqual(check['assignee_identity'], {'kind': 'role', 'role': 'project-orchestrator'})
+        paseo.write_text(probe)
+        claim = self.board('claim', 'work', '--by', 'project-orchestrator')['item']['claim']
+        self.assertEqual(claim['by_identity'],
+                         {'kind': 'agent', 'id': 'project-orchestrator', 'host': question['origin_host']})
+
+    def test_locked_writes_preserve_history_and_reject_copied_attribution(self):
+        path, saved = self.legacy_fixture()
+        item = saved['items']['work']
+        question = item['questions'][0]
+        old_agent = {'kind': 'agent', 'id': 'example-agent'}
+        old_role = {'kind': 'role', 'role': 'lead'}
+        old_owner = {'kind': 'owner', 'name': 'Example owner'}
+        old_legacy = {'kind': 'legacy', 'raw': 'Example attribution'}
+        at = question['asked_at']
+        item['owner_identity'] = old_legacy
+        item['claim']['by_identity'] = old_owner
+        item['claim']['lease'] = {'holder': old_agent, 'acquired_at': at, 'expires_at': at}
+        item['activity'][0]['actor_identity'] = old_owner
+        item['checklist'] = [{'id': 'c-1', 'status': 'done', 'kind': 'finding', 'text': 'Checked',
+                              'assignee': None, 'completed_by_identity': old_role}]
+        question.update(asker_identity={'kind': 'agent', 'id': None},
+                        recipient_identity={'kind': 'outside', 'name': 'Example recipient'},
+                        asked_by_identity=old_agent)
+        question['answer']['by_identity'] = old_legacy
+        question['notes'] = [{'at': at, 'by': 'Example agent', 'text': 'First note', 'by_identity': old_legacy}]
+        goal = saved['goals']['example']
+        goal['closure'] = {'at': at, 'by': 'Example owner', 'role': 'owner', 'approval': None,
+                           'approved_by': 'Example owner', 'by_identity': old_owner, 'approved_by_identity': old_owner}
+        path.write_text(json.dumps(saved))
+        validator = Validator(json.loads((test_board.ROOT/'schemas'/'work-board.schema.json').read_text()))
+        validator.validate(saved, 'StoredBoard')
+        shown = self.board('show', 'work')['item']
+        self.assertEqual(shown['questions'][0]['asker_identity'], question['asker_identity'])
+        self.assertEqual(shown['questions'][0]['recipient_identity'], question['recipient_identity'])
+        self.board('goal', 'reopen', 'example')
+        self.assertEqual(json.loads(path.read_text())['goals']['example']['prior_closures'], [goal['closure']])
+
+        def transaction():
+            return board_store.transaction(path.parent, saved['repository'], self.repo, self.repo/'.git',
+                                           preserve_repository=True)
+
+        with transaction() as data:
+            data['items']['work']['questions'][0]['notes'][0]['text'] = 'Edited note'
+            data['items']['work']['questions'][0]['notes'][0]['global_id'] = 'old-note-now-identified'
+        with transaction() as data:
+            data['items']['work']['questions'][0]['notes'][0]['text'] = 'Edited again'
+        edited = json.loads(path.read_text())['items']['work']
+        self.assertEqual(edited['questions'][0]['notes'][0]['by_identity'], old_legacy)
+        self.assertEqual(edited['claim'], item['claim'])
+        self.assertEqual(edited['checklist'], item['checklist'])
+        self.assertEqual(edited['activity'], item['activity'])
+        before = path.read_bytes()
+        invalid_writes = {'notes': 'requires a valid', 'questions': 'requires a valid',
+                          'claims': 'requires a valid', 'new-null': 'requires a valid',
+                          'remove-actor': 'cannot be removed', 'bare-actor': 'required for a changed attribution',
+                          'new-label': 'requires a valid'}
+        for field, error in invalid_writes.items():
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                with transaction() as data:
+                    work = data['items']['work']
+                    row = work['questions'][0]
+                    if field == 'notes':
+                        row['notes'].append({**row['notes'][0], 'at': '2026-03-04T05:06:07Z'})
+                    elif field == 'questions':
+                        work['questions'].append({**deepcopy(row), 'id': 'q-copy'})
+                    elif field == 'claims':
+                        work['claim']['lease']['holder'] = old_role
+                    elif field == 'new-null':
+                        work['checklist'][0]['flagged_by_identity'] = None
+                    elif field == 'remove-actor':
+                        del row['answer']['by_identity']
+                    elif field == 'bare-actor':
+                        row['notes'].append({'by': 'Example agent', 'at': '2026-03-04T05:06:07Z', 'text': 'New note'})
+                    else:
+                        row['answer']['by'] = 'Different operator'
+            self.assertEqual(path.read_bytes(), before)
+        with transaction() as data:
+            data['items']['work']['claim']['lease']['holder'] = {'kind': 'person', 'id': 'example-person'}
+
+    def test_outside_wait_renewal_keeps_historical_recipient_and_check_in(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Can you review?', '--waiting-on', 'Example reviewer',
+                              '--check-in', '1d')['question']
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        original = saved['items']['work']['questions'][0]
+        recipient = {'kind': 'outside', 'name': 'Example reviewer'}
+        check_in = {'by': {'kind': 'owner', 'name': 'Alex'}, 'at': question['asked_at'], 'status': 'followed_up'}
+        original['recipient_identity'] = recipient
+        original['outside_wait']['last_check_in'] = check_in
+        path.write_text(json.dumps(saved))
+        for interval in ('2d', '3d'):
+            renewed = self.board('waiting', 'work', '--question', question['id'], '--waiting-on', 'Example reviewer',
+                                 '--reason', 'Still waiting', '--check-in', interval)
+            row = renewed['item']['questions'][0]
+            self.assertEqual(row['recipient_identity'], recipient)
+            self.assertEqual(row['outside_wait']['last_check_in'], check_in)
+
     def test_schema_entry_points(self):
         path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
         schema = json.loads(path.read_text())
@@ -142,10 +327,12 @@ class BoardSchemaTest(test_board.BoardTest):
         check('ItemResult', 'check', 'add', 'work', 'Verify result', '--kind', 'finding', '--id', 'finding')
         check('ItemResult', 'check', 'flag', 'work', 'finding', '--note', 'Needs confirming')
         completed = check('ItemResult', 'check', 'done', 'work', 'finding')['item']['checklist'][0]
-        self.assertEqual(completed['completed_by_identity'], {'kind': 'agent', 'id': 'lead-full'})
+        host = (self.state_file().parent/'origin-host').read_text().strip()
+        actor = {'kind': 'agent', 'id': 'lead-full', 'host': host}
+        self.assertEqual(completed['completed_by_identity'], actor)
         check('ItemResult', 'link', 'work', '--design', 'example-design')
         asked = check('ItemResult', 'ask', 'work', 'Approve?', '--choice', 'Yes')['question']
-        self.assertEqual(asked['asked_by_identity'], {'kind': 'agent', 'id': 'lead-full'})
+        self.assertEqual(asked['asked_by_identity'], actor)
         check('ItemResult', 'waiting', 'work', '--reason', 'Review', '--question', 'q-1')
         check('AllListResult', 'list', '--all', '--queue')
         check('AttentionResult', 'list', '--all', '--attention-counts')
@@ -173,8 +360,9 @@ class BoardSchemaTest(test_board.BoardTest):
         check('ItemResult', 'outside-answer', 'work', '--text', 'Confirmed')
         outside = check('ItemResult', 'ask', 'work', 'Can you verify the proof?', '--id', 'outside',
                         '--waiting-on', 'Example contact', '--check-in', '1d')
-        self.assertEqual(outside['question']['recipient_identity'],
-                         {'kind': 'outside', 'name': 'Example contact'})
+        recipient = outside['question']['recipient_identity']
+        self.assertEqual(recipient, outside['question']['outside_wait']['recipient_identity'])
+        self.assertEqual((recipient['kind'], recipient['name']), ('person', 'Example contact'))
         waiting = check('ItemResult', 'waiting', 'work', '--for', 'owner', '--reason', 'Start the setup together')['item']
         wait_since = waiting['owner_wait']['since']
         started = check('ItemResult', 'discuss', 'work', '--if-owner-wait-since', wait_since,
@@ -201,13 +389,14 @@ class BoardSchemaTest(test_board.BoardTest):
         check('AllStaleResult', 'check', 'stale', '--all')
         check('ItemResult', 'done', 'work')
         closure = check('GoalResult', 'goal', 'done', 'example', '--as-owner')['goal']['closure']
-        self.assertEqual(closure['by_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(closure['by_identity']['kind'], 'person')
+        self.assertEqual(closure['by_identity']['name'], 'Alex')
         self.assertEqual(closure['approved_by_identity'], closure['by_identity'])
         check('ReminderResult', 'reminders')
         check('ReminderWakeResult', 'reminders', '--wake')
         saved = json.loads(self.state_file().read_text())
         self.validator.validate(saved, 'StoredBoard')
-        self.assertEqual(saved['repository']['project_owner_identity'], closure['by_identity'])
+        self.assertEqual(saved['repository']['project_owner_identity'], {'kind': 'owner', 'name': 'Alex'})
         saved['items']['work']['questions'][0]['answer']['by'] = 1
         with self.assertRaises(InvalidValue):
             self.validator.validate(saved, 'StoredBoard')

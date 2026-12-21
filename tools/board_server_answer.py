@@ -123,11 +123,11 @@ def authorize_feedback(binding, board, deliverable, question, pins):
         raise FeedbackWithdrawn('server feedback targets a mock-up that is no longer attached')
 
 
-def provenance(remote, question):
+def provenance(remote, question, host):
     if version(question, routed='source_person' in remote) != remote['version']:
         raise ValueError('server answer targets an older question')
     return {
         'answered_by': {'kind': 'person', 'id': remote['actor']},
-        'recorded_by': {'kind': 'agent', 'id': remote['source']},
+        'recorded_by': {'kind': 'agent', 'id': remote['source'], 'host': host},
         'source': {'channel': 'work-board-server', 'message_ref': remote['event']},
     }

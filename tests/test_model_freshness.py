@@ -172,7 +172,11 @@ class ModelFreshnessTests(unittest.TestCase):
         directory = board_store.board_directory()
         first = board_store.read_board(directory, context['repository_key'])
         self.assertEqual(len(first['items']), 2)
-        self.assertTrue(all(item['status'] == 'waiting_on_owner' for item in first['items'].values()))
+        host = board_store.origin_host(directory, create=False)
+        for item in first['items'].values():
+            self.assertEqual(item['status'], 'waiting_on_owner')
+            self.assertEqual(item['owner_wait']['for_identity']['kind'], 'owner')
+            self.assertEqual(item['activity'][0]['actor_identity'], {'kind': 'agent', 'id': 'agent-kit', 'host': host})
         model_schedule.publish(options, result, daemon_home)
         self.assertEqual(board_store.read_board(directory, context['repository_key']), first)
 

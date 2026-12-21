@@ -44,3 +44,18 @@ export function fixture(style: 'orchestrator' | 'project' | 'kit' = 'project'): 
   }
   return structuredClone(board);
 }
+
+export function historicalActors(): JsonObject {
+  const board = fixture('kit');
+  const item = (board.items as Record<string, JsonObject>)['deliverable-beta'];
+  const question = (item.questions as JsonObject[])[0];
+  item.owner_identity = { kind: 'legacy', raw: 'Example assignee' };
+  item.claim = { by: 'Example claimant', note: '', since: stamp, by_identity: { kind: 'agent', id: 'old-agent' } };
+  question.asker_identity = { kind: 'agent', id: null };
+  question.recipient_identity = { kind: 'outside', name: 'Example reviewer' };
+  question.asked_by_identity = { kind: 'agent', id: 'old-agent' };
+  (question.answer as JsonObject).by_identity = { kind: 'owner', name: 'Example owner' };
+  (question.answer as JsonObject).recorded_by = { kind: 'role', role: 'lead' };
+  question.preview = { port: 4100 };
+  return board;
+}

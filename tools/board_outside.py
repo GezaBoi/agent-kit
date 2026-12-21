@@ -61,12 +61,15 @@ def start(row, person, seconds, reason, stamp, repository_key):
                            'reason': reason, 'since': previous['since'] if same_person else stamp,
                            'interval_seconds': seconds,
                            'next_check_in_at': iso(datetime.fromisoformat(stamp) + timedelta(seconds=seconds))}
+    row['outside_wait']['recipient_identity'] = {'kind': 'person', 'name': person, 'id': row['outside_wait']['person_id']}
     if same_person and 'last_check_in' in previous:
         row['outside_wait']['last_check_in'] = previous['last_check_in']
+    if same_person and 'recipient_identity' in previous:
+        row['outside_wait']['recipient_identity'] = previous['recipient_identity']
     if legacy:
         row['outside_wait']['legacy_person'] = True
-    if 'asked_by' in row:
-        row['recipient_identity'] = {'kind': 'outside', 'name': person}
+    if 'asked_by' in row and (not same_person or 'recipient_identity' not in row):
+        row['recipient_identity'] = row['outside_wait']['recipient_identity']
     for field in ('not_before', 'not_before_input'):
         row.pop(field, None)
 
@@ -75,7 +78,8 @@ def answer(row, wait, text, by, stamp, identity, repository_key):
     from .board_store import outside_person_id
 
     person = person_label(wait)
-    entry = {'person': person, 'text': text, 'by': by, 'at': stamp, 'recorded_by': identity}
+    entry = {'person': person, 'text': text, 'by': by, 'at': stamp,
+             'by_identity': identity, 'recorded_by': identity}
     if valid_person_name(wait['person']):
         identifier = wait.get('person_id') or outside_person_id(person, repository_key)
         entry['answered_by'] = {'kind': 'person', 'name': person, 'id': identifier}

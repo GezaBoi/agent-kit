@@ -15,7 +15,8 @@ root.$defs.ExtensionValue = {
 };
 // Use a single root so shared definitions are emitted only once.
 const definitions = Object.fromEntries(
-  ['StoredBoard', 'IdentityRef', 'GlobalId'].map(name => [name, { $ref: '#/$defs/' + name }]),
+  ['StoredBoard', 'IdentityRef', 'GlobalId', 'MessageEnvelope', 'PreviewVersion']
+    .map(name => [name, { $ref: '#/$defs/' + name }]),
 );
 const generated = await compile({
   $defs: root.$defs,

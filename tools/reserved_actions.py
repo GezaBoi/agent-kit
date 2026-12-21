@@ -149,7 +149,7 @@ class ApprovalBoard:
                                           choices=list(CHOICES), free_text_allowed=False,
                                           seen_at=stamp, with_owner_at=stamp, approval_subject=self.subject)
             item['questions'].append(question)
-            self.record(data, item, stamp, actor, f'Requested approval {identifier}')
+            self.record(data, item, stamp, actor, question['asker_identity'], f'Requested approval {identifier}')
         return f'{deliverable}/{identifier}'
 
     @staticmethod
@@ -210,11 +210,11 @@ class ApprovalBoard:
             yield guard.fileno()
 
     @staticmethod
-    def record(data, item, stamp, actor, message):
+    def record(data, item, stamp, actor, identity, message):
         item['updated_at'] = stamp
         if goal := data['goals'].get(store.goal_id(item)):
             goal['updated_at'] = stamp
-        store.record_activity(item, message, stamp, actor)
+        store.record_activity(item, message, stamp, actor, identity)
 
     def start(self, reference):
         _, _, current = store.context(self.root)
@@ -225,9 +225,10 @@ class ApprovalBoard:
             now = store.now()
             self.check_recovery(data, question, now)
             stamp = store.iso(now)
-            attempt = {'receipt_id': receipt, 'started_at': stamp, 'state': 'started'}
+            identity = store.local_person(self.owner, self.repository)
+            attempt = {'receipt_id': receipt, 'started_at': stamp, 'state': 'started', 'started_by': identity}
             question['approval_attempt'] = attempt
-            self.record(data, item, stamp, self.owner, f'Started reserved action {question["id"]}')
+            self.record(data, item, stamp, self.owner, identity, f'Started reserved action {question["id"]}')
         return attempt
 
     def recovery_boards(self, current):
@@ -291,11 +292,12 @@ class ApprovalBoard:
             if question.get('approval_attempt') != attempt or question.get('approval_subject') != self.subject:
                 raise ValueError('action attempt changed; reconcile the outcome on Work Board')
             stamp = store.iso(store.now())
-            finished = {**attempt, 'state': state, 'finished_at': stamp}
+            identity = store.local_person(self.owner, self.repository)
+            finished = {**attempt, 'state': state, 'finished_at': stamp, 'finished_by': identity}
             if exit_code is not None:
                 finished['exit_code'] = exit_code
             question['approval_attempt'] = finished
-            self.record(data, item, stamp, self.owner, f'Reserved action {question["id"]} {state}')
+            self.record(data, item, stamp, self.owner, identity, f'Reserved action {question["id"]} {state}')
         return finished
 
     @classmethod
@@ -317,8 +319,11 @@ class ApprovalBoard:
                 raise ValueError('the attempt timestamp is ambiguous; verify the system clock')
             actor = os.environ.get('PASEO_AGENT_ID') or board.owner
             stamp = store.iso(now)
-            attempt['reconciliation'] = {'outcome': outcome, 'note': note, 'at': stamp, 'by': actor}
-            board.record(data, item, stamp, actor, f'Reconciled reserved action {question["id"]}')
+            identity = (store.local_agent(actor, store.origin_host(directory)) if actor != board.owner
+                        else store.local_person(actor, repository))
+            attempt['reconciliation'] = {'outcome': outcome, 'note': note, 'at': stamp, 'by': actor,
+                                         'by_identity': identity}
+            board.record(data, item, stamp, actor, identity, f'Reconciled reserved action {question["id"]}')
         projected = store.project_item(item, board.repository, now, board.owner)
         return {'item': projected, 'question': next(row for row in projected['questions']
                                                     if row['id'] == question['id'])}

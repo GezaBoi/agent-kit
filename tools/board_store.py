@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .agent_liveness import LIVE_STATUSES
-from . import board_outside, board_waits, board_workers
+from . import board_identity, board_outside, board_waits, board_workers
 from .board_types import EXTENSION_FORBIDDEN_PATTERN, EXTENSION_NAMESPACE_PATTERN
 from .machine import config_dir, project_overlay
 
@@ -84,8 +84,8 @@ def pr_review_key(pr):
     return (pr['number'], pr['url'], text(pr['review']).casefold()) if pr else None
 
 
-def record_activity(item, note, stamp, by, *, pr_updated=False, review_started=False):
-    event = {'at': stamp, 'agent': by, 'text': note}
+def record_activity(item, note, stamp, by, actor, *, pr_updated=False, review_started=False):
+    event = {'at': stamp, 'agent': by, 'text': note, 'actor_identity': actor}
     if pr_updated:
         item['_lifecycle'] = pr_milestone(item['pr'], event)
     elif review_started:
@@ -276,13 +276,15 @@ def ensure_private(info, mode, kind):
         raise ValueError('board directory and files must be owned by the current user with modes 0700 and 0600')
 
 
-def origin_host(directory):
+def origin_host(directory, *, create=True):
     """Keep one opaque origin for local Board state across repositories and providers."""
     path = directory / 'origin-host'
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
+        if not create:
+            return None
         temp, name = tempfile.mkstemp(prefix='.origin-host-', dir=directory)
         try:
             with os.fdopen(temp, 'w', encoding='ascii') as stream:
@@ -308,6 +310,23 @@ def question_identity(question, owner, global_id, host):
     question.setdefault('asker_identity', {'kind': 'agent', 'id': question.get('asked_by')})
     question.setdefault('recipient_identity', {'kind': 'owner', 'name': owner})
     question.setdefault('origin_host', host)
+
+
+def local_origin(directory, repository_key):
+    return {'host': origin_host(directory), 'repository': repository_key}
+
+
+def local_agent(identifier, host):
+    return {'kind': 'agent', 'id': identifier, 'host': host}
+
+
+def local_person(name, repository):
+    if name.casefold() == 'owner' or owner_recipient(name, repository):
+        name = repository['project_owner']
+        identifier = str(uuid5(NAMESPACE_URL, f"agent-kit:owner:{repository['repository_key']}:{name.casefold()}"))
+    else:
+        identifier = outside_person_id(name, repository['repository_key'])
+    return {'kind': 'person', 'id': identifier, 'name': name}
 
 
 def owner_identity(value):
@@ -430,7 +449,8 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
         fcntl.flock(guard, fcntl.LOCK_EX)
         before = read_board(directory, key)
         data = migrate(deepcopy(before)) if before is not None else {
-            'version': 2, 'items': {}, 'goals': {}, 'repository': repository}
+            'version': 2, 'items': {}, 'goals': {}, 'repository': deepcopy(repository)}
+        baseline = deepcopy(data) if before is not None else None
         if not preserve_repository:
             update_repository(data['repository'], repository)
         validate_extensions(data)
@@ -438,6 +458,7 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
         if before == data:
             return
         validate_extensions(data)
+        board_identity.validate_write(data, baseline)
         fd, tmp = tempfile.mkstemp(prefix='.board-', dir=directory)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:

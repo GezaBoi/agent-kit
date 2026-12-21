@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -104,6 +105,36 @@ test("the legacy question identity fallback only permits a missing agent ID", ()
   assert.equal(boardQuestion.safeParse({
     ...legacy, asker_identity: { kind: "agent", id: "example-agent", on_behalf_of: 42 },
   }).success, false);
+});
+
+test("Work Board decodes historical actor fields and validates a preview origin", () => {
+  const at = "2026-01-01T00:00:00Z";
+  const asker = { kind: "agent", id: null };
+  const recipient = { kind: "outside", name: "Example reviewer" };
+  const legacy = { kind: "legacy", raw: "Example recorder" };
+  const role = { kind: "role", role: "lead" };
+  const owner = { kind: "owner", name: "Example owner" };
+  const reference = { host: "example-install", repository: "example-repository" };
+  const question = {
+    id: "q-old", text: "Ready?", choices: [], free_text_allowed: true, asked_by: "old-agent", asked_at: at,
+    asker_identity: asker, recipient_identity: recipient, asked_by_identity: { kind: "agent", id: "old-agent" },
+    notes: [{ at, by: "Example lead", text: "Proceed", by_identity: role }],
+    answer: { at, by: "Example owner", text: "Yes", by_identity: owner, recorded_by: legacy },
+    preview: { port: 4100, local_url: "http://127.0.0.1:4100", view_only: false, tailnet_url: null,
+      reason: null, live_editing: null },
+  };
+  const decoded = boardQuestion.parse(question);
+  assert.deepEqual(decoded.asker_identity, asker);
+  assert.deepEqual(decoded.recipient_identity, recipient);
+  assert.deepEqual(decoded.asked_by_identity, question.asked_by_identity);
+  assert.deepEqual(decoded.notes?.[0].by_identity, role);
+  assert.deepEqual(decoded.answer?.by_identity, owner);
+  assert.deepEqual(decoded.answer?.recorded_by, legacy);
+  assert.equal(decoded.preview?.origin, undefined);
+  assert.deepEqual(boardQuestion.parse({ ...question, preview: { ...question.preview, origin: reference } }).preview?.origin,
+    reference);
+  assert.equal(boardQuestion.safeParse({ ...question, preview: { ...question.preview, origin: { host: "missing-repo" } } }).success,
+    false);
 });
 
 test("the workspace command opens project goals and /board reveals the scoped agent panel", async () => {
@@ -1938,7 +1969,9 @@ test("outside waits stay visible in compact Queue data and reject owner actions"
   const question = projection.outside[1].question!;
   assert.ok(question.global_id);
   assert.ok(question.origin_host);
-  assert.deepEqual(question.recipient_identity, { kind: "outside", name: "Print shop" });
+  assert.ok(question.recipient_identity?.kind === "person");
+  assert.deepEqual(question.recipient_identity, question.outside_wait?.recipient_identity);
+  assert.equal(question.recipient_identity?.name, "Print shop");
   assert.equal(question.notes?.[0].text, "Check the latest proof");
 
   f.hooks.onRefresh = () => assert.fail("Outside wait resolved an answer recipient");
@@ -2156,13 +2189,22 @@ test("Queue answers a choice through the asking agent and derives Shipped on rel
   assert.equal(shipped.answers[0].delivery, answered.answers[0].delivery);
 });
 
-test("answer routing sends only to the asker in Claude-only, Codex-only, and mixed projects", async (t) => {
+test("answer, claim, and relay keep concrete attribution in Claude-only, Codex-only, and mixed projects", async (t) => {
   const f = await fixture(t);
   const scope = { kind: "global" } as const;
+  const source = "11111111-1111-4111-8111-111111111111";
+  const actor = "person-owner";
+  const bindingDir = join(process.env.XDG_STATE_HOME!, "agent-kit", "board-server");
+  await mkdir(bindingDir, { mode: 0o700 });
+  await writeFile(join(bindingDir, f.target.repositoryKey + ".json"), JSON.stringify({
+    origin: "https://board.example.test", org: "org-alpha", project: "project-beta", machine: "machine-alpha",
+    source, server_person: actor, account: "a".repeat(64), storage: "file", revision: 1, routing_version: 2,
+  }), { mode: 0o600 });
+  const cli = await BoardCli.forRequest();
   const cases = [
     ["claude", "claude"], ["codex", "codex"], ["claude", "codex"], ["codex", "claude"],
   ] as const;
-  for (const [asker, other] of cases) {
+  for (const [index, [asker, other]] of cases.entries()) {
     f.agents.get("reviewer")!.provider = asker;
     f.agents.get("lead")!.provider = other;
     f.agents.get("parent")!.provider = other;
@@ -2172,8 +2214,34 @@ test("answer routing sends only to the asker in Claude-only, Codex-only, and mix
     const action = { ...await f.actionTarget(), scope, kind: "answer", questionId } as const;
     const confirmedRecipients = await f.confirmation(action);
     const sent = f.messages.length;
-    await f.rpc(boardActionRpc, { ...action, text: "Proceed", confirmedRecipients });
+    const answered = await f.rpc(boardActionRpc, { ...action, text: "Proceed", confirmedRecipients });
+    const answerActor = answered.item.questions.find(row => row.id === questionId)?.answer?.by_identity;
+    assert.equal(answerActor?.kind, "person");
     assert.deepEqual(f.messages.slice(sent).map(([id]) => id), ["reviewer"], `${asker} asker and ${other} Lead`);
+
+    const claim = { ...await f.actionTarget(), scope, kind: "claim" } as const;
+    const claimed = await f.rpc(boardActionRpc, { ...claim, confirmedRecipients: await f.confirmation(claim) });
+    assert.deepEqual(claimed.item.claim?.by_identity, answerActor);
+    const resume = { ...await f.actionTarget(), scope, kind: "resume" } as const;
+    await f.rpc(boardActionRpc, { ...resume, confirmedRecipients: await f.confirmation(resume) });
+
+    const relayId = `q-relay-${index}`;
+    const raw = f.cli(f.repo, "ask", "work", "Relay this?", "--id", relayId, "--by", "reviewer", "--choice", "Proceed");
+    const question = boardQuestion.parse((raw as { question: unknown }).question);
+    f.cli(f.repo, "with-owner", "work", relayId);
+    const version = createHash("sha256").update(JSON.stringify([
+      question.id, question.global_id, question.asked_by, question.asked_at, question.text, question.choices,
+      question.free_text_allowed, [], "decision", null, null, null,
+    ])).digest("hex");
+    const relay = await cli.mutate(f.repo, {
+      ...await f.actionTarget(), scope, kind: "answer", questionId: relayId, text: "Proceed", confirmedRecipients: [],
+    }, [{ kind: "primary", agentId: "reviewer", workspaceId: "linked", title: "Reviewer", message: "Proceed" }], "Casey", {
+      source, actor, version, event: String(index + 1).repeat(64), source_person: actor,
+      authority: "project_owner", consent_revision: 0,
+    });
+    const relayed = relay.item.questions.find(row => row.id === relayId)?.answer;
+    assert.deepEqual(relayed?.by_identity, { kind: "person", id: actor });
+    assert.deepEqual(relayed?.recorded_by, { kind: "agent", id: source, host: question.origin_host });
   }
 });
 

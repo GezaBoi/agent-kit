@@ -288,6 +288,8 @@ class PreviewTest(unittest.TestCase):
         self.cli('board', 'add', 'Preview work', '--deliverable', 'work')
         asked = self.cli('board', 'ask', 'work', 'Approve?', '--by', 'lead', '--preview-port', self.port)
         question = asked['question']
+        origin = {'host': question['origin_host'], 'repository': asked['item']['repository_key']}
+        self.assertEqual(question['preview']['origin'], origin)
         self.assertIn(self.url, question['text'])
         self.assertIn(f'http://127.0.0.1:{self.port}', question['text'])
         identifier = question['id']
@@ -298,6 +300,7 @@ class PreviewTest(unittest.TestCase):
         wait = self.cli('board', 'waiting', 'work', '--reason', 'Review', '--question', identifier,
                         '--design-url', self.url + '/mockup', '--design-workspace', 'workspace-local')
         self.assertEqual(wait['item']['owner_wait']['design_url'], self.url + '/mockup')
+        self.assertEqual(wait['item']['questions'][0]['preview']['origin'], origin)
         config = json.loads(self.serve.read_text())
         self.serve.write_text(json.dumps({**config, 'AllowFunnel': {f'{HOST}:{self.port}': True}}))
         projected = self.cli('board', 'show', 'work')['item']['owner_wait']

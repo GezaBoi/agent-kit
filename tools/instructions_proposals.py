@@ -635,7 +635,10 @@ def owner_choice(question, proposal, current_owner):
 
 
 def activity(data, item, stamp, by, note):
-    item['activity'] = [{'at': stamp, 'agent': by, 'text': note}, *item['activity'][:9]]
+    agent = by or board.agent_id(os.environ.get('PASEO_AGENT_ID', '')) or 'agent-kit'
+    identity = store.local_agent(agent, store.origin_host(store.board_directory()))
+    event = {'at': stamp, 'agent': by, 'text': note, 'actor_identity': identity}
+    item['activity'] = [event, *item['activity'][:9]]
     item['updated_at'] = stamp
     if goal := data['goals'].get(store.goal_id(item)):
         goal['updated_at'] = stamp

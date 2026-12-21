@@ -78,7 +78,8 @@
           ]
         },
         "id": {
-          "type": "string"
+          "type": "string",
+          "pattern": "\\S"
         },
         "name": {
           "type": "string"
@@ -104,10 +105,12 @@
           ]
         },
         "id": {
-          "type": "string"
+          "type": "string",
+          "pattern": "\\S"
         },
         "host": {
-          "type": "string"
+          "type": "string",
+          "pattern": "\\S"
         },
         "on_behalf_of": {
           "$ref": "#/$defs/PersonIdentity"
@@ -121,7 +124,8 @@
       },
       "required": [
         "kind",
-        "id"
+        "id",
+        "host"
       ]
     },
     "OwnerIdentity": {
@@ -196,16 +200,13 @@
     "IdentityRef": {
       "anyOf": [
         {
-          "$ref": "#/$defs/AgentIdentity"
+          "$ref": "#/$defs/AddressIdentity"
         },
         {
-          "$ref": "#/$defs/PersonIdentity"
+          "$ref": "#/$defs/StoredAgentIdentity"
         },
         {
-          "$ref": "#/$defs/OwnerIdentity"
-        },
-        {
-          "$ref": "#/$defs/RoleIdentity"
+          "$ref": "#/$defs/StoredPersonIdentity"
         },
         {
           "$ref": "#/$defs/LegacyIdentity"
@@ -230,7 +231,7 @@
           "type": "string"
         },
         "on_behalf_of": {
-          "$ref": "#/$defs/PersonIdentity"
+          "$ref": "#/$defs/StoredPersonIdentity"
         }
       },
       "propertyNames": {
@@ -258,7 +259,7 @@
       "type": "object",
       "properties": {
         "holder": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "acquired_at": {
           "$ref": "#/$defs/Timestamp",
@@ -318,7 +319,7 @@
           "$ref": "#/$defs/Lease"
         },
         "by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         }
       },
       "propertyNames": {
@@ -333,6 +334,7 @@
     "Activity": {
       "type": "object",
       "properties": {
+        "actor_identity": {"$ref": "#/$defs/StoredActorIdentity"},
         "at": {
           "$ref": "#/$defs/Timestamp"
         },
@@ -371,6 +373,7 @@
     "Lifecycle": {
       "type": "object",
       "properties": {
+        "actor_identity": {"$ref": "#/$defs/StoredActorIdentity"},
         "at": {
           "$ref": "#/$defs/Timestamp"
         },
@@ -452,12 +455,7 @@
             "followed_up"
           ]
         },
-        "by": {
-          "anyOf": [
-            {"$ref": "#/$defs/AgentIdentity"},
-            {"$ref": "#/$defs/OwnerIdentity"}
-          ]
-        }
+        "by": {"$ref": "#/$defs/StoredActorIdentity"}
       },
       "propertyNames": {
         "$ref": "#/$defs/NonSecretName"
@@ -531,13 +529,13 @@
           "$ref": "#/$defs/ProjectRef"
         },
         "by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "answered_by": {
-          "$ref": "#/$defs/PersonIdentity"
+          "$ref": "#/$defs/StoredPersonIdentity"
         },
         "recorded_by": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "source": {
           "$ref": "#/$defs/RelayedAnswerSource"
@@ -590,13 +588,13 @@
           "type": "string"
         },
         "by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "answered_by": {
-          "$ref": "#/$defs/PersonIdentity"
+          "$ref": "#/$defs/StoredPersonIdentity"
         },
         "recorded_by": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "source": {
           "$ref": "#/$defs/RelayedAnswerSource"
@@ -614,6 +612,7 @@
     "StoredPreview": {
       "type": "object",
       "properties": {
+        "origin": {"$ref": "#/$defs/Origin"},
         "port": {
           "type": "integer",
           "minimum": 1,
@@ -640,6 +639,7 @@
     "ProjectedPreview": {
       "type": "object",
       "properties": {
+        "origin": {"$ref": "#/$defs/Origin"},
         "local_url": {
           "type": "string"
         },
@@ -793,7 +793,7 @@
           "$ref": "#/$defs/ProjectRef"
         },
         "by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         }
       },
       "propertyNames": {
@@ -818,7 +818,7 @@
           "$ref": "#/$defs/Timestamp"
         },
         "by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "global_id": {
           "$ref": "#/$defs/GlobalId"
@@ -1040,6 +1040,8 @@
     "ChecklistEntry": {
       "type": "object",
       "properties": {
+        "flagged_by_identity": {"$ref": "#/$defs/StoredActorIdentity"},
+        "assignee_identity": {"$ref": "#/$defs/IdentityRef"},
         "id": {
           "type": "string",
           "minLength": 1,
@@ -1101,7 +1103,7 @@
           "$ref": "#/$defs/Timestamp"
         },
         "completed_by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         }
       },
       "propertyNames": {
@@ -1353,7 +1355,7 @@
     "WorkerActivity": {
       "type": "object",
       "properties": {
-        "agent": {"$ref": "#/$defs/AgentIdentity"},
+        "agent": {"$ref": "#/$defs/StoredAgentIdentity"},
         "status": {"enum": ["initializing", "running", "inactive", "unknown"]},
         "last_activity_at": {"$ref": "#/$defs/Timestamp"}
       },
@@ -1682,10 +1684,10 @@
           "$ref": "#/$defs/ProjectRef"
         },
         "by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "approved_by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         }
       },
       "propertyNames": {
@@ -1703,7 +1705,7 @@
       "type": "object",
       "properties": {
         "at": {"$ref": "#/$defs/Timestamp"},
-        "by": {"$ref": "#/$defs/IdentityRef"},
+        "by": {"$ref": "#/$defs/StoredActorIdentity"},
         "reason": {"type": "string"}
       },
       "required": ["at", "by"]
@@ -2774,6 +2776,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "started_by": {"$ref": "#/$defs/StoredActorIdentity"},
+        "finished_by": {"$ref": "#/$defs/StoredActorIdentity"},
         "receipt_id": {
           "$ref": "#/$defs/Slug"
         },
@@ -2809,6 +2813,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "by_identity": {"$ref": "#/$defs/StoredActorIdentity"},
         "outcome": {
           "enum": [
             "completed",
@@ -2941,10 +2946,10 @@
           "$ref": "#/$defs/Timestamp"
         },
         "answered_by": {
-          "$ref": "#/$defs/PersonIdentity"
+          "$ref": "#/$defs/StoredPersonIdentity"
         },
         "recorded_by": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "source": {
           "$ref": "#/$defs/RelayedAnswerSource"
@@ -2998,7 +3003,7 @@
         "questionRevision": {"type": "string", "pattern": "^[a-f0-9]{64}$(?![\\s\\S])"},
         "contextRevision": {"type": "integer", "minimum": 1},
         "publishedAt": {"type": "string", "format": "date-time", "pattern": "(Z|[+]00:00)$(?![\\s\\S])"},
-        "publishedBy": {"$ref": "#/$defs/IdentityRef"},
+        "publishedBy": {"$ref": "#/$defs/StoredActorIdentity"},
         "summary": {"type": "string", "minLength": 1, "maxLength": 1000},
         "optionNotes": {"type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/QuestionContextOptionNote"}},
         "sources": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/QuestionContextSource"}}
@@ -3011,8 +3016,8 @@
       "properties": {
         "context": {"$ref": "#/$defs/QuestionContext"},
         "intent": {"enum": ["decision", "input"]},
-        "requester_identity": {"$ref": "#/$defs/PersonIdentity"},
-        "decision_recipient_identity": {"$ref": "#/$defs/PersonIdentity"},
+        "requester_identity": {"$ref": "#/$defs/StoredPersonIdentity"},
+        "decision_recipient_identity": {"$ref": "#/$defs/StoredPersonIdentity"},
         "decision_authority": {"$ref": "#/$defs/DecisionAuthority"},
         "approval_subject": {
           "$ref": "#/$defs/ApprovalSubject"
@@ -3083,7 +3088,7 @@
           }
         },
         "asker_identity": {
-          "$ref": "#/$defs/QuestionIdentity"
+          "$ref": "#/$defs/StoredAskerIdentity"
         },
         "recipient_identity": {
           "$ref": "#/$defs/QuestionIdentity"
@@ -3141,7 +3146,7 @@
           "$ref": "#/$defs/QuestionCheck"
         },
         "asked_by_identity": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "ext": {
           "$ref": "#/$defs/Extensions"
@@ -3176,7 +3181,7 @@
           "$ref": "#/$defs/Timestamp"
         },
         "by": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         }
       },
       "required": ["target_kind", "target", "reason", "at", "by"]
@@ -3746,6 +3751,7 @@
     "MessageEnvelope": {
       "type": "object",
       "properties": {
+        "origin": {"$ref": "#/$defs/Origin"},
         "kind": {
           "$ref": "#/$defs/MessageKind"
         },
@@ -3809,7 +3815,7 @@
           "minimum": 0
         },
         "created_by": {
-          "$ref": "#/$defs/IdentityRef"
+          "$ref": "#/$defs/StoredActorIdentity"
         },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
@@ -3827,6 +3833,139 @@
         "size",
         "created_by",
         "created_at"
+      ]
+    },
+    "LegacyAgentIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "agent"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "on_behalf_of": {
+          "$ref": "#/$defs/StoredPersonIdentity"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "StoredAgentIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentIdentity"
+        },
+        {
+          "$ref": "#/$defs/LegacyAgentIdentity"
+        }
+      ]
+    },
+    "ActorIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        {
+          "$ref": "#/$defs/AgentIdentity"
+        }
+      ]
+    },
+    "AddressIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActorIdentity"
+        },
+        {
+          "$ref": "#/$defs/OwnerIdentity"
+        },
+        {
+          "$ref": "#/$defs/RoleIdentity"
+        }
+      ]
+    },
+    "StoredActorIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActorIdentity"
+        },
+        {
+          "$ref": "#/$defs/StoredAgentIdentity"
+        },
+        {
+          "$ref": "#/$defs/StoredPersonIdentity"
+        },
+        {
+          "$ref": "#/$defs/OwnerIdentity"
+        },
+        {
+          "$ref": "#/$defs/RoleIdentity"
+        },
+        {
+          "$ref": "#/$defs/LegacyIdentity"
+        }
+      ]
+    },
+    "StoredAskerIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoredActorIdentity"
+        },
+        {
+          "$ref": "#/$defs/LegacyQuestionAgent"
+        },
+        {
+          "$ref": "#/$defs/OutsideIdentity"
+        }
+      ]
+    },
+    "LegacyPersonIdentity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "person"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonSecretName"
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "StoredPersonIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PersonIdentity"
+        },
+        {
+          "$ref": "#/$defs/LegacyPersonIdentity"
+        }
       ]
     }
   }
