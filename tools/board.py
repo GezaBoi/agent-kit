@@ -232,7 +232,8 @@ def update_next(item, args, stamp):
         reference = {'kind': 'question', 'question_id': args.next_question}
     elif args.next_release:
         reference = {'kind': 'release', 'tag': args.next_release}
-    if args.next == item['next'] and (reference is None or reference == item.get('next_ref')):
+    implicit_default = args.next == store.DEFAULT_NEXT and not item.get('_next_at')
+    if not implicit_default and args.next == item['next'] and (reference is None or reference == item.get('next_ref')):
         return
     item.update(next=args.next, _next_at=stamp)
     if reference is None:

@@ -740,7 +740,7 @@ class KitTests(unittest.TestCase):
         expected = {
             'lead': (
                 'Before ending a turn to wait on a dependency',
-                '`board waiting` for owner waits',
+                '`board waiting DELIVERABLE --for owner` for standalone owner waits',
                 '`board block` for other dependencies',
                 'what you are waiting for, who owns it, and when the wait began',
                 'Continue all work that can proceed independently',
