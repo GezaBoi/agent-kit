@@ -6,7 +6,7 @@ import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/cli
 import type { ReactElement } from "react";
 import type { BoardGoal, BoardItem } from "../shared/board";
 import { boardQuestion } from "../shared/board";
-import type { Repository } from "../client/data";
+import type { BoardList, Repository } from "../client/data";
 import type { LiveCard } from "../client/live-questions";
 import type { GoalAsk } from "../client/goal-data";
 
@@ -22,6 +22,7 @@ const pluginMock = `
   export function useHosts() { return []; }
   export function useAgent() {}
   export function useAgents() { return []; }
+  export function useWorkspace() {}
   export function useWorkspaces() { return []; }
 `;
 const pluginUiMock = `
@@ -99,6 +100,51 @@ function fixtureQuestion() {
 function fixtureItem(question: ReturnType<typeof fixtureQuestion>) {
   return { repository_key: "a".repeat(64), deliverable: "work", questions: [question], delivery_receipts: [] } as unknown as BoardItem;
 }
+
+test("a timeline question keeps its answer available when a cached refresh exhausts retries", async (t) => {
+  const { TimelineQuestionContent } = await import("../client/timeline-question");
+  const { boardReadRetry } = await import("../client/query-recovery");
+  const question = { ...fixtureQuestion(), state: "with_owner" as const };
+  const item = { ...fixtureItem(question), owner: "agent", status: "in_progress" as const };
+  const data = { repositories: [{ repository_key: item.repository_key, items: [item] }] } as BoardList;
+  const busy = new Error("Request failed: The work board is busy. Try again shortly. requestType=plugin.rpc.invoke.request code=handler_error");
+  const permanent = new Error("The project board is unreadable.");
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  let attempts = 0;
+  const observer = new QueryObserver<BoardList, Error>(cache, {
+    queryKey: ["timeline-board"],
+    ...boardReadRetry,
+    retryDelay: () => 0,
+    initialData: data,
+    queryFn: async () => { attempts++; throw busy; },
+  });
+  const result = await observer.refetch();
+  assert.equal(attempts, 4);
+  assert.equal(result.isError, true);
+
+  const props = {
+    host: { id: "host" }, agentId: "agent", workspaceId: "workspace",
+    item: { data: { repositoryKey: item.repository_key, deliverable: item.deliverable, questionId: question.id } },
+  } as Parameters<typeof TimelineQuestionContent>[0];
+  const render = (board: Pick<typeof result, "data" | "error" | "isError">, online = true) => {
+    const body = TimelineQuestionContent({ ...props, online, board }).props.children.props.children;
+    return Array.isArray(body) ? body : [body];
+  };
+  const [cached, cachedNotice] = render(result);
+  assert.equal(cached.props.canAnswer, true);
+  assert.equal(cached.props.readOnly, false);
+  assert.ok(!cachedNotice);
+  const [initial, initialNotice] = render({ ...result, data: undefined });
+  assert.equal(initial, null);
+  assert.equal(initialNotice.props.children, "The work board is busy. Try again shortly.");
+  const [blocked, blockedNotice] = render({ ...result, error: permanent });
+  assert.equal(blocked.props.readOnly, true);
+  assert.equal(blockedNotice.props.children, permanent.message);
+  const [offline, offlineNotice] = render(result, false);
+  assert.equal(offline.props.readOnly, true);
+  assert.equal(offlineNotice.props.children, "Reconnect to Work Board to answer.");
+});
 
 test("selection sends nothing until a valid draft is explicitly sent in its focused form", async () => {
   const { answerControls, emptyAnswerDraft, selectAnswerChoice } = await import("../client/answer-draft");

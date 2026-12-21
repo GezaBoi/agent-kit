@@ -10,7 +10,7 @@ import { questionCopy } from "../shared/question-copy";
 import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
 import { BoardText, itemFileTarget } from "./board-links";
 import { ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
-import { errorText, useBoardList, type Target } from "./data";
+import { boardReadError, errorText, useBoardList, type Target } from "./data";
 import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
 import { QuestionPreviewLinks, RequestPoints } from "./question-details";
@@ -26,28 +26,41 @@ export function TimelineQuestion(props: TimelineProps) {
   return workspaceId ? <WorkspaceTimelineQuestion {...props} workspaceId={workspaceId} /> : null;
 }
 
-function WorkspaceTimelineQuestion({ host, agentId, workspaceId, theme, layout, openScreen, item: { data: ref } }:
-  TimelineProps & { workspaceId: string }) {
+type WorkspaceTimelineProps = TimelineProps & { workspaceId: string };
+
+function WorkspaceTimelineQuestion({ host, workspaceId, item, ...props }: WorkspaceTimelineProps) {
   const isProject = useWorkspace(workspaceId, (workspace) =>
     workspace.projectKind === "git" && Boolean(workspace.projectId) && !workspace.archivingAt);
   const online = useHosts().some((entry) => entry.serverId === host.id && entry.status === "online");
   const scope = { kind: "workspace", workspaceId } as const;
-  const { data, isError } = useBoardList(host.id, scope, ref.deliverable, { enabled: !!isProject && online, refreshMs: 5_000 });
+  const board = useBoardList(host.id, scope, item.data.deliverable, { enabled: !!isProject && online, refreshMs: 5_000 });
+  if (!isProject) return null;
+  return <TimelineQuestionContent {...props} host={host} workspaceId={workspaceId} item={item} online={online} board={board} />;
+}
+
+export function TimelineQuestionContent({ host, agentId, workspaceId, theme, layout, openScreen, item: { data: ref },
+  online, board }: WorkspaceTimelineProps & { online: boolean; board: Pick<ReturnType<typeof useBoardList>, "data" | "error"> }) {
+  const scope = { kind: "workspace", workspaceId } as const;
+  const { data } = board;
+  const readError = boardReadError(board);
   const item = data?.repositories.find((repo) => repo.repository_key === ref.repositoryKey)?.items
     .find((row) => row.deliverable === ref.deliverable);
   const question = item?.questions.find(({ id }) => id === ref.questionId);
+  const message = !online ? `Reconnect to Work Board to ${question ? "answer" : "load this question"}.`
+    : readError ? errorText(readError)
+    : question ? null
+    : data ? "Work Board question no longer available" : "Loading Work Board question…";
   const navigation = {
     openAgent: ({ agentId, serverId = host.id }: { agentId: string; serverId?: string }) =>
       openExternalUrl(`paseo://h/${encodeURIComponent(serverId)}/agent/${encodeURIComponent(agentId)}`),
   };
-  if (!isProject) return null;
   const canAnswer = item?.owner === agentId && item.status !== "done" && question && ownerQuestions(item).includes(question);
   return <BoardAppearance.Provider value={{ theme, layout, openScreen }}>
     <BoardActions.Provider value={{ host }}>
       {item && question ? <TimelineQuestionCard item={item} question={question}
         target={{ scope, repositoryKey: ref.repositoryKey, deliverable: ref.deliverable }}
-        readOnly={!online || isError} canAnswer={Boolean(canAnswer)} host={host} navigation={navigation} />
-        : <Copy tone="muted">{!online || isError ? "Work Board question unavailable" : data ? "Work Board question no longer available" : "Loading Work Board question…"}</Copy>}
+        readOnly={!online || Boolean(readError)} canAnswer={Boolean(canAnswer)} host={host} navigation={navigation} /> : null}
+      {message && <Copy tone={online && readError ? "warning" : "muted"}>{message}</Copy>}
     </BoardActions.Provider>
   </BoardAppearance.Provider>;
 }
@@ -104,7 +117,6 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
             host={host} navigation={navigation} />}
       </View>
       <View accessibilityLiveRegion="polite">
-        {readOnly && <Copy tone="muted">Reconnect to Work Board to answer.</Copy>}
         {!readOnly && preview.isError && <Copy tone="warning">{errorText(preview.error)}</Copy>}
         {delivery.isError && <Copy tone="warning">{errorText(delivery.error)} Check the refreshed board before answering again.</Copy>}
       </View>
