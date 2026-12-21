@@ -162,6 +162,10 @@ esac
         self.assertNotIn('decision_authority', request)
         self.assertIn('server card', self.rejected('with-owner', 'work', request['id']))
         self.assertIn('server card', self.rejected('answer', 'work', request['id'], '--text', 'Good'))
+        vendor = self.board('person-request', 'work', '--name', 'Vendor')['question']
+        self.board('with-owner', 'work', vendor['id'])
+        self.board('answer', 'work', vendor['id'], '--text', 'Create', '--by', 'Alex')
+        self.board('person-confirm', 'work', vendor['id'])
         legacy_wait = self.board('ask', 'work', 'Confirm timing?', '--waiting-on', 'Vendor',
                                  '--check-in', '1d')['question']
         person_request = self.board('person-request', 'work', '--name', 'Vendor')['question']
