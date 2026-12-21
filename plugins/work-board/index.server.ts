@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerBoardHandlers } from "./server/handlers";
 import { connectLocalDaemon } from "./server/local-daemon";
 import { registerMirrorSync } from "./server/mirror-sync";
+import { registerQuestionTimeline } from "./server/question-timeline";
 
 export default function contribute(server: PluginServerContext) {
   registerBoardHandlers(server, async serverId => {
@@ -16,5 +17,10 @@ export default function contribute(server: PluginServerContext) {
       return false;
     }
   });
-  return registerMirrorSync(server);
+  const stopTimeline = registerQuestionTimeline(server);
+  const stopMirror = registerMirrorSync(server);
+  return () => {
+    stopTimeline();
+    stopMirror();
+  };
 }

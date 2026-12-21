@@ -855,12 +855,14 @@ Agents file owner decisions on Work Board and end the turn so other messages
 can start new turns. A blocking question form is allowed only after the
 question is filed and only on a turn started by the owner’s own chat message.
 
-In Paseo 0.22 and later, open the agent’s chat to answer owner-routed questions
-on deliverables assigned to that agent. The card sits above the composer and
-shows the choices, recommendation, consequences, and any permitted Other
-answer. **Iterate with orchestrator** opens the same discussion as Work Board.
-**Send answer** uses Work Board’s delivery to the asking agent. If you answer in
-Work Board, the open chat updates to show the recorded answer.
+In Paseo 0.22 and later, owner-routed questions appear in the assigned agent’s
+conversation history after that agent ends a turn. When someone else files the
+question, or a daemon restart interrupts publication, the assigned agent’s next
+turn end reconciles it. The Work Board sidebar and wait badge are available
+before then. In the timeline, select a choice, add a note if needed, and use
+**Send answer** to deliver it to the verified asking agent. The row stays in
+history with the recorded answer and delivery status, including answers filed
+from Work Board itself.
 
 Queue can answer pending Claude `AskUserQuestion` and synchronous Codex
 `request_user_input` forms visible in the selected host's agent directory.
