@@ -135,19 +135,34 @@ function choiceNotes(question: JsonObject): Json[] {
     object(detail) && detail.requires_note === true) : [];
 }
 
-export function questionVersion(question: JsonObject) {
-  return createHash('sha256').update(JSON.stringify([
+function questionRevisionParts(question: JsonObject) {
+  return [
     question.id, question.global_id ?? null, question.asked_by, question.asked_at,
     question.text, question.choices, question.free_text_allowed ?? null, choiceNotes(question),
+  ];
+}
+
+export function questionRevision(question: JsonObject) {
+  return createHash('sha256').update(JSON.stringify(questionRevisionParts(question))).digest('hex');
+}
+
+export function questionVersion(question: JsonObject) {
+  return createHash('sha256').update(JSON.stringify([
+    ...questionRevisionParts(question),
     question.intent ?? 'decision', questionPerson(question.requester_identity) ?? null,
     questionPerson(question.decision_recipient_identity) ?? null, question.decision_authority ?? null,
   ])).digest('hex');
 }
 
+function currentQuestionContext(question: JsonObject) {
+  const context = question.context;
+  return object(context) && context.questionRevision === questionRevision(question) ? context : undefined;
+}
+
 export function questionDisplayVersion(question: JsonObject, hashes: string[] = [], linkedReview = false) {
   return createHash('sha256').update(JSON.stringify([
     questionVersion(question), question.headline ?? null, question.choice_details ?? null,
-    question.preview ?? null, hashes, linkedReview,
+    question.preview ?? null, hashes, linkedReview, currentQuestionContext(question) ?? null,
   ])).digest('hex');
 }
 
@@ -255,7 +270,8 @@ export class MirrorEvents {
         ORDER BY created_at DESC, id DESC LIMIT 1
       `, ...scopeArgs(scope), deliverable, id, actor);
       const blocked = decisionBlock(question);
-      return { question, version, consent, canGiveInput, blocked, linkedReview, requesterName: requester?.name, decision, input,
+      return { question, context: currentQuestionContext(question), version, consent, canGiveInput, blocked,
+        linkedReview, requesterName: requester?.name, decision, input,
         canDecide: approval?.person === actor && !blocked &&
           !['pending', 'uncertain', 'delivered'].includes(String(decision?.status)), assets };
     });

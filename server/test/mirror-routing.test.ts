@@ -9,13 +9,30 @@ import { createAuth } from '../src/auth.ts';
 import { digest } from '../src/auth-store.ts';
 import { object } from '../src/contract.ts';
 import { BoardStore } from '../src/database.ts';
-import { questionDisplayVersion } from '../src/mirror-events.ts';
+import { questionDisplayVersion, questionRevision, questionVersion } from '../src/mirror-events.ts';
 import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration,
   mirrorMigration } from '../src/migrations.ts';
 import type { Provider } from '../src/providers.ts';
 import { openEngine } from '../src/sql.ts';
 import { fixture } from './fixture.ts';
 import { backends, openTestStore, testDatabase } from './storage.ts';
+
+test('only current published context contributes to the displayed question revision', () => {
+  const question = {
+    id: 'q-1', asked_by: 'fixture-agent', asked_at: '2026-01-02T03:04:05Z',
+    text: 'Ready to review?', choices: ['Yes', 'No'],
+  };
+  const published = { ...question, context: {
+    questionRevision: questionRevision(question), contextRevision: 1, summary: 'Review the current scope',
+  } };
+  assert.equal(questionRevision(published), questionRevision(question));
+  assert.equal(questionVersion(published), questionVersion(question));
+  assert.notEqual(questionDisplayVersion(published), questionDisplayVersion(question));
+  assert.notEqual(questionDisplayVersion({ ...published, context: { ...published.context, contextRevision: 2 } }),
+    questionDisplayVersion(published));
+  const revised = { ...question, text: 'Review the revised scope?' };
+  assert.equal(questionDisplayVersion({ ...revised, context: published.context }), questionDisplayVersion(revised));
+});
 
 for (const backend of backends) {
   test(backend + ': pre-routing responses with pending delivery require human review', async t => {

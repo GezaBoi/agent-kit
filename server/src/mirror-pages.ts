@@ -307,6 +307,11 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       const query = new URLSearchParams({ deliverable, question: id });
       return `<p><a href="${mirror}/preview/${hash}?${escape(query.toString())}">Review HTML mock-up ${index + 1}</a></p>`;
     }).join('');
+    const optionNotes = Array.isArray(card.context?.optionNotes) ? card.context.optionNotes.flatMap(row =>
+      object(row) && typeof row.optionId === 'string' && typeof row.note === 'string'
+        ? [`<li><strong>${escape(row.optionId)}</strong> ${escape(row.note)}</li>`] : []).join('') : '';
+    const context = (typeof card.context?.summary === 'string' ? `<p>${escape(card.context.summary)}</p>` : '') +
+      (optionNotes ? `<ul>${optionNotes}</ul>` : '');
     const pinFields = rasters.length ? `<p id="raster-pin-help">Use arrow keys to position a pin, then press Enter.</p>
       <output id="raster-pin-status" aria-live="polite"></output><ol id="raster-pin-list" aria-label="Image pins"></ol>
       <details><summary>Enter image pin coordinates</summary>
@@ -374,7 +379,8 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     return page(reply, title, `${back}<h1>${escape(title)}</h1>
       <p>${input ? `Input goes to ${audience}.` : `The Decision and its reason go to the asking agent, ${asker}.${
         requester ? ` ${audience} can also read both in their inbox.` : ''}`}</p>
-      <p>${escape(String(question.text))}</p>${images}${evidence ? `<details><summary>Go deeper</summary>${evidence}</details>` : ''}
+      <p>${escape(String(question.text))}</p>${images}${context || evidence ?
+        `<details><summary>Go deeper</summary>${context}${evidence}</details>` : ''}
       ${unavailable ? `<p>${unavailable}</p>` : ''}${receipt}${applied}${action}
       ${error ? `<p role="alert">${errors[error] ?? 'Your response could not be submitted.'}</p>` : ''}
       ${savedDraft}${answer}`, { images: rasters.length > 0, answer: true });
