@@ -65,6 +65,7 @@ for (const backend of backends) {
     const peer = randomUUID();
     const staleSource = randomUUID();
     const board = fixture('kit');
+    fixtureItem(board).next = 'Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3';
     const headers = { authorization: 'Bearer ' + token };
     const push = (id: string, revision: number, boardInput: JsonObject = board, credential = token, machine = 'machine-alpha') =>
       app.inject({ method: 'PUT', url: url(id), headers: { authorization: 'Bearer ' + credential },

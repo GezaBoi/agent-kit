@@ -1469,7 +1469,9 @@ esac
                     self.assertIn('contact details', error)
                     self.assertNotIn(handle, error)
                     self.assertEqual(path.read_bytes(), before)
-        self.board('answer', 'work', direct, '--text', 'Confirmed')
+        versioned = 'Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3'
+        self.board('ask', 'work', versioned + '?')
+        self.board('answer', 'work', direct, '--text', versioned)
         self.board('outside-answer', 'work', outside, '--text', 'Confirmed')
 
     def test_owner_waits_project_independent_open_questions(self):

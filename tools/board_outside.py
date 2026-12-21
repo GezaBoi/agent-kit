@@ -4,8 +4,9 @@ from datetime import datetime, timedelta
 import re
 
 
+# Require a domain suffix starting with a letter so package versions are ordinary text.
 CONTACT_DETAILS = re.compile(
-    r'(?<![\w.+%-])[\w.+%-]+@[\w-]+(?:\.[\w-]+)+'
+    r'(?<![\w.+%-])[\w.+%-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_][\w-]*(?![\w-]|\.[\w-])'
     r'|(?<![\w/])@[\w-]+(?:\.[\w-]+)*(?![\w./-])'
     r'|\b(?:mailto|tel|sip):'
     r'|(?<![\w-])(?:\+\d(?:[ ().-]*\d){6,14}|(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?![\w-])',

@@ -15,7 +15,7 @@ const extensionSecret = new RegExp(schema.$defs.ExtensionKeySafety.not.pattern, 
 const handleField = /^(?:accounts?|linked[_-]?accounts?|contact[_-]?handles?|handles?|email|phone)$/iu;
 // Match the contact forms rejected by tools/board_outside.py.
 const contactDetails = [
-  /(?<![\p{L}\p{N}_.+%-])[\p{L}\p{N}_.+%-]+@[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+/u,
+  /(?<![\p{L}\p{N}_.+%-])[\p{L}\p{N}_.+%-]+@[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.\p{L}[\p{L}\p{N}_-]*(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}_-])/u,
   /(?<![\p{L}\p{N}_/])@[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*(?![\p{L}\p{N}_./-])/u,
   /\b(?:mailto|tel|sip):/iu,
   /(?<![\p{L}\p{N}_-])(?:\+\d(?:[ ().-]*\d){6,14}|(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?![\p{L}\p{N}_-])/u,
