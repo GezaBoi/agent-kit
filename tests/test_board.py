@@ -158,6 +158,8 @@ esac
         self.assertEqual(item['blockers'][0]['kind'], 'ci')
         owner = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Read the report')['item']
         self.assertEqual(owner['owner_wait']['for_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(owner['owner_wait']['for'], 'Alex')
+        self.assertTrue(owner['derived']['waiting_on_you'])
 
     def test_heavy_attaches_failed_job_to_the_item_before_notification(self):
         self.board('add', 'Verify the guide', '--deliverable', 'work')

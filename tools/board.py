@@ -1989,7 +1989,9 @@ def mutate(args, directory, root, common, repo):
                 people = args.repository.get('outside_people', [])
                 args.known_people = store.outside_recipients(items.values(), people)
             if args.verb == 'waiting' and not args.waiting_on:
-                recipient = args.project_owner if not args.recipient or args.recipient.casefold() == 'owner' else args.recipient
+                if args.recipient and args.recipient.casefold() == 'owner':
+                    args.recipient = args.project_owner
+                recipient = args.recipient or args.project_owner
                 outside = args.known_people
                 args.wait_identity = store.wait_recipient_identity(recipient, repo, outside)
                 if args.wait_identity is None:
