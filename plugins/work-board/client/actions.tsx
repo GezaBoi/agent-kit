@@ -1,4 +1,4 @@
-import { BoardLinks, itemFileTarget } from "./board-links";
+import { BoardLinks, BoardText, itemFileTarget } from "./board-links";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -6,7 +6,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
+import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import { questionCopy } from "../shared/question-copy";
+import type { FileTarget } from "../shared/file-preview";
 import { boardKey, errorText, goalKey, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
 import { linkedDesignReview, openDesignReview, type ReviewWorkspace } from "./design-review";
@@ -156,7 +158,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
   const checking = question.agent_check?.state === "checking";
   const outside = question.outside_wait;
   const closed = Boolean(question.answer || question.resolution);
-  const review = !closed && linkedDesignReview(question.id, item.owner_wait);
+  const review = linkedDesignReview(question.id, item.owner_wait);
   const input = target && !closed && !checking && !outside && !question.derived?.scheduled
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
@@ -175,7 +177,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     void mutation.submit({ ...input, text, note: explanation, other, confirmedRecipients });
   }
   return <Card muted={Boolean(question.answer)}>
-    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} />
+    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} reviewUrl={review?.url} />
     <View style={styles.row}>
       {overview && !hideSummary && <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
       {!hideSummary && <Copy tone="muted">Asked {age(question.asked_at, now)}</Copy>}
@@ -191,7 +193,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     </View>
     {!closed && item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
       <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
-    {review && navigation?.openBrowser && <Button label="Review design" press={() => {
+    {!closed && review && navigation?.openBrowser && <Button label="Review design" press={() => {
       try {
         openDesignReview(navigation, review, host.id, reviewWorkspace);
         setReviewError(undefined);
@@ -203,9 +205,9 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     <QuestionBlocks text={question.blocks} target={files} />
     {outside && <Copy tone="muted">{outside.person} · Check-in {new Date(outside.next_check_in_at).toLocaleString()}</Copy>}
     {question.answer && <>
-      <Copy tone="muted">{answeredBy} · {question.answer.other && "Other: "}
-        <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
-      {question.answer.note && <Copy><BoardLinks text={question.answer.note} target={files} /></Copy>}
+      <BoardText tone="muted" prefix={`${answeredBy} · ${question.answer.other ? "Other: " : ""}`}
+        text={question.answer.text} target={files} suffix={` · Answered ${age(question.answer.at, now)}`} />
+      {question.answer.note && <BoardText text={question.answer.note} target={files} />}
     </>}
     {input && <>
       <Recipients preview={preview} />
@@ -215,7 +217,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
         host={host} navigation={navigation} />}
     </>}
     {!target && !closed && !checking && !outside && <Copy tone="muted">Open the work board from the intended workspace to answer.</Copy>}
-    {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
+    {question.resolution && <BoardText text={question.resolution.note} target={files} />}
     <QuestionDetails question={question} target={files} />
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
     <DeliveryStatus item={item} questionId={question.id} />
@@ -227,11 +229,25 @@ function FollowedUpQuestion({ item, question, target, now }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   return <View style={styles.stack}>
-    <Button label={`${questionCopy(question).headline} · Followed up`} selected={expanded}
-      press={() => setExpanded(!expanded)} />
+    <FollowedUpHeading headline={questionCopy(question).headline} target={itemFileTarget(item, target?.scope)}
+      expanded={expanded} toggle={() => setExpanded(!expanded)} />
     {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
       : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}
   </View>;
+}
+
+export function FollowedUpHeading({ headline, target, expanded, toggle }: {
+  headline: string; target: FileTarget; expanded: boolean; toggle: () => void;
+}) {
+  const linked = parseBoardLinks(headline).some(({ path, href }) => path || href);
+  const action = expanded ? "Hide followed-up question" : "Show followed-up question";
+  const title = boardLinkLabels(headline);
+  return <>
+    {linked && !expanded && <BoardText heading="item" text={headline} target={target} />}
+    <Button label={linked ? action : `${title} · Followed up`}
+      accessibilityLabel={linked ? `${action} · ${title}` : undefined}
+      selected={expanded} selectable={!linked} press={toggle} />
+  </>;
 }
 
 export function QuestionThreads({ item, target, now, threads = questionThreads(item.questions) }: {

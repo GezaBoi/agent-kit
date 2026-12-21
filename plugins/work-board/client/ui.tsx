@@ -38,9 +38,10 @@ export function Page({ children }: { children: ReactNode }) {
   >{children}</ScrollView>;
 }
 
-export function Copy({ children, tone = "normal", heading, lines }: {
+export function Copy({ children, tone = "normal", heading, lines, selectable }: {
   children: ReactNode;
   lines?: number;
+  selectable?: boolean;
   tone?: "normal" | "muted" | "warning" | "danger" | "success";
   heading?: "page" | "section" | "item";
 }) {
@@ -51,7 +52,7 @@ export function Copy({ children, tone = "normal", heading, lines }: {
   }[tone];
   const size = heading ? { page: fontSize?.xl ?? 24, section: fontSize?.lg ?? 17, item: fontSize?.base ?? 15 }[heading]
     : tone === "muted" ? fontSize?.sm ?? 13 : fontSize?.base ?? 14;
-  return <Text accessibilityRole={heading ? "header" : undefined} numberOfLines={lines}
+  return <Text accessibilityRole={heading ? "header" : undefined} numberOfLines={lines} selectable={selectable}
     style={{ color, fontSize: size, lineHeight: size + 5, fontWeight: heading ? "700" : "400", flexShrink: 1 }}>
     {children}
   </Text>;
@@ -66,7 +67,7 @@ export function radioAccessibility(selected?: boolean, disabled?: boolean) {
   } as const;
 }
 
-export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio, quiet, note, badge, androidTouchTarget }: {
+export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio, quiet, note, badge, androidTouchTarget, selectable }: {
   label: string;
   accessibilityLabel?: string;
   press: () => void;
@@ -77,6 +78,7 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
   quiet?: boolean;
   note?: string;
   badge?: string; androidTouchTarget?: boolean;
+  selectable?: boolean;
 }) {
   const { layout, theme: { colors, fontSize } } = useAppearance();
   const minimumSize = androidTouchTarget && layout.platform === "android" ? 48 : 44;
@@ -94,13 +96,13 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
     })}
   >
     <View style={badge ? styles.split : undefined}>
-      <Text style={{ color: primary ? colors.accentForeground : quiet ? colors.foregroundMuted : colors.foreground,
+      <Text selectable={selectable} style={{ color: primary ? colors.accentForeground : quiet ? colors.foregroundMuted : colors.foreground,
         fontWeight: "600", fontSize: fontSize?.base ?? 13, flexShrink: 1 }}>
         {label}
       </Text>
       {badge && <Text style={{ color: colors.statusSuccess, fontWeight: "700", fontSize: fontSize?.sm ?? 12 }}>{badge}</Text>}
     </View>
-    {note && <Copy tone="muted">{note}</Copy>}
+    {note && <Copy tone="muted" selectable={selectable}>{note}</Copy>}
   </Pressable>;
 }
 

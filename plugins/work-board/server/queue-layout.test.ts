@@ -5,6 +5,8 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
 import type { BoardGoal, BoardItem } from "../shared/board";
 import { boardQuestion } from "../shared/board";
+import type { Repository } from "../client/data";
+import type { LiveCard } from "../client/live-questions";
 import type { GoalAsk } from "../client/goal-data";
 
 // The Node rehearsal renders the element tree without loading the mobile runtime.
@@ -21,6 +23,11 @@ const pluginMock = `
   export function useAgents() { return []; }
   export function useWorkspaces() { return []; }
 `;
+const pluginUiMock = `
+  export const Icon = "Icon";
+  export function useToast() {}
+  export async function copyText() {}
+`;
 const loader = `
   export function resolve(specifier, context, next) {
     if (specifier === "react-native") {
@@ -28,7 +35,7 @@ const loader = `
     }
     if (specifier === "@getpaseo/plugin/client/ui") {
       return {
-        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent('export const Icon = "Icon"; export function useToast() {}'))},
+        url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(pluginUiMock))},
         shortCircuit: true,
       };
     }
@@ -154,6 +161,79 @@ test("historical answer without a receipt shows only the saved status", async ()
   assert.deepEqual(status.props.children[1], []);
 });
 
+test("Queue and followed-up question headlines keep link actions beside navigation", async () => {
+  const { QueueRequestRow } = await import("../client/queue-layout");
+  const { FollowedUpHeading } = await import("../client/actions");
+  const { BoardText, itemFileTarget } = await import("../client/board-links");
+  const headline = "Review [the guide](https://preview.example.test/guide) and [the draft](draft.md)";
+  const question = boardQuestion.parse({
+    id: "q-review", text: headline, choices: ["Accept"], answer: null, free_text_allowed: false,
+    asked_by: "agent", asked_at: "2026-01-01T00:00:00Z",
+  });
+  const item = { repository_key: "a".repeat(64), deliverable: "draft", title: "Draft" } as BoardItem;
+  const colors = { foreground: "#fff", surface2: "#222" } as PluginScreenProps["theme"]["colors"];
+  const opened: string[] = [];
+  const render = (text: string) => QueueRequestRow({
+    card: { kind: "question", item, question: { ...question, text }, key: question.id, since: question.asked_at,
+      repo: { repository_key: item.repository_key, project: "Fixture" } as Repository },
+    project: { label: "Fixture", key: item.repository_key }, active: false, compact: true, disabled: false,
+    select: (key) => opened.push(key), colors,
+  });
+  const [queueHeadline, queueButton] = render(headline).props.children;
+  assert.equal(queueHeadline.type, BoardText);
+  assert.deepEqual(queueHeadline.props, { heading: "item", text: headline, target: itemFileTarget(item) });
+  assert.equal(queueButton.type, "Pressable");
+  assert.equal(queueButton.props.accessibilityLabel, "Select request · Fixture, Review the guide and the draft");
+  queueButton.props.onPress();
+  assert.deepEqual(opened, [question.id]);
+  const plain = render("Review the draft");
+  assert.equal(plain.type, "Pressable");
+  assert.equal(plain.props.accessibilityLabel, "Fixture, Review the draft");
+  assert.equal(plain.props.children[1].props.children[0].props.selectable, true);
+
+  const target = itemFileTarget(item, { kind: "workspace", workspaceId: "fixture-workspace" });
+  let toggles = 0;
+  const toggle = () => { toggles++; };
+  const [historyHeadline, historyButton] = FollowedUpHeading({ headline, target, expanded: false, toggle }).props.children;
+  assert.equal(historyHeadline.type, BoardText);
+  assert.deepEqual(historyHeadline.props, { heading: "item", text: headline, target });
+  assert.equal(historyButton.props.accessibilityLabel, "Show followed-up question · Review the guide and the draft");
+  historyButton.props.press();
+  assert.equal(toggles, 1);
+  const [expandedHeadline, expandedButton] = FollowedUpHeading({ headline, target, expanded: true, toggle }).props.children;
+  assert.equal(expandedHeadline, false);
+  assert.equal(expandedButton.props.accessibilityLabel, "Hide followed-up question · Review the guide and the draft");
+  const [, plainHistory] = FollowedUpHeading({ headline: "Review the draft", target, expanded: false, toggle }).props.children;
+  assert.equal(plainHistory.props.label, "Review the draft · Followed up");
+  assert.equal(plainHistory.props.selectable, true);
+});
+
+test("form-null live questions keep web and file actions while approvals remain navigation rows", async () => {
+  const { QueueRequestRow } = await import("../client/queue-layout");
+  const { BoardText } = await import("../client/board-links");
+  const title = "Review [the guide](https://preview.example.test/guide) and [the draft](draft.md)";
+  const card: LiveCard = {
+    kind: "live", hostId: "fixture-host", agentId: "fixture-agent", requestId: "fixture-request", requestKind: "question",
+    key: "request", agent: "Fixture agent", title, form: null,
+  };
+  const colors = { foreground: "#fff", surface2: "#222" } as PluginScreenProps["theme"]["colors"];
+  const render = (request: LiveCard) => QueueRequestRow({
+    card: request, project: { label: "Fixture", key: "fixture" }, active: false, compact: true, disabled: false,
+    select: () => {}, colors,
+  });
+  const [headline, button] = render(card).props.children;
+  assert.equal(headline.type, BoardText);
+  assert.deepEqual(headline.props.target, { agentId: card.agentId, requestId: card.requestId });
+  assert.equal(headline.props.text, title);
+  assert.equal(button.props.accessibilityLabel, "Select request · Fixture, Review the guide and the draft");
+  for (const requestKind of ["tool", "plan"] as const) {
+    const approval = render({ ...card, requestKind });
+    assert.equal(approval.type, "Pressable");
+    assert.equal(approval.props.accessibilityLabel, "Fixture, Review the guide and the draft");
+    assert.equal(approval.props.children[1].props.children[0].props.selectable, false);
+  }
+});
+
 test("Later navigation has a plain title while non-navigable titles keep their file links", async () => {
   const { LaterRow } = await import("../client/later");
   const { BoardLinks } = await import("../client/board-links");
@@ -173,16 +253,40 @@ test("Later navigation has a plain title while non-navigable titles keep their f
 
 test("expanded Board requests retain linked evidence even with the summary hidden", async () => {
   const { QuestionSummary } = await import("../client/question-details");
-  const { BoardLinks } = await import("../client/board-links");
+  const { BoardText } = await import("../client/board-links");
   const question = boardQuestion.parse({
     id: "q-review", text: "Approve [the design](design.md)?", choices: ["Accept"], answer: null,
     free_text_allowed: false, asked_by: "agent", asked_at: "2026-01-01T00:00:00Z",
   });
   const target = { scope: { kind: "global" } as const, repositoryKey: "a".repeat(64), deliverable: "work" };
   const background = QuestionSummary({ question, target, hideSummary: true }).props.children[2];
-  const link = background.props.children[0][0].props.children;
-  assert.equal(link.type, BoardLinks);
+  const link = background.props.children[0][0];
+  assert.equal(link.type, BoardText);
   assert.equal(link.props.text, question.text);
+  assert.deepEqual(link.props.target, target);
+});
+
+test("structured question previews prefer tailnet and identify distinct copy destinations", async () => {
+  const { QuestionPreviewLinks } = await import("../client/question-details");
+  const { PreviewBoardLink } = await import("../client/board-links");
+  const preview = {
+    tailnet_url: "https://preview.fixture.ts.net:19843",
+    local_url: "http://127.0.0.1:19843",
+  };
+  const reviewUrl = preview.local_url + "/review#board";
+  const links = QuestionPreviewLinks({ preview, reviewUrl }).props.children as ReactElement[];
+  assert.ok(links.every((link) => link.type === PreviewBoardLink));
+  assert.deepEqual(links.map((link) => link.props), [
+    { label: "Tailnet preview", url: preview.tailnet_url },
+    { label: "Design review", url: reviewUrl },
+    { label: "Local preview", url: preview.local_url },
+  ]);
+  const localLink = PreviewBoardLink({ label: "Design review", url: reviewUrl });
+  assert.deepEqual(localLink?.props.parts, [{ text: "Design review", href: reviewUrl }]);
+  assert.equal(localLink?.props.copyLabel, "Design review");
+  const tailnetLink = PreviewBoardLink({ label: "Tailnet preview", url: preview.tailnet_url });
+  assert.deepEqual(tailnetLink?.props.parts, [{ text: "Open tailnet preview", href: preview.tailnet_url }]);
+  assert.equal(QuestionPreviewLinks({ preview, reviewUrl: preview.tailnet_url }).props.children[1], false);
 });
 
 test("expanded standalone Board waits retain their linked evidence", async () => {

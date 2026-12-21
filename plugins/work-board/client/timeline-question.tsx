@@ -8,12 +8,12 @@ import { View } from "react-native";
 import type { BoardItem } from "../shared/board";
 import { questionCopy } from "../shared/question-copy";
 import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
-import { BoardLinks, itemFileTarget } from "./board-links";
+import { BoardText, itemFileTarget } from "./board-links";
 import { ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
 import { errorText, useBoardList, type Target } from "./data";
 import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
-import { RequestPoints } from "./question-details";
+import { QuestionPreviewLinks, RequestPoints } from "./question-details";
 import { BoardAppearance, Card, Copy, styles } from "./ui";
 import { ownerRequests } from "./view-data";
 
@@ -82,18 +82,18 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
 
   return <Card muted={Boolean(question.answer)}>
     <View style={styles.split}>
-      <Copy tone="muted"><BoardLinks text={item.title} target={files} /></Copy>
+      <BoardText tone="muted" text={item.title} target={files} />
       <Copy tone={question.answer ? "success" : "muted"}>{question.answer ? "Answered" : canAnswer ? "Waiting on you" : "Question closed or no longer waiting here"}</Copy>
     </View>
-    <Copy heading="section"><BoardLinks text={headline} target={files} /></Copy>
+    <BoardText heading="section" text={headline} target={files} />
+    <RequestPoints parts={parts} target={files} />
+    {details && <BoardText text={details} target={files} />}
+    <QuestionPreviewLinks preview={question.preview} reviewUrl={review?.url} />
     {question.answer ? <View accessibilityLiveRegion="polite" style={styles.stack}>
-      <Copy><BoardLinks text={question.answer.text} target={files} /></Copy>
-      {question.answer.note && <Copy tone="muted"><BoardLinks text={question.answer.note} target={files} /></Copy>}
+      <BoardText text={question.answer.text} target={files} />
+      {question.answer.note && <BoardText tone="muted" text={question.answer.note} target={files} />}
       <DeliveryStatus item={item} questionId={question.id} />
     </View> : canAnswer ? <>
-      <RequestPoints parts={parts} target={files} />
-      {details && <Copy><BoardLinks text={details} target={files} /></Copy>}
-      {review && <Copy><BoardLinks text={`[Review design](${review.url})`} /></Copy>}
       {item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
         <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
       <AnswerForm key={answerVersion(question, item.owner_wait)} item={item} question={question}
