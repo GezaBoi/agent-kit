@@ -1,5 +1,5 @@
 import { decompose } from './board.ts';
-import { isBoard, normalize, object, unsafeField } from './contract.ts';
+import { hasContactDetails, isBoard, normalize, object, unsafeField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
@@ -131,7 +131,7 @@ export class Mirrors {
       if (!isBoard(input.board)) throw new StoreError('invalid_board');
       const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ?', scope.org))
         .map(row => String(row.handle)));
-      if (unsafeField(input.board, handles) || unsafeField(machine, handles) ||
+      if (hasContactDetails([input.board, machine]) || unsafeField(input.board, handles) || unsafeField(machine, handles) ||
           containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
       }

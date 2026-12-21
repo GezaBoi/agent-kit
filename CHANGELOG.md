@@ -1,3 +1,8 @@
+# Unreleased
+
+- Bind relayed Work Board Decisions to their own questions, keep reserved approvals local, and reject outside contact details in questions, answers and mirror updates.
+- Deliver integration gate completion notices after removing the temporary checkout.
+
 # 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.

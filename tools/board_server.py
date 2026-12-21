@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 import warnings
 
-from . import board_export, board_server_mockup, board_server_secret
+from . import board_export, board_outside, board_server_mockup, board_server_secret
 from .board_store import ensure_private, git, identity, repository_key
 
 _LIMIT = 2 * 1024 * 1024
@@ -339,6 +339,7 @@ def _request(directory, binding, method, body):
 
 
 def _link(args, directory, path, root, board):
+    board_outside.reject_contact_details(board, args.machine)
     origin = _origin(args.url, args.test_loopback)
     _check_destination(args.org, args.project, args.machine)
     if args.server_person and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', args.server_person):
@@ -473,7 +474,7 @@ def _status(binding, board=None):
     if not binding:
         return {'linked': False}
     pending = binding.get('pending_disclosure')
-    if pending and board is not None:
+    if pending and board is not None and not board_outside.has_contact_details(board):
         _, refs = _mockups(binding, board)
         outside, assets, entries, fingerprint = _review(binding, _outside_entries(board), refs)
         reviewed = bool(entries and fingerprint == pending)
@@ -489,6 +490,15 @@ def _status(binding, board=None):
 
 
 def _push(directory, path, binding, board, *, automatic=False, approved=None):
+    if board_outside.has_contact_details((board, binding['machine'])):
+        from .board_store import iso, now
+        binding.setdefault('pending_since', iso(now()))
+        binding['pending_reason'] = 'contact-details'
+        binding.pop('pending_disclosure', None)
+        _save(path, binding)
+        if not automatic:
+            raise ValueError('remove contact details before publishing Work Board content')
+        return
     objects, references = _mockups(binding, board)
     try:
         if _mockup_mode(directory, binding, objects):
@@ -625,6 +635,7 @@ def _event_action(args, directory, path, binding):
         board = board_export.read(directory.parent / 'board', path.stem)
         item = board['items'].get(args.deliverable) or {}
         receipt = next((row for row in item.get('delivery_receipts', []) if row['id'] == args.event), None)
+        board_outside.reject_contact_details(receipt)
         print(json.dumps({'receipt': receipt}))
         return
     if args.operation == 'reserve':
@@ -662,7 +673,18 @@ def _event_action(args, directory, path, binding):
             print(json.dumps({'events': [], 'disconnected': True}))
             return
         result = json.loads(content)
-        print(json.dumps({**result, 'server_person': binding['server_person'], 'cursor': cursor}))
+        events = result.get('events') if isinstance(result, dict) else None
+        if not isinstance(events, list) or not all(isinstance(event, dict)
+                and type(event.get('sequence')) is int for event in events):
+            raise ValueError('server returned invalid Work Board answer events')
+        for index, event in enumerate(events):
+            if board_outside.has_contact_details(event):
+                # Preserve the sequence so the dispatcher can acknowledge it without receiving the contact data.
+                safe = {'sequence': event['sequence'], 'status': 'pending', 'reconcileOnly': True}
+                if isinstance(deliverable := event.get('deliverable'), str) and _SLUG.fullmatch(deliverable):
+                    safe['deliverable'] = deliverable
+                events[index] = safe
+        print(json.dumps({'events': events, 'server_person': binding['server_person'], 'cursor': cursor}))
         return
     if type(args.sequence) is not int or args.sequence <= cursor:
         raise ValueError('answer event cursor must advance')

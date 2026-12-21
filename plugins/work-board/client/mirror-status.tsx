@@ -12,6 +12,7 @@ const reasons: Record<string, string> = {
   offline: "The server is unavailable. Work Board will retry.",
   conflict: "The server revision changed. Review the mirror before publishing again.",
   credential: "The server refused this machine’s credential.",
+  "contact-details": "Remove contact details before publishing Work Board.",
   refused: "The server refused the update.",
   disclosure: "New outside-person entries need your approval.",
 };

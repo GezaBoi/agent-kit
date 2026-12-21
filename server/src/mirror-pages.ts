@@ -338,6 +338,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       ${retry}
     </section>` : '';
     const unavailable = card.blocked === 'answer_waiting_outside' ? 'This question is waiting for someone else.' :
+      card.blocked === 'local_approval_required' ? 'Confirm this action through the local Work Board.' :
       card.blocked === 'answer_checking' ? 'The deliverable owner’s agent is checking this question.' : '';
     const changed = error === 'question_changed';
     const choices = card.canDecide || (input && card.canGiveInput)
@@ -356,9 +357,11 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     </section>` : '';
     const errors: Record<string, string> = {
       invalid_answer: 'Choose an answer or write one using Other.',
+      response_contact: 'Remove contact details before submitting the response.',
       answer_note_required: 'Add a reason for the selected choice.',
       invalid_mockup_feedback: 'Enter feedback and check that any pins are on the current mock-up.',
       answer_pending: 'A Decision is already recorded or awaiting delivery.',
+      local_approval_required: 'Confirm this action through the local Work Board.',
       question_changed: 'The question or its evidence changed. Review it and select your answer again.',
       question_closed: 'This question has closed.',
       answered_locally: 'A local answer already applies.',
@@ -463,7 +466,10 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     } catch (error) {
       if (!(error instanceof StoreError)) throw error;
       const status = error.code === 'forbidden' ? 403 : error.code === 'question_changed' ? 409 : 400;
-      return renderQuestion(reply.code(status), viewer, params, body, error.code);
+      const privateDraft = error.code === 'response_contact' || await store.mirrorEvents.responseHasContact(viewer.org,
+        [selection, note, other, comment, body.choice, htmlPin, feedbackPins]);
+      return renderQuestion(reply.code(status), viewer, params, privateDraft ? {} : body,
+        privateDraft ? 'response_contact' : error.code);
     }
   }
 

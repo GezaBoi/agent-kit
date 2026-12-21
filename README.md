@@ -990,6 +990,11 @@ same deliverable. All targets must accept the answer before the Board saves
 the bundle. A bundled response adds `questions` in command order and retains
 the first result in `question`.
 
+Use display names for outside people. Work Board rejects contact details in
+questions, answers and mirror updates. A linked server Decision applies to its
+original question. Deployment and integration publication require their
+guarded local Work Board approval.
+
 For a question waiting on an outside person, use
 `board ask DELIVERABLE "QUESTION" --waiting-on "PERSON" --check-in 3d`.
 Use the same options on `board waiting DELIVERABLE --question q-N` for an

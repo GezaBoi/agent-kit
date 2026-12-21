@@ -558,7 +558,8 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
 }
 
 
-export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, sourceHolder: string, receiptCli: BoardCli) {
+export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, sourceHolder: string, receiptCli: BoardCli,
+  connectDaemon = connectLocalDaemon) {
   const deliverable = slug.safeParse(event.deliverable);
   if (!deliverable.success) return "blocked" as const;
   const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
@@ -584,7 +585,7 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
     return verdict.authorized && verdict.consentRevision === event.consentRevision;
   };
   if (!await verifyAuthority()) return "blocked" as const;
-  const daemon = await connectLocalDaemon();
+  const daemon = await connectDaemon();
   try {
     const { paseo, durable } = daemon;
     if (!saved && event.retryOf) {

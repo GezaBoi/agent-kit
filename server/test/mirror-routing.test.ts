@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { LightMyRequestResponse } from 'fastify';
 import { createApp } from '../src/app.ts';
 import { createAuth } from '../src/auth.ts';
 import { digest } from '../src/auth-store.ts';
@@ -181,6 +182,14 @@ for (const backend of backends) {
     assert.equal(approval.statusCode, 303);
     assert.equal(approval.headers.location, cardPath);
     let revision = published.revision;
+    const approvalSubject = { kind: 'deploy', repository_key: 'a'.repeat(64), repository: 'alpha/beta',
+      repository_id: 42, ref: 'refs/heads/main', sha: 'b'.repeat(40), target: 'production',
+      plan_digest: 'c'.repeat(64) };
+    const reserved = { ...decision, approval_subject: approvalSubject };
+    item.questions = [reserved, input, ownDecision, raceDecision];
+    revision = (await store.mirrors.push(scope, grant.token, { ...snapshot, revision })).revision;
+    assert.equal((await store.mirrorEvents.questionCard(scope, owner, 'deliverable-beta', decision.id)).canDecide, false);
+    await assert.rejects(submitDecision(owner), /local_approval_required/);
     const since = new Date().toISOString();
     const deadline = new Date(Date.now() + 600_000).toISOString();
     item.questions = [{ ...decision, outside_wait: {
@@ -200,6 +209,27 @@ for (const backend of backends) {
     await assert.rejects(submitDecision(member), /forbidden/);
     assert.deepEqual(await read(), []);
     assert.deepEqual((await store.mirrorEvents.inbox(scope.org, member)).entries, []);
+
+    await store.addAccount(scope.org, owner, other, {
+      type: 'chat', instance: 'fixture', handle: 'fixtureOutsideContact', verified: false,
+    });
+    for (const contact of ['partner@example.test', '@fixture-partner', '+1 (202) 555-0142', 'fixtureOutsideContact']) {
+      for (const payload of [
+        { send: 'response', selection: 'write-in', other: 'Contact ' + contact, comment: '' },
+        { send: 'response', selection: 'write-in', other: 'Proceed', comment: 'Contact ' + contact },
+      ]) {
+        const rejected: LightMyRequestResponse = await app.inject({
+          method: 'POST', url: cardPath + '/answer', headers: authorHeaders,
+          payload: new URLSearchParams({ ...payload, csrf: ownerView.csrf,
+            questionVersion: questionDisplayVersion(decision) }).toString(),
+        });
+        assert.equal(rejected.statusCode, 400);
+        assert.ok(!rejected.body.includes(contact));
+        assert.match(rejected.body, /Remove contact details/);
+        assert.deepEqual(await read(), []);
+        assert.deepEqual((await store.mirrorEvents.inbox(scope.org, member)).entries, []);
+      }
+    }
 
     const existing = await submitDecision(owner, 'Advisory context for the requester');
     assert.equal(existing.sequence, 1);

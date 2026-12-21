@@ -79,6 +79,15 @@ for (const backend of backends) {
     assert.equal(initial.json().revision, 1);
     assert.deepEqual((await read(source)).json().board, board);
     assert.equal((await push(source, 1)).json().revision, 1);
+    for (const contact of ['partner@example.test', '@fixture-partner', '+1 (202) 555-0142']) {
+      const attempt = structuredClone(board);
+      fixtureItem(attempt).title = 'Contact ' + contact;
+      const response = await push(source, 1, attempt);
+      assert.equal(response.statusCode, 400);
+      assert.equal(response.json().error, 'unsafe_board');
+      assert.ok(!response.body.includes(contact));
+      assert.equal((await read(source)).json().revision, 1);
+    }
     assert.equal((await push(source, 1, board, other.token)).statusCode, 403);
     assert.equal((await push(source, 0)).statusCode, 409);
 

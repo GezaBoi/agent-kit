@@ -59,6 +59,9 @@ for (const backend of backends) {
         assert.equal(asset.mime, 'application/vnd.agent-kit.mockup+json');
         assert.match(JSON.stringify(aRead.board), /Changed in first project/);
         assert.doesNotMatch(JSON.stringify(bRead.board), /Changed in first project/);
+        driver.stdin.write('contact-privacy\n');
+        assert.equal((await lines.next()).value, 'ok', failure);
+        assert.deepEqual((await firstStore.mirrors.read(a, { token: first.grant.token })).board, aRead.board);
         await assert.rejects(firstStore.mirrors.read(a, { token: second.grant.token }), /invalid_token/);
         await assert.rejects(secondStore.mirrors.read(b, { token: first.grant.token }), /invalid_token/);
         const competingSnapshot = { board: fixture(), machine: 'machine-beta', revision: 1 };

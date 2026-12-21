@@ -396,6 +396,9 @@ raise SystemExit(4)
             return command, payload
 
         command, payload = submission('remote', 'b' * 64)
+        private_payload = json.loads(payload)
+        private_payload['text'] = 'Contact partner@example.test'
+        self.assertIn('contact details', self.rejected(*command, input=json.dumps(private_payload)))
         accepted = self.board(*command, input=payload)
         answer = accepted['question']['answer']
         self.assertEqual(answer['answered_by'], {'kind': 'person', 'id': actor})
@@ -404,6 +407,21 @@ raise SystemExit(4)
         replay = self.board(*command, input=payload)
         self.assertEqual(replay['receipt_id'], accepted['receipt_id'])
         self.assertEqual(len(replay['item']['delivery_receipts']), 1)
+        other = self.board('ask', 'remote', 'Proceed next?', '--follow-up', 'decision',
+                           '--with-owner')['question']['id']
+        before = path.read_bytes()
+        redirected = (*command[:2], other, *command[3:])
+        self.assertIn('different question', self.rejected(*redirected, input=payload))
+        fresh_event = json.loads(payload)
+        fresh_event['remote']['event'] = 'd' * 64
+        current = self.board('show', 'remote')['item']['updated_at']
+        self.assertIn('older question', self.rejected(*redirected[:-1], current,
+                      input=json.dumps(fresh_event)))
+        self.assertIn('bundled answers require CLI answer text', self.rejected(
+            *redirected, '--also', 'decision', input=payload))
+        self.assertIn('unrecognized arguments', self.rejected(
+            'resolve', 'remote', other, '--note', 'Apply decision', '--payload-stdin', input=payload))
+        self.assertEqual(path.read_bytes(), before)
 
         command, payload = submission('local', 'c' * 64)
         local = self.board('answer', 'local', 'decision', '--text', 'No')['question']['answer']
@@ -1428,6 +1446,31 @@ esac
                 self.assertIn('display name', error)
                 self.assertNotIn(handle, error)
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_questions_and_answers_reject_contact_details_without_echo_or_writes(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        direct = self.board('ask', 'work', 'Confirm timing?', '--with-owner')['question']['id']
+        outside = self.board('ask', 'work', 'Confirm delivery?', '--waiting-on', 'Outside partner',
+                             '--check-in', '1d')['question']['id']
+        path = self.state_file()
+        before = path.read_bytes()
+        for handle in ('partner@example.test', '@fixture-partner', '+1 (202) 555-0142'):
+            for command in (
+                ('ask', 'work', 'Contact '+handle, '--waiting-on', 'Outside partner', '--check-in', '1d'),
+                ('ask', 'work', 'Check timing?', '--waiting-on', 'Outside partner '+handle, '--check-in', '1d'),
+                ('ask', 'work', 'Check timing?', '--choice', 'Contact '+handle),
+                ('ask', 'work', 'Check timing?', '--intent', handle),
+                ('answer', 'work', direct, '--text', 'Contact '+handle),
+                ('answer', 'work', direct, '--text', 'Confirmed', '--by', handle),
+                ('outside-answer', 'work', outside, '--text', 'Contact '+handle),
+            ):
+                with self.subTest(verb=command[0], handle=handle):
+                    error = self.rejected(*command)
+                    self.assertIn('contact details', error)
+                    self.assertNotIn(handle, error)
+                    self.assertEqual(path.read_bytes(), before)
+        self.board('answer', 'work', direct, '--text', 'Confirmed')
+        self.board('outside-answer', 'work', outside, '--text', 'Confirmed')
 
     def test_owner_waits_project_independent_open_questions(self):
         self.board('add', 'Two decisions')

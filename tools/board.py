@@ -559,6 +559,7 @@ def ask(item, args, stamp, by, *, with_owner=False):
         question['choice_details'] = [details.get(index, {}) for index in range(1, len(args.choice)+1)]
     if getattr(args, 'context_stdin', False):
         board_question_context.publish(question, args.context_input, stamp, {'kind': 'agent', 'id': agent_id(by)})
+    board_outside.reject_contact_details(question)
     extras = {'question': question}
     preview_port = getattr(args, 'preview_port', None)
     helper_port = getattr(args, 'preview_helper_port', None)
@@ -1093,6 +1094,11 @@ def link(item, args, stamp, by):
 
 class BoardArgumentParser(ArgumentParser):
     intermix = False
+
+    def error(self, message):
+        if board_outside.has_contact_details(message):
+            message = 'remove contact details from Work Board content'
+        super().error(message)
 
     def parse_known_args(self, args=None, namespace=None):
         if not self.intermix:
@@ -1892,6 +1898,9 @@ def mutate(args, directory, root, common, repo):
             raise ValueError('could not read question context JSON from stdin') from None
     if args.verb == 'ask':
         args.question_routing = question_routing(args, directory, repo['repository_key'])
+    if args.verb == 'answer':
+        board_outside.reject_contact_details(args.text, args.note, getattr(args, 'payload_by', None) or args.by,
+                                             getattr(args, 'delivery_plan', None), getattr(args, 'remote_feedback', None))
     if args.verb == 'start-after':
         args.prerequisites = prerequisites(args, root, common)
     if args.verb == 'block':
@@ -1940,19 +1949,23 @@ def mutate(args, directory, root, common, repo):
                 binding = board_server_answer.authorize(remote, directory, repo['repository_key'])
                 if by != args.project_owner or args.also:
                     raise ValueError('server answer requires the configured local project owner')
-                previous = next((receipt for receipt in item.get('delivery_receipts', ())
-                                 if receipt['id'] == remote['event'] and receipt['kind'] == 'answer'), None)
-                if previous:
-                    return {'item': store.project_item(item, repo, store.now(), args.viewer),
-                            'receipt_id': previous['id']}
                 question = find(item['questions'], args.question_id, 'question')
-                board_server_answer.verify_decision(remote, question, plan)
-                if feedback := getattr(args, 'remote_feedback', None):
-                    board_server_answer.authorize_feedback(binding, data, deliverable, question['id'], feedback['pins'])
-                if (store.unanswered_question_workflow(data, deliverable, question)
+                if ('approval_subject' in question
+                        or store.unanswered_question_workflow(data, deliverable, question)
                         or (deliverable == design_enrollment.ITEM_ID
                             and args.question_id == design_enrollment.QUESTION_ID)):
                     raise ValueError('this question requires its local approval workflow')
+                board_server_answer.verify_decision(remote, question, plan)
+                previous = next((receipt for receipt in item.get('delivery_receipts', ())
+                                 if receipt['id'] == remote['event'] and receipt['kind'] == 'answer'), None)
+                if previous:
+                    if previous.get('question_id') != question['id']:
+                        raise ValueError('server answer was already recorded on a different question')
+                    board_server_answer.provenance(remote, question)
+                    return {'item': store.project_item(item, repo, store.now(), args.viewer),
+                            'receipt_id': previous['id']}
+                if feedback := getattr(args, 'remote_feedback', None):
+                    board_server_answer.authorize_feedback(binding, data, deliverable, question['id'], feedback['pins'])
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')

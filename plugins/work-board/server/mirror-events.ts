@@ -51,6 +51,7 @@ export function mirrorEventSessions(
       session.retry.delete(link.key);
       void drain(cli, link).catch(() => {
         if (session.closed) return;
+        console.error("Could not process Work Board answer events. Retrying.");
         session.retry.set(link.key, setTimeout(() => {
           pull(cli, session, [link]);
         }, 15_000).unref());

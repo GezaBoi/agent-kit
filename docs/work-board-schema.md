@@ -51,6 +51,10 @@ For a saved owner ID, only archival can trigger an orphan reminder. The reminder
 
 An outside person entry contains a display name and opaque ID. Contact details have no place in Board records or free text. The outside-answer shape reserves optional `answered_by`, `recorded_by`, and `source` with an opaque `message_ref`. The existing outside-answer command uses the recorded wait to establish the outside person and applies the answer to that wait alone.
 
+A relayed server Decision records `answered_by`, `recorded_by` and `source`.
+The receipt applies to one question and its submitted revision. A separate
+question, including a follow-up, needs its own answer.
+
 An owner follow-up advances an overdue outside wait by its saved interval and
 sets `last_check_in` to `followed_up` with the actor identity. Choosing Later
 moves the deadline by one day. Both actions keep the wait open and require its
@@ -64,6 +68,11 @@ records an `approval_attempt` on the question in the same transaction. Old
 questions and delivery receipts continue to work without these fields.
 The optional `reconciliation` on an incomplete attempt records the observed
 outcome, note, time and actor through `board reconcile-action`.
+
+The fixed authority floor covers secrets, credentials, files outside the
+project, money, deletes and deploys. A relayed answer carries no authority
+for these actions. Use the local Work Board owner approval workflow for
+deployment and integration publication.
 
 ## Reserved fields
 

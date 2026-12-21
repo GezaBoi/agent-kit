@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
 import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginScreenProps, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
 import { timelineQuestions } from "../shared/question-timeline";
@@ -30,6 +34,9 @@ import { liveCards } from "../client/live-questions";
 import { messageIdentity } from "./answer-delivery";
 import { BoardCli, runBoardProcess } from "./cli";
 import { registerBoardHandlers } from "./handlers";
+import type { connectLocalDaemon } from "./local-daemon";
+import { registerMirrorSync } from "./mirror-sync";
+import type { MirrorEvent } from "../shared/mirror";
 import contribute from "../index.server";
 import {
   boardActionRpc,
@@ -640,7 +647,8 @@ type Agent = {
   labels: Record<string, string>;
 };
 
-async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", reminderAutostart = false) {
+async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", reminderAutostart = false,
+  connectMirrorDaemon?: (paseo: PluginHandlerContext["paseo"]) => ReturnType<typeof connectLocalDaemon>) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "work-board-rehearsal-")));
   const bin = join(base, "bin");
   await mkdir(bin);
@@ -848,7 +856,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
       return () => { turnHooks.delete(handler); };
     },
   };
-  const cleanup = contribute(stub as unknown as PluginServerContext);
+  const server = stub as unknown as PluginServerContext;
+  const cleanup = connectMirrorDaemon
+    ? registerMirrorSync(server, () => connectMirrorDaemon(paseo as unknown as PluginHandlerContext["paseo"]))
+    : contribute(server);
   t.after(() => {
     cleanup?.();
     assert.equal(turnHooks.size, 0);
@@ -2510,6 +2521,141 @@ test("assigned timeline questions publish when the optional walkthrough role loo
   f.hooks.onRefresh = () => { throw new Error("Agent profile temporarily unavailable"); };
   await f.finishTurn("lead");
   assert.deepEqual(f.timelineRows.get("lead")?.map(({ id }) => id.split("/").at(-1)) ?? [], ["q-rate"]);
+});
+
+test("registered mirror dispatch applies only the exact routed Decision through the CLI", { timeout: 60_000 }, async (t) => {
+  const contacts = ["partner@example.test", "@fixture-partner", "+1 (202) 555-0142"];
+  let wake = () => {};
+  const faults: string[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    faults.push(args.join(" "));
+    wake();
+  });
+  let failOnce = true;
+  const f = await fixture(t, true, "", false, async paseo => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("Synthetic transport error for " + contacts[0]);
+    }
+    return { paseo, serverId: "fixture", durable: true, close: async () => {} };
+  });
+  const source = "11111111-1111-4111-8111-111111111111";
+  const holder = "fixture-holder";
+  const owner = "fixture-owner";
+  const key = f.target.repositoryKey;
+  const events: MirrorEvent[] = [];
+  const outcomes: Array<[number, string]> = [];
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+  const mirror = createServer(async (req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    const respond = (value: unknown) => res.setHeader("Content-Type", "application/json").end(JSON.stringify(value));
+    if (url.pathname === "/mirror-events/stream" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": connected\n\n");
+      wake = () => { if (!res.destroyed) res.write("data: [0]\n\n"); };
+    } else if (url.pathname.endsWith("/events") && req.method === "GET") {
+      respond({ events: events.filter(event => event.sequence > Number(url.searchParams.get("after"))) });
+    } else if (url.pathname.endsWith("/authorize") && req.method === "POST") {
+      respond({ authorized: true, consentRevision: 1 });
+    } else if (/\/events\/\d+$/.test(url.pathname) && req.method === "PUT") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const request = JSON.parse(Buffer.concat(chunks).toString());
+      outcomes.push([Number(url.pathname.split("/").at(-1)), request.status]);
+      res.writeHead(204).end();
+    } else if (req.method === "PUT" && url.pathname.endsWith(source)) {
+      req.resume();
+      respond({ revision: 2, lastPushed: "2026-01-01T00:00:00Z", routingVersion: 2 });
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  mirror.listen(0, "127.0.0.1");
+  await once(mirror, "listening");
+  t.after(() => { mirror.close(); mirror.closeAllConnections(); });
+  const address = mirror.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const dir = join(process.env.XDG_STATE_HOME!, "agent-kit", "board-server");
+  const bindingPath = join(dir, key + ".json");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const token = "akm_" + randomBytes(32).toString("base64url");
+  const account = digest(JSON.stringify([origin, "fixture-org"]) + "\0" + token);
+  const binding = {
+    origin, org: "fixture-org", project: "fixture-project", machine: "fixture", source, account,
+    server_person: holder, checkout: f.repo, revision: 1, storage: "file", mockups: "off",
+    routing_version: 2, test_loopback: true,
+  };
+  await writeFile(join(dir, account + ".secret"), token, { mode: 0o600 });
+  // Route the questions with the CLI first. Publish the binding to the watcher after the events are ready.
+  await writeFile(bindingPath, JSON.stringify({ ...binding, checkout: undefined }), { mode: 0o600 });
+  const ask = (id: string, text: string) => {
+    f.cli(f.repo, "ask", "work", text, "--id", id, "--by", "reviewer",
+      "--requester", holder, "--to", owner);
+    const result = f.cli(f.repo, "with-owner", "work", id) as { question: unknown };
+    return boardQuestion.parse(result.question);
+  };
+  const routed = ask("decision", "Proceed with the fixture?");
+  const other = ask("different", "Confirm a different decision?");
+  const version = (q: typeof routed) => digest(JSON.stringify([
+    q.id, q.global_id, q.asked_by, q.asked_at, q.text, q.choices, q.free_text_allowed, [],
+    "decision", holder, owner, "project_owner",
+  ]));
+  const decision: Omit<MirrorEvent, "sequence" | "question" | "questionVersion"> = {
+    status: "pending", deliverable: "work", actor: owner, authorityPerson: owner, sourcePerson: holder,
+    consentRevision: 1, authorityKind: "project_owner", routingVersion: 2, intent: "decision", text: "Proceed",
+  };
+  events.push(
+    { ...decision, sequence: 1, question: other.id, questionVersion: version(routed) },
+    ...contacts.map((contact, index) => ({ ...decision, sequence: index + 2, question: other.id,
+      questionVersion: version(other), text: "Contact " + contact })),
+    { ...decision, sequence: 5, question: routed.id, questionVersion: version(routed) },
+  );
+  const { stdout, stderr } = await promisify(execFile)(join(kit, "agent-kit"),
+    ["board", "server", "internal", "events", "--source", source, "--json"], { cwd: f.repo, timeout: 10_000 });
+  for (const contact of contacts) assert.ok(!stdout.includes(contact) && !stderr.includes(contact));
+  const ready = bindingPath + ".ready";
+  await writeFile(ready, JSON.stringify(binding), { mode: 0o600 });
+  await rename(ready, bindingPath);
+  for (let attempt = 0; attempt < 600; ++attempt) {
+    if (JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === events.at(-1)?.sequence) break;
+    await delay(50);
+  }
+  assert.deepEqual(outcomes, [[1, "blocked"], [2, "blocked"], [3, "blocked"], [4, "blocked"], [5, "delivered"]]);
+  const file = join(dir, "../board", key + ".json");
+  const stored = await readFile(file, "utf8");
+  const item = JSON.parse(stored).items.work;
+  const answer = item.questions.find((q: typeof routed) => q.id === routed.id).answer;
+  assert.equal(answer.text, "Proceed");
+  assert.deepEqual(answer.answered_by, { kind: "person", id: owner });
+  assert.deepEqual(answer.recorded_by, { kind: "agent", id: source });
+  assert.deepEqual(answer.source, { channel: "work-board-server", message_ref: messageIdentity(origin, key, source, 5) });
+  assert.deepEqual(item.questions.filter((q: typeof routed) => q.id !== routed.id).map((q: typeof routed) => q.answer),
+    [null, null]);
+  assert.equal(item.delivery_receipts.length, 1);
+  assert.equal(f.messages.length, 1);
+  assert.ok(faults.includes("Could not process Work Board answer events. Retrying."));
+  const logs = await readFile(f.argvLog, "utf8");
+  for (const contact of contacts) assert.ok(!stored.includes(contact) && !logs.includes(contact) &&
+    faults.every(message => !message.includes(contact)));
+});
+
+test("direct Work Board answers reject contact details before saving or sending", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "ask", "work", "Confirm the schedule?", "--id", "q-schedule", "--by", "reviewer", "--with-owner");
+  const action = { ...await f.actionTarget(), kind: "answer", questionId: "q-schedule" } as const;
+  const confirmedRecipients = await f.confirmation(action);
+  const board = join(process.env.XDG_STATE_HOME!, "agent-kit", "board", f.target.repositoryKey + ".json");
+  const before = await readFile(board, "utf8");
+  for (const handle of ["partner@example.test", "@fixture-partner", "+1 (202) 555-0142"]) {
+    await assert.rejects(f.rpc(boardActionRpc, { ...action, text: "Contact " + handle, confirmedRecipients }),
+      (error: Error) => !error.message.includes(handle));
+    assert.equal(await readFile(board, "utf8"), before);
+    assert.ok(!(await readFile(f.argvLog, "utf8")).includes(handle));
+    assert.deepEqual(f.messages, []);
+  }
+  const answered = await f.rpc(boardActionRpc, { ...action, text: "Confirmed", confirmedRecipients });
+  assert.equal(answered.item.questions.find(q => q.id === "q-schedule")?.answer?.text, "Confirmed");
+  assert.equal(f.messages.length, 1);
 });
 
 test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {

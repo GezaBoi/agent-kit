@@ -185,6 +185,21 @@ def main():
         for line in sys.stdin:
             if line.strip() == 'conflict':
                 assert 'revision conflict' in command(second, env, 'server', 'push', succeeds=False)
+            elif line.strip() == 'contact-privacy':
+                original = state_file.read_bytes()
+                try:
+                    for handle in ('partner@example.test', '@fixture-partner', '+1 (202) 555-0142'):
+                        # Reproduce previously saved contact details without relying on ask to accept them.
+                        legacy = json.loads(original)
+                        legacy['items']['work']['questions'][0]['text'] += ' Contact ' + handle
+                        state_file.write_text(json.dumps(legacy))
+                        error = command(first, env, 'server', 'push', succeeds=False)
+                        assert 'contact details' in error and handle not in error
+                        status = json.loads(command(first, env, 'server', 'internal', 'push', '--json'))
+                        assert status['reason'] == 'contact-details' and handle not in json.dumps(status)
+                finally:
+                    state_file.write_bytes(original)
+                assert 'revision 2' in command(first, env, 'server', 'push')
             elif line.strip() == 'answer-race':
                 answer_race(first, env, local, repository_key)
             elif line.strip() == 'revoked':

@@ -56,6 +56,7 @@ class IntegrationTests(unittest.TestCase):
             GIT_AUTHOR_EMAIL='fixture@example.invalid', GIT_COMMITTER_EMAIL='fixture@example.invalid',
             AGENT_KIT_CONFIG_HOME=str(self.path/'config'), XDG_STATE_HOME=str(self.path/'state'),
             HEAVY_STATE_DIR=str(self.path/'heavy'), HEAVY_SCHEDULER=str(self.bin/'scheduler'),
+            AGENT_KIT_NOTIFY_PROBE_WINDOW='0',
             PASEO_AGENT_ID='requester', FAKE_PROVIDER='codex',
             FIXTURE=str(self.path), PATH=str(self.bin)+os.pathsep+os.environ['PATH'],
         )
@@ -143,17 +144,75 @@ else:
     def owner(self):
         return json.loads(self.run_cli('board', 'list', '--json').stdout)['project_owner']
 
-    def approve(self, reference, choice='Approve'):
+    def approve(self, reference, choice='Approve', *, remote=None, code=0):
         deliverable, question = reference.split('/')
         item = self.work_item()
         payload = {'by': self.owner(), 'text': choice, 'delivery_plan': [
             {'kind': 'primary', 'agentId': 'requester', 'workspaceId': 'fixture',
              'title': 'Asker', 'message': choice},
         ]}
+        if remote:
+            payload['remote'] = remote
         result = self.run_cli('board', 'answer', deliverable, question, '--payload-stdin',
                               '--repository-key', item['repository_key'], '--if-updated-at', item['updated_at'],
-                              '--json', input=json.dumps(payload))
+                              '--json', input=json.dumps(payload), code=code)
+        if code:
+            return result.stderr
         return json.loads(result.stdout)
+
+    def reject_relayed_approval(self, reference, apply):
+        item = self.work_item()
+        key = item['repository_key']
+        board_file = self.path/'state/agent-kit/board'/f'{key}.json'
+        original = board_file.read_bytes()
+        bindings = board_file.parent.parent/'board-server'
+        bindings.mkdir(mode=0o700, exist_ok=True)
+        binding = bindings/board_file.name
+        actor = 'fixture-owner'
+        source = '11111111-1111-4111-8111-111111111111'
+        binding.write_text(json.dumps({
+            'origin': 'https://board.example.test', 'org': 'fixture-org', 'project': 'fixture-project',
+            'machine': 'fixture', 'source': source, 'server_person': actor,
+            'account': 'a' * 64, 'storage': 'file', 'revision': 1,
+        }))
+        binding.chmod(0o600)
+        question_id = reference.split('/')[1]
+        fields = ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')
+        question = next(row for row in item['questions'] if row['id'] == question_id)
+        data = [question.get(field) for field in fields] + [[]]
+        version = hashlib.sha256(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        remote = {'source': source, 'actor': actor, 'version': version, 'event': 'b' * 64}
+        self.assertIn('local approval workflow', self.approve(reference, remote=remote, code=2))
+        self.assertEqual(board_file.read_bytes(), original)
+        self.assertIn('current owner approval', apply(reference, 2).stderr)
+
+        # A receipt written by an older CLI still cannot authorize an apply.
+        self.approve(reference)
+        approved = board_file.read_bytes()
+        saved = json.loads(approved)
+        work = saved['items']['work']
+        row = next(question for question in work['questions'] if question['id'] == question_id)
+        row['answer'].update(
+            answered_by={'kind': 'person', 'id': actor}, recorded_by={'kind': 'agent', 'id': source},
+            source={'channel': 'work-board-server', 'message_ref': remote['event']})
+        binding_parts = [row['global_id'], row['approval_subject'], row['text'], row['answer']]
+        work['delivery_receipts'][-1].update(
+            id=remote['event'],
+            approval_binding=hashlib.sha256(json.dumps(binding_parts, sort_keys=True,
+                                                       separators=(',', ':')).encode()).hexdigest())
+        board_file.write_text(json.dumps(saved))
+        self.assertIn('current owner approval', apply(reference, 2).stderr)
+        board_file.write_bytes(original)
+
+        ordinary = json.loads(self.run_cli('board', 'ask', 'work', question['text'], '--with-owner',
+                                          '--choice', 'Approve', '--choice', 'Decline', '--json').stdout)['question']
+        data = [ordinary.get(field) for field in fields] + [[]]
+        remote['version'] = hashlib.sha256(json.dumps(data, ensure_ascii=False,
+                                                      separators=(',', ':')).encode()).hexdigest()
+        answer = self.approve('work/'+ordinary['id'], remote=remote)['question']['answer']
+        self.assertEqual(answer['source']['message_ref'], remote['event'])
+        self.assertIn('exact action plan', apply('work/'+ordinary['id'], 2).stderr)
+        board_file.write_bytes(original)
 
     def configure_deploy(self, command, names=('production',)):
         text = ''.join(f'\n[deploy.targets.{name}]\nref = "refs/heads/main"\n'
@@ -219,7 +278,11 @@ else:
             if status['gate']['state'] not in ('starting', 'running') and (self.path/'message').exists():
                 return status
             time.sleep(.025)
-        self.fail(f'integration gate did not finish: {status}')
+        notification = status['gate']['notification']
+        path = self.path/'heavy/notifications'/f'{notification}.json'
+        delivery = json.loads(path.read_text()) if path.exists() else {}
+        self.fail(f'integration gate did not finish: {status}\n'
+                  f'notification {delivery.get("state")}: {delivery.get("attempts")}')
 
     def test_one_gate_for_the_ordered_pinned_tree(self):
         order = [17, 23, 19]
@@ -307,6 +370,9 @@ else:
         self.configure('from pathlib import Path\nassert Path("one").exists() and Path("two").exists()')
         self.deliverable()
         run = self.status(json.loads(self.cli('gate', 2, 1).stdout))
+        self.assertEqual(run['gate']['state'], 'passed')
+        self.assertFalse(Path(run['gate']['checkout']).exists())
+        self.assertIn(run['run_id'], (self.path/'message').read_text())
         publish = ('publish', run['run_id'])
         dry = json.loads(self.cli(*publish, '--dry-run').stdout)
         self.assertEqual(dry['approval_status'], 'required')
@@ -318,6 +384,8 @@ else:
         self.approve(wrong)
         self.assertIn('exact action plan', self.cli(*publish, '--approval', wrong, '--apply', code=2).stderr)
         approval = json.loads(self.cli(*publish, '--request', 'work').stdout)['approval']
+        self.reject_relayed_approval(approval,
+                                    lambda ref, code: self.cli(*publish, '--approval', ref, '--apply', code=code))
         self.assertIn('current owner approval', self.cli(*publish, '--approval', approval, '--apply', code=2).stderr)
         self.assertIn('through Work Board', self.run_cli('board', 'answer', 'work', approval.split('/')[1],
                       '--text', 'Approve', code=2).stderr)
@@ -390,6 +458,8 @@ else:
         finally:
             self.env['PASEO_AGENT_ID'] = caller
         question = approval.split('/')[1]
+        self.reject_relayed_approval(approval,
+                                    lambda ref, code: self.deploy_cli('--approval', ref, '--apply', code=code))
         self.assertIn('through Work Board', self.run_cli('board', 'answer', 'work', question,
                       '--text', 'Approve', '--by', self.owner(), code=2).stderr)
         self.assertIn('current owner approval', self.deploy_cli('--apply', '--approval', approval, code=2).stderr)

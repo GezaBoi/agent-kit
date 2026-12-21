@@ -13,6 +13,13 @@ const schema = JSON.parse(readFileSync(new URL('../../schemas/work-board.schema.
 const nonSecret = new RegExp(schema.$defs.NonSecretName.not.pattern, 'iu');
 const extensionSecret = new RegExp(schema.$defs.ExtensionKeySafety.not.pattern, 'u');
 const handleField = /^(?:accounts?|linked[_-]?accounts?|contact[_-]?handles?|handles?|email|phone)$/iu;
+// Match the contact forms rejected by tools/board_outside.py.
+const contactDetails = [
+  /(?<![\p{L}\p{N}_.+%-])[\p{L}\p{N}_.+%-]+@[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+/u,
+  /(?<![\p{L}\p{N}_/])@[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*(?![\p{L}\p{N}_./-])/u,
+  /\b(?:mailto|tel|sip):/iu,
+  /(?<![\p{L}\p{N}_-])(?:\+\d(?:[ ().-]*\d){6,14}|(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?![\p{L}\p{N}_-])/u,
+];
 const dateTime = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/iu;
 
 const ajv = new Ajv2020({ strictSchema: true, strictTypes: false });
@@ -50,6 +57,13 @@ export function unsafeField(value: unknown, handles: ReadonlySet<string>, inExte
   return Object.entries(value).some(([key, child]) =>
     nonSecret.test(key) || handleField.test(key) || hasHandle(key, handles) ||
     (inExtension && extensionSecret.test(key)) || unsafeField(child, handles, inExtension || key === 'ext'));
+}
+
+export function hasContactDetails(value: unknown): boolean {
+  if (typeof value === 'string') return contactDetails.some(pattern => pattern.test(value));
+  if (Array.isArray(value)) return value.some(hasContactDetails);
+  return value !== null && typeof value === 'object' &&
+    Object.entries(value).some(([key, child]) => hasContactDetails(key) || hasContactDetails(child));
 }
 
 export function foldLabel(value: string): string {

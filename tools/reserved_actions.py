@@ -173,6 +173,7 @@ class ApprovalBoard:
         answer = question.get('answer') or {}
         if (item['status'] == 'done' or not routed(question, self.owner)
                 or answer.get('text') != CHOICES[0] or answer.get('by') != self.owner
+                or 'source' in answer
                 or answer.get('other') is True or not question.get('global_id')):
             raise ValueError('the exact action needs a current owner approval through Work Board')
         binding = answer_binding(question)

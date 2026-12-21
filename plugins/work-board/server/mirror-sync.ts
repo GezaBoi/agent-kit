@@ -5,6 +5,7 @@ import { mirrorApproveRpc, mirrorStatusRpc, type MirrorLink } from "../shared/mi
 import { BoardCli } from "./cli";
 import { mirrorEventSessions } from "./mirror-events";
 import { receiveMirrorAnswer } from "./handlers";
+import type { connectLocalDaemon } from "./local-daemon";
 import { verifiedLocations } from "./scope";
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -139,7 +140,8 @@ export function startMirrorSync(
   };
 }
 
-export function registerMirrorSync(server: Pick<PluginServerContext, "handle">) {
+export function registerMirrorSync(server: Pick<PluginServerContext, "handle">,
+  connectDaemon?: typeof connectLocalDaemon) {
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   server.handle(mirrorStatusRpc, async ({ repositoryKey }, { paseo }) => {
     const cli = await BoardCli.forRequest();
@@ -152,7 +154,8 @@ export function registerMirrorSync(server: Pick<PluginServerContext, "handle">) 
     if (!location) throw new Error("Open the Work Board from the intended repository.");
     return cli.mirrorPush(location.cwd, disclosure);
   });
-  const events = mirrorEventSessions(() => BoardCli.forRequest(), receiveMirrorAnswer);
+  const events = mirrorEventSessions(() => BoardCli.forRequest(), (link, event, holder, cli) =>
+    receiveMirrorAnswer(link, event, holder, cli, connectDaemon));
   const sync = startMirrorSync(
     async () => (await BoardCli.forRequest()).mirrorBindings(),
     async ({ checkout }) => (await BoardCli.forRequest()).mirrorPush(checkout),

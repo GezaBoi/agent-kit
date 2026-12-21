@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { isFeedbackPin, object } from './contract.ts';
+import { hasContactDetails, isFeedbackPin, object, unsafeField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { readMirrorBundle } from './mirror-bundle.ts';
@@ -16,6 +16,13 @@ const validStatus = new Set(['delivered', 'answered_locally', 'withdrawn', 'bloc
 
 function scopeArgs({ org, project, source }: AnswerScope) {
   return [org, project, source] as const;
+}
+
+async function responseHasContact(db: Sql, org: string, value: unknown) {
+  if (hasContactDetails(value)) return true;
+  const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ?', org))
+    .map(row => String(row.handle)));
+  return unsafeField(value, handles);
 }
 
 async function sourceRow(db: Sql, scope: AnswerScope) {
@@ -38,6 +45,7 @@ function storedQuestion(board: JsonObject, deliverable: string, id: string, incl
 }
 
 function decisionBlock(question: JsonObject) {
+  if (question.approval_subject) return 'local_approval_required';
   if (question.answer) return 'answered_locally';
   if (question.resolution) return 'question_closed';
   if (question.outside_wait) return 'answer_waiting_outside';
@@ -212,6 +220,10 @@ export class MirrorEvents {
     this.#engine = engine;
   }
 
+  responseHasContact(org: string, value: unknown) {
+    return this.#engine.transaction(false, db => responseHasContact(db, org, value));
+  }
+
   subscribe(wake: () => void) {
     this.subscribers.add(wake);
     return () => this.subscribers.delete(wake);
@@ -252,7 +264,7 @@ export class MirrorEvents {
         if (!(error instanceof StoreError)) throw error;
         return null;
       });
-      const consent = route?.needsConsent && route.holder === actor && !question.resolution ? {
+      const consent = route?.needsConsent && route.holder === actor && !question.resolution && !question.approval_subject ? {
         name: route.name, approved: !!approval, machine: String(source.machine),
       } : null;
       const requesterId = questionPerson(question.requester_identity);
@@ -282,6 +294,7 @@ export class MirrorEvents {
     await this.#engine.transaction(true, async db => {
       const { source, question, version } = await routedQuestion(db, scope, deliverable, id);
       if (expectedVersion !== version) throw new StoreError('question_closed');
+      if (question.approval_subject) throw new StoreError('local_approval_required');
       const recipient = await namedDecision(db, scope, question, source.source_person);
       if (actor !== recipient.holder || !recipient.needsConsent) throw new StoreError('forbidden');
       const at = new Date().toISOString();
@@ -312,6 +325,7 @@ export class MirrorEvents {
     expectedVersion?: unknown) {
     const result = await this.#engine.transaction(true, async db => {
       const { source, question, linkedReview, version } = await routedQuestion(db, scope, deliverable, id);
+      if (await responseHasContact(db, scope.org, [text, note, feedback])) throw new StoreError('response_contact');
       if (version !== expectedVersion) throw new StoreError('question_changed');
       const answer = typeof text === 'string' && text.trim() ? cleanAnswer(text, note, other, question, linkedReview) : null;
       if (!answer && !feedback) throw new StoreError('invalid_answer');
@@ -400,6 +414,7 @@ export class MirrorEvents {
     }
     const blocked = decisionBlock(question);
     if (blocked && blocked !== 'answered_locally') throw new StoreError(blocked);
+    if (await responseHasContact(db, scope.org, [row.text, row.note])) throw new StoreError('response_contact');
     const route = await approvedDecision(db, scope, source, question, deliverable, id, version);
     if (row.actor !== route.person || row.authority_person !== route.person || row.source_person !== route.holder ||
         row.authority_kind !== route.authority || Number(row.consent_revision) !== route.revision) {
