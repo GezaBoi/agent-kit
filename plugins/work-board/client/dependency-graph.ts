@@ -26,8 +26,12 @@ export function dependencyGraph(goal: BoardGoal, allGoals: readonly BoardGoal[],
 
   const points = new Map<string, number>();
   const visited = new Set<string>();
+  let hasRecordedCycle = false;
   function depth(node: WorkNode): number {
-    if (visited.has(node.key)) return 0;
+    if (visited.has(node.key)) {
+      hasRecordedCycle = true;
+      return 0;
+    }
     const known = points.get(node.key);
     if (known !== undefined) return known;
     visited.add(node.key);
@@ -46,5 +50,5 @@ export function dependencyGraph(goal: BoardGoal, allGoals: readonly BoardGoal[],
     columns.set(index, column);
   }
   const longestRecordedChain = Math.max(0, ...[...columns.keys()].map((depth) => depth + 1));
-  return { ...work, path, longestRecordedChain, columns: [...columns.entries()].sort(([a], [b]) => a - b) };
+  return { ...work, path, hasRecordedCycle, longestRecordedChain, columns: [...columns.entries()].sort(([a], [b]) => a - b) };
 }

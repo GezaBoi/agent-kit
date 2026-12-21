@@ -2675,6 +2675,19 @@ test("CLI list, show, and goal list share the same deliverable record", async (t
   assert.deepEqual(global?.items, [item]);
 });
 
+test("deliverable detail reads verified Next evidence without changing the board", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "next", "work", "Revisit rate limiting", "--next-question", "q-rate");
+  f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
+  const { item } = await f.rpc(boardShowRpc, f.target);
+  const detail = await f.rpc(boardShowRpc, { ...f.target, nextFinding: true });
+  assert.deepEqual(detail.item, item);
+  assert.equal(detail.next_finding?.code, "next_question_answered");
+  assert.equal(detail.next_finding.question_id, "q-rate");
+  f.cli(f.repo, "next", "work", "Implement validation");
+  assert.equal((await f.rpc(boardShowRpc, { ...f.target, nextFinding: true })).next_finding, null);
+});
+
 test("Queue summaries use scoped goal projections without losing deliverable titles", async (t) => {
   const { findGoal, goalLabelsByDeliverable, goalStatusSummary } = await import("../client/goal-data");
   const { boardGoalLeadRpc } = await import("../shared/board");

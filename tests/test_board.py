@@ -192,6 +192,7 @@ esac
         self.assertEqual(datetime.fromisoformat(unchanged['next_updated_at']), datetime.fromisoformat(old))
         findings = self.board('check', '--stale')['findings']
         self.assertIn('next_stale', [row['code'] for row in findings])
+        self.assertEqual(self.board('show', 'work', '--next-finding')['next_finding']['code'], 'next_stale')
 
         question = self.board('ask', 'work', 'Which guide?')['question']
         self.board('next', 'work', 'Use the guide selection', '--next-question', question['id'])
@@ -199,14 +200,17 @@ esac
         findings = self.board('check', '--stale')['findings']
         self.assertIn(('next_question_answered', question['id']),
                       [(row['code'], row.get('question_id')) for row in findings])
+        self.assertEqual(self.board('show', 'work', '--next-finding')['next_finding']['question_id'], question['id'])
 
         self.run_cmd('git', 'tag', 'v1.2.3')
         changed = self.board('next', 'work', 'Check the release', '--next-release', '1.2.3')['item']
         self.assertEqual(changed['next_ref'], {'kind': 'release', 'tag': 'v1.2.3'})
         findings = self.board('check', '--stale')['findings']
         self.assertIn(('next_already_released', 'v1.2.3'), [(row['code'], row.get('tag')) for row in findings])
+        self.assertEqual(self.board('show', 'work', '--next-finding')['next_finding']['tag'], 'v1.2.3')
         fresh = self.board('next', 'work', 'Write the new example')['item']
         self.assertNotIn('next_ref', fresh)
+        self.assertIsNone(self.board('show', 'work', '--next-finding')['next_finding'])
         self.assertFalse(any(row['code'].startswith('next_') for row in self.board('check', '--stale').get('findings', [])))
 
     def test_explicit_question_routes_and_follow_up_inheritance(self):

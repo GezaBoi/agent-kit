@@ -41,13 +41,13 @@ export function Page({ children }: { children: ReactNode }) {
 export function Copy({ children, tone = "normal", heading, lines }: {
   children: ReactNode;
   lines?: number;
-  tone?: "normal" | "muted" | "warning" | "danger" | "success";
+  tone?: "normal" | "muted" | "warning" | "danger" | "success" | "accent";
   heading?: "page" | "section" | "item";
 }) {
   const { colors, fontSize } = useAppearance().theme;
   const color = {
     normal: colors.foreground, muted: colors.foregroundMuted, warning: colors.statusWarning,
-    danger: colors.statusDanger, success: colors.statusSuccess,
+    danger: colors.statusDanger, success: colors.statusSuccess, accent: colors.accent,
   }[tone];
   const size = heading ? { page: fontSize?.xl ?? 24, section: fontSize?.lg ?? 17, item: fontSize?.base ?? 15 }[heading]
     : tone === "muted" ? fontSize?.sm ?? 13 : fontSize?.base ?? 14;
@@ -135,7 +135,7 @@ export function Input({ label, value, change, disabled, placeholder = label, foc
 
 export function Chip({ children, tone = "muted" }: {
   children: ReactNode;
-  tone?: "muted" | "danger" | "warning" | "success";
+  tone?: "muted" | "danger" | "warning" | "success" | "accent";
 }) {
   const colors = useColors();
   return <View style={{ backgroundColor: colors.surface2, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 2, flexShrink: 1 }}>

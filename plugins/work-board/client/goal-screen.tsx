@@ -10,7 +10,7 @@ import { boardReadError, errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
-import { findGoal, goalAsks, goalMilestoneSummary, goalProgress, goalStatusLabel, readyToClose, successorDeliverable } from "./goal-data";
+import { answerUnlocks, findGoal, goalAsks, goalMilestoneSummary, goalOutsideDue, goalProgress, goalStatusLabel, readyToClose, successorDeliverable } from "./goal-data";
 import { goalWork } from "./goal-dependencies";
 import { GoalReviewAction } from "./goal-review";
 import { reviewWorkspaceFromParams } from "./design-review";
@@ -168,6 +168,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
   const progress = goalProgress({ ...goal, deliverables: items }, asks);
   const wide = !layout.compact && width >= 740;
   const work = goalWork(goal, repo.goals, now);
+  const attention = asks.length + goalOutsideDue(goal, repo.repository_key, now) + Number(readyToClose(goal));
   const status = goalStatusLabel(goal, true, work);
   const milestone = goalMilestoneSummary(work);
   const focusStep = params.stepId;
@@ -200,8 +201,8 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           }).length}</Copy>
           <Copy tone="muted">{progress.total ? "steps underway" : "deliverables underway"}</Copy>
         </View>
-        {asks.length > 0 && <View style={{ ...styles.stack, flex: 1 }}>
-          <Copy heading="item" tone="warning">{asks.length}</Copy>
+        {attention > 0 && <View style={{ ...styles.stack, flex: 1 }}>
+          <Copy heading="item" tone="warning">{attention}</Copy>
           <Copy tone="warning">needs you</Copy>
         </View>}
       </View>
@@ -212,12 +213,16 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
         <GoalReviewAction key={goal.id} scope={scope} repositoryKey={repo.repository_key} goal={goal} hostId={hostId} />}
     </View>
     {pendingAsks.length > 0 && <Copy heading="section">Waiting on you</Copy>}
-    {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>
-      {ask.question ? <QuestionCard item={ask.item} question={ask.question}
-        target={scopedTarget(repo, ask.item, actionScope)} now={now} overview />
-        : <StandaloneWait ask={ask} scope={scope} now={now} target={scopedTarget(repo, ask.item, actionScope)} />}
-      <Button label={`Open ${boardLinkLabels(ask.item.title)} ›`} press={() => openItem(ask.item.deliverable)} />
-    </Card>)}
+    {pendingAsks.map((ask) => {
+      const unlocks = answerUnlocks(work, ask.item.deliverable);
+      return <Card key={ask.key} highlighted={ask === focusedAsk}>
+        {ask.question ? <QuestionCard item={ask.item} question={ask.question}
+          target={scopedTarget(repo, ask.item, actionScope)} now={now} overview />
+          : <StandaloneWait ask={ask} scope={scope} now={now} target={scopedTarget(repo, ask.item, actionScope)} />}
+        {unlocks && <Copy tone="muted">{unlocks}</Copy>}
+        <Button label={`Open ${boardLinkLabels(ask.item.title)} ›`} press={() => openItem(ask.item.deliverable)} />
+      </Card>;
+    })}
     {resolved.map(({ item, question }) => <QuestionCard key={questionKey(item, question.id)}
       item={item} question={question} target={scopedTarget(repo, item, actionScope)} now={now} overview />)}
     {focusItem && !focusedAsk && !resolved.some(({ item, question }) => item === focusItem && question.id === params.questionId) &&

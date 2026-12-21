@@ -76,7 +76,14 @@ export const boardItem = boardItemSchema.extend({
   })),
 });
 
-export const boardShowResult = showResultSchema.extend({ item: boardItem });
+const nextFinding = z.object({
+  code: z.enum(["next_stale", "next_question_answered", "next_already_merged", "next_already_released"]),
+  next_updated_at: timestamp,
+  question_id: slug.optional(),
+  tag: z.string().optional(),
+  integration_ref: z.string().optional(),
+}).nullish();
+export const boardShowResult = showResultSchema.extend({ item: boardItem, next_finding: nextFinding });
 
 export const boardRepository = listResultSchema.extend({
   items: z.array(boardItem),
@@ -194,8 +201,8 @@ export const boardAttentionRpc = defineRpc({
 
 export const boardShowRpc = defineRpc({
   name: "board.show",
-  input: z.strictObject(target),
-  output: z.object({ item: boardItem }),
+  input: z.strictObject({ ...target, nextFinding: z.literal(true).optional() }),
+  output: z.object({ item: boardItem, next_finding: nextFinding }),
 });
 
 export const boardPreviewRpc = defineRpc({

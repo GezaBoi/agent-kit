@@ -1,10 +1,11 @@
 import { useMutationState } from "@tanstack/react-query";
+import { useRpc } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { AgentName, useAgentName } from "./agent-name";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { deliverableAbout, deliverableHistory, deliverableNextCopy, deliverableProgress, lifecycle } from "./deliverable-data";
 import { ScrollView, Text, View } from "react-native";
-import type { BoardGoal, BoardItem, BoardScope } from "../shared/board";
+import { boardShowRpc, type BoardGoal, type BoardItem, type BoardScope } from "../shared/board";
 import type { WorkBoardVersions } from "../shared/versions";
 import { ChatButton, ClaimControl, DeliveryStatus, Mockups, QuestionCard, QuestionThreads, useBoardActions } from "./actions";
 import {
@@ -12,7 +13,9 @@ import {
   overviewAnswerMutationKey, projectItems, questionKey, questionThreads, recentlyDone,
   urgentItemOrder, visibleOwnerWait,
 } from "./view-data";
-import type { Repository, Target } from "./data";
+import { boardKey, type Repository, type Target } from "./data";
+import { useBoardQuery } from "./query";
+import { boardRefreshMs } from "./scope";
 import type { RefreshProject } from "./orchestrators";
 import { age, Button, Card, Chip, Copy, styles, useAppearance, useColors } from "./ui";
 import { BoardLinks, itemFileTarget } from "./board-links";
@@ -285,6 +288,8 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
         <Copy><BoardLinks text={next.details} target={files} /></Copy>
       </Disclosure>}
     </View>}
+    {target && item.status !== "done" && item.next?.trim() &&
+      <NextReview target={target} item={item} now={now} />}
     <Checklist item={item} target={target} highlight={highlight} />
     <Mockups item={item} target={target} />
     <ClaimControl item={item} target={target} canClaim={canClaim(item)} />
@@ -309,6 +314,31 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
       </Disclosure>}
     <Activity item={item} scope={scope} now={now} projectOwner={repo.project_owner} />
   </>;
+}
+
+function NextReview({ target, item, now }: { target: Target; item: BoardItem; now: number }) {
+  const { host } = useBoardActions();
+  const show = useRpc(boardShowRpc);
+  const result = useBoardQuery(host.id, {
+    queryKey: [...boardKey(host.id), "next-finding", target, item.updated_at],
+    queryFn: () => show({ ...target, nextFinding: true }),
+    refetchInterval: boardRefreshMs,
+  });
+  const finding = result.data?.item.updated_at === item.updated_at ? result.data.next_finding : undefined;
+  if (!finding) return null;
+  const question = item.questions.find(({ id }) => id === finding.question_id);
+  const label = finding.code === "next_question_answered" ? "Next refers to an answered question"
+    : finding.code === "next_already_released" ? `Next refers to a shipped release${finding.tag ? ` · ${finding.tag}` : ""}`
+    : finding.code === "next_already_merged" ? `Next refers to work already merged${finding.integration_ref ? ` · ${finding.integration_ref}` : ""}`
+    : `Next needs updating · last changed ${age(finding.next_updated_at, now)}`;
+  const files = itemFileTarget(item, target.scope);
+  return <View style={styles.stack}>
+    <Copy tone="warning">{label}</Copy>
+    {question?.answer && <Disclosure label={`Review answer to ${question.id}`}>
+      <Copy><BoardLinks text={question.text} target={files} /></Copy>
+      <Copy><BoardLinks text={question.answer.text} target={files} /></Copy>
+    </Disclosure>}
+  </View>;
 }
 
 function GroupTitle({ title, count }: { title: string; count: number }) {

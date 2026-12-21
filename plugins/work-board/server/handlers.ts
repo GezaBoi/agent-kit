@@ -72,15 +72,20 @@ async function readTarget(paseo: Daemon, cli: BoardCli, target: Target) {
   const location = target.scope.kind === "global"
     ? await globalLocation(paseo, cli, target.repositoryKey)
     : await resolveScope(paseo, target.scope);
-  return { location, item: await readTargetItem(cli, location.cwd, target) };
+  return { location, ...await readTargetResult(cli, location.cwd, target) };
 }
 
 async function readTargetItem(cli: BoardCli, cwd: string, target: Target) {
-  const { item } = await cli.show(cwd, target.deliverable);
+  return (await readTargetResult(cli, cwd, target)).item;
+}
+
+async function readTargetResult(cli: BoardCli, cwd: string, target: Target) {
+  const result = await cli.show(cwd, target.deliverable, target.nextFinding);
+  const { item } = result;
   if (item.repository_key !== target.repositoryKey || item.deliverable !== target.deliverable) {
     throw new Error("The selected deliverable does not belong to this board repository.");
   }
-  return item;
+  return { item, next_finding: result.next_finding };
 }
 
 async function prepare(paseo: Daemon, cli: BoardCli, input: Preview | Action) {
@@ -334,8 +339,8 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
   });
 
   server.handle(boardShowRpc, async (input, { paseo }) => {
-    const { item } = await readTarget(paseo, await BoardCli.forRequest(), input);
-    return { item };
+    const { item, next_finding } = await readTarget(paseo, await BoardCli.forRequest(), input);
+    return { item, next_finding };
   });
 
   server.handle(boardChatRpc, async (input, { paseo }) => {

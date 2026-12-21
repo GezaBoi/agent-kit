@@ -60,6 +60,7 @@ export function GoalDependencyGraph({ goal, repo, initialView, now, open }: {
     <Copy heading="item">{boardLinkLabels(goal.title)}</Copy>
     {milestone && <Copy>{milestone}</Copy>}
     <Copy tone="muted">Each box is a board item or goal step. An arrow means the earlier box has to finish before the next one can proceed. Columns show that order.</Copy>
+    {graph.hasRecordedCycle && <Copy tone="warning">Some prerequisites form a loop. The board needs a dependency update to show their order.</Copy>}
     <View style={styles.row}>
       <Button label="Next milestone" selected={mode === "path"} press={() => setMode("path")} />
       <Button label="All dependencies" selected={mode === "map"} press={() => setMode("map")} />
@@ -73,11 +74,12 @@ export function GoalDependencyGraph({ goal, repo, initialView, now, open }: {
           const worker = node.item?.derived.worker;
           return <Card key={node.key} highlighted={graph.path.has(node.key)}>
             <Button label={node.title} quiet press={() => open(node)} />
-            <Chip tone={state.tone === "accent" ? "muted" : state.tone}>{state.text}</Chip>
-            {graph.waits(node).filter(({ target }) => target).map(({ target, mode }, index) =>
-              <Copy key={`${target!.key}/${mode}/${index}`} tone="muted">
-                {target!.title} → {node.title}
-              </Copy>)}
+            <Chip tone={state.tone}>{state.text}</Chip>
+            {graph.waits(node).map(({ target, mode }, index) => target && (
+              <Copy key={`${target.key}/${mode}/${index}`} tone="muted">
+                {target.title} → {node.title}
+              </Copy>
+            ))}
             {worker && (worker.status === "running" || worker.status === "initializing") &&
               <Button label="Open worker chat" quiet press={() => open(node, worker.agent.id)} />}
           </Card>;
@@ -86,6 +88,7 @@ export function GoalDependencyGraph({ goal, repo, initialView, now, open }: {
     </View>
     {!graph.nodes.length && <Copy tone="muted">No work is recorded for this goal.</Copy>}
     <Button label={details ? "Hide details" : "Details"} quiet press={() => setDetails(!details)} />
-    {details && <Copy tone="muted">Longest recorded chain · {graph.longestRecordedChain} {graph.longestRecordedChain === 1 ? "item or step" : "items and steps"}</Copy>}
+    {details && !graph.hasRecordedCycle &&
+      <Copy tone="muted">Longest recorded chain · {graph.longestRecordedChain} {graph.longestRecordedChain === 1 ? "item or step" : "items and steps"}</Copy>}
   </View>;
 }

@@ -1138,7 +1138,9 @@ def parser():
     projection.add_argument('--queue', action='store_true', help='with --all, return Queue items and recent answer receipts')
     listing.add_argument('--include-outside-check-ins', action='store_true',
                          help='with --attention-counts, include due and upcoming outside check-ins')
-    command('show', viewer=True).add_argument('deliverable', type=slug, nargs='?')
+    show = command('show', viewer=True)
+    show.add_argument('deliverable', type=slug, nargs='?')
+    show.add_argument('--next-finding', action='store_true', help='include verified stale Next evidence in JSON')
     command('identity')
     verbs.add_parser('export', help='emit the complete persisted Work Board as JSON', allow_abbrev=False)
     board_server.add_parser(verbs)
@@ -2437,6 +2439,12 @@ def main(argv=None):
                     activities = board_workers.read([item])
                     result = {'item': store.project_item(item, repo, timestamp, args.viewer, merged_wait=merged_wait,
                                                          agent_activity=activities)}
+                    if args.next_finding:
+                        git = board_stale.LocalGit(repo['cwd'], repo['repository_key'],
+                                                   time.monotonic() + board_stale.GIT_REPORT_SECONDS)
+                        settings = store.project_overlay(identity=(root, common)).get('work_board', {})
+                        result['next_finding'] = board_stale.next_finding(item, git, timestamp,
+                                                                         board_stale.next_deadline(settings))
             else:
                 result = mutate(args, directory, root, common, repo)
         brief = getattr(args, 'brief', False)

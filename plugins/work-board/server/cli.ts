@@ -521,8 +521,9 @@ export class BoardCli {
       "Could not read work board goals.", allowPartial);
   }
 
-  show(cwd: string, deliverable: string) {
-    return this.run(cwd, ["show", deliverable], boardShowResult, "Could not read this deliverable.");
+  show(cwd: string, deliverable: string, nextFinding?: true) {
+    return this.run(cwd, ["show", deliverable, ...(nextFinding ? ["--next-finding"] : [])],
+      boardShowResult, "Could not read this deliverable.");
   }
 
   async filePreview(cwd: string, input: { repositoryKey: string; path: string; compatibleImages?: boolean }) {
