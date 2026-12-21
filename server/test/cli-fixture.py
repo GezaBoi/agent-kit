@@ -13,21 +13,24 @@ import time
 CLI = Path(__file__).resolve().parents[2] / 'agent-kit'
 
 
-def command(repo, env, *args, succeeds=True):
-    result = subprocess.run([CLI, 'board', *args], env=env, cwd=repo, capture_output=True, timeout=15, text=True)
+def command(repo, env, *args, succeeds=True, payload=None):
+    result = subprocess.run([CLI, 'board', *args], env=env, cwd=repo, capture_output=True, timeout=15, text=True,
+                            input=payload)
     if (result.returncode == 0) != succeeds:
         # Keep command failures free of fixture credentials.
         raise AssertionError(f'Unexpected exit from board {args[0]} {args[1]}')
     return result.stdout if succeeds else result.stdout + result.stderr
 
 
-def link(repo, env, origin, project, secret, disclosures):
+def link(repo, env, origin, project, secret, disclosures, person=None):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(repo)
-        os.execve(CLI, [str(CLI), 'board', 'server', 'link', origin, '--org', 'org-alpha',
-                        '--project', project, '--machine', 'machine-alpha',
-                        '--credential-file', '--test-loopback'], env)
+        args = [str(CLI), 'board', 'server', 'link', origin, '--org', 'org-alpha',
+                '--project', project, '--machine', 'machine-alpha', '--credential-file', '--test-loopback']
+        if person:
+            args.extend(('--server-person', person))
+        os.execve(CLI, args, env)
     pending = b''
     expected = [(b'[y/N] ', b'y\n'), (b'Server token: ', secret.encode('ascii') + b'\n')]
     try:
@@ -80,6 +83,32 @@ def register_outside_person(repo, env, question):
     command(repo, env, 'person-confirm', 'work', question)
 
 
+def answer_race(repo, env, binding, repository_key):
+    events = json.loads(command(repo, env, 'server', 'internal', 'events', '--source', binding['source'], '--json'))
+    event, = events['events']
+    assert event['intent'] == 'decision' and event['question'] == 'race'
+    assert 'feedback' not in event
+    revision = json.loads(command(repo, env, 'show', 'work', '--json'))['item']['updated_at']
+    command(repo, env, 'answer', 'work', 'race', '--text', 'Local choice', '--by', 'Fixture owner')
+    payload = json.dumps({
+        'text': event['text'], 'by': 'Fixture owner',
+        'remote': {'event': 'a' * 64, 'source': binding['source'], 'actor': event['actor'],
+                   'version': event['questionVersion'], 'source_person': event['sourcePerson'],
+                   'authority': event['authorityKind'], 'consent_revision': event['consentRevision']},
+        'delivery_plan': [{'kind': 'primary', 'agentId': 'fixture-agent', 'workspaceId': 'fixture',
+                           'title': 'Asker', 'message': event['text']}],
+    })
+    assert 'deliverable changed' in command(repo, env, 'answer', 'work', 'race', '--payload-stdin',
+                                           '--repository-key', repository_key, '--if-updated-at', revision,
+                                           succeeds=False, payload=payload)
+    item = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
+    assert next(row for row in item['questions'] if row['id'] == 'race')['answer']['text'] == 'Local choice'
+    assert not any(row['id'] == 'a' * 64 for row in item['delivery_receipts'])
+    command(repo, env, 'server', 'internal', 'ack', '--source', binding['source'],
+            '--sequence', str(event['sequence']), '--outcome', 'answered_locally', '--json')
+    command(repo, env, 'server', 'push')
+
+
 def main():
     a, b = json.loads(sys.stdin.readline())
     with tempfile.TemporaryDirectory(prefix='board-mirror-fixture-') as temp:
@@ -95,6 +124,15 @@ def main():
         register_outside_person(first, env, outside_request(first, env, 'Shipping coordinator'))
         outside_request(first, env, 'Design liaison')
         command(first, env, 'ask', 'work', 'Review the layout?', '--id', 'layout', '--free-text', '--by', 'fixture-agent')
+        command(first, env, 'ask', 'work', 'Which approach?', '--id', 'race', '--by', 'fixture-agent',
+                '--choice', 'Local choice', '--choice', 'Server choice')
+        repository_key = json.loads(command(first, env, 'list', '--json'))['repository_key']
+        state_file = base / 'state' / 'agent-kit' / 'board' / (repository_key + '.json')
+        board = json.loads(state_file.read_text())
+        question = next(row for row in board['items']['work']['questions'] if row['id'] == 'race')
+        # A legacy question with a known requester can still be answered locally.
+        question['requester_identity'] = {'kind': 'person', 'id': a['person']}
+        state_file.write_text(json.dumps(board))
         command(first, env, 'link', 'work', '--design', 'layout')
         design = first / 'design' / 'layout'
         design.mkdir(parents=True)
@@ -105,7 +143,8 @@ def main():
         assert 'not linked' in command(first, env, 'server', 'push', succeeds=False)
         for repo, config in ((first, a), (second, b)):
             disclosures = ('Shipping coordinator (outside person registry)', 'Design liaison (outside person request)')
-            link(repo, env, config['origin'], config['project'], config['token'], disclosures if repo == first else ())
+            link(repo, env, config['origin'], config['project'], config['token'],
+                 disclosures if repo == first else (), config.get('person'))
             assert 'No push recorded' in command(repo, env, 'server', 'status')
             if repo == first:
                 paused = json.loads(command(repo, env, 'server', 'internal', 'push', '--json'))
@@ -138,6 +177,8 @@ def main():
         for line in sys.stdin:
             if line.strip() == 'conflict':
                 assert 'revision conflict' in command(second, env, 'server', 'push', succeeds=False)
+            elif line.strip() == 'answer-race':
+                answer_race(first, env, local, repository_key)
             elif line.strip() == 'revoked':
                 command(first, env, 'waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d',
                         '--reason', 'Confirm availability')
