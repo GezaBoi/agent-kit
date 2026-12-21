@@ -425,3 +425,38 @@ test("Queue observers share a global board read across workspace mount and remou
   assert.equal(reads, 1);
   again();
 });
+
+test("Next evidence follows checkpoint changes with an unchanged item revision", async (t) => {
+  const { currentNextFinding, nextEvidenceOptions } = await import("../client/data");
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  const saved = {
+    ...fixtureItem(fixtureQuestion()),
+    updated_at: "2026-01-01T00:00:00Z",
+    next: "Wait for the release",
+    next_updated_at: "2026-01-01T00:00:00Z",
+  };
+  const target = { scope: { kind: "global" } as const, repositoryKey: saved.repository_key, deliverable: saved.deliverable };
+  const previous = {
+    item: saved,
+    next_finding: { code: "next_already_released" as const, next_updated_at: saved.next_updated_at },
+  };
+  const priorOptions = nextEvidenceOptions("fixture-host", async () => previous, target, saved);
+  await cache.fetchQuery(priorOptions);
+  assert.equal(currentNextFinding(saved, cache.getQueryData(priorOptions.queryKey)), previous.next_finding);
+
+  for (const checkpoint of [
+    { ...saved, next: "Verify the installed version" },
+    { ...saved, next_updated_at: "2026-01-02T00:00:00Z" },
+    { ...saved, next_updated_at: undefined },
+  ]) {
+    const refreshed = {
+      item: checkpoint,
+      next_finding: { code: "next_stale" as const, next_updated_at: checkpoint.next_updated_at ?? saved.updated_at },
+    };
+    const options = nextEvidenceOptions("fixture-host", async () => refreshed, target, checkpoint);
+    assert.equal(currentNextFinding(checkpoint, previous), undefined);
+    assert.equal(cache.getQueryData(options.queryKey), undefined);
+    assert.equal(currentNextFinding(checkpoint, await cache.fetchQuery(options)), refreshed.next_finding);
+  }
+});

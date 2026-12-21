@@ -18,6 +18,29 @@ export const boardKey = (hostId: string) => ["work-board", hostId] as const;
 // The SDK isolates the query cache per host installation, including sidebar views.
 export const goalKey = ["work-board-goals"] as const;
 
+type BoardShow = output<typeof boardShowRpc.output>;
+type NextProjection = Pick<BoardItem, "updated_at" | "next" | "next_updated_at">;
+
+function nextEvidenceRevision({ updated_at, next, next_updated_at }: NextProjection) {
+  // A checkpoint can update the projected Next without writing the board item.
+  return [updated_at, next, next_updated_at ?? null] as const;
+}
+
+export function nextEvidenceOptions(hostId: string, show: (input: Target) => Promise<BoardShow>, target: Target, item: NextProjection) {
+  return queryOptions({
+    queryKey: [...boardKey(hostId), "next-finding", target, ...nextEvidenceRevision(item)],
+    queryFn: () => show({ ...target, nextFinding: true }),
+    refetchInterval: boardRefreshMs,
+  });
+}
+
+export function currentNextFinding(item: NextProjection, result?: BoardShow) {
+  if (!result) return undefined;
+  const revision = nextEvidenceRevision(item);
+  return nextEvidenceRevision(result.item).every((part, index) => part === revision[index])
+    ? result.next_finding : undefined;
+}
+
 export function refreshBoardLists(cache: QueryClient, hostId: string) {
   void cache.invalidateQueries({ queryKey: [...boardKey(hostId), "list"] });
   void cache.invalidateQueries({ queryKey: goalKey });

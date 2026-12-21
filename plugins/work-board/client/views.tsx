@@ -13,9 +13,8 @@ import {
   overviewAnswerMutationKey, projectItems, questionKey, questionThreads, recentlyDone,
   urgentItemOrder, visibleOwnerWait,
 } from "./view-data";
-import { boardKey, type Repository, type Target } from "./data";
+import { currentNextFinding, nextEvidenceOptions, type Repository, type Target } from "./data";
 import { useBoardQuery } from "./query";
-import { boardRefreshMs } from "./scope";
 import type { RefreshProject } from "./orchestrators";
 import { age, Button, Card, Chip, Copy, styles, useAppearance, useColors } from "./ui";
 import { BoardLinks, itemFileTarget } from "./board-links";
@@ -319,12 +318,8 @@ export function DeliverableView({ repo, item, scope, now, highlight, goal, openG
 function NextReview({ target, item, now }: { target: Target; item: BoardItem; now: number }) {
   const { host } = useBoardActions();
   const show = useRpc(boardShowRpc);
-  const result = useBoardQuery(host.id, {
-    queryKey: [...boardKey(host.id), "next-finding", target, item.updated_at],
-    queryFn: () => show({ ...target, nextFinding: true }),
-    refetchInterval: boardRefreshMs,
-  });
-  const finding = result.data?.item.updated_at === item.updated_at ? result.data.next_finding : undefined;
+  const result = useBoardQuery(host.id, nextEvidenceOptions(host.id, show, target, item));
+  const finding = currentNextFinding(item, result.data);
   if (!finding) return null;
   const question = item.questions.find(({ id }) => id === finding.question_id);
   const label = finding.code === "next_question_answered" ? "Next refers to an answered question"
