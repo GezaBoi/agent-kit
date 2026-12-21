@@ -29,6 +29,7 @@ export const boardVersionsRpc = defineRpc({
       approved: z.boolean(),
       published: z.boolean(),
       complete: z.boolean().nullable(),
+      checkout: z.string().nullish(),
       resume_command: z.string().nullable(),
     }).nullish(),
     reminder_worker: z.object({

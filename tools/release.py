@@ -790,6 +790,7 @@ def execute(repo, plan, published, state, state_file, skip, rows, controller):
 
     state['skip_smoke'] = skip
     state.setdefault('gate_controller', controller)
+    state.setdefault('release_checkout', str(repo))
     rollout = state.setdefault('rollout', {'projects': {}})
     rollout['complete'] = False
     save()

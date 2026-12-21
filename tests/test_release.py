@@ -1886,7 +1886,13 @@ exec {real_git} "$@"
         self.assertEqual(self.pins(), [OLD])
         versions = json.loads(self.cli('versions', '--json').stdout)
         self.assertEqual(versions['release'], {'tag': TAG, 'approved': True, 'published': True, 'complete': False,
+                                               'checkout': str(self.source),
                                                'resume_command': f'agent-kit release {TAG} --apply'})
+        with (self.source/'.git'/'agent-kit-release.lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            during_release = json.loads(self.cli('versions', '--json').stdout)['release']
+            self.assertTrue(during_release['published'])
+            self.assertIsNone(during_release['resume_command'])
         [project] = versions['projects']
         self.assertEqual(project['version'], OLD)
         self.assertEqual(project['rollout']['status'], 'repair')

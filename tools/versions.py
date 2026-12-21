@@ -165,4 +165,5 @@ def print_project_versions(report):
             worktree = f" · {rollout['worktree']}" if rollout.get('worktree') else ''
             print(f"  {status}{worktree} · {rollout['responsible_role']}")
     if release and release['resume_command']:
-        print(f"Resume project rollout from the release checkout: {release['resume_command']}")
+        print(f"Release checkout {release['checkout']}")
+        print(f"Resume project rollout from this checkout: {release['resume_command']}")

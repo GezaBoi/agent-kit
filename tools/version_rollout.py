@@ -50,14 +50,32 @@ def release_record(kit):
             progress = progress if isinstance(progress, dict) else {}
             complete = progress.get('complete')
             projects = progress.get('projects')
+            checkout = release_checkout(record, common)
+            can_resume = published and complete is False and checkout is not None
+            if can_resume:
+                try:
+                    can_resume = not lock_in_use(common/'agent-kit-release.lock', private=False)
+                except (OSError, ValueError):
+                    can_resume = False
             return ({
                 'tag': tag, 'approved': True, 'published': published,
                 'complete': complete if type(complete) is bool else None,
-                'resume_command': f'agent-kit release {tag} --apply' if published and complete is False else None,
+                'checkout': checkout,
+                'resume_command': f'agent-kit release {tag} --apply' if can_resume else None,
             }, projects if isinstance(projects, dict) else {})
     except (OSError, ValueError, RecursionError):
         pass
     return None, {}
+
+
+def release_checkout(record, common):
+    value = record.get('release_checkout')
+    if not isinstance(value, str):
+        return None
+    path = Path(value)
+    if path.is_absolute() and checkout_identity(path) == (path, common):
+        return value
+    return None
 
 
 def project_rollout(common, entry, version, release, progress):
@@ -81,13 +99,17 @@ def project_rollout(common, entry, version, release, progress):
     return report
 
 
-def lock_in_use(path):
+def lock_in_use(path, *, private=True):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return False
     with os.fdopen(fd, 'rb') as stream:
-        board_store.ensure_private(os.fstat(stream.fileno()), 0o600, stat.S_ISREG)
+        info = os.fstat(stream.fileno())
+        if private:
+            board_store.ensure_private(info, 0o600, stat.S_ISREG)
+        elif info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            raise ValueError('release lock must be a regular file owned by the current user')
         try:
             fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
