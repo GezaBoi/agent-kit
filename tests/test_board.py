@@ -2119,7 +2119,12 @@ esac
             saved_step = next(row for row in goal['steps'] if row['id'] == step)
             self.assertIsNotNone(saved_step['completed_at'])
             self.assertEqual(saved_step['blockers'], [])
-        saved = json.loads(self.state_file().read_text())['goals']['delivery']['steps']
+        state = json.loads(self.state_file().read_text())
+        cursor = state['_pr_dependency_cursor']
+        self.assertEqual(set(cursor), {'deliverable', 'id'})
+        self.assertEqual(cursor['deliverable'], 'delivery')
+        self.assertIn(cursor['id'].partition(':')[0], (ci, pr, failed))
+        saved = state['goals']['delivery']['steps']
         for step in (ci, pr):
             row = next(row for row in saved if row['id'] == step)
             self.assertIn('resolved_at', row['blockers'][0])

@@ -445,16 +445,17 @@ def poll_remote_blocker(directory, repo, path, data):
     if not pending:
         return None
     pending.sort(key=lambda entry: entry[0])
-    cursor = data.get('_pr_dependency_cursor')
-    if isinstance(cursor, dict):
-        cursor = ('item', cursor.get('deliverable'), '', cursor.get('id'))
-    if not isinstance(cursor, (tuple, list)) or len(cursor) != 4 or not all(isinstance(part, str) for part in cursor):
-        cursor = ()
-    cursor = tuple(cursor)
+    position = data.get('_pr_dependency_cursor') or {}
+    subject, identifier = position.get('deliverable', ''), position.get('id', '')
+    step, separator, blocker_id = identifier.partition(':')
+    cursor = ('step', subject, step, blocker_id) if separator else ('item', subject, '', identifier)
     key, blocker = next((entry for entry in pending if entry[0] > cursor), pending[0])
+    _, subject, step, blocker_id = key
     root, common = path
     with store.transaction(directory, repo, root, common, preserve_repository=True) as saved:
-        saved['_pr_dependency_cursor'] = list(key)
+        # Keep the existing on-disk cursor shape. Step IDs qualify the blocker ID.
+        saved['_pr_dependency_cursor'] = {'deliverable': subject,
+                                          'id': f'{step}:{blocker_id}' if step else blocker_id}
     prs = board_lint.PullRequests(root, repo['repository_key'])
     if (pr := blocker.get('pr_number')) and prs.get(None, pr)[1] == 'MERGED':
         return key, blocker
