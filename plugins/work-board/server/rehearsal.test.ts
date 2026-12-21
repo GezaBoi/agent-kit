@@ -271,7 +271,7 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   f.cli(f.repo, "answer", "work", "q-rate", "--text", "Per-IP");
   const answered = await load();
   assert.equal(answered.asks.length, 0);
-  assert.notEqual(goalStatusLabel(answered.goal), "Waiting on owner");
+  assert.notEqual(goalStatusLabel(answered.goal), "Needs you");
   assert.notEqual(deliverableProgress(answered.goal.deliverables.find(({ deliverable }) => deliverable === "work")!).label, "Needs you");
   assert.ok(goalProgress(answered.goal, answered.asks).groups.every(({ state }) => state !== "Needs you"));
   f.cli(f.repo, "done", "work");
@@ -281,9 +281,56 @@ test("goal progress uses linked deliverables and routes each design wait once", 
   const completed = await load();
   assert.equal(completed.asks.length, 0);
   assert.equal(goalProgress(completed.goal).done, 3);
-  assert.equal(goalStatusLabel(completed.goal), "Ready to close");
+  assert.equal(goalStatusLabel(completed.goal), "Parked");
   f.cli(f.repo, "goal", "done", "release", "--as-owner");
-  assert.equal(goalStatusLabel((await load()).goal), "Done");
+  assert.equal(goalStatusLabel((await load()).goal), "Closed");
+});
+
+test("goal review uses the verified repository, returns the owner closure and can undo it", async (t) => {
+  const { boardGoalReviewRpc } = await import("../shared/board");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release", "--step", "Confirm outcome");
+  const board = await BoardCli.forRequest();
+  const goal = (await board.goals(f.repo)).goals.find(({ id }) => id === "release")!;
+  f.cli(f.repo, "goal", "step", "complete", goal.id, goal.steps[0].id);
+  const ready = (await board.goals(f.repo)).goals.find(({ id }) => id === goal.id)!;
+  const input = { scope: f.target.scope, repositoryKey: f.target.repositoryKey, goalId: goal.id,
+    revision: ready.updated_at, stateAt: ready.ready_to_close_at! };
+  await assert.rejects(() => f.rpc(boardGoalReviewRpc, { ...input, repositoryKey: "a".repeat(64), kind: "close" }),
+    /does not belong/);
+  const closed = (await f.rpc(boardGoalReviewRpc, { ...input, kind: "close" })).goal;
+  assert.equal(closed.closure?.role, "owner");
+  assert.equal(closed.closure?.by, "Casey");
+  const reopened = (await f.rpc(boardGoalReviewRpc, { ...input, kind: "reopen", reason: "Undo closure",
+    revision: closed.updated_at, stateAt: closed.closure!.at })).goal;
+  assert.equal(reopened.closure, null);
+  assert.equal(reopened.prior_closures[0].reopened?.reason, "Undo closure");
+});
+
+test("goal dependency views and milestone summary follow the recorded work", async (t) => {
+  const { dependencyGraph } = await import("../client/dependency-graph");
+  const { goalMilestoneSummary, goalStatusLabel } = await import("../client/goal-data");
+  const f = await fixture(t);
+  f.cli(f.repo, "goal", "create", "Release", "--id", "release");
+  f.cli(f.repo, "goal", "attach", "release", "work");
+  f.cli(f.repo, "goal", "step", "add", "release", "Ship the package", "--deliverable", "work");
+  f.cli(f.repo, "add", "Collect feedback", "--deliverable", "review", "--goal-id", "release");
+  f.cli(f.repo, "add", "Write notes", "--deliverable", "notes", "--goal-id", "release");
+  f.cli(f.repo, "start-after", "work", "--item", "review");
+  f.cli(f.repo, "waiting", "review", "--waiting-on", "Vendor", "--check-in", "30d", "--reason", "Collect feedback");
+  const { repositories: [repo] } = await f.rpc(boardGoalListRpc, { scope: f.target.scope });
+  const goal = repo.goals.find(({ id }) => id === "release")!;
+  const now = Date.now();
+  const path = dependencyGraph(goal, repo.goals, "path", now);
+  assert.match(goalMilestoneSummary(path)!, /What holds up Ship the package · Vendor · check-in/);
+  assert.doesNotMatch(goalStatusLabel(goal, true, path), /Idle/);
+  assert.deepEqual(path.columns.map(([depth, nodes]) => [depth, nodes.map(({ key }) => key)]), [
+    [0, ["item/review"]], [1, ["item/work"]],
+  ]);
+  assert.equal(path.longestRecordedChain, 2);
+  const map = dependencyGraph(goal, repo.goals, "map", now);
+  assert.ok(map.columns[0][1].some(({ key }) => key === "item/notes"));
+  assert.equal(map.path.has("item/notes"), false);
 });
 
 test("typed wait details stay with their own blocker in a mixed list", async (t) => {
@@ -402,7 +449,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
     [question, "Approve the release notes", "Approve timing?", "Review the sketch", "Foreign ask"]);
   const active = model.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(active.goal.status, "active");
-  const activeSummary = "1 waiting on Vendor · 2 waiting on Casey · 3 need an owner";
+  const activeSummary = "Needs you";
   assert.equal(goalStatusLabel(active.goal), activeSummary);
   assert.equal(active.asks.length, 4);
   assert.equal(new Set(model.waiting.map(({ key }) => key)).size, 5);
@@ -429,9 +476,9 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   const reviewed = updated.groups.find(({ repo }) => repo.repository_key === local.repository_key)!.rows.find(({ goal }) => goal.id === "release")!;
   assert.equal(reviewed.goal.status, "active");
   assert.equal(reviewed.goal.live_running_status, "in_review");
-  const reviewedSummary = goalStatusLabel(reviewed.goal).split(" · ");
-  assert.ok(reviewedSummary.includes("1 waiting on Vendor"));
-  assert.ok(reviewedSummary.includes("1 waiting on Casey"));
+  assert.equal(goalStatusLabel(reviewed.goal), "Needs you");
+  assert.ok(reviewed.goal.waiting_reasons?.some(({ subject, count }) => subject === "Vendor" && count === 1));
+  assert.ok(reviewed.goal.waiting_reasons?.some(({ subject, count }) => subject === "Casey" && count === 1));
   assert.equal(reviewed.asks.length, 2);
 
   const recent = { ...active.goal, id: "recent", status: "done" as const, done_at: new Date(now).toISOString(),
@@ -441,13 +488,14 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
     waiting_reasons: undefined, needs_owner_count: undefined, live_running_status: null, deliverables: [{
     ...active.goal.deliverables[0], status: "in_review" as const, questions: [],
   }], owner_waits: [], wait_since: null };
-  assert.equal(goalStatusLabel(savedReview), "Active");
+  assert.equal(goalStatusLabel(savedReview), "Working");
   const review = { ...savedReview, id: "review", live_running_status: "in_review" as const };
   const idle = { ...review, id: "idle", status: "idle" as const, idle_hours: 3, deliverables: [] };
   const blocked = { ...idle, id: "blocked", status: "blocked" as const };
   const many = Array.from({ length: 10 }, (_, index) => ({ ...idle, id: `idle-${index}` }));
   const sections = goalOverview([{ ...local, goals: [...many, idle, blocked, recent, old, review, active.goal] }], now);
-  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)), [activeSummary, "In review", "Blocked"]);
+  assert.deepEqual(sections.groups[0].rows.slice(0, 3).map(({ goal }) => goalStatusLabel(goal)),
+    [activeSummary, "Working", "Waiting on others"]);
   assert.equal(sections.groups[0].rows.length, 14);
   assert.deepEqual(sections.recent.map(({ goal }) => goal.id), ["recent"]);
 });
@@ -2581,7 +2629,7 @@ test("scheduled-only goals show their activation and explicit next work stays vi
   goal = await current();
   assert.equal(goal.deliverables[0].next, "Implement validation");
   assert.equal(hasCurrentWork(goal.deliverables[0]), true);
-  assert.equal(goalStatusLabel(goal), "Idle · 0h");
+  assert.match(goalStatusLabel(goal), /^Status needs updating/);
 });
 
 test("CLI list, show, and goal list share the same deliverable record", async (t) => {
@@ -2633,7 +2681,7 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   assert.equal(goalStatusSummary(scoped.repositories), "Scheduled 1");
   assert.equal(goalStatusSummary([{ ...scoped.repositories[0], goals: [
     group, { ...group, status: "blocked" }, { ...group, status: "idle" },
-  ] }]), "Scheduled 1 · Blocked 1 · Idle 1");
+  ] }]), "Scheduled 1 · Waiting on others 1 · Status needs updating 1");
 
   const { activation_at: _activation, idle_hours: _hours, ...goal } = group;
   const legacy = { ...goal, status: "paused" };

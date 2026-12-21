@@ -2,6 +2,7 @@ import type { BoardGoal, BoardItem, GoalRepository, GoalStep } from "../shared/b
 import { emptyImplicitGoal } from "../shared/board";
 import { deliverableProgress } from "./deliverable-data";
 import { laterRows, ownerRequests, scheduledFromLabel } from "./view-data";
+import { goalWork } from "./goal-dependencies";
 
 const dayMs = 86_400_000;
 
@@ -48,9 +49,7 @@ export function goalProgress(goal: Pick<BoardGoal, "steps" | "deliverables">, as
 }
 
 export function readyToClose(goal: BoardGoal) {
-  return !goal.implicit && !goal.closure && goal.steps.length > 0
-    && goal.steps.every(({ completed_at }) => completed_at !== null)
-    && goal.deliverables.every(({ status }) => status === "done");
+  return !goal.implicit && !goal.closure && !goal.parked && Boolean(goal.ready_to_close_at);
 }
 
 export type GoalAsk = {
@@ -83,8 +82,8 @@ function oldestFirst(a: GoalAsk, b: GoalAsk) {
 
 const stages = ["waiting_on_owner", "active", "scheduled", "blocked", "idle", "done"] as const;
 const statusNames = {
-  waiting_on_owner: "Waiting on owner", active: "Active", scheduled: "Scheduled",
-  blocked: "Blocked", idle: "Idle", done: "Done",
+  waiting_on_owner: "Needs you", active: "Working", scheduled: "Scheduled",
+  blocked: "Waiting on others", idle: "Status needs updating", done: "Nothing left",
 } satisfies Record<BoardGoal["status"], string>;
 
 function goalActivationLabel(goal: BoardGoal) {
@@ -102,8 +101,21 @@ function goalActivationLabel(goal: BoardGoal) {
   return `from ${date}`;
 }
 
-export function goalStatusLabel(goal: BoardGoal, showActivation = true): string {
-  if (readyToClose(goal)) return "Ready to close";
+export function goalStatusLabel(goal: BoardGoal, showActivation = true, work = goalWork(goal, [goal])): string {
+  if (goal.closure) return "Closed";
+  if (goal.parked) return "Parked";
+  if (readyToClose(goal)) return "Work complete · Review outcome";
+  if (goal.status === "done") return statusNames.done;
+  if (goal.deliverables.some((item) => ownerRequests(item).length > 0)) return "Needs you";
+  if (work.workers.length === 1) {
+    const worker = work.workers[0];
+    const at = showActivation && worker.last_activity_at && new Date(worker.last_activity_at).toLocaleString(
+      undefined, { dateStyle: "medium", timeStyle: "short" });
+    return ["Working", worker.agent.name ?? worker.agent.id, at && `last active ${at}`].filter(Boolean).join(" · ");
+  }
+  if (work.workers.length > 1) return `Working · ${work.workers.length} agents`;
+  if (work.job) return `Working · ${work.job.label}`;
+  if (goal.status === "active") return "Working";
   const reasons = (goal.waiting_reasons ?? []).map(({ subject, count }) => `${count} waiting on ${subject}`);
   if (goal.needs_owner_count) {
     const count = goal.needs_owner_count;
@@ -112,14 +124,24 @@ export function goalStatusLabel(goal: BoardGoal, showActivation = true): string 
   if (goal.status === "scheduled") {
     return ["Scheduled", showActivation && goalActivationLabel(goal), ...reasons].filter(Boolean).join(" · ");
   }
-  if (reasons.length) return reasons.join(" · ");
+  const waits = work.nodes.flatMap(work.waits);
+  if (goal.waiting_reasons?.length || waits.some(({ mode }) => mode === "wait")) {
+    return ["Waiting on others", ...reasons].join(" · ");
+  }
+  const prerequisite = waits.find(({ mode }) => mode === "start");
+  if (prerequisite) return `Starts after ${prerequisite.subject}`;
+  if (goal.needs_owner_count) return ["Status needs updating", ...reasons].join(" · ");
   if (goal.answered_wait_count && goal.status === "idle") {
     return `${goal.answered_wait_count} answered, agent to act`;
   }
-  const label = statusNames[goal.status];
-  if (goal.status === "active" && goal.live_running_status === "in_review") return "In review";
-  if (goal.status === "idle" && goal.idle_hours !== null) return `${label} · ${goal.idle_hours}h`;
-  return label;
+  return statusNames[goal.status];
+}
+
+export function goalMilestoneSummary(work: ReturnType<typeof goalWork>) {
+  if (!work.nextTitle) return;
+  const [blocker, ...more] = work.blockers;
+  const extra = more.length ? ` and ${more.length} more` : "";
+  return blocker ? `What holds up ${work.nextTitle} · ${blocker}${extra}` : `Next milestone · ${work.nextTitle}`;
 }
 
 export function findGoal(goals: readonly BoardGoal[], goalId: string | undefined) {
@@ -130,7 +152,8 @@ export function goalLabelsByDeliverable(repos: readonly GoalRepository[]) {
   const labels = new Map<string, { title: string; status: string; goalId: string; repositoryKey: string }>();
   for (const repo of repos) {
     for (const goal of repo.goals) {
-      const label = { title: goal.title, status: goalStatusLabel(goal, false), goalId: goal.id, repositoryKey: repo.repository_key };
+      const label = { title: goal.title, status: goalStatusLabel(goal, false, goalWork(goal, repo.goals)),
+        goalId: goal.id, repositoryKey: repo.repository_key };
       for (const item of goal.deliverables) {
         if (item.repository_key === repo.repository_key) labels.set(`${repo.repository_key}/${item.deliverable}`, label);
       }
@@ -143,7 +166,9 @@ export function goalStatusSummary(repos: readonly GoalRepository[]) {
   const counts = new Map<BoardGoal["status"], number>();
   for (const { goals } of repos) {
     for (const goal of goals) {
-      if (!emptyImplicitGoal(goal)) counts.set(goal.status, (counts.get(goal.status) ?? 0) + 1);
+      if (!emptyImplicitGoal(goal) && !(goal.implicit && goal.status === "done")) {
+        counts.set(goal.status, (counts.get(goal.status) ?? 0) + 1);
+      }
     }
   }
   return stages.flatMap((status) => counts.has(status) ? `${statusNames[status]} ${counts.get(status)}` : []).join(" · ");
@@ -151,6 +176,7 @@ export function goalStatusSummary(repos: readonly GoalRepository[]) {
 
 export function goalOverview(repos: readonly GoalRepository[], now: number) {
   const waiting: GoalAsk[] = [];
+  const review = repos.flatMap((repo) => repo.goals.filter(readyToClose).map((goal) => ({ repo, goal })));
   const later = repos.flatMap((repo) => repo.goals.flatMap((goal) => goal.status === "done" ? []
     : goal.deliverables.flatMap((item) => item.repository_key !== repo.repository_key ? []
       : laterRows(item).map((row) => ({ ...row, repo, goal, item })))))
@@ -159,7 +185,7 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
   const groups = repos.flatMap((repo) => {
     const parked: { goal: BoardGoal; asks: GoalAsk[] }[] = [];
     const rows = repo.goals.flatMap((goal) => {
-      if (emptyImplicitGoal(goal)) return [];
+      if (emptyImplicitGoal(goal) || (goal.implicit && goal.status === "done") || readyToClose(goal)) return [];
       if (goal.status === "done" && !readyToClose(goal)) {
         if (goal.done_at && now - Date.parse(goal.done_at) < 7 * dayMs) recent.push({ repo, goal });
         return [];
@@ -181,7 +207,7 @@ export function goalOverview(repos: readonly GoalRepository[], now: number) {
   });
   groups.sort((a, b) => b.updated - a.updated || a.repo.project.localeCompare(b.repo.project));
   recent.sort((a, b) => Date.parse(b.goal.done_at!) - Date.parse(a.goal.done_at!));
-  return { waiting: waiting.sort(oldestFirst), later, groups, recent };
+  return { waiting: waiting.sort(oldestFirst), review, later, groups, recent };
 }
 
 function newestGoalFirst(a: { goal: BoardGoal }, b: { goal: BoardGoal }) {

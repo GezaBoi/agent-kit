@@ -10,7 +10,9 @@ import { boardReadError, errorText, goalKey, useGoalList } from "./data";
 import { About, Disclosure, ProgressLine } from "./board-summary";
 import { AgentName } from "./agent-name";
 import { deliverableNextCopy, deliverableProgress } from "./deliverable-data";
-import { findGoal, goalAsks, goalProgress, goalStatusLabel, readyToClose, successorDeliverable } from "./goal-data";
+import { findGoal, goalAsks, goalMilestoneSummary, goalProgress, goalStatusLabel, readyToClose, successorDeliverable } from "./goal-data";
+import { goalWork } from "./goal-dependencies";
+import { GoalReviewAction } from "./goal-review";
 import { reviewWorkspaceFromParams } from "./design-review";
 import { GoalsOverview } from "./goals-sidebar";
 import { useBoardQuery } from "./query";
@@ -164,7 +166,9 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
   const items = goal.deliverables.filter((item) => item.repository_key === repo.repository_key);
   const progress = goalProgress({ ...goal, deliverables: items }, asks);
   const wide = !layout.compact && width >= 740;
-  const status = goalStatusLabel(goal);
+  const work = goalWork(goal, repo.goals, now);
+  const status = goalStatusLabel(goal, true, work);
+  const milestone = goalMilestoneSummary(work);
   const focusStep = params.stepId;
   const columns = wide ? { flexDirection: "row" as const, gap: 18, alignItems: "flex-start" as const } : styles.section;
   const column = wide ? { ...styles.stack, flex: 1 } : styles.stack;
@@ -178,6 +182,7 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           <Chip>{goal.answered_wait_count} answered, agent to act</Chip>}
       </View>
       <Copy heading="page"><BoardLinks text={goal.title} target={goalFiles} /></Copy>
+      {!goal.parked && goal.status !== "done" && milestone && <Copy>{milestone}</Copy>}
       <About points={goal.about} title={goal.title} target={goalFiles} />
       {goal.parked && goal.status !== "done" && <Copy tone="muted"><BoardLinks text={goal.parked.reason} target={goalFiles} /></Copy>}
       <View style={{ ...styles.row, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
@@ -199,7 +204,11 @@ function GoalDetail({ repo, goal, scope, now, hostId, params, openItem }: {
           <Copy tone="warning">needs you</Copy>
         </View>}
       </View>
-      {readyToClose(goal) && <Copy tone="success">All steps and deliverables are finished. The owner or orchestrator can record closure.</Copy>}
+      {readyToClose(goal) && <Copy tone="success">{goal.done_at
+        ? `Work completed ${new Date(goal.done_at).toLocaleDateString()}`
+        : "This goal has no recorded steps or deliverables."}</Copy>}
+      {(readyToClose(goal) || goal.closure) &&
+        <GoalReviewAction key={goal.id} scope={scope} repositoryKey={repo.repository_key} goal={goal} hostId={hostId} />}
     </View>
     {pendingAsks.length > 0 && <Copy heading="section">Waiting on you</Copy>}
     {pendingAsks.map((ask) => <Card key={ask.key} highlighted={ask === focusedAsk}>
