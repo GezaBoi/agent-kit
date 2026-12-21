@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.25
 
 - Publish owner-routed Work Board questions in the assigned agent’s timeline and keep answers and delivery receipts in conversation history.
 - Select Work Board answers before sending, keep Queue drafts while navigating, and show saved answers with their delivery receipts.
