@@ -64,7 +64,9 @@ class BoardSchemaTest(test_board.BoardTest):
             'optionNotes': [{'optionId': 'Two', 'note': 'Broader'}, {'optionId': 'One', 'note': 'Narrower'}],
             'sources': [{'kind': 'goal', 'ref': 'global-example', 'label': 'Release plan'}],
         }
-        asked = self.board('ask', 'work', 'Which scope?', *options, '--context-stdin', input=json.dumps(context))
+        asked = self.board('ask', 'work', 'Which scope?', *options, '--recommend-choice', '1',
+                           '--choice-consequence', '1=Limit the roll-out.', '--choice-requires-note', '1',
+                           '--context-stdin', input=json.dumps(context))
         validator.validate(asked, 'ItemResult')
         question = asked['question']
         published = question['context']

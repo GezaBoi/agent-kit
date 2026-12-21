@@ -145,6 +145,8 @@ esac
         }
         self.assertEqual({key: question[key] for key in policy}, policy)
         self.assertEqual(question['state'], 'open')
+        self.assertIn('submit the routed Decision on the linked Work Board server card', self.rejected(
+            'answer', 'work', question['id'], '--text', 'Agreed'))
         saved = json.loads(path.read_text())
         saved['items']['work']['questions'][-1]['answer'] = {
             'text': 'Agreed', 'by': 'Remote owner', 'at': question['asked_at'], 'intent': 'decision',
@@ -160,6 +162,23 @@ esac
         self.assertNotIn('decision_authority', request)
         self.assertIn('server card', self.rejected('with-owner', 'work', request['id']))
         self.assertIn('server card', self.rejected('answer', 'work', request['id'], '--text', 'Good'))
+        legacy_wait = self.board('ask', 'work', 'Confirm timing?', '--waiting-on', 'Vendor',
+                                 '--check-in', '1d')['question']
+        before = path.read_bytes()
+        for routed in (follow_up, request):
+            for recipient in ('--waiting-on', '--for'):
+                with self.subTest(intent=routed['intent'], recipient=recipient):
+                    self.assertIn('cannot have an outside wait', self.rejected(
+                        'waiting', 'work', '--question', routed['id'], recipient, 'Vendor',
+                        '--reason', 'Check timing', '--check-in', '1d'))
+                    self.assertEqual(path.read_bytes(), before)
+        saved = json.loads(before)
+        questions = {row['id']: row for row in saved['items']['work']['questions']}
+        questions[request['id']]['outside_wait'] = questions[legacy_wait['id']]['outside_wait']
+        path.write_text(json.dumps(saved))
+        self.assertIn('no active outside wait', self.rejected(
+            'outside-answer', 'work', request['id'], '--text', 'Confirmed'))
+        self.board('outside-answer', 'work', legacy_wait['id'], '--text', 'Confirmed')
         self.assertIn('requires --with-owner or --to', self.rejected(
             'ask', 'work', 'New decision?', '--intent', 'decision', '--requester', 'person-requester'))
         self.assertIn('server person ID', self.rejected(
