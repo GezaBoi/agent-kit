@@ -1,5 +1,7 @@
 # Unreleased
 
+- Show active workers, recorded prerequisites and the next milestone on Work Board goals. Group completed goals for owner review and let owners close or reopen them from Work Board.
+- Keep owner attention consistent across Queue, Goals and workspace badges. Show when a recorded Next action is stale, refers to a shipped release or awaits an answer already recorded.
 - Keep Work Board workspace badges and goal counts in sync for owner requests, including requests from claimed work.
 
 # 0.9.24
