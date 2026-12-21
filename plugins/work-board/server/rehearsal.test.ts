@@ -301,10 +301,15 @@ test("goal review uses the verified repository, returns the owner closure and ca
   const closed = (await f.rpc(boardGoalReviewRpc, { ...input, kind: "close" })).goal;
   assert.equal(closed.closure?.role, "owner");
   assert.equal(closed.closure?.by, "Casey");
-  const reopened = (await f.rpc(boardGoalReviewRpc, { ...input, kind: "reopen", reason: "Undo closure",
+  const reason = "The second team will verify the outcome before closure. ".repeat(2).trim();
+  const priorArgs = (await readFile(f.argvLog, "utf8")).length;
+  const reopened = (await f.rpc(boardGoalReviewRpc, { ...input, kind: "reopen", reason,
     revision: closed.updated_at, stateAt: closed.closure!.at })).goal;
   assert.equal(reopened.closure, null);
-  assert.equal(reopened.prior_closures[0].reopened?.reason, "Undo closure");
+  assert.equal(reopened.prior_closures[0].reopened?.reason, reason);
+  const args = (await readFile(f.argvLog, "utf8")).slice(priorArgs);
+  assert.ok(args.split("\0").includes("--payload-stdin"));
+  assert.ok(!args.includes(reason));
 });
 
 test("goal dependency views and milestone summary follow the recorded work", async (t) => {

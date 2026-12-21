@@ -982,6 +982,11 @@ def load_plugin_payload(args):
         payload = read_payload()
         if not isinstance(payload, dict):
             raise ValueError
+        if args.verb == 'goal' and args.goal == 'review-action':
+            if set(payload) != {'reason'}:
+                raise ValueError
+            args.reason = one_line(payload_text(payload['reason']))
+            return
         if args.verb == 'delivery':
             if (args.agent_id is not None or args.outcome is not None or set(payload) != {'agent_id', 'outcome'}
                     or not store.AGENT_ID.fullmatch(payload_text(payload['agent_id']))
@@ -1021,7 +1026,7 @@ def load_plugin_payload(args):
             if len(value) > 4000:
                 raise ValueError
             setattr(args, field, value)
-    except (OSError, ValueError, RecursionError) as exc:
+    except (argparse.ArgumentTypeError, OSError, ValueError, RecursionError) as exc:
         raise ValueError('invalid, oversized or incomplete stdin payload') from exc
 
 
@@ -1079,7 +1084,8 @@ def link(item, args, stamp, by):
     for value in args.job:
         job = snapshot(value, ('label', 'kind', 'status'), 'job')
         item['jobs'] = [existing for existing in item['jobs']
-                        if (existing['label'], existing['kind']) != (job['label'], job['kind'])]
+                        if existing.get('notification_id')
+                        or (existing['label'], existing['kind']) != (job['label'], job['kind'])]
         item['jobs'].append(job)
     return 'Updated links', {}
 
@@ -1286,7 +1292,9 @@ def parser():
     review.add_argument('--repository-key', required=True)
     review.add_argument('--if-revision', required=True)
     review.add_argument('--if-state-at', required=True)
-    review.add_argument('--reason', type=one_line)
+    review_reason = review.add_mutually_exclusive_group()
+    review_reason.add_argument('--reason', type=one_line)
+    review_reason.add_argument('--payload-stdin', action='store_true', help=argparse.SUPPRESS)
     about_options(goal_command('about'), edit=True)
     goal_done = goal_command('done')
     authority = goal_done.add_mutually_exclusive_group(required=True)
@@ -1754,7 +1762,8 @@ def stale_report(directory, args, timestamp, configured_owner):
         data = store.migrate(data)
         repo = data['repository']
         cwd = repo['cwd'] if args.all else root
-        findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours, deadline)
+        findings = board_stale.findings(data, repo, cwd, activity, timestamp, args.idle_hours,
+                                        deadline, repository_matches)
         result = goal_listing(data, repo, args, timestamp, activity, repository_matches)
         if not result['goals']:
             del result['goals']
@@ -2052,7 +2061,9 @@ def mutate(args, directory, root, common, repo):
             store.record_activity(item, note, stamp, by, pr_updated=pr_updated, review_started=review_started)
     if pending_checks:
         launch_question_checks(root, repo['repository_key'])
-    if (args.verb in ('add', 'start', 'ask', 'waiting', 'with-owner', 'outside-answer', 'block', 'done', 'defer')
+    changed_next = args.verb == 'next' and before.get('_next_at') != item.get('_next_at')
+    if ((changed_next or args.verb in ('add', 'start', 'ask', 'waiting', 'with-owner',
+                                       'outside-answer', 'block', 'done', 'defer'))
             and reminders_pending(data, datetime.fromisoformat(stamp))):
         wake_reminders()
     if args.verb in ('answer', 'resolve', 'done', 'withdraw', 'outside-answer') or (args.verb == 'ask' and (args.follow_up or args.supersedes)):
@@ -2454,8 +2465,8 @@ def main(argv=None):
                         git = board_stale.LocalGit(repo['cwd'], repo['repository_key'],
                                                    time.monotonic() + board_stale.GIT_REPORT_SECONDS)
                         settings = store.project_overlay(identity=(root, common)).get('work_board', {})
-                        result['next_finding'] = board_stale.next_finding(item, git, timestamp,
-                                                                         board_stale.next_deadline(settings))
+                        result['next_finding'] = board_stale.next_finding(
+                            result['item'], git, timestamp, board_stale.next_deadline(settings), projected=True)
             else:
                 result = mutate(args, directory, root, common, repo)
         brief = getattr(args, 'brief', False)

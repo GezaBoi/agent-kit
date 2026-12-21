@@ -38,18 +38,18 @@ export function GoalReviewAction({ scope, repositoryKey, goal, hostId, undo, onR
   return <View style={styles.stack}>
     {mutation.error && <Copy tone="warning">{errorText(mutation.error)}</Copy>}
     {current.closure ? showReason ? <>
-      <Input label="Reason for reopening" value={reason} change={setReason} disabled={disabled} singleLine />
+      <Input label="Reason for reopening" value={reason} change={setReason} disabled={disabled} singleLine maxLength={500} androidTouchTarget />
       <View style={styles.row}>
-        <Button label="Reopen goal" primary disabled={disabled || !reason.trim() || reason.trim().length > 500}
+        <Button label="Reopen goal" androidTouchTarget primary disabled={disabled || !reason.trim() || reason.trim().length > 500}
           press={() => mutation.mutate({ ...base, kind: "reopen", reason: reason.trim() })} />
-        <Button label="Cancel" disabled={mutation.isPending} press={() => setShowReason(false)} />
+        <Button label="Cancel" androidTouchTarget disabled={mutation.isPending} press={() => setShowReason(false)} />
       </View>
     </> : <View style={styles.row}>
-      {(undo || mutation.data?.goal.closure) && <Button label="Undo closure" disabled={disabled}
+      {(undo || mutation.data?.goal.closure) && <Button label="Undo closure" androidTouchTarget disabled={disabled}
         press={() => mutation.mutate({ ...base, kind: "reopen", reason: "Undo closure" })} />}
-      {!undo && <Button label="Reopen goal" disabled={disabled} press={() => setShowReason(true)} />}
+      {!undo && <Button label="Reopen goal" androidTouchTarget disabled={disabled} press={() => setShowReason(true)} />}
     </View> : !undo && <View style={styles.row}>
-      <Button label="Close goal" primary disabled={disabled}
+      <Button label="Close goal" androidTouchTarget primary disabled={disabled}
         press={() => mutation.mutate({ ...base, kind: "close" })} />
     </View>}
   </View>;

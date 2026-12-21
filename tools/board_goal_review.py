@@ -1,4 +1,5 @@
 """Determine review eligibility and record a guarded owner action on a goal."""
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
@@ -40,6 +41,8 @@ def ready_at(goal, items, steps, timestamp, interval):
 
 
 def reminders(data, timestamp, interval, *, include_future=False, include_notified=False):
+    if data['version'] == 1:
+        data = store.migrate(deepcopy(data))
     horizon = timestamp + interval if include_future else timestamp
     for members, items in store.goal_groups(data):
         goal = store.combined_goal(members, items)
@@ -53,6 +56,8 @@ def reminders(data, timestamp, interval, *, include_future=False, include_notifi
 
 
 def record(members, items, repository, timestamp, interval, args):
+    if args.reason and len(args.reason) > 500:
+        raise ValueError('goal reopening reason must be at most 500 characters')
     goal = store.combined_goal(members, items)
     saved = members[0]
     request = {'kind': args.review_action, 'revision': args.if_revision, 'state_at': args.if_state_at,

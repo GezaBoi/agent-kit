@@ -619,6 +619,37 @@ def entry_text(entry):
     return text(entry.get('text')) if isinstance(entry, dict) else text(entry)
 
 
+def checkpoint_pending(data):
+    action = None
+    blockers = []
+    for entry in entries(data.get('remaining')):
+        description = entry_text(entry)
+        if not description:
+            continue
+        blocked = re.match(r'^block(?:ed|er)\s*:\s*(.+)', description, flags=re.IGNORECASE)
+        if blocked or (isinstance(entry, dict) and entry.get('blocked') is True):
+            severity = text(entry.get('severity')) if isinstance(entry, dict) else ''
+            blockers.append((blocked[1] if blocked else description, severity or 'normal'))
+        elif action is None:
+            action = description
+    return action, blockers
+
+
+def checkpoint_next(item, action, stamp):
+    if action and action != item['next'] and stamp >= (item.get('_next_at') or ''):
+        return {**item, 'next': action, '_next_at': stamp, 'next_ref': None}
+    return item
+
+
+def effective_next(item, repository, repository_matches=same_repository):
+    if item['status'] != 'done':
+        data, stamp = checkpoint(item, repository, repository_matches)
+        if stamp:
+            action, _ = checkpoint_pending(data)
+            return checkpoint_next(item, action, stamp)
+    return item
+
+
 def checkpoint_projection(item, saved, repository, repository_matches=same_repository):
     data, stamp = checkpoint(saved, repository, repository_matches)
     if not stamp:
@@ -627,23 +658,18 @@ def checkpoint_projection(item, saved, repository, repository_matches=same_repos
         item['goal'] = text(data.get('objective')) or item['goal']
     if item['status'] == 'done':
         return
-    pending = entries(data.get('remaining'))
-    next_actions = []
-    for entry in pending:
-        description = entry_text(entry)
-        blocked = re.match(r'^block(?:ed|er)\s*:\s*(.+)', description, flags=re.IGNORECASE)
-        if blocked or (description and isinstance(entry, dict) and entry.get('blocked') is True):
-            if stamp >= (saved.get('_status_at') or ''):
-                severity = text(entry.get('severity')) if isinstance(entry, dict) else ''
-                item['blockers'].append({'text': blocked[1] if blocked else description,
-                                         'severity': severity or 'normal', 'since': stamp})
-        elif description:
-            next_actions.append(description)
-    if next_actions and stamp >= (saved.get('_next_at') or ''):
-        if next_actions[0] != item['next']:
-            item['next_updated_at'] = stamp
-            item.pop('next_ref', None)
-        item['next'] = next_actions[0]
+    action, blockers = checkpoint_pending(data)
+    if stamp >= (saved.get('_status_at') or ''):
+        item['blockers'].extend({'text': description, 'severity': severity, 'since': stamp}
+                                for description, severity in blockers)
+    effective = checkpoint_next(saved, action, stamp)
+    if effective is not saved:
+        item['next'] = effective['next']
+        item.pop('next_ref', None)
+        if at := next_updated_at(effective):
+            item['next_updated_at'] = iso(at)
+        else:
+            item.pop('next_updated_at', None)
     outside = board_outside.pending(item)
     outside_questions = {question['text'] for question in item['questions'] if board_outside.active(question)}
     questions = [question for entry in entries(data.get('questions'))

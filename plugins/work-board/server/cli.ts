@@ -517,8 +517,10 @@ export class BoardCli {
   reviewGoal(cwd: string, input: RpcInput<typeof boardGoalReviewRpc>) {
     const args = ["goal", "review-action", input.goalId, "--review-action", input.kind,
       "--repository-key", input.repositoryKey, "--if-revision", input.revision, "--if-state-at", input.stateAt];
-    if (input.kind === "reopen") args.push(`--reason=${input.reason}`);
-    return this.run(cwd, args, boardGoalReviewRpc.output, "The goal review could not be recorded. Refresh Work Board and try again.");
+    const payload = input.kind === "reopen" ? { reason: input.reason } : undefined;
+    if (payload) args.push("--payload-stdin");
+    return this.run(cwd, args, boardGoalReviewRpc.output,
+      "The goal review could not be recorded. Refresh Work Board and try again.", payload);
   }
 
   goalsAll(allowPartial = false) {

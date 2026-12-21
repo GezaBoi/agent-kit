@@ -113,10 +113,11 @@ export function SubmitHint({ compact, action = "send" }: { compact?: boolean; ac
   return shortcut && <Copy tone="muted">{shortcut} to {action}</Copy>;
 }
 
-export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine, submit, androidTouchTarget }: {
+export function Input({ label, value, change, disabled, placeholder = label, focus, singleLine, submit,
+  androidTouchTarget, maxLength = singleLine ? 16 : 4000 }: {
   label: string; value: string; change: (value: string) => void; disabled?: boolean;
   placeholder?: string; focus?: (focused: boolean) => void; singleLine?: boolean; submit?: () => void;
-  androidTouchTarget?: boolean;
+  androidTouchTarget?: boolean; maxLength?: number;
 }) {
   const { layout, theme: { colors, fontSize } } = useAppearance();
   const singleLineHeight = androidTouchTarget && layout.platform === "android" ? 48 : 44;
@@ -131,7 +132,7 @@ export function Input({ label, value, change, disabled, placeholder = label, foc
     editable={!disabled}
     onFocus={focus ? () => focus(true) : undefined}
     onBlur={focus ? () => focus(false) : undefined}
-    maxLength={singleLine ? 16 : 4000}
+    maxLength={maxLength}
     autoCapitalize={singleLine ? "none" : undefined}
     autoCorrect={singleLine ? false : undefined}
     multiline={!singleLine}

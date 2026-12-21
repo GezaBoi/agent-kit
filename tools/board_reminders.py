@@ -83,7 +83,11 @@ def needs_worker(data, timestamp, days):
             return True
     except (OSError, ValueError, TypeError):
         pass
-    if any(next_notice_pending(item) for item in items):
+    if next(step_remote_blockers(data), None) is not None:
+        return True
+    repository_matches = cache(store.same_repository)
+    if any(next_notice_pending(store.effective_next(item, data['repository'], repository_matches))
+           for item in items):
         return True
     activities = read_agent_activity((item.get('owner') for item in items))
     return any(orphan_notice(item, activities) for item in items)
@@ -221,7 +225,9 @@ def location(repo):
 
 def next_notice_pending(item):
     if item['status'] != 'done' and (at := store.next_updated_at(item)):
-        return (item.get('_next_notice') or {}).get('revision') != store.iso(at)
+        previous = item.get('_next_notice') or {}
+        return (previous.get('revision') != store.iso(at)
+                or ('action' in previous and previous['action'] != store.text(item['next'])))
     return False
 
 
@@ -253,18 +259,26 @@ def deliver_next_notice(directory, repo, path, item, recipient, finding):
     root, common = path
     slug = item['deliverable']
     revision = finding['next_updated_at']
-    saved = store.read_board(directory, repo['repository_key'])
-    current = saved['items'].get(slug) if saved else None
-    current_at = current and store.next_updated_at(current)
-    if not current_at or store.iso(current_at) != revision or not next_notice_pending(current):
+    expected_action = finding['next']
+
+    def matches(saved):
+        current = saved and saved['items'].get(slug)
+        if not current:
+            return False
+        effective = store.effective_next(current, repo)
+        at = store.next_updated_at(effective)
+        return (at and store.iso(at) == revision and store.text(effective['next']) == expected_action
+                and next_notice_pending(effective))
+
+    if not matches(store.read_board(directory, repo['repository_key'])):
         return 0
     action = finding.get('suggested_action', 'Confirm the current action using the recorded release evidence.')
     if send(recipient, f'Work Board {slug} needs a Next update. {action}', root) != 'queued':
         return 0
     with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
-        current = data['items'].get(slug)
-        if current == saved['items'].get(slug):
-            current['_next_notice'] = {'revision': revision, 'finding': finding['code']}
+        if matches(data):
+            data['items'][slug]['_next_notice'] = {'revision': revision, 'action': expected_action,
+                                                  'finding': finding['code']}
     return 1
 
 
@@ -407,25 +421,57 @@ def release_digest(directory, repo, path, rows):
                 del question['_digest_for']
 
 
+def is_remote_blocker(row):
+    return row.get('id') and not row.get('resolved_at') and (row.get('pr_number') or row.get('ci_run_id'))
+
+
+def step_remote_blockers(data):
+    for goal in data.get('goals', {}).values():
+        if goal.get('closure') or goal.get('parked'):
+            continue
+        for step in goal['steps']:
+            if step.get('completed_at') or step.get('deliverable'):
+                continue
+            for row in step.get('blockers', ()):
+                if is_remote_blocker(row):
+                    yield ('step', goal['id'], step['id'], row['id']), row
+
+
 def poll_remote_blocker(directory, repo, path, data):
-    pending = sorted((item['deliverable'], row['id'], row.get('pr_number'), row.get('ci_run_id'))
-                     for item in data['items'].values() for kind, row in board_waits.pending(item)
-                     if kind == 'blocker' and row.get('id') and (row.get('pr_number') or row.get('ci_run_id'))
-                     and not row.get('resolved_at'))
+    pending = list(step_remote_blockers(data))
+    pending.extend((('item', item['deliverable'], '', row['id']), row)
+                   for item in data['items'].values() for kind, row in board_waits.pending(item)
+                   if kind == 'blocker' and is_remote_blocker(row))
     if not pending:
         return None
-    position = data.get('_pr_dependency_cursor')
-    cursor = (position['deliverable'], position['id']) if isinstance(position, dict) else ()
-    deliverable, identifier, pr_number, run_id = next((entry for entry in pending if entry[:2] > cursor), pending[0])
+    pending.sort(key=lambda entry: entry[0])
+    cursor = data.get('_pr_dependency_cursor')
+    if isinstance(cursor, dict):
+        cursor = ('item', cursor.get('deliverable'), '', cursor.get('id'))
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 4 or not all(isinstance(part, str) for part in cursor):
+        cursor = ()
+    cursor = tuple(cursor)
+    key, blocker = next((entry for entry in pending if entry[0] > cursor), pending[0])
     root, common = path
     with store.transaction(directory, repo, root, common, preserve_repository=True) as saved:
-        saved['_pr_dependency_cursor'] = {'deliverable': deliverable, 'id': identifier}
+        saved['_pr_dependency_cursor'] = list(key)
     prs = board_lint.PullRequests(root, repo['repository_key'])
-    if pr_number and prs.get(None, pr_number)[1] == 'MERGED':
-        return deliverable, identifier
-    if run_id and (run := prs.workflow_run(run_id)) and run.get('conclusion') == 'success':
-        return deliverable, identifier
+    if (pr := blocker.get('pr_number')) and prs.get(None, pr)[1] == 'MERGED':
+        return key, blocker
+    if ((run_id := blocker.get('ci_run_id')) and (run := prs.workflow_run(run_id))
+            and run.get('conclusion') == 'success'):
+        return key, blocker
     return None
+
+
+def resolve_step_blocker(directory, repo, path, key, seen):
+    root, common = path
+    with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
+        for target, row in step_remote_blockers(data):
+            if target == key and row == seen:
+                row['resolved_at'] = stamp = store.iso(store.now())
+                data['goals'][key[1]]['updated_at'] = stamp
+                break
 
 
 def eligible_in_repo(identifier, repo, inspect, activity):
@@ -474,6 +520,8 @@ def deliver_due(directory):
             except (OSError, ValueError, AttributeError, ZoneInfoNotFoundError, TypeError):
                 pass
         remote_blocker = poll_remote_blocker(directory, repo, (root, common), data)
+        if remote_blocker and remote_blocker[0][0] == 'step':
+            resolve_step_blocker(directory, repo, (root, common), *remote_blocker)
         fallback = cache(lambda exclude=None: project_orchestrator(repo, inspect, exclude=exclude))
         try:
             review_interval = board_goal_review.delay(repo, root, common)
@@ -486,6 +534,7 @@ def deliver_due(directory):
             check_ins += deliver_goal_reviews(directory, repo, (root, common), fallback(), timestamp, review_interval)
         worker_records = board_workers.read(data['items'].values()) if stale_hours else {}
         local_git = board_stale.LocalGit(root, repo['repository_key'], monotonic() + board_stale.GIT_REPORT_SECONDS)
+        repository_matches = cache(store.same_repository)
         owners = [item.get('owner') for item in data['items'].values()]
         watchers = [row.get('watcher') for item in data['items'].values() for row in item['blockers']]
         activities = read_agent_activity([*owners, *(notifications.agent_id(watcher) for watcher in watchers)])
@@ -500,8 +549,9 @@ def deliver_due(directory):
 
         for item in data['items'].values():
             deliverable = item['deliverable']
-            if stale_hours and next_notice_pending(item):
-                finding = board_stale.next_finding(item, local_git, timestamp, stale_hours)
+            effective = store.effective_next(item, repo, repository_matches) if stale_hours else item
+            if stale_hours and next_notice_pending(effective):
+                finding = board_stale.next_finding(effective, local_git, timestamp, stale_hours)
                 if finding:
                     worker = board_workers.candidate(item)[0]
                     recipient = worker if worker and eligible_in_repo(worker, repo, inspect, worker_records) else fallback()
@@ -515,7 +565,7 @@ def deliver_due(directory):
             for kind, row in board_waits.pending(item):
                 due = board_waits.check_in_at(row, item)
                 completed = kind == 'blocker' and board_waits.blocker_satisfied(row, data['items'], timestamp)
-                merged = remote_blocker == (deliverable, row.get('id'))
+                merged = remote_blocker == (('item', deliverable, '', row.get('id')), row)
                 if completed or merged or (due and timestamp >= due):
                     check_ins += deliver_check_in(directory, repo, (root, common), deliverable, kind, row, merged, route)
             if not days or (hours and not zone) or quiet(timestamp, hours, zone):

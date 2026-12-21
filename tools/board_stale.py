@@ -209,8 +209,8 @@ def next_release_finding(action, reference, git):
     return None
 
 
-def next_finding(item, git, timestamp, stale_hours):
-    updated = store.next_updated_at(item)
+def next_finding(item, git, timestamp, stale_hours, *, projected=False):
+    updated = board_outside.date(item.get('next_updated_at')) if projected else store.next_updated_at(item)
     if item['status'] == 'done' or updated is None:
         return None
     action = store.text(item['next'])
@@ -257,15 +257,16 @@ def next_deadline(settings):
     return stale_hours
 
 
-def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline):
+def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline, repository_matches):
     git = LocalGit(cwd, repo['repository_key'], deadline)
     settings = store.project_overlay(identity=(git.cwd, git.common)).get('work_board', {}) if git.verify() else {}
     stale_hours = next_deadline(settings)
     result = []
     for deliverable, item in sorted(data['items'].items()):
         identifier = store.goal_id(item)
+        effective = store.effective_next(item, repo, repository_matches)
         for finding in (owner_finding(item, activity, timestamp, idle_hours),
-                        next_finding(item, git, timestamp, stale_hours)):
+                        next_finding(effective, git, timestamp, stale_hours)):
             if finding:
                 result.append(dict(finding, deliverable=deliverable, goal_id=identifier))
     result.extend(goal_findings(data))

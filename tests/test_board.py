@@ -166,12 +166,35 @@ esac
         env = {**self.env, 'HEAVY_SCHEDULER': '', 'HEAVY_LOG_DIR': str(self.base/'heavy-logs'),
                'HEAVY_STATE_DIR': str(self.base/'heavy-state'), 'BOARD_TEST_HEAVY': '1',
                'AGENT_KIT_NOTIFY_PROBE_WINDOW': '0', 'AGENT_KIT_NOTIFY_RESUME_WAIT': '0'}
+        release = self.base/'finish-job'
+        command = '''from pathlib import Path
+import sys
+import time
+
+release = Path(sys.argv[1])
+for _ in range(600):
+    if release.exists():
+        break
+    time.sleep(.025)
+raise SystemExit(4)
+'''
         process = self.run_cmd(CLI, 'heavy', 'unit-test', '--background', '--notify', 'lead-full',
                                '--deliverable', 'work', '--label', 'Documentation tests',
-                               '--', sys.executable, '-c', 'raise SystemExit(4)', env=env)
+                               '--', sys.executable, '-c', command, release, env=env)
         identifier = json.loads(process.stdout)['notification']
+        try:
+            for status in ('queued', 'running'):
+                self.board('link', 'work', '--job', json.dumps({'label': 'Documentation tests',
+                                                                'kind': 'unit-test', 'status': status}))
+            jobs = self.board('show', 'work')['item']['jobs']
+            tracked, legacy = jobs
+            self.assertEqual(tracked['notification_id'], identifier)
+            self.assertNotIn('notification_id', legacy)
+            self.assertEqual(legacy['status'], 'running')
+        finally:
+            release.touch()
         self.wait_for_sends(1)
-        stored, = self.board('show', 'work')['item']['jobs']
+        stored = next(job for job in self.board('show', 'work')['item']['jobs'] if job.get('notification_id') == identifier)
         self.assertEqual(stored['notification_id'], identifier)
         self.assertEqual(stored['label'], 'Documentation tests')
         self.assertEqual(stored['status'], 'failed')
@@ -212,6 +235,61 @@ esac
         self.assertNotIn('next_ref', fresh)
         self.assertIsNone(self.board('show', 'work', '--next-finding')['next_finding'])
         self.assertFalse(any(row['code'].startswith('next_') for row in self.board('check', '--stale').get('findings', [])))
+
+    def test_checkpoint_next_replaces_saved_evidence_in_reads_and_reminders(self):
+        agent = '22222222-2222-4222-8222-222222222222'
+        self.agent_record(agent, status='idle', labels={'role': 'Lead'}, cwd=str(self.repo))
+        self.agent_record('project-orchestrator', status='idle', labels={'role': 'Orchestrator'}, cwd=str(self.repo))
+        self.board('add', 'Open work', '--deliverable', 'work', '--owner', agent)
+        self.board('claim', 'work', '--by', agent)
+        question = self.board('ask', 'work', 'Which guide?')['question']
+        self.board('next', 'work', 'Use the guide selection', '--next-question', question['id'])
+        self.board('answer', 'work', question['id'], '--text', 'Setup guide')
+        shown = self.board('show', 'work', '--next-finding')
+        self.assertEqual(shown['next_finding']['code'], 'next_question_answered')
+
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        stored['items']['work']['_next_at'] = '2000-01-01T00:00:00Z'
+        path.write_text(json.dumps(stored))
+        checkpoint_path = self.state/'agent-kit'/'checkpoints'/(agent+'.json')
+        checkpoint = json.loads(self.run_cmd(ROOT/'tools'/'checkpoint', 'schema').stdout)
+        description = 'Write the new example'
+        checkpoint.update(safety_prelude='Fixture', objective='Update the guide', repository=str(self.repo),
+                          branch=shown['item']['branch'], head='abcdef', authority='Fixture',
+                          remaining=['Blocker: Await feedback', description])
+        self.run_cmd(ROOT/'tools'/'checkpoint', 'write', checkpoint_path, input=json.dumps(checkpoint))
+        shown = self.board('show', 'work', '--next-finding')
+        self.assertEqual(shown['item']['next'], description)
+        self.assertNotIn('next_ref', shown['item'])
+        self.assertIsNone(shown['next_finding'])
+        self.assertFalse(any(row['code'].startswith('next_') for row in self.board('check', '--stale').get('findings', [])))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+
+        old = (datetime.now(timezone.utc) - timedelta(days=14)).timestamp()
+        os.utime(checkpoint_path, (old, old))
+        shown = self.board('show', 'work', '--next-finding')
+        finding = shown['next_finding']
+        self.assertEqual(finding['code'], 'next_stale')
+        self.assertEqual(finding['next'], description)
+        self.assertEqual(finding['next_updated_at'], shown['item']['next_updated_at'])
+        self.assertIn(finding, [{key: value for key, value in row.items() if key not in ('deliverable', 'goal_id')}
+                                for row in self.board('check', '--stale')['findings']])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertIn('Confirm the current action', self.wait_for_sends(1)[0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+
+    def test_first_material_next_wakes_the_reminder_worker(self):
+        self.agent_record('lead-full', status='idle', labels={'role': 'Lead'}, cwd=str(self.repo))
+        self.board('add', 'Open work', '--deliverable', 'work')
+        self.board('claim', 'work')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.run_cmd('git', 'tag', 'v1.2.3')
+        env = {**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'}
+        self.addCleanup(self.board, 'reminders', '--stop-for', self.env['PASEO_HOME'], env=env)
+        self.board('next', 'work', 'Ship the guide', '--next-release', '1.2.3', env=env)
+        self.assertIn('lead-full\tWork Board work needs a Next update.', self.wait_for_sends(1)[0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
 
     def test_explicit_question_routes_and_follow_up_inheritance(self):
         self.board('add', 'Work', '--deliverable', 'work')
@@ -1066,11 +1144,18 @@ esac
         self.assertEqual(closed['closure']['role'], 'owner')
         reopen = action('reopen', closed, closed['closure']['at'])
         self.assertIn('requires a reason', self.rejected(*reopen))
-        opened = self.board(*reopen, '--reason', 'Check the outcome with a second team')['goal']
+        before = self.state_file().read_bytes()
+        self.assertIn('at most 500', self.rejected(*reopen, '--payload-stdin',
+                                                  input=json.dumps({'reason': 'x' * 501})))
+        self.assertIn('invalid', self.rejected(*reopen, '--payload-stdin',
+                                               input=json.dumps({'reason': 'first\nsecond'})))
+        self.assertEqual(self.state_file().read_bytes(), before)
+        reason = ('The second team will verify the outcome before closure. ' * 2).strip()
+        opened = self.board(*reopen, '--payload-stdin', input=json.dumps({'reason': reason}))['goal']
         self.assertIsNone(opened['closure'])
         history, = opened['prior_closures']
         self.assertEqual(history['reopened']['by'], closed['closure']['by_identity'])
-        self.assertEqual(history['reopened']['reason'], 'Check the outcome with a second team')
+        self.assertEqual(history['reopened']['reason'], reason)
         self.assertEqual(opened['ready_to_close_at'], history['reopened']['at'])
         self.assertIn('goal changed', self.rejected(*close))
 
@@ -1811,6 +1896,30 @@ esac
         findings = self.board('check', '--stale')['findings']
         self.assertIn('goal_ready_to_close', [finding['code'] for finding in findings])
 
+    def test_goal_reminders_skip_legacy_goals_without_migrating_saved_board(self):
+        legacy_repo = self.make_repo('legacy')
+        self.board('add', 'Legacy work', '--deliverable', 'legacy', cwd=legacy_repo)
+        self.board('done', 'legacy', cwd=legacy_repo)
+        key = self.board('identity', cwd=legacy_repo)['repository_key']
+        legacy = self.state/'agent-kit'/'board'/(key+'.json')
+        previous = json.loads(legacy.read_text())
+        previous['version'] = 1
+        del previous['goals']
+        del previous['items']['legacy']['_goal_id']
+        legacy.write_text(json.dumps(previous))
+        before = legacy.read_bytes()
+
+        self.agent_record('project-orchestrator', status='idle', labels={'role': 'Orchestrator'}, cwd=str(self.repo))
+        self.board('goal', 'create', 'Delivery', '--id', 'delivery')
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        saved['goals']['delivery']['created_at'] = '2000-01-01T00:00:00Z'
+        path.write_text(json.dumps(saved))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertIn('goals ready for owner review: delivery.', self.wait_for_sends(1)[0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertEqual(legacy.read_bytes(), before)
+
     def test_missing_owner_is_visible_only_after_a_complete_local_scan(self):
         self.board('add', 'Work', '--deliverable', 'work')
         agents = Path(self.env['PASEO_HOME'])/'agents'
@@ -1981,6 +2090,40 @@ esac
         self.board('reminders')
         self.assertEqual(self.board('show', 'second')['item']['status'], 'planned')
         self.assertEqual(self.board('show', 'first')['item']['status'], 'blocked')
+
+    def test_independent_goal_step_waits_poll_ci_and_pr_completion(self):
+        self.run_cmd('git', 'remote', 'add', 'origin', 'https://github.com/example/project.git')
+        gh = self.bin/'gh'
+        gh.write_text("""#!/bin/sh
+case "$1/$3" in
+  run/12) printf '%s' '{"databaseId":12,"status":"completed","conclusion":"success"}' ;;
+  run/13) printf '%s' '{"databaseId":13,"status":"completed","conclusion":"failure"}' ;;
+  pr/14) printf '%s' '{"state":"MERGED"}' ;;
+  *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o700)
+        goal = self.board('goal', 'create', 'Delivery', '--id', 'delivery', '--step', 'Verify checks',
+                          '--step', 'Merge changes', '--step', 'Verify compatibility')['goal']
+        ci, pr, failed = (step['id'] for step in goal['steps'])
+        for step, kind, option, reference in ((ci, 'ci', '--run-id', '12'),
+                                              (pr, 'dependency', '--pr', '14'),
+                                              (failed, 'ci', '--run-id', '13')):
+            self.board('goal', 'step', 'block', 'delivery', step, '--wait-kind', kind,
+                       option, reference, '--reason', 'Wait for verification')
+            self.assertIn('unresolved wait', self.rejected('goal', 'step', 'complete', 'delivery', step))
+        for _ in range(3):
+            self.board('reminders')
+        for step in (ci, pr):
+            goal = self.board('goal', 'step', 'complete', 'delivery', step)['goal']
+            saved_step = next(row for row in goal['steps'] if row['id'] == step)
+            self.assertIsNotNone(saved_step['completed_at'])
+            self.assertEqual(saved_step['blockers'], [])
+        saved = json.loads(self.state_file().read_text())['goals']['delivery']['steps']
+        for step in (ci, pr):
+            row = next(row for row in saved if row['id'] == step)
+            self.assertIn('resolved_at', row['blockers'][0])
+        self.assertIn('unresolved wait', self.rejected('goal', 'step', 'complete', 'delivery', failed))
 
     def test_legacy_outside_contact_does_not_enter_relayed_answer(self):
         self.board('add', 'Work', '--deliverable', 'work')
