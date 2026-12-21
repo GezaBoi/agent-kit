@@ -37,7 +37,8 @@ function hasLinks(text: string) {
 }
 
 export function GoalRow({ theme, repo, goal, asks, open, scope, hostId, onReviewed }: {
-  theme: Theme; repo: GoalRepository; goal: BoardGoal; asks: GoalAsk[]; scope: BoardScope;
+  theme: Theme; repo: Pick<GoalRepository, "repository_key"> & Partial<Pick<GoalRepository, "goals">>;
+  goal: BoardGoal; asks: GoalAsk[]; scope: BoardScope;
   open: OpenGoal;
   hostId?: string;
   onReviewed?: (updated: BoardGoal) => void;
@@ -46,7 +47,7 @@ export function GoalRow({ theme, repo, goal, asks, open, scope, hostId, onReview
   const progress = goalProgress(goal, asks);
   const muted = goal.status === "idle" || goal.status === "scheduled" || goal.status === "done";
   const pointer = asks.length ? `${asks.length} needs you` : "";
-  const work = goalWork(goal, repo.goals);
+  const work = goalWork(goal, repo.goals ?? [goal]);
   const summary = asks.length ? "" : goalStatusLabel(goal, true, work);
   const counts = progress.total ? `${progress.done} of ${progress.total} steps done` : "";
   const workers = asks.length && work.workers.length ? `${work.workers.length} working` : "";

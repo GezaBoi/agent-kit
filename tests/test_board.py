@@ -148,6 +148,17 @@ esac
         self.assertEqual(started['status'], 'in_progress')
         self.assertEqual(started['starts_after'][0], {'kind': 'step', 'goal_id': 'preparation', 'step_id': step})
 
+    def test_unqualified_wait_does_not_create_an_owner_task(self):
+        self.board('add', 'Verify the guide')
+        before = self.state_file().read_bytes()
+        self.assertIn('Use board block --wait-kind', self.rejected('waiting', 'work', '--reason', 'Wait for CI'))
+        self.assertEqual(self.state_file().read_bytes(), before)
+        item = self.board('block', 'work', '--wait-kind', 'ci', '--reason', 'Wait for CI')['item']
+        self.assertIsNone(item['owner_wait'])
+        self.assertEqual(item['blockers'][0]['kind'], 'ci')
+        owner = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Read the report')['item']
+        self.assertEqual(owner['owner_wait']['for_identity'], {'kind': 'owner', 'name': 'Alex'})
+
     def test_heavy_attaches_failed_job_to_the_item_before_notification(self):
         self.board('add', 'Verify the guide', '--deliverable', 'work')
         env = {**self.env, 'HEAVY_SCHEDULER': '', 'HEAVY_LOG_DIR': str(self.base/'heavy-logs'),
@@ -429,7 +440,7 @@ esac
         output = self.run_cmd(CLI, 'board', 'next', 'work', '--next', 'New action').stdout
         self.assertIn('New action', output)
         self.assertNotIn('Old action', output)
-        output = self.run_cmd(CLI, 'board', 'waiting', 'work', '--reason', 'Review the draft').stdout
+        output = self.run_cmd(CLI, 'board', 'waiting', 'work', '--for', 'owner', '--reason', 'Review the draft').stdout
         self.assertIn('Review the draft', output)
         self.assertNotIn('New action', output)
         self.board('goal', 'create', 'Example', '--id', 'example', '--step', 'Unrelated step')
@@ -564,7 +575,7 @@ esac
 
     def test_standalone_discussion_rejects_duplicate_delivery_under_a_fresh_revision(self):
         self.board('add', 'Work', '--deliverable', 'work')
-        item = self.board('waiting', 'work', '--reason', 'Start the setup together')['item']
+        item = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Start the setup together')['item']
         wait_since = item['owner_wait']['since']
         payload = json.dumps({'by': 'Alex', 'delivery_plan': [
             {'kind': 'primary', 'agentId': 'project-orchestrator', 'workspaceId': 'main',
@@ -575,11 +586,11 @@ esac
         started = self.board(*command, item['updated_at'], input=payload)
         self.assertIn('has already been submitted',
                       self.rejected(*command, started['item']['updated_at'], input=payload))
-        renewed = self.board('waiting', 'work', '--reason', 'Start the setup with the revised plan')['item']
+        renewed = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Start the setup with the revised plan')['item']
         self.assertIn('has already been submitted',
                       self.rejected(*command, renewed['updated_at'], input=payload))
         self.board('start', 'work', '--next', 'Set up the first workspace')
-        replacement = self.board('waiting', 'work', '--reason', 'Start the next setup')['item']
+        replacement = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Start the next setup')['item']
         self.assertIn('owner wait changed',
                       self.rejected(*command, replacement['updated_at'], input=payload))
 
@@ -819,9 +830,9 @@ exec "$BOARD_TEST_REAL_GIT" "$@"
         self.board('add', 'Work')
         self.board('waiting', 'work', '--reason', 'Ignore PR #72', '--pr', '7')
         self.board('add', 'Legacy', '--deliverable', 'legacy')
-        self.board('waiting', 'legacy', '--reason', 'Wait for https://github.com/Upstream/Project/pull/42/files')
+        self.board('waiting', 'legacy', '--for', 'owner', '--reason', 'Wait for https://github.com/Upstream/Project/pull/42/files')
         self.board('add', 'Other work', cwd=other)
-        self.board('waiting', 'work', '--reason', 'Wait for PR #7, pull request 8 and #10997. See other/repo#11.',
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Wait for PR #7, pull request 8 and #10997. See other/repo#11.',
                    cwd=other)
         gh = self.bin/'gh'
         gh.write_text("""#!/bin/sh
@@ -879,7 +890,7 @@ esac
         self.board('add', 'Project', 'Completed work', '--goal', 'Shared outcome')
         self.board('done', 'work')
         self.board('add', 'Pending work', '--deliverable', 'pending', '--goal', 'Shared outcome')
-        self.board('waiting', 'pending', '--reason', 'Choose scope')
+        self.board('waiting', 'pending', '--for', 'owner', '--reason', 'Choose scope')
         path = self.state_file()
         old = json.loads(path.read_text())
         old['version'] = 1
@@ -961,7 +972,7 @@ esac
         self.board('add', 'Draft', '--goal-id', 'onboarding', '--goal', 'Legacy words')
         self.board('add', 'Review', '--deliverable', 'review', '--owner', 'reviewer')
         self.board('goal', 'attach', 'onboarding', 'review')
-        self.board('waiting', 'review', '--reason', 'Choose reviewers')
+        self.board('waiting', 'review', '--for', 'owner', '--reason', 'Choose reviewers')
         self.board('check', 'flag', 'work', 'review-findings', '--note', 'Review in progress')
         self.agent_record('lead-full', status='running')
         active = onboarding()
@@ -1029,8 +1040,10 @@ esac
 
         close = action('close', ready, ready['ready_to_close_at'])
         self.board('add', 'Extra verification', '--deliverable', 'extra', '--goal-id', ready['id'])
+        pending, = self.board('goal', 'list')['goals']
         before = self.state_file().read_bytes()
-        self.assertIn('no longer ready', self.rejected(*close))
+        self.assertIn('goal changed', self.rejected(*close))
+        self.assertIn('no longer ready', self.rejected(*action('close', pending, ready['ready_to_close_at'])))
         self.assertEqual(self.state_file().read_bytes(), before)
         self.board('done', 'extra')
         ready, = self.board('goal', 'list')['goals']
@@ -1163,8 +1176,8 @@ esac
         self.board('add', 'First', '--goal-id', 'team')
         self.board('add', 'Second', '--goal-id', 'team', '--deliverable', 'second', '--owner', 'reviewer')
         self.board('goal', 'step', 'add', 'team', 'First delivery', '--deliverable', 'work')
-        self.board('waiting', 'work', '--reason', 'First decision', '--not-before', '2099-12-17')
-        self.board('waiting', 'second', '--reason', 'Second decision', '--not-before', '2099-12-16')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'First decision', '--not-before', '2099-12-17')
+        self.board('waiting', 'second', '--for', 'owner', '--reason', 'Second decision', '--not-before', '2099-12-16')
 
         def team():
             return self.board('goal', 'list')['goals'][0]
@@ -1173,7 +1186,7 @@ esac
         self.assertEqual((scheduled['status'], scheduled['activation_at']), ('scheduled', '2099-12-15T23:00:00.000000Z'))
         self.assertIn('scheduled (2099-12-15T23:00:00.000000Z)', self.run_cmd(CLI, 'board', 'goal', 'list').stdout)
         self.board('block', 'work', '--text', 'Need access')
-        self.board('waiting', 'second', '--reason', 'Review now', '--not-before', '2000-01-01')
+        self.board('waiting', 'second', '--for', 'owner', '--reason', 'Review now', '--not-before', '2000-01-01')
         self.assertEqual(team()['status'], 'waiting_on_owner')
         record = self.agent_record('lead-full', lastStatus='running')
         self.assertEqual(team()['status'], 'active')
@@ -1434,7 +1447,7 @@ esac
     def test_outside_standalone_handoff_preserves_an_independent_owner_wait(self):
         self.board('add', 'Venue review')
         self.board('waiting', 'work', '--waiting-on', 'Venue desk', '--check-in', '3d', '--reason', 'Confirm room access')
-        first = self.board('waiting', 'work', '--reason', 'Approve signage')['item']['owner_wait']
+        first = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Approve signage')['item']['owner_wait']
         handed_off = self.board('outside-answer', 'work', '--handoff', 'The venue can open the side door')
         self.assertEqual(handed_off['item']['owner_wait'], first)
         self.assertEqual(handed_off['item']['waiting_on_others'], [])
@@ -1461,7 +1474,7 @@ esac
 
     def test_standalone_outside_wait_excludes_stall_and_keeps_history(self):
         self.board('add', 'Book a room')
-        self.board('waiting', 'work', '--reason', 'Find a room')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Find a room')
         self.board('waiting', 'work', '--waiting-on', 'Booking desk', '--check-in', '3d')
         item = self.board('show', 'work')['item']
         self.assertIsNone(item['owner_wait'])
@@ -1554,7 +1567,7 @@ esac
 
     def test_guarded_done_cannot_hide_active_outside_wait_and_withdrawal_clears_projection(self):
         self.board('add', 'Venue review')
-        self.board('waiting', 'work', '--reason', 'Approve signage')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Approve signage')
         question = self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue desk',
                               '--check-in', '3d')['question']
         item = self.board('show', 'work')['item']
@@ -1567,8 +1580,8 @@ esac
 
     def test_owner_wait_renewal_keeps_start_and_reschedules_from_update(self):
         self.board('add', 'Review', '--deliverable', 'work')
-        original = self.board('waiting', 'work', '--reason', 'Review initial draft', '--check-in', '1d')['item']
-        renewed = self.board('waiting', 'work', '--reason', 'Review updated draft', '--check-in', '2h')['item']
+        original = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review initial draft', '--check-in', '1d')['item']
+        renewed = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review updated draft', '--check-in', '2h')['item']
         self.assertNotEqual(original['updated_at'], renewed['updated_at'])
         self.assertEqual(renewed['owner_wait']['since'], original['owner_wait']['since'])
         self.assertEqual(renewed['owner_wait']['reason'], 'Review updated draft')
@@ -1582,9 +1595,9 @@ esac
 
     def test_deferred_wait_renewal_retains_schedule_and_rejects_stale_actions(self):
         self.board('add', 'Review', '--deliverable', 'work')
-        original = self.board('waiting', 'work', '--reason', 'Review initial draft',
+        original = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review initial draft',
                               '--not-before', '2099-01-02')['item']
-        renewed = self.board('waiting', 'work', '--reason', 'Review updated draft', '--check-in', '2h')['item']
+        renewed = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review updated draft', '--check-in', '2h')['item']
         first, current = original['owner_wait'], renewed['owner_wait']
         for field in ('since', 'not_before', 'not_before_input'):
             self.assertEqual(current[field], first[field])
@@ -1592,7 +1605,7 @@ esac
         self.assertFalse(renewed['derived']['waiting_on_you'])
         self.assertEqual(datetime.fromisoformat(current['next_check_in_at'])
                          - datetime.fromisoformat(current['not_before']), timedelta(hours=2))
-        replacement = self.board('waiting', 'work', '--reason', 'Review updated draft',
+        replacement = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review updated draft',
                                  '--not-before', '2099-01-03')['item']['owner_wait']
         self.assertEqual(replacement['not_before_input'], '2099-01-03')
         self.assertEqual(replacement['since'], first['since'])
@@ -1766,6 +1779,27 @@ esac
                 self.assertNotIn('needs_owner_count', self.board('goal', 'list')['goals'][0])
                 self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
                 self.assertFalse(self.sends.exists())
+
+    def test_goal_review_and_stale_next_reminders_target_agents_and_dedupe(self):
+        self.agent_record('project-orchestrator', status='idle', labels={'role': 'Orchestrator'}, cwd=str(self.repo))
+        self.agent_record('lead-full', status='idle', labels={'role': 'Lead'}, cwd=str(self.repo))
+        review = self.board('goal', 'create', 'Delivery', '--id', 'delivery', '--step', 'Confirm result')['goal']
+        self.board('goal', 'step', 'complete', review['id'], review['steps'][0]['id'])
+        self.board('add', 'Open work', '--deliverable', 'work', '--next', 'Update the guide')
+        self.board('claim', 'work')
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        old = '2000-01-01T00:00:00.000000Z'
+        stored['goals']['delivery']['steps'][0]['completed_at'] = old
+        stored['items']['work']['_next_at'] = old
+        path.write_text(json.dumps(stored))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 2)
+        sends = self.wait_for_sends(2)
+        self.assertIn('project-orchestrator\tWork Board goals ready for owner review: delivery.', sends[0])
+        self.assertIn('lead-full\tWork Board work needs a Next update.', sends[1])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        findings = self.board('check', '--stale')['findings']
+        self.assertIn('goal_ready_to_close', [finding['code'] for finding in findings])
 
     def test_missing_owner_is_visible_only_after_a_complete_local_scan(self):
         self.board('add', 'Work', '--deliverable', 'work')
@@ -2297,7 +2331,7 @@ esac
         self.board('answer', 'blocked', second['id'], '--text', 'Approved')
         self.assertEqual(release()['status'], 'blocked')
         self.assertEqual(release()['owner_waits'], [])
-        repeated = self.board('waiting', 'work', '--reason', 'Choose scope')['item']['owner_wait']
+        repeated = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Choose scope')['item']['owner_wait']
         standalone = self.board('show', 'work', '--viewer', 'Alex')['item']
         self.assertTrue(standalone['derived']['waiting_on_you'])
         self.assertFalse(standalone['derived']['owner_wait_suppressed'])
@@ -2689,7 +2723,7 @@ elif verb == 'logs':
         machine = config/'machine.toml'
         machine.write_text('[work_board]\nowner_name = "Machine Owner"\n')
         self.board('add', 'Review work')
-        self.board('waiting', '--reason', 'Check the result')
+        self.board('waiting', '--for', 'owner', '--reason', 'Check the result')
         self.set_legacy_wait_recipient('work', 'Machine Owner')
         waiting = self.board('show', 'work')['item']
         self.assertTrue(waiting['derived']['waiting_on_you'])
@@ -2714,18 +2748,18 @@ elif verb == 'logs':
                          [{'repository_key': key, 'count': 1}])
         machine.unlink()
         self.assertFalse(self.board('show', 'work')['item']['derived']['waiting_on_you'])
-        self.board('waiting', '--reason', 'Overlay owner review')
+        self.board('waiting', '--for', 'owner', '--reason', 'Overlay owner review')
         self.assertTrue(self.board('show', 'work')['item']['derived']['waiting_on_you'])
         self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 1}])
         (self.repo/'agent-kit.toml').write_text('project = "Shared title"\n')
-        fallback = self.board('waiting', '--reason', 'Generic owner review')['item']
+        fallback = self.board('waiting', '--for', 'owner', '--reason', 'Generic owner review')['item']
         self.assertEqual(fallback['owner_wait']['for'], 'Owner')
         self.assertTrue(fallback['derived']['waiting_on_you'])
         self.assertEqual(self.board(*counts, cwd=self.base)['repositories'], [{'repository_key': key, 'count': 1}])
 
     def test_global_default_viewer_refreshes_overlay_owner_read_only(self):
         self.board('add', 'Review work')
-        self.board('waiting', '--reason', 'Check the result')
+        self.board('waiting', '--for', 'owner', '--reason', 'Check the result')
         self.set_legacy_wait_recipient('work', 'Release Owner')
         path = self.state_file()
         saved = path.read_bytes()
@@ -2761,7 +2795,7 @@ elif verb == 'logs':
     def test_not_before_cli_uses_owner_timezone_and_preserves_input(self):
         self.board('add', 'Schedule')
         date = '2099-12-16'
-        row = self.board('waiting', 'work', '--reason', 'Review', '--not-before', date)['item']
+        row = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review', '--not-before', date)['item']
         self.assertEqual(row['owner_wait']['not_before'], '2099-12-15T23:00:00.000000Z')
         self.assertEqual(row['owner_wait']['not_before_input'], date)
         self.assertTrue(row['derived']['scheduled'])
@@ -2843,7 +2877,7 @@ elif verb == 'logs':
         from tools import board, board_store as store
 
         self.board('add', 'Scheduled wait')
-        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review', '--not-before', '2099-12-16')
         data = json.loads(self.state_file().read_text())
         repo, saved = data['repository'], data['items']['work']
         viewer = repo['project_owner']
@@ -2864,7 +2898,7 @@ elif verb == 'logs':
 
     def test_stale_check_defers_schedule_only_goal_but_not_independent_work(self):
         self.board('add', 'Deferred')
-        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review', '--not-before', '2099-12-16')
         path = self.state_file()
 
         def age_goal():
@@ -2881,7 +2915,7 @@ elif verb == 'logs':
         self.assertEqual(counts[0]['count'], 0)
         self.assertEqual(counts[0]['next_activation'], '2099-12-15T23:00:00.000000Z')
         self.board('start', 'work', '--next', 'Start work')
-        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review', '--not-before', '2099-12-16')
         age_goal()
         stale = self.board('check', 'stale')['goals'][0]
         self.assertEqual(stale['id'], identifier)
@@ -2892,7 +2926,7 @@ elif verb == 'logs':
         from tools import board_lint
 
         self.board('add', 'Schedule')
-        self.board('waiting', 'work', '--reason', 'Review', '--not-before', '2099-12-16T09:00')
+        self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review', '--not-before', '2099-12-16T09:00')
         self.board('ask', 'work', 'Check decision', '--not-before', '2099-12-16T09:00', '--id', 'scheduled')
         codes = [row['code'] for row in self.board('lint')['findings']]
         self.assertEqual(codes.count('schedule_over_90_days'), 2)
@@ -2966,7 +3000,7 @@ elif verb == 'logs':
         self.assertEqual(row['blockers'], [])
         row = self.board('block', 'work', '--text', 'Need access', '--severity', 'high')['item']
         self.assertEqual((row['status'], row['blockers'][0]['severity']), ('blocked', 'high'))
-        row = self.board('waiting', '--reason', 'Approval')['item']
+        row = self.board('waiting', '--for', 'owner', '--reason', 'Approval')['item']
         self.assertEqual(row['owner_wait']['for'], 'Alex')
         self.assertTrue(row['derived']['waiting_on_you'])
         self.assertTrue(self.board('show', 'work', '--viewer', 'alex')['item']['derived']['waiting_on_you'])
@@ -3524,7 +3558,7 @@ elif verb == 'logs':
         self.assertTrue(age(8)['stale'])
         self.board('start', '--next', 'Review')
         self.assertTrue(age(2)['stale'])
-        self.board('waiting', '--reason', 'Approve')
+        self.board('waiting', '--for', 'owner', '--reason', 'Approve')
         self.assertTrue(age(2)['overdue'])
         self.assertFalse(age(2)['stale'])
         self.board('done')
@@ -3605,7 +3639,7 @@ elif verb == 'logs':
                       self.rejected(*common, '--design-url', 'http://127.0.0.1:8400/mockup'))
         self.assertIn('--design-url and --design-workspace',
                       self.rejected(*common, '--design-workspace', 'workspace-local'))
-        self.assertIn('--question', self.rejected('waiting', 'work', '--reason', 'Review design',
+        self.assertIn('--question', self.rejected('waiting', 'work', '--for', 'owner', '--reason', 'Review design',
                                                   '--design-url', 'http://127.0.0.1:8400/mockup',
                                                   '--design-workspace', 'workspace-local'))
         self.assertIn('cannot be combined', self.rejected('waiting', 'work', '--reason', 'Review design',
@@ -3619,7 +3653,7 @@ elif verb == 'logs':
 
     def test_legacy_and_pr_waits_keep_their_existing_fields(self):
         self.board('add', 'Legacy work')
-        legacy = self.board('waiting', 'work', '--reason', 'Review later')['item']['owner_wait']
+        legacy = self.board('waiting', 'work', '--for', 'owner', '--reason', 'Review later')['item']['owner_wait']
         self.assertNotIn('design_url', legacy)
         self.assertNotIn('design_workspace', legacy)
         self.board('start', 'work', '--next', 'Continue')

@@ -164,7 +164,7 @@ def wait_findings(item, timestamp, prs):
         if question is None or question['answer'] is not None or question.get('resolution') is not None:
             yield dict(code='stale_question_wait', question_id=reference,
                        message='Linked question is answered, resolved or missing. Clear or replace the wait after checking the outcome.',
-                       fixes=review_wait + [f'agent-kit board waiting {deliverable} --reason "<current wait>"'])
+                       fixes=review_wait + [f'agent-kit board waiting {deliverable} --for owner --reason "<current wait>"'])
         return
     checked = set()
     for repository, number in pr_references(wait):
@@ -240,10 +240,10 @@ def goal_findings(goal, items, repository):
             if terms and any(action == terms and step.get('deliverable') in (None, deliverable)
                              for deliverable, action in tracked):
                 continue
-            fixes = [f'agent-kit board waiting {item["deliverable"]} --reason "<owner to-do>"' for item in active]
+            fixes = [f'agent-kit board waiting {item["deliverable"]} --for owner --reason "<owner to-do>"' for item in active]
             yield dict(code='owner_todo_without_wait', step_id=step['id'], confidence='low',
                        message='Possible owner to-do (low confidence). Verify before recording an owner wait.',
-                       fixes=fixes or [create, 'agent-kit board waiting DELIVERABLE --reason "<owner to-do>"'])
+                       fixes=fixes or [create, 'agent-kit board waiting DELIVERABLE --for owner --reason "<owner to-do>"'])
 
 
 def lint_repository(data, repository, cwd, timestamp):

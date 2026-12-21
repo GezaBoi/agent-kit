@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import board_lint, board_outside, board_question_check, board_waits, board_store as store, notifications
+from . import board_goal_review, board_stale, board_workers
 from .agent_liveness import agent_directory, paseo_json, raw_record, read_agent_activity
 
 ORCHESTRATORS = {'orchestrator', 'project orchestrator', 'main orchestrator'}
@@ -74,6 +76,14 @@ def needs_worker(data, timestamp, days):
     items = data['items'].values()
     if any(any(board_waits.pending(item)) or (days and any(candidate(item, q, timestamp, days)
            for q in item['questions'])) for item in items):
+        return True
+    try:
+        interval = board_goal_review.delay(data['repository'])
+        if next(board_goal_review.reminders(data, timestamp, interval, include_future=True), None):
+            return True
+    except (OSError, ValueError, TypeError):
+        pass
+    if any(next_notice_pending(item) for item in items):
         return True
     activities = read_agent_activity((item.get('owner') for item in items))
     return any(orphan_notice(item, activities) for item in items)
@@ -207,6 +217,55 @@ def notify_orphan(directory, repo, path, item, key, recipient, activities):
 def location(repo):
     root, common = store.identity(Path(repo['cwd']))
     return (root, common) if store.repository_key(common) == repo['repository_key'] else (None, None)
+
+
+def next_notice_pending(item):
+    if item['status'] != 'done' and (at := store.next_updated_at(item)):
+        return (item.get('_next_notice') or {}).get('revision') != store.iso(at)
+    return False
+
+
+def deliver_goal_reviews(directory, repo, path, recipient, timestamp, interval):
+    if not recipient:
+        return 0
+    root, common = path
+    data = store.read_board(directory, repo['repository_key'])
+    if not data:
+        return 0
+    due = list(board_goal_review.reminders(data, timestamp, interval))[:20]
+    if not due:
+        return 0
+    identifiers = ', '.join(goal for goal, _ in due)
+    if send(recipient, 'Work Board goals ready for owner review: '+identifiers+'. '
+            'Check outcome evidence and surface Review completed work. Ask the worker for any missing evidence.', root) != 'queued':
+        return 0
+    with store.transaction(directory, repo, root, common, preserve_repository=True) as saved:
+        current = set(board_goal_review.reminders(saved, store.now(), interval))
+        for goal_id, at in due:
+            if (goal_id, at) in current:
+                saved['goals'][goal_id]['_ready_notice'] = at
+    return 1
+
+
+def deliver_next_notice(directory, repo, path, item, recipient, finding):
+    if not recipient:
+        return 0
+    root, common = path
+    slug = item['deliverable']
+    revision = finding['next_updated_at']
+    saved = store.read_board(directory, repo['repository_key'])
+    current = saved['items'].get(slug) if saved else None
+    current_at = current and store.next_updated_at(current)
+    if not current_at or store.iso(current_at) != revision or not next_notice_pending(current):
+        return 0
+    action = finding.get('suggested_action', 'Confirm the current action using the recorded release evidence.')
+    if send(recipient, f'Work Board {slug} needs a Next update. {action}', root) != 'queued':
+        return 0
+    with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
+        current = data['items'].get(slug)
+        if current == saved['items'].get(slug):
+            current['_next_notice'] = {'revision': revision, 'finding': finding['code']}
+    return 1
 
 
 def reminder_row(item, kind, seen):
@@ -416,6 +475,17 @@ def deliver_due(directory):
                 pass
         remote_blocker = poll_remote_blocker(directory, repo, (root, common), data)
         fallback = cache(lambda exclude=None: project_orchestrator(repo, inspect, exclude=exclude))
+        try:
+            review_interval = board_goal_review.delay(repo, root, common)
+            work_board = store.project_overlay(identity=(root, common)).get('work_board', {})
+            stale_hours = board_stale.next_deadline(work_board)
+        except (OSError, ValueError, TypeError):
+            review_interval = None
+            stale_hours = None
+        if review_interval and next(board_goal_review.reminders(data, timestamp, review_interval), None):
+            check_ins += deliver_goal_reviews(directory, repo, (root, common), fallback(), timestamp, review_interval)
+        worker_records = board_workers.read(data['items'].values()) if stale_hours else {}
+        local_git = board_stale.LocalGit(root, repo['repository_key'], monotonic() + board_stale.GIT_REPORT_SECONDS)
         owners = [item.get('owner') for item in data['items'].values()]
         watchers = [row.get('watcher') for item in data['items'].values() for row in item['blockers']]
         activities = read_agent_activity([*owners, *(notifications.agent_id(watcher) for watcher in watchers)])
@@ -430,6 +500,12 @@ def deliver_due(directory):
 
         for item in data['items'].values():
             deliverable = item['deliverable']
+            if stale_hours and next_notice_pending(item):
+                finding = board_stale.next_finding(item, local_git, timestamp, stale_hours)
+                if finding:
+                    worker = board_workers.candidate(item)[0]
+                    recipient = worker if worker and eligible_in_repo(worker, repo, inspect, worker_records) else fallback()
+                    check_ins += deliver_next_notice(directory, repo, (root, common), item, recipient, finding)
             if notice := orphan_notice(item, activities):
                 owner = notifications.agent_id(item.get('owner'))
                 recipient = orchestrator(owner, inspect, labels, local_server, exclude=owner,

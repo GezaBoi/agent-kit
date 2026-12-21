@@ -39,6 +39,19 @@ def ready_at(goal, items, steps, timestamp, interval):
     return store.iso(at) if at <= timestamp else None
 
 
+def reminders(data, timestamp, interval, *, include_future=False, include_notified=False):
+    horizon = timestamp + interval if include_future else timestamp
+    for members, items in store.goal_groups(data):
+        goal = store.combined_goal(members, items)
+        steps = store.project_steps(goal['steps'], items)
+        at = ready_at(goal, items, steps, horizon, interval)
+        if not at or (not include_notified and goal.get('_ready_notice') == at):
+            continue
+        due = datetime.fromisoformat(at) + (interval if items or steps else timedelta())
+        if include_future or due <= timestamp:
+            yield goal['id'], at
+
+
 def record(members, items, repository, timestamp, interval, args):
     goal = store.combined_goal(members, items)
     saved = members[0]

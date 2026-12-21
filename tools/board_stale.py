@@ -9,7 +9,7 @@ import subprocess
 import sys
 from time import monotonic
 
-from . import board_outside, board_store as store
+from . import board_goal_review, board_outside, board_store as store
 
 OWNER_CHECK_STATUSES = ('planned', 'in_progress')
 OPEN_STATUSES = (*OWNER_CHECK_STATUSES, 'in_review', 'blocked', 'waiting_on_owner')
@@ -248,14 +248,19 @@ def goal_findings(data):
                        deliverables=sorted(item['deliverable'] for item in items))
 
 
-def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline):
-    git = LocalGit(cwd, repo['repository_key'], deadline)
-    settings = store.project_overlay(identity=(git.cwd, git.common)).get('work_board', {}) if git.verify() else {}
+def next_deadline(settings):
     if not isinstance(settings, dict):
         raise ValueError('agent-kit.toml work_board must be a table')
     stale_hours = settings.get('stale_next_hours', 24)
     if type(stale_hours) is not int or stale_hours <= 0:
         raise ValueError('work_board.stale_next_hours must be a positive integer')
+    return stale_hours
+
+
+def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline):
+    git = LocalGit(cwd, repo['repository_key'], deadline)
+    settings = store.project_overlay(identity=(git.cwd, git.common)).get('work_board', {}) if git.verify() else {}
+    stale_hours = next_deadline(settings)
     result = []
     for deliverable, item in sorted(data['items'].items()):
         identifier = store.goal_id(item)
@@ -264,6 +269,10 @@ def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline):
             if finding:
                 result.append(dict(finding, deliverable=deliverable, goal_id=identifier))
     result.extend(goal_findings(data))
+    interval = board_goal_review.delay(repo, git.cwd, git.common) if git.verified else board_goal_review.delay(repo)
+    result.extend({'code': 'goal_ready_to_close', 'goal_id': goal_id, 'ready_to_close_at': at,
+                   'suggested_action': 'Review the completed outcome and surface the goal on Work Board.'}
+                  for goal_id, at in board_goal_review.reminders(data, timestamp, interval, include_notified=True))
     return result
 
 

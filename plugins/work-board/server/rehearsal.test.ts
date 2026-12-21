@@ -423,7 +423,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   f.cli(f.repo, "goal", "attach", "release", "work");
   f.cli(f.foreign, "goal", "attach", "release", "work");
   f.cli(f.repo, "with-owner", "work", "q-rate");
-  f.cli(f.repo, "waiting", "work", "--reason", "Approve the release notes");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Approve the release notes");
   f.cli(f.repo, "ask", "work", "Approve timing?", "--id", "q-timing", "--by", "reviewer");
   f.cli(f.repo, "with-owner", "work", "q-timing");
   f.cli(f.repo, "ask", "work", "Internal scope?", "--id", "q-seen", "--by", "reviewer");
@@ -435,7 +435,7 @@ test("goal sidebar keeps one row per goal and one oldest-first row per actionabl
   await mkdir(records, { recursive: true });
   await writeFile(join(records, "reviewer.json"), JSON.stringify({ id: "reviewer", lastStatus: "running" }));
   f.cli(f.repo, "add", "Waiting", "--deliverable", "waiting", "--goal-id", "release");
-  f.cli(f.repo, "waiting", "waiting", "--reason", "Review the sketch");
+  f.cli(f.repo, "waiting", "waiting", "--for", "owner", "--reason", "Review the sketch");
   f.cli(f.repo, "add", "External wait", "--deliverable", "external", "--goal-id", "release");
   f.cli(f.repo, "waiting", "external", "--waiting-on", "Vendor", "--check-in", "1d", "--reason", "Review");
   f.cli(f.foreign, "ask", "work", "Foreign ask", "--id", "q-rate", "--by", "foreign");
@@ -519,7 +519,7 @@ test("goal sidebar hides empty implicit goals and preserves deliberately parked 
   f.cli(f.repo, "goal", "create", "Later", "--id", "later");
   f.cli(f.repo, "goal", "park", "later", "--reason", "After release");
   f.cli(f.repo, "add", "Unattached to a named goal", "--deliverable", "attached");
-  f.cli(f.repo, "waiting", "attached", "--reason", "Review the draft");
+  f.cli(f.repo, "waiting", "attached", "--for", "owner", "--reason", "Review the draft");
   const attached = localRepo(await list()).goals.find(({ deliverables }) =>
     deliverables.some(({ deliverable }) => deliverable === "attached"))!;
   f.cli(f.repo, "goal", "park", attached.id, "--reason", "Waiting");
@@ -1173,7 +1173,7 @@ test("Queue approval requires a current linked owner wait and the canonical chec
   await f.setGitHub({ reviews: [[f.review]] });
   assert.equal((await f.rpc(boardQueueActionRpc, finish)).item.status, "done");
   f.cli(f.repo, "start", "work", "--next", "Wait for a deployment");
-  f.cli(f.repo, "waiting", "work", "--reason", "Wait for a deployment");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Wait for a deployment");
   assert.equal((await f.queue())[0].kind, "wait");
   await assert.rejects(f.rpc(boardMergeApproveRpc, stale), /changed/);
   assert.deepEqual(await f.reviewsPosted(), []);
@@ -1293,15 +1293,15 @@ test("ambiguous POST acknowledgements stay guarded until Queue observes the exac
 
 test("Queue ranks questions before standalone waits across projects and Skip is reversible", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the rollout");
-  f.cli(f.foreign, "waiting", "work", "--reason", "Verify the handoff");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Confirm the rollout");
+  f.cli(f.foreign, "waiting", "work", "--for", "owner", "--reason", "Verify the handoff");
   f.cli(f.foreign, "ask", "work", "Proceed with staging?", "--id", "q-stage", "--by", "foreign");
   f.cli(f.foreign, "with-owner", "work", "q-stage");
   f.cli(f.repo, "with-owner", "work", "q-rate");
   f.cli(f.repo, "ask", "work", "Schedule this?", "--id", "q-later", "--by", "reviewer", "--not-before", "2099-01-02");
   f.cli(f.repo, "with-owner", "work", "q-later");
   f.cli(f.foreign, "add", "Deferred work", "--deliverable", "deferred");
-  f.cli(f.foreign, "waiting", "deferred", "--reason", "In the future", "--not-before", "2099-01-01");
+  f.cli(f.foreign, "waiting", "deferred", "--for", "owner", "--reason", "In the future", "--not-before", "2099-01-01");
   f.cli(f.repo, "claim", "work");
   const { repositories } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
   const { cards, later } = projectQueue(repositories);
@@ -1403,10 +1403,10 @@ test("workspace badge, Queue and Goals count the same open owner requests", asyn
   f.cli(f.repo, "withdraw", "work", "q-withdrawn", "--reason", "Question replaced by a release note");
 
   f.cli(f.linked, "add", "Design", "--deliverable", "design", "--goal-id", "release");
-  f.cli(f.linked, "waiting", "design", "--reason", "Review the design");
+  f.cli(f.linked, "waiting", "design", "--for", "owner", "--reason", "Review the design");
   f.cli(f.linked, "claim", "design", "--by", "lead");
   f.cli(f.linked, "add", "Changelog", "--deliverable", "changelog", "--goal-id", "release");
-  f.cli(f.linked, "waiting", "changelog", "--reason", "Review the changelog");
+  f.cli(f.linked, "waiting", "changelog", "--for", "owner", "--reason", "Review the changelog");
   f.cli(f.linked, "start", "changelog", "--next", "Finish the notes");
 
   const board = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
@@ -1426,7 +1426,7 @@ test("workspace badge, Queue and Goals count the same open owner requests", asyn
 
 test("offline Queue keeps cached standalone waits without stale live requests or false empty states", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the rollout");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Confirm the rollout");
   const board = await f.rpc(boardListRpc, { scope: { kind: "global" }, queue: true });
   const cards = liveCards("fixture-host", { agent: {
     id: "operator", provider: "codex", title: null, labels: {}, workspaceId: "main",
@@ -1534,7 +1534,7 @@ for (const [mode, providers] of [
     const orchestrator = f.agents.get("parent")!;
     orchestrator.provider = providers[1];
     f.agents.get("lead")!.provider = providers[0];
-    f.cli(f.repo, "waiting", "work", "--reason", "Work through a setup together");
+    f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Work through a setup together");
     const { item } = await f.rpc(boardShowRpc, f.target);
     const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
     orchestrator.labels.role = "Lead";
@@ -1575,7 +1575,7 @@ for (const [mode, providers] of [
     assert.ok(projectQueue(deferred.repositories).later.some(({ headline }) => headline === "Work through a setup together"));
     await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
 
-    f.cli(f.repo, "waiting", "work", "--reason", "Review the updated setup", "--check-in", "2h");
+    f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Review the updated setup", "--check-in", "2h");
     const renewed = await f.rpc(boardShowRpc, f.target);
     assert.equal(renewed.item.owner_wait?.since, input.waitSince);
     assert.equal(renewed.item.owner_wait?.not_before_input, "2099-01-02");
@@ -1583,7 +1583,7 @@ for (const [mode, providers] of [
     assert.equal(f.messages.length, 1);
 
     f.cli(f.repo, "start", "work", "--next", "Prepare the next setup");
-    f.cli(f.repo, "waiting", "work", "--reason", "Work through a different setup together");
+    f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Work through a different setup together");
     await assert.rejects(f.rpc(boardDiscussionRpc, input), /no longer waiting for the owner/);
     const fresh = await f.rpc(boardShowRpc, f.target);
     const current = { ...f.target, revision: fresh.item.updated_at, waitSince: fresh.item.owner_wait!.since };
@@ -1597,13 +1597,13 @@ for (const [mode, providers] of [
 
 test("standalone owner wait renewal during recipient verification prevents the old send", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "--reason", "Start the original setup");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Start the original setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
   const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
   let refreshes = 0;
   f.hooks.onRefresh = (id) => {
     if (id === "parent" && ++refreshes === 2) {
-      f.cli(f.repo, "waiting", "work", "--reason", "Start the replacement setup");
+      f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Start the replacement setup");
     }
   };
   await assert.rejects(f.rpc(boardDiscussionRpc, input), /This to-do changed before the context could be sent/);
@@ -1620,7 +1620,7 @@ test("standalone owner wait renewal during recipient verification prevents the o
 
 test("standalone owner wait reopens persisted pending and unconfirmed receipts without resending", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "--reason", "Start the setup");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Start the setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
   const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
   const payload = JSON.stringify({ by: "Casey", delivery_plan: [
@@ -1642,7 +1642,7 @@ test("standalone owner wait reopens persisted pending and unconfirmed receipts w
 
 test("discussion reports an accepted send when the receipt write hits a full process queue", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "Start the setup");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "Start the setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
   const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
   let release!: () => void;
@@ -1669,7 +1669,7 @@ test("discussion reports an accepted send when the receipt write hits a full pro
 
 test("standalone discussion can send once after a saturated pre-send check", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "Start the setup");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "Start the setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
   const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
   let release!: () => void;
@@ -1703,7 +1703,7 @@ test("standalone discussion can send once after a saturated pre-send check", asy
 
 test("standalone owner wait retries a persisted not_sent receipt", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "--reason", "Start the setup");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Start the setup");
   const { item } = await f.rpc(boardShowRpc, f.target);
   const input = { ...f.target, revision: item.updated_at, waitSince: item.owner_wait!.since };
   const cli = await BoardCli.forRequest();
@@ -1848,7 +1848,7 @@ test("global Queue can read a historical preview served from a lower port", asyn
 
 test("outside waits stay visible in compact Queue data and reject owner actions", async (t) => {
   const f = await fixture(t);
-  f.cli(f.repo, "waiting", "work", "--reason", "Confirm the sign layout");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Confirm the sign layout");
   f.cli(f.repo, "with-owner", "work", "q-rate");
   const answer = { ...await f.actionTarget(), kind: "answer", questionId: "q-rate" } as const;
   const confirmedRecipients = await f.confirmation(answer);
@@ -1897,7 +1897,7 @@ test("outside waits stay visible in compact Queue data and reject owner actions"
 test("design review waits stay attached to their exact owner question and open only in the selected workspace", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "with-owner", "work", "q-rate");
-  f.cli(f.foreign, "waiting", "work", "--reason", "Ordinary owner wait");
+  f.cli(f.foreign, "waiting", "work", "--for", "owner", "--reason", "Ordinary owner wait");
   assert.throws(() => f.cli(f.repo, "waiting", "work", "--reason", "Review design", "--question", "q-rate",
     "--design-url", "HTTP://127.0.0.1:8400/mockup/index.html", "--design-workspace", "workspace-local"),
   (error: unknown) => error instanceof Error && "stderr" in error
@@ -2157,7 +2157,7 @@ test("Queue schedules existing cards in the project owner zone and guards Done a
   assert.deepEqual(projectQueue(projected.repositories).cards, []);
   assert.deepEqual(projectQueue(projected.repositories).later.map(({ headline }) => headline), [question, "Review independently"]);
   await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: wait.updated_at }), /mark the wait done/);
-  f.cli(f.repo, "waiting", "work", "--reason", "Review independently");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Review independently");
   const current = await f.rpc(boardShowRpc, f.target);
   await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: current.item.updated_at }), /mark the wait done/);
   await assert.rejects(f.rpc(boardQueueActionRpc, { ...done, revision: current.item.updated_at,
@@ -2559,12 +2559,12 @@ test("Later preserves independent active asks in Goals and All Deliverables", as
   const f = await fixture(t);
   const scope = { kind: "global" } as const;
   const date = "2099-12-16";
-  f.cli(f.repo, "waiting", "work", "--reason", "Active wait");
+  f.cli(f.repo, "waiting", "work", "--for", "owner", "--reason", "Active wait");
   f.cli(f.repo, "ask", "work", "Scheduled decision", "--by", "reviewer", "--id", "q-later", "--not-before", date);
   f.cli(f.repo, "with-owner", "work", "q-later");
   f.cli(f.repo, "with-owner", "work", "q-rate");
   f.cli(f.repo, "add", "Deferred only", "--deliverable", "later");
-  f.cli(f.repo, "waiting", "later", "--reason", "Scheduled wait", "--not-before", `${date}T08:30`);
+  f.cli(f.repo, "waiting", "later", "--for", "owner", "--reason", "Scheduled wait", "--not-before", `${date}T08:30`);
   f.cli(f.repo, "add", "Open scheduled question", "--deliverable", "unrouted");
   f.cli(f.repo, "ask", "unrouted", "Scheduled open question", "--by", "reviewer", "--not-before", date);
   const { repositories } = await f.rpc(boardGoalListRpc, { scope, sidebar: true });
@@ -2652,7 +2652,7 @@ test("Queue summaries use scoped goal projections without losing deliverable tit
   const [original] = before.repositories[0].goals;
   f.cli(f.repo, "add", "Second delivery", "--goal", original.title, "--deliverable", "second");
   f.cli(f.repo, "waiting", "work", "--reason", "First review", "--question", "q-rate", "--not-before", "2099-12-16");
-  f.cli(f.repo, "waiting", "second", "--reason", "Second delivery\nCheck the release notes.", "--not-before", "2099-12-17T00:00");
+  f.cli(f.repo, "waiting", "second", "--for", "owner", "--reason", "Second delivery\nCheck the release notes.", "--not-before", "2099-12-17T00:00");
   f.cli(f.repo, "goal", "step", "add", original.id, "Ship second", "--deliverable", "second");
   const scoped = await f.rpc(boardGoalListRpc, { scope, repositoryKey });
   const [group] = scoped.repositories[0].goals;
@@ -2775,7 +2775,7 @@ test("the configured machine owner sees their waits in project goals and workspa
 
 test("sidebar attention verifies linked worktrees even when SDK project placement varies", async (t) => {
   const f = await fixture(t);
-  f.cli(f.linked, "waiting", "work", "--reason", "Verify result");
+  f.cli(f.linked, "waiting", "work", "--for", "owner", "--reason", "Verify result");
   f.paseo.workspaces.ref = () => assert.fail("Badge routing refreshed a workspace by ID");
   let workspacePages = 0;
   f.hooks.onWorkspaceList = () => { workspacePages++; };
@@ -2787,7 +2787,7 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
 
   f.cli(f.linked, "with-owner", "work", "q-rate");
   f.cli(f.repo, "add", "Later work", "--deliverable", "later");
-  f.cli(f.repo, "waiting", "later", "--reason", "Review later", "--not-before", "2099-12-16T08:30");
+  f.cli(f.repo, "waiting", "later", "--for", "owner", "--reason", "Review later", "--not-before", "2099-12-16T08:30");
   const linked = f.workspaces.get("linked")!;
   const alias = "worktree-project";
   f.directory.push({ projectId: alias, projectRootPath: f.linked, projectKind: "git" });
@@ -2796,7 +2796,7 @@ test("sidebar attention verifies linked worktrees even when SDK project placemen
 
   // The actual checkout owns its count even if another row shares its project ID.
   f.workspaces.get("foreign")!.projectId = "project";
-  f.cli(f.foreign, "waiting", "work", "--reason", "Review unrelated work");
+  f.cli(f.foreign, "waiting", "work", "--for", "owner", "--reason", "Review unrelated work");
   const staleDirectory = join(f.foreign, "stale-worktree");
   await mkdir(staleDirectory);
   f.workspaces.set("stale", { ...linked, id: "stale", workspaceDirectory: staleDirectory });

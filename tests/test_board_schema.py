@@ -175,7 +175,7 @@ class BoardSchemaTest(test_board.BoardTest):
                         '--waiting-on', 'Example contact', '--check-in', '1d')
         self.assertEqual(outside['question']['recipient_identity'],
                          {'kind': 'outside', 'name': 'Example contact'})
-        waiting = check('ItemResult', 'waiting', 'work', '--reason', 'Start the setup together')['item']
+        waiting = check('ItemResult', 'waiting', 'work', '--for', 'owner', '--reason', 'Start the setup together')['item']
         wait_since = waiting['owner_wait']['since']
         started = check('ItemResult', 'discuss', 'work', '--if-owner-wait-since', wait_since,
                         '--payload-stdin', *routed_guard, '--if-updated-at', waiting['updated_at'], input=payload)

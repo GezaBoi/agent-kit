@@ -1701,6 +1701,8 @@ def mutate_goal(args, directory, root, common, repo):
         args.confirmation = 'Marked done'
     elif args.goal == 'review-action':
         args.confirmation = 'Closed goal' if args.review_action == 'close' else 'Reopened goal'
+    if reminders_pending(data, timestamp):
+        wake_reminders()
     return result
 
 
@@ -1987,7 +1989,7 @@ def mutate(args, directory, root, common, repo):
                 people = args.repository.get('outside_people', [])
                 args.known_people = store.outside_recipients(items.values(), people)
             if args.verb == 'waiting' and not args.waiting_on:
-                recipient = args.recipient or args.project_owner
+                recipient = args.project_owner if not args.recipient or args.recipient.casefold() == 'owner' else args.recipient
                 outside = args.known_people
                 args.wait_identity = store.wait_recipient_identity(recipient, repo, outside)
                 if args.wait_identity is None:
@@ -2285,6 +2287,9 @@ def parse_cli(argv):
             outside_parser.error('--waiting-on and --check-in must be provided together')
         if args.verb == 'waiting' and not (args.reason or args.waiting_on):
             outside_parser.error('waiting requires --reason')
+        if args.verb == 'waiting' and not (args.waiting_on or args.recipient or args.question or args.pr):
+            outside_parser.error('choose --for owner or --waiting-on PERSON for a standalone wait. '
+                                 'Use board block --wait-kind for CI, dates, jobs and dependencies.')
         if args.waiting_on and (args.not_before or any(getattr(args, field, None) is not None for field in
                 ('recipient', 'pr', 'design_url', 'design_workspace', 'preview_port', 'preview_helper_port'))):
             outside_parser.error('outside waits cannot be combined with owner, preview, PR or activation options')
