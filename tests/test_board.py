@@ -120,6 +120,47 @@ esac
         wait.pop('for_identity', None)
         path.write_text(json.dumps(data))
 
+    def test_start_prerequisites_reject_cycles_across_items_and_goal_steps(self):
+        self.board('goal', 'create', 'Delivery', '--id', 'delivery')
+        self.board('goal', 'create', 'Preparation', '--id', 'preparation')
+        self.board('add', 'Ship the guide', '--deliverable', 'work', '--goal-id', 'delivery')
+        self.board('add', 'Review the guide', '--deliverable', 'review', '--goal-id', 'preparation')
+        step = self.board('goal', 'step', 'add', 'preparation', 'Collect feedback')['step']['id']
+        self.board('start-after', 'work', '--step', f'preparation/{step}', '--date', '2000-01-01')
+        self.assertIn('Collect feedback', self.rejected('start', 'work', '--next', 'Ship'))
+        self.assertIn('cannot form a cycle', self.rejected(
+            'goal', 'step', 'start-after', 'preparation', step, '--item', 'work'))
+        self.assertIn('start prerequisite', self.rejected('goal', 'step', 'remove', 'preparation', step))
+        self.assertIn('start prerequisite', self.rejected('goal', 'step', 'link', 'preparation', step, 'review'))
+        self.board('start-after', 'review', '--item', 'work')
+        self.assertIn('cannot form a cycle', self.rejected(
+            'block', 'work', '--wait-kind', 'dependency', '--depends-on', 'review', '--reason', 'Review is required'))
+        self.board('goal', 'step', 'waiting', 'preparation', step, '--waiting-on', 'Vendor',
+                   '--check-in', '1d', '--reason', 'Collect notes')
+        self.assertIn('unresolved wait', self.rejected('goal', 'step', 'complete', 'preparation', step))
+        self.board('goal', 'step', 'clear-wait', 'preparation', step, '--outside')
+        self.board('goal', 'step', 'complete', 'preparation', step)
+        started = self.board('start', 'work', '--next', 'Ship')['item']
+        self.assertEqual(started['status'], 'in_progress')
+        self.assertEqual(started['starts_after'][0], {'kind': 'step', 'goal_id': 'preparation', 'step_id': step})
+
+    def test_heavy_attaches_failed_job_to_the_item_before_notification(self):
+        self.board('add', 'Verify the guide', '--deliverable', 'work')
+        env = {**self.env, 'HEAVY_SCHEDULER': '', 'HEAVY_LOG_DIR': str(self.base/'heavy-logs')}
+        process = self.run_cmd(CLI, 'heavy', 'unit-test', '--background', '--notify', 'lead-full',
+                               '--deliverable', 'work', '--label', 'Documentation tests',
+                               '--', sys.executable, '-c', 'raise SystemExit(4)', env=env)
+        identifier = json.loads(process.stdout)['notification']
+        self.wait_for_sends(1)
+        stored, = self.board('show', 'work')['item']['jobs']
+        self.assertEqual(stored['notification_id'], identifier)
+        self.assertEqual(stored['label'], 'Documentation tests')
+        self.assertEqual(stored['status'], 'failed')
+        self.assertEqual(stored['exit_code'], 4)
+        self.assertNotIn('log', stored)
+        blocked = self.board('block', 'work', '--wait-kind', 'job', '--job', identifier, '--reason', 'Tests must pass')
+        self.assertEqual(blocked['item']['blockers'][0]['job_id'], identifier)
+
     def test_next_check_uses_material_update_time_and_explicit_references(self):
         self.board('add', 'Work', '--deliverable', 'work', '--next', 'Update the guide')
         path = self.state_file()

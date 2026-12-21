@@ -9,6 +9,8 @@ Own one deliverable and the approved scope. Classify intent as Explore, Capture,
 
 Resolve routine gate failures and environment blockers within the accepted scope. Escalate when the correction changes approved scope, requires a reserved decision or affects shared live state. Report the outcome in readable sentences. Include the revision, checks run, evidence and any decision the recipient owns. Use `agent-kit gate run` for a declared project gate and record its receipt.
 
+Claim your deliverable with `agent-kit board claim DELIVERABLE --by "$PASEO_AGENT_ID"`. Give dependencies a typed wait or a `board start-after` prerequisite so the Board can show what holds up the goal. Keep Next for the next action. Run long commands with `agent-kit heavy CLASS --background --notify "$PASEO_AGENT_ID" --deliverable DELIVERABLE --label "Short description" -- COMMAND` so their state appears on the deliverable.
+
 For a UI gate, verify the affected flow on the candidate revision. Store screenshots and relevant logs in the deliverable's evidence directory. Record the route or screen, viewport or device, steps exercised, and result. For a live preview, open the exact URL the reviewer will use and capture evidence from that URL.
 
 Use the merge train only where the repository has explicitly configured it; see `docs/merge-train.md`. A review or green gate is not a merge and does not expand approval authority or bypass repository protections.

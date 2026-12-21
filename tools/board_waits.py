@@ -5,7 +5,8 @@ from uuid import uuid4
 from . import board_outside
 
 DEFAULT_CHECK_IN = 24 * 60 * 60
-LABELS = {'ci': 'CI', 'time': 'time', 'dependency': 'dependency', 'legacy': 'a blocker review'}
+LABELS = {'ci': 'CI', 'time': 'time', 'dependency': 'dependency', 'job': 'background job',
+          'legacy': 'a blocker review'}
 
 
 def deadline(since, seconds):
@@ -17,8 +18,8 @@ def new_blocker(args, stamp):
     interval = args.check_in or DEFAULT_CHECK_IN
     blocker = {'id': uuid4().hex, 'text': args.text, 'severity': args.severity, 'since': stamp,
                'kind': kind, 'interval_seconds': interval, 'next_check_in_at': deadline(stamp, interval)}
-    for field in ('watcher', 'depends_on', 'pr_number'):
-        if value := getattr(args, field):
+    for field in ('watcher', 'depends_on', 'pr_number', 'ci_run_id', 'job_id', 'until_at'):
+        if value := getattr(args, field, None):
             blocker[field] = value
     if args.check_in is None:
         blocker['default_check_in'] = True
@@ -27,9 +28,9 @@ def new_blocker(args, stamp):
 
 def blocker_key(blocker):
     kind = blocker.get('kind', 'legacy')
-    dependency = blocker.get('depends_on')
-    pr = blocker.get('pr_number')
-    return kind, dependency, pr, None if dependency or pr else blocker['text']
+    targets = tuple((name, blocker[name]) for name in ('depends_on', 'pr_number', 'ci_run_id', 'job_id')
+                    if blocker.get(name))
+    return kind, targets or blocker['text']
 
 
 def record_blocker(blockers, args, stamp):
@@ -38,6 +39,8 @@ def record_blocker(blockers, args, stamp):
     for index, previous in enumerate(blockers):
         if not previous.get('resolved_at') and blocker_key(previous) == key:
             renewed['since'] = previous['since']
+            if previous.get('until_at'):
+                renewed.setdefault('until_at', previous['until_at'])
             if 'id' in previous:
                 renewed['id'] = previous['id']
             blockers[index] = renewed
@@ -56,7 +59,24 @@ def blocker_subject(blocker):
         return deliverable
     if number := blocker.get('pr_number'):
         return f'PR #{number}'
+    if run := blocker.get('ci_run_id'):
+        return f'CI run #{run}'
+    if blocker.get('until_at'):
+        return blocker['until_at']
     return LABELS.get(blocker.get('kind'), LABELS['legacy'])
+
+
+def blocker_satisfied(blocker, items, timestamp):
+    if blocker.get('resolved_at'):
+        return False
+    if dependency := blocker.get('depends_on'):
+        return items.get(dependency, {}).get('status') == 'done'
+    if ready_at := board_outside.date(blocker.get('until_at')):
+        return timestamp >= ready_at
+    if job_id := blocker.get('job_id'):
+        return any(job.get('notification_id') == job_id and job['status'] == 'passed'
+                   for item in items.values() for job in item['jobs'])
+    return False
 
 
 def owner_check_in(item):
@@ -100,24 +120,6 @@ def block_reasons(blockers):
     return [{'kind': row.get('kind', 'legacy'), 'subject': blocker_subject(row),
              'since': row['since'], 'next_check_in_at': blocker_check_in(row)}
             for row in blockers if not row.get('resolved_at') and board_outside.date(row.get('since'))]
-
-
-def check_dependency(items, deliverable, target):
-    if target not in items:
-        raise ValueError('dependency must name a deliverable on this board')
-    pending = [target]
-    visited = set()
-    while pending:
-        dependency = pending.pop()
-        if dependency == deliverable:
-            raise ValueError('same-board dependencies cannot form a cycle')
-        if dependency not in items or dependency in visited:
-            continue
-        visited.add(dependency)
-        row = items[dependency]
-        if row['status'] != 'done':
-            pending.extend(blocker['depends_on'] for blocker in row['blockers']
-                           if blocker.get('depends_on') and not blocker.get('resolved_at'))
 
 
 def ownership_issue(item, activities):

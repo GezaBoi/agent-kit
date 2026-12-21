@@ -235,7 +235,7 @@ def waiting_on_owner(item, timestamp):
         for question in item['questions'])
 
 
-def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merged):
+def update_for_check_in(directory, repo, path, deliverable, kind, seen, remote_satisfied):
     root, common = path
     timestamp = store.now()
     stamp = store.iso(timestamp)
@@ -244,8 +244,8 @@ def update_for_check_in(directory, repo, path, deliverable, kind, seen, pr_merge
         row = reminder_row(item, kind, seen)
         if row is None:
             return None
-        target = data['items'].get(row.get('depends_on'))
-        completed = (target and target['status'] == 'done') or pr_merged
+        completed = kind == 'blocker' and (remote_satisfied or
+                                           board_waits.blocker_satisfied(row, data['items'], timestamp))
         due = board_waits.check_in_at(row, item)
         if completed and not row.get('resolved_at'):
             row['resolved_at'] = stamp
@@ -348,21 +348,23 @@ def release_digest(directory, repo, path, rows):
                 del question['_digest_for']
 
 
-def poll_pr_dependency(directory, repo, path, data):
-    pending = sorted((item['deliverable'], row['id'], row['pr_number'])
-                     for item in data['items'].values() for _, row in board_waits.pending(item)
-                     if row.get('kind') == 'dependency' and row.get('id')
-                     and row.get('pr_number') and not row.get('resolved_at'))
+def poll_remote_blocker(directory, repo, path, data):
+    pending = sorted((item['deliverable'], row['id'], row.get('pr_number'), row.get('ci_run_id'))
+                     for item in data['items'].values() for kind, row in board_waits.pending(item)
+                     if kind == 'blocker' and row.get('id') and (row.get('pr_number') or row.get('ci_run_id'))
+                     and not row.get('resolved_at'))
     if not pending:
         return None
     position = data.get('_pr_dependency_cursor')
     cursor = (position['deliverable'], position['id']) if isinstance(position, dict) else ()
-    deliverable, identifier, number = next((entry for entry in pending if entry[:2] > cursor), pending[0])
+    deliverable, identifier, pr_number, run_id = next((entry for entry in pending if entry[:2] > cursor), pending[0])
     root, common = path
     with store.transaction(directory, repo, root, common, preserve_repository=True) as saved:
         saved['_pr_dependency_cursor'] = {'deliverable': deliverable, 'id': identifier}
     prs = board_lint.PullRequests(root, repo['repository_key'])
-    if prs.get(None, number)[1] == 'MERGED':
+    if pr_number and prs.get(None, pr_number)[1] == 'MERGED':
+        return deliverable, identifier
+    if run_id and (run := prs.workflow_run(run_id)) and run.get('conclusion') == 'success':
         return deliverable, identifier
     return None
 
@@ -412,7 +414,7 @@ def deliver_due(directory):
                 zone = ZoneInfo(project.get('owner_timezone', timezone))
             except (OSError, ValueError, AttributeError, ZoneInfoNotFoundError, TypeError):
                 pass
-        merged_dependency = poll_pr_dependency(directory, repo, (root, common), data)
+        remote_blocker = poll_remote_blocker(directory, repo, (root, common), data)
         fallback = cache(lambda exclude=None: project_orchestrator(repo, inspect, exclude=exclude))
         owners = [item.get('owner') for item in data['items'].values()]
         watchers = [row.get('watcher') for item in data['items'].values() for row in item['blockers']]
@@ -436,9 +438,8 @@ def deliver_due(directory):
                                            recipient or fallback(owner), activities)
             for kind, row in board_waits.pending(item):
                 due = board_waits.check_in_at(row, item)
-                target = data['items'].get(row.get('depends_on'))
-                completed = target and target['status'] == 'done' and not row.get('resolved_at')
-                merged = merged_dependency == (deliverable, row.get('id'))
+                completed = kind == 'blocker' and board_waits.blocker_satisfied(row, data['items'], timestamp)
+                merged = remote_blocker == (deliverable, row.get('id'))
                 if completed or merged or (due and timestamp >= due):
                     check_ins += deliver_check_in(directory, repo, (root, common), deliverable, kind, row, merged, route)
             if not days or (hours and not zone) or quiet(timestamp, hours, zone):

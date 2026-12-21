@@ -50,6 +50,16 @@ class PullRequests:
     def get(self, repository, number):
         if self.deadline is not None and monotonic() >= self.deadline:
             return repository, None
+        self.verify()
+        repository = repository or self.origin
+        key = repository, number
+        if key not in self.cache:
+            self.cache[key] = self.lookup(repository, number)
+            if self.cache[key] is None:
+                self.unavailable += 1
+        return repository, self.cache[key]
+
+    def verify(self):
         if self.verified is None:
             self.verified = self.cwd.is_absolute() and store.same_repository(
                 self.cwd, self.repository_key, deadline=self.deadline)
@@ -64,13 +74,6 @@ class PullRequests:
                     self.origin = 'github.com/' + match[1].removesuffix('.git').lower()
             if self.deadline is None:
                 self.deadline = monotonic() + 6
-        repository = repository or self.origin
-        key = repository, number
-        if key not in self.cache:
-            self.cache[key] = self.lookup(repository, number)
-            if self.cache[key] is None:
-                self.unavailable += 1
-        return repository, self.cache[key]
 
     def lookup(self, repository, number):
         remaining = self.deadline - monotonic()
@@ -86,6 +89,26 @@ class PullRequests:
                 data = json.loads(result.stdout)
                 if isinstance(data, dict) and data.get('state') in ('OPEN', 'MERGED', 'CLOSED'):
                     return data['state']
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def workflow_run(self, number):
+        if self.deadline is not None and monotonic() >= self.deadline:
+            return None
+        self.verify()
+        remaining = self.deadline - monotonic()
+        if not self.origin or remaining <= 0:
+            return None
+        try:
+            result = subprocess.run(['gh', 'run', 'view', str(number), '--repo', self.origin,
+                                     '--json', 'databaseId,status,conclusion'],
+                                    cwd=self.cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, timeout=min(3, remaining))
+            if result.returncode == 0:
+                row = json.loads(result.stdout)
+                if isinstance(row, dict) and row.get('databaseId') == number and isinstance(row.get('status'), str):
+                    return row
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         return None

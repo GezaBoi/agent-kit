@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, board_waits, preview
-from . import board_export, board_question_context, board_server, board_server_answer
+from . import board_dependencies, board_export, board_question_context, board_server, board_server_answer
 from . import board_store as store
 from .agent_liveness import paseo_json, read_agent_activity
 from . import design_enrollment, reserved_actions
@@ -245,6 +245,78 @@ def next_release(value):
     if not re.fullmatch(r'v?' + board_stale.VERSION, value):
         raise argparse.ArgumentTypeError('expected a release version such as v1.2.3')
     return 'v' + value.removeprefix('v')
+
+
+def prerequisite_step(value):
+    goal, separator, step = value.partition('/')
+    if not separator:
+        raise argparse.ArgumentTypeError('expected GOAL_ID/STEP_ID')
+    return {'kind': 'step', 'goal_id': slug(goal), 'step_id': slug(step)}
+
+
+def prerequisite_options(command):
+    command.add_argument('--item', dest='prerequisite_items', type=slug, action='append', default=[])
+    command.add_argument('--step', dest='prerequisite_steps', type=prerequisite_step, action='append', default=[])
+    command.add_argument('--date', dest='prerequisite_dates', action='append', default=[],
+                         metavar='DATE', help='owner-local YYYY-MM-DD or YYYY-MM-DDTHH:MM')
+    command.add_argument('--clear', action='store_true', help='remove recorded starts-after references')
+
+
+def prerequisites(args, root, common):
+    if args.clear:
+        if args.prerequisite_items or args.prerequisite_steps or args.prerequisite_dates:
+            raise ValueError('--clear cannot be combined with a starts-after reference')
+        return []
+    references = [{'kind': 'item', 'deliverable': item} for item in args.prerequisite_items]
+    references.extend(args.prerequisite_steps)
+    references.extend({'kind': 'date', 'at': store.not_before_fields(value, root, common)['not_before']}
+                      for value in args.prerequisite_dates)
+    if not references:
+        raise ValueError('supply --item, --step, --date or --clear')
+    return references
+
+
+def blocker_options(command):
+    main_text(command, '--reason', '--text', dest='text')
+    command.add_argument('--severity', type=nonempty, default='normal')
+    command.add_argument('--wait-kind', choices=('ci', 'time', 'dependency', 'job'))
+    command.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
+    command.add_argument('--watcher', type=nonempty, metavar='AGENT_ID')
+    reference = command.add_mutually_exclusive_group()
+    reference.add_argument('--depends-on', type=slug, metavar='DELIVERABLE')
+    reference.add_argument('--pr', dest='pr_number', type=positive_int, metavar='N')
+    reference.add_argument('--run-id', dest='ci_run_id', type=positive_int, metavar='N')
+    reference.add_argument('--job', dest='job_id', metavar='NOTIFICATION_ID')
+    reference.add_argument('--until', help='owner-local YYYY-MM-DD or YYYY-MM-DDTHH:MM')
+    command.set_defaults(_blocker_parser=command)
+
+
+def prepare_blocker(args, root, common, repository):
+    args.until_at = store.not_before_fields(args.until, root, common)['not_before'] if args.until else None
+    if args.ci_run_id and not board_lint.PullRequests(root, repository['repository_key']).workflow_run(args.ci_run_id):
+        raise ValueError('could not verify the CI run on this repository’s origin')
+
+
+def require_blocker_target(data, args, source, dependencies=None):
+    if args.depends_on:
+        if args.depends_on not in data['items']:
+            raise ValueError('dependency must name a deliverable on this board')
+        dependencies = dependencies or board_dependencies.Dependencies(data)
+        dependencies.reject_cycles(source, [{'kind': 'item', 'deliverable': args.depends_on}])
+    if args.job_id and not any(job.get('notification_id') == args.job_id
+                               for item in data['items'].values() for job in item['jobs']):
+        raise ValueError('job wait requires an attached heavy job on this board')
+
+
+def set_starts_after(item, args, stamp, by):
+    require_active(item)
+    args.dependencies.set_starts_after(('item', item['deliverable']), args.prerequisites)
+    return ('Updated start prerequisites' if args.prerequisites else 'Cleared start prerequisites'), {}
+
+
+def require_prerequisites(dependencies, row, timestamp):
+    if outstanding := list(dependencies.unmet(row, timestamp)):
+        raise ValueError('starts after '+', '.join(outstanding))
 
 
 def block(item, args, stamp, by):
@@ -1102,16 +1174,9 @@ def parser():
         reference = next_action.add_mutually_exclusive_group()
         reference.add_argument('--next-question', type=question_reference, metavar='QUESTION_ID')
         reference.add_argument('--next-release', type=next_release, metavar='VERSION')
+    prerequisite_options(mutation('start-after', set_starts_after))
     blocker = mutation('block', block)
-    main_text(blocker, '--reason', '--text', dest='text')
-    blocker.add_argument('--severity', type=nonempty, default='normal')
-    blocker.add_argument('--wait-kind', choices=('ci', 'time', 'dependency'))
-    blocker.add_argument('--check-in', type=board_outside.interval, metavar='INTERVAL')
-    blocker.add_argument('--watcher', type=nonempty, metavar='AGENT_ID')
-    dependency = blocker.add_mutually_exclusive_group()
-    dependency.add_argument('--depends-on', type=slug, metavar='DELIVERABLE')
-    dependency.add_argument('--pr', dest='pr_number', type=positive_int, metavar='N')
-    blocker.set_defaults(_blocker_parser=blocker)
+    blocker_options(blocker)
     supersession = blocker.add_mutually_exclusive_group()
     supersession.add_argument('--superseded-by', type=slug, metavar='DELIVERABLE')
     supersession.add_argument('--superseded-by-question', type=question_reference, metavar='QUESTION_ID')
@@ -1193,6 +1258,22 @@ def parser():
     goal_command('unlink', steps).add_argument('step_id', type=slug)
     goal_command('complete', steps).add_argument('step_id', type=slug)
     goal_command('remove', steps).add_argument('step_id', type=slug)
+    step_start_after = goal_command('start-after', steps)
+    step_start_after.add_argument('step_id', type=slug)
+    prerequisite_options(step_start_after)
+    step_block = goal_command('block', steps)
+    step_block.add_argument('step_id', type=slug)
+    blocker_options(step_block)
+    step_wait = goal_command('waiting', steps)
+    step_wait.add_argument('step_id', type=slug)
+    step_wait.add_argument('--waiting-on', type=one_line, required=True, metavar='PERSON')
+    step_wait.add_argument('--check-in', type=board_outside.interval, required=True, metavar='INTERVAL')
+    main_text(step_wait, '--reason')
+    step_clear = goal_command('clear-wait', steps)
+    step_clear.add_argument('step_id', type=slug)
+    clear = step_clear.add_mutually_exclusive_group(required=True)
+    clear.add_argument('--outside', action='store_true')
+    clear.add_argument('--blocker', dest='blocker_id', metavar='ID')
     goal_command('attach').add_argument('deliverable', type=slug)
     main_text(goal_command('park'), '--reason', convert=one_line)
     goal_command('reopen')
@@ -1525,19 +1606,52 @@ def change_goal(data, args, repo, stamp):
         args.changed_step = step
         goal = next(member for member in members if step in member['steps'])
         require_open_goal(goal)
+        if args.step in ('start-after', 'block', 'remove', 'link', 'unlink', 'complete'):
+            dependencies = board_dependencies.Dependencies(data)
+        if args.step == 'remove' or (args.step in ('link', 'unlink')
+                                    and step.get('deliverable') != getattr(args, 'deliverable', None)):
+            if dependencies.required_by(goal['id'], step['id']):
+                raise ValueError('the step is a start prerequisite; clear its incoming references first')
         if args.step == 'remove':
             goal['steps'].remove(step)
         elif args.step == 'link':
             if step.get('deliverable') == args.deliverable:
                 return identifier
+            if step.get('starts_after') or step.get('outside_wait') or any(
+                    not blocker.get('resolved_at') for blocker in step.get('blockers', [])):
+                raise ValueError('clear the step’s own waits and start prerequisites before linking')
             link_step(step, args.deliverable, items)
         elif args.step == 'unlink':
             if 'deliverable' not in step:
                 return identifier
             del step['deliverable']
+        elif args.step == 'start-after':
+            if 'deliverable' in step:
+                raise ValueError('linked steps inherit start prerequisites from the deliverable')
+            dependencies.set_starts_after(('step', *dependencies.step_key(goal['id'], step['id'])),
+                                          args.prerequisites)
+        elif args.step in ('block', 'waiting', 'clear-wait'):
+            if 'deliverable' in step:
+                raise ValueError('linked steps inherit waits from the deliverable')
+            if args.step == 'block':
+                require_blocker_target(data, args, ('step', *dependencies.step_key(goal['id'], step['id'])), dependencies)
+                board_waits.record_blocker(step.setdefault('blockers', []), args, stamp)
+            elif args.step == 'waiting':
+                board_outside.start(step, args.waiting_on, args.check_in, args.reason, stamp, repo['repository_key'])
+            elif args.outside:
+                step.pop('outside_wait', None)
+            else:
+                find(step.get('blockers', []), args.blocker_id, 'blocker')['resolved_at'] = stamp
         elif 'deliverable' in step:
             raise ValueError('linked step completion follows the deliverable; unlink it to complete it manually')
         elif step['completed_at'] is None:
+            timestamp = datetime.fromisoformat(stamp)
+            require_prerequisites(dependencies, step, timestamp)
+            if board_outside.active(step) or any(
+                    not blocker.get('resolved_at') and
+                    not board_waits.blocker_satisfied(blocker, data['items'], timestamp)
+                    for blocker in step.get('blockers', [])):
+                raise ValueError('the step still has an unresolved wait')
             step['completed_at'] = stamp
         else:
             return identifier
@@ -1546,6 +1660,10 @@ def change_goal(data, args, repo, stamp):
 
 
 def mutate_goal(args, directory, root, common, repo):
+    if args.goal == 'step' and args.step == 'start-after':
+        args.prerequisites = prerequisites(args, root, common)
+    if args.goal == 'step' and args.step == 'block':
+        prepare_blocker(args, root, common, repo)
     with store.transaction(directory, repo, root, common) as data:
         timestamp = store.now()
         identifier = change_goal(data, args, data['repository'], store.iso(timestamp))
@@ -1737,6 +1855,10 @@ def mutate(args, directory, root, common, repo):
             raise ValueError('could not read question context JSON from stdin') from None
     if args.verb == 'ask':
         args.question_routing = question_routing(args, directory, repo['repository_key'])
+    if args.verb == 'start-after':
+        args.prerequisites = prerequisites(args, root, common)
+    if args.verb == 'block':
+        prepare_blocker(args, root, common, repo)
     if args.verb == 'delivery':
         with store.transaction(directory, repo, root, common, preserve_repository=True) as data:
             item = locate(data['items'], args.deliverable)
@@ -1817,9 +1939,12 @@ def mutate(args, directory, root, common, repo):
             goal = data['goals'].get(store.goal_id(item))
             if goal is None:
                 raise ValueError('deliverable has no saved goal; use board goal attach first')
+            if args.verb == 'start-after':
+                args.dependencies = board_dependencies.Dependencies(data)
+            if args.verb == 'start' and item.get('starts_after'):
+                require_prerequisites(board_dependencies.Dependencies(data), item, datetime.fromisoformat(stamp))
             if args.verb == 'block':
-                if args.depends_on:
-                    board_waits.check_dependency(items, deliverable, args.depends_on)
+                require_blocker_target(data, args, ('item', deliverable))
                 if args.superseded_by:
                     replacement = locate(items, args.superseded_by)
                     if replacement is item:
@@ -2118,7 +2243,13 @@ def parse_cli(argv):
             blocker_parser.error('use --wait-kind dependency with --depends-on DELIVERABLE or --pr N')
         if args.watcher and (args.wait_kind != 'ci' or not agent_id(args.watcher)):
             blocker_parser.error('--watcher requires --wait-kind ci and a valid agent ID')
-        if (args.superseded_by or args.superseded_by_question) and (args.wait_kind or args.check_in):
+        if args.ci_run_id and args.wait_kind != 'ci':
+            blocker_parser.error('--run-id requires --wait-kind ci')
+        if args.until and args.wait_kind != 'time':
+            blocker_parser.error('--until requires --wait-kind time')
+        if (args.job_id is not None) != (args.wait_kind == 'job') or (args.job_id and not re.fullmatch('[a-f0-9]{32}', args.job_id)):
+            blocker_parser.error('use --wait-kind job with an attached --job notification ID')
+        if (getattr(args, 'superseded_by', None) or getattr(args, 'superseded_by_question', None)) and (args.wait_kind or args.check_in):
             blocker_parser.error('supersession closes the item and takes no wait kind or check-in')
     if args.verb == 'answer':
         if args.also and args.payload_stdin:

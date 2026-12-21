@@ -65,7 +65,7 @@ def start(row, person, seconds, reason, stamp, repository_key):
         row['outside_wait']['last_check_in'] = previous['last_check_in']
     if legacy:
         row['outside_wait']['legacy_person'] = True
-    if 'id' in row:
+    if 'asked_by' in row:
         row['recipient_identity'] = {'kind': 'outside', 'name': person}
     for field in ('not_before', 'not_before_input'):
         row.pop(field, None)

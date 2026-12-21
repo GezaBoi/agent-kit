@@ -970,8 +970,21 @@ def combined_goal(members, items=()):
 def project_steps(steps, items):
     done_at = {item['deliverable']: item.get('done_at') or item['updated_at']
                for item in items if item['status'] == 'done'}
-    return [{**step, 'completed_at': done_at.get(step['deliverable'])} if 'deliverable' in step else step.copy()
-            for step in steps]
+    projected = []
+    for saved in steps:
+        step = saved.copy()
+        if 'deliverable' in step:
+            step['completed_at'] = done_at.get(step['deliverable'])
+        if 'blockers' in step:
+            step['blockers'] = [row for row in step['blockers'] if not row.get('resolved_at')]
+        if 'outside_wait' in step:
+            wait = board_outside.active(step)
+            if wait and not step['completed_at']:
+                step['outside_wait'] = {key: value for key, value in wait.items() if not key.startswith('_')}
+            else:
+                step.pop('outside_wait')
+        projected.append(step)
+    return projected
 
 
 def goal_done_at(goal, items, steps):
