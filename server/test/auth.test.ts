@@ -20,9 +20,11 @@ const boardURL = '/orgs/org-alpha/projects/project-beta/boards/machine-alpha';
 const cookies = (value: string | string[] | undefined) => Array.isArray(value) ? value : [value ?? ''];
 const client = { id: 'fixture-client', secret: 'fixture-client-secret' };
 
-async function authorize(app: FastifyInstance, provider: string, subject: string, invite?: string, failure?: 'pkce' | 'nonce' | 'signature') {
+async function authorize(app: FastifyInstance, provider: string, subject: string, invite?: string,
+  failure?: 'pkce' | 'nonce' | 'signature', returnTo?: string) {
+  const query = returnTo ? '?' + new URLSearchParams({ returnTo }) : '';
   const start = await app.inject({
-    method: invite ? 'POST' : 'GET', url: '/auth/' + provider + '/start',
+    method: invite ? 'POST' : 'GET', url: '/auth/' + provider + '/start' + query,
     headers: { origin }, ...(invite ? { payload: { invite } } : {}),
   });
   assert.equal(start.statusCode, 303, start.body);
@@ -78,6 +80,7 @@ test('OIDC and GitHub verify provider identity, enroll closed, and protect sessi
   const firstOwner = await authorize(app, 'oidc', 'fixture-owner');
   const signedIn = await callback(app, firstOwner);
   assert.equal(signedIn.statusCode, 303, signedIn.body);
+  assert.equal(signedIn.headers.location, '/mirrors');
   assert.equal((await callback(app, firstOwner)).statusCode, 403);
   const ownerCookie = sessionCookie(signedIn.headers);
   const owner = (await app.inject({ url: '/session', headers: { cookie: ownerCookie } })).json();
@@ -126,7 +129,19 @@ test('OIDC and GitHub verify provider identity, enroll closed, and protect sessi
   now += inviteLifetime + 1;
   assert.equal((await callback(app, await authorize(app, 'github', '92345', expired.invite))).statusCode, 403);
   assert.equal((await app.inject({ url: '/session', headers: { cookie: ownerCookie } })).statusCode, 401);
-  const newOwner = await callback(app, await authorize(app, 'oidc', 'fixture-owner'));
+  const questionPath = '/mirrors/project-beta/machine-alpha/questions/deliverable-beta/q-1';
+  const expiredCard = await app.inject({ url: questionPath, headers: { cookie: ownerCookie } });
+  assert.equal(expiredCard.statusCode, 303);
+  const resume = new URL(String(expiredCard.headers.location), origin);
+  assert.equal(resume.searchParams.get('returnTo'), questionPath);
+  const signInScreen = await app.inject({ url: resume.pathname + resume.search });
+  assert.match(signInScreen.body, /returnTo=%2Fmirrors%2Fproject-beta%2Fmachine-alpha%2Fquestions%2Fdeliverable-beta%2Fq-1/);
+  const remote = await callback(app,
+    await authorize(app, 'oidc', 'fixture-owner', undefined, undefined, '//example.test/mirrors'));
+  assert.equal(remote.headers.location, '/mirrors');
+  const newOwner = await callback(app,
+    await authorize(app, 'oidc', 'fixture-owner', undefined, undefined, questionPath));
+  assert.equal(newOwner.headers.location, questionPath);
   const fresh = sessionCookie(newOwner.headers);
   const data = (await app.inject({ url: '/session', headers: { cookie: fresh } })).json();
   assert.equal((await app.inject({

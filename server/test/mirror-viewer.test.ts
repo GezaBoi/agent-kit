@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createApp } from '../src/app.ts';
+import { object } from '../src/contract.ts';
 import { createAuth } from '../src/auth.ts';
 import type { Provider } from '../src/providers.ts';
 import { fixture } from './fixture.ts';
@@ -46,8 +47,16 @@ for (const backend of backends) {
         headers: { ...bearer, 'content-type': 'application/vnd.agent-kit.mockup+json' }, payload: bundle });
       assert.equal(staged.statusCode, 201, staged.body);
       const { hash } = staged.json();
+      const board = fixture('kit');
+      assert.ok(object(board.items));
+      const item = board.items['deliverable-beta'];
+      assert.ok(object(item) && Array.isArray(item.questions) && object(item.questions[0]));
+      item.questions[0].requester_identity = { kind: 'person', id: person.id };
+      item.questions[0].answer = null;
+      item.questions[0].choices = ['CSV', 'JSON'];
+      item.questions[0].choice_details = [{ requires_note: true }, {}];
       const pushed = await app.inject({ method: 'PUT', url: api, headers: bearer, payload: {
-        revision: 0, board: fixture('kit'), machine: 'machine-alpha',
+        revision: 0, board, machine: 'machine-alpha', routingVersion: 2, sourcePerson: person.id,
         attachments: [{ deliverable: 'deliverable-beta', question: 'q-1', hash }],
       } });
       assert.equal(pushed.statusCode, 200, pushed.body);
@@ -60,21 +69,29 @@ for (const backend of backends) {
         const result = once(browser, 'exit');
         browser.stdin.end(JSON.stringify({ fixtureServer, dashboard: origin.origin, viewer: viewer.origin, wrapper, token, mode }));
         assert.deepEqual(await result, [0, null]);
-        const feedback = await store.mirrorEvents.read({ ...scope, source }, grant.token, 0);
-        assert.equal(feedback.length, 2);
-        for (const [index, viewport] of [[0, 390], [1, 1280]]) {
-          const entry = feedback[index];
-          assert.ok(entry.status === 'pending' && 'feedback' in entry && entry.feedback);
+        const feedback = (await store.mirrorEvents.inbox(scope.org, person.id)).entries;
+        assert.equal(feedback.length, 4);
+        assert.deepEqual(await store.mirrorEvents.read({ ...scope, source }, grant.token, 0, 2), []);
+        for (const viewport of [390, 1280]) {
+          assert.ok(feedback.some(entry => entry.intent === 'input' &&
+            entry.feedback?.comment === 'Keep my private draft at ' + viewport));
+          const entry = feedback.find(row => row.feedback?.comment === 'Align the heading at ' + viewport);
+          assert.ok(entry?.intent === 'input' && entry.feedback);
           assert.equal(entry.feedback.comment, 'Align the heading at ' + viewport);
-          const [pin] = entry.feedback.pins;
+          assert.equal(entry.feedback.pins.length, 2);
+          const [pin, moved] = entry.feedback.pins;
           assert.equal(pin.attachment_hash, hash);
           assert.equal(pin.screen, 'main');
           assert.ok(Math.abs(pin.x - 0.5) < 0.01 && Math.abs(pin.y - 0.5) < 0.01);
           assert.match(pin.element_path, /main/);
+          assert.ok(Math.abs(moved.x - 0.65) < 0.01 && Math.abs(moved.y - 0.55) < 0.01);
+          assert.equal(moved.attachment_hash, hash);
         }
       }
       const member = { cookie: '__Host-agent-kit-session=' + token, host: origin.host };
-      assert.equal((await app.inject({ url: wrapper })).statusCode, 404);
+      const signedOut = await app.inject({ url: wrapper });
+      assert.equal(signedOut.statusCode, 303);
+      assert.equal(new URL(String(signedOut.headers.location), origin).searchParams.get('returnTo'), wrapper);
       assert.equal((await app.inject({ url: wrapper, headers: { ...member, 'sec-fetch-site': 'cross-site' } })).statusCode, 404);
       const page = await app.inject({ url: wrapper, headers: member });
       assert.equal(page.statusCode, 200, page.body);

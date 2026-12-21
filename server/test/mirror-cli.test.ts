@@ -5,7 +5,9 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { createApp } from '../src/app.ts';
 import { createAuth } from '../src/auth.ts';
+import { object } from '../src/contract.ts';
 import type { BoardStore } from '../src/database.ts';
+import { questionDisplayVersion } from '../src/mirror-events.ts';
 import type { Provider } from '../src/providers.ts';
 import { fixture } from './fixture.ts';
 import { backends, openTestStore } from './storage.ts';
@@ -16,7 +18,7 @@ async function start(store: BoardStore, project: string) {
   const scope = { org: 'org-alpha', project };
   const person = await store.createOrganization(scope.org, 'owner');
   await store.createProject(scope, person, person);
-  const grant = await store.mirrorGrants.issue(scope.org, person, 'fixture CLI', [project]);
+  const grant = await store.mirrorGrants.issue(scope.org, person, 'fixture CLI', [project], true);
   const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, {
     scope, origin: new URL('https://board.example.test'), firstProvider: actor.provider, firstSubject: actor.subject,
     trustProxy: [],
@@ -26,7 +28,7 @@ async function start(store: BoardStore, project: string) {
 }
 
 for (const backend of backends) {
-  test(backend + ': CLI binds two projects to different origins and refuses stale revisions and revoked grants',
+  test(backend + ': CLI isolates server links, preserves a winning local answer and refuses stale or revoked pushes',
     { timeout: 60000 }, async t => {
       const firstStore = await openTestStore(t, backend);
       const secondStore = await openTestStore(t, backend);
@@ -42,7 +44,7 @@ for (const backend of backends) {
       t.after(() => { if (driver.exitCode === null) driver.kill(); });
       const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
       const config = [first, second].map(({ origin, scope, grant }) => ({ origin, project: scope.project, token: grant.token }));
-      driver.stdin.write(JSON.stringify(config) + '\n');
+      driver.stdin.write(JSON.stringify([{ ...config[0], person: first.person }, config[1]]) + '\n');
       try {
         const { value } = await lines.next();
         assert.ok(value, failure);
@@ -59,9 +61,27 @@ for (const backend of backends) {
         assert.doesNotMatch(JSON.stringify(bRead.board), /Changed in first project/);
         await assert.rejects(firstStore.mirrors.read(a, { token: second.grant.token }), /invalid_token/);
         await assert.rejects(secondStore.mirrors.read(b, { token: first.grant.token }), /invalid_token/);
-        await secondStore.mirrors.push(b, second.grant.token, { board: fixture(), machine: 'machine-beta', revision: 1 });
+        const competingSnapshot = { board: fixture(), machine: 'machine-beta', revision: 1 };
+        await assert.rejects(secondStore.mirrors.push(b, second.grant.token, competingSnapshot), /forbidden/);
+        await secondStore.mirrors.push(b, second.grant.token, { ...competingSnapshot, routingVersion: 2 });
         driver.stdin.write('conflict\n');
         assert.equal((await lines.next()).value, 'ok', failure);
+
+        assert.ok(object(aRead.board) && object(aRead.board.items) && object(aRead.board.items.work));
+        const questions = aRead.board.items.work.questions;
+        assert.ok(Array.isArray(questions));
+        const question = questions.find(row => object(row) && row.id === 'race');
+        assert.ok(object(question));
+        const reply = await firstStore.mirrorEvents.submit(a, first.person, 'work', 'race', 'Server choice', null, false,
+          { comment: 'Keep this advisory note' }, questionDisplayVersion(question));
+        assert.ok(reply.sequence && reply.inputId);
+        driver.stdin.write('answer-race\n');
+        assert.equal((await lines.next()).value, 'ok', failure);
+        const results = await firstStore.mirrorEvents.status(a, first.person);
+        assert.equal(results.statuses.find(row => Number(row.sequence) === reply.sequence)?.status, 'answered_locally');
+        const inbox = await firstStore.mirrorEvents.inbox(a.org, first.person);
+        assert.equal(inbox.entries.find(entry => entry.id === reply.inputId)?.feedback?.comment, 'Keep this advisory note');
+
         await firstStore.mirrorGrants.revoke(first.scope.org, first.person, first.grant.id);
         driver.stdin.end('revoked\n');
         assert.equal((await lines.next()).value, 'ok', failure);

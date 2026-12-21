@@ -15,7 +15,7 @@ type Session = {
 
 export function mirrorEventSessions(
   client: () => Promise<BoardCli>,
-  deliver: (link: MirrorLink, event: MirrorEvent, actor: string) => Promise<Outcome>,
+  deliver: (link: MirrorLink, event: MirrorEvent, actor: string, cli: BoardCli) => Promise<Outcome>,
 ) {
   const sessions = new Map<string, Session>();
   const pending = new Map<string, { again: boolean }>();
@@ -35,7 +35,7 @@ export function mirrorEventSessions(
         const batch = await cli.mirrorEvents(link);
         if (batch.disconnected || !batch.server_person) return;
         for (const event of batch.events) {
-          const outcome = event.status === "pending" ? await deliver(link, event, batch.server_person) : undefined;
+          const outcome = event.status === "pending" ? await deliver(link, event, batch.server_person, cli) : undefined;
           await cli.acknowledgeMirrorEvent(link, event.sequence, outcome);
         }
         if (batch.events.length === 50) job.again = true;

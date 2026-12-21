@@ -4,6 +4,7 @@ import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
+import { activeProjectPerson, personId, routingVersion } from './mirror-routing.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { StoreError } from './store-error.ts';
 
@@ -14,7 +15,10 @@ const sourcePattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 type MirrorScope = Scope & { source: string };
 export type MirrorViewer = { token: string } | { person: string };
-export type MirrorInput = { revision?: unknown; machine?: unknown; board?: unknown; attachments?: unknown };
+export type MirrorInput = {
+  revision?: unknown; machine?: unknown; board?: unknown; attachments?: unknown;
+  routingVersion?: unknown; sourcePerson?: unknown;
+};
 type BoardPolicy = (db: Sql, org: string, board: JsonObject) => Promise<{
   board: JsonObject;
   maskedDeliverables: ReadonlySet<string>;
@@ -112,6 +116,14 @@ export class Mirrors {
       if (old && old.grant_id !== grant) throw new StoreError('forbidden');
       if (old && old.board === null) throw new StoreError('mirror_retired');
       checkRevision(input.revision, Number(old?.revision ?? 0));
+      const version = input.routingVersion ?? 1;
+      const person = personId(input.sourcePerson) ?? null;
+      if ((version !== 1 && version !== routingVersion) || (version === 1 && input.sourcePerson != null) ||
+          (input.sourcePerson != null && !person)) throw new StoreError('invalid_routing');
+      if (old?.routing_version === routingVersion && (version !== routingVersion || old.source_person !== person)) {
+        throw new StoreError('forbidden');
+      }
+      if (person && !await activeProjectPerson(db, scope, person)) throw new StoreError('forbidden');
       const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
       if (!machine || machine.length > 100 || /[\p{Cc}]/u.test(machine)) throw new StoreError('invalid_machine');
 
@@ -132,23 +144,26 @@ export class Mirrors {
       const now = this.#now();
       const lastPushed = new Date(now).toISOString();
       const scopeKeys = keys(scope);
-      const identical = old && old.board === payload && old.machine === machine;
+      const identical = old && old.board === payload && old.machine === machine &&
+        old.routing_version === version && old.source_person === person;
       if (identical && !await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables)) {
         await db.run('UPDATE mirror_sources SET last_pushed = ? WHERE org = ? AND project = ? AND source = ?',
           lastPushed, ...scopeKeys);
-        return { revision: Number(old.revision), lastPushed, records };
+        return { revision: Number(old.revision), lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}) };
       }
       const revision = Number(old?.revision ?? 0) + 1;
       await db.run(`
-        INSERT INTO mirror_sources (org, project, source, grant_id, revision, machine, last_pushed, board)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO mirror_sources (org, project, source, grant_id, revision, machine, last_pushed, board,
+          routing_version, source_person)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (org, project, source) DO UPDATE SET revision = excluded.revision,
-          machine = excluded.machine, last_pushed = excluded.last_pushed, board = excluded.board
-      `, ...scopeKeys, grant, revision, machine, lastPushed, payload);
+          machine = excluded.machine, last_pushed = excluded.last_pushed, board = excluded.board,
+          routing_version = excluded.routing_version, source_person = excluded.source_person
+      `, ...scopeKeys, grant, revision, machine, lastPushed, payload, version, person);
       if (!identical) await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables);
       await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
         ...scopeKeys, revision, 'pushed', records, lastPushed);
-      return { revision, lastPushed, records };
+      return { revision, lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}) };
     });
   }
 
@@ -226,7 +241,7 @@ export class Mirrors {
       checkRevision(expected, revision);
       const scopeKeys = keys(scope);
       await db.run(`
-        UPDATE mirror_sources SET revision = ?, machine = NULL, last_pushed = NULL, board = NULL
+        UPDATE mirror_sources SET revision = ?, machine = NULL, last_pushed = NULL, board = NULL, source_person = NULL
         WHERE org = ? AND project = ? AND source = ?
       `, revision + 1, ...scopeKeys);
       await this.#withdraw(db, scope);

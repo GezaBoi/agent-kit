@@ -1,13 +1,24 @@
 export type BoardLinkPart = { text: string; path?: string; href?: string };
 
-function destination(text: string, url: string): BoardLinkPart {
+export function webDestination(text: string, url: string): BoardLinkPart {
   if (/^https?:\/\//i.test(url) && !/[\s\p{Cc}\\]/u.test(url)) {
     try {
       const parsed = new URL(url);
       if (parsed.hostname && !parsed.username && !parsed.password) return { text, href: url };
     } catch { /* Invalid web URL. */ }
-    return { text };
   }
+  return { text };
+}
+
+// Call only with validated web destinations. URL normalizes numeric host aliases.
+export function isLoopbackBoardUrl(href: string) {
+  const host = new URL(href).hostname.replace(/\.$/, "");
+  return /(?:^|\.)localhost$/i.test(host) || /^127(?:\.\d{1,3}){3}$/.test(host) || host === "0.0.0.0"
+    || host === "[::]" || host === "[::1]" || /^\[::ffff:(?:7f[\da-f]{2}:[\da-f]+|0:0)\]$/i.test(host);
+}
+
+function destination(text: string, url: string): BoardLinkPart {
+  if (/^https?:\/\//i.test(url)) return webDestination(text, url);
   const fileUrl = /^file:\/\/\/(?!\/)/i.test(url);
   const local = (fileUrl ? url.slice(7) : url).split("#", 1)[0].replace(/:\d+(?::\d+)?$/, "");
   if (!fileUrl && (/^[a-z][a-z\d+.-]*:/i.test(local) || local.startsWith("//"))) return { text };
@@ -72,16 +83,55 @@ export function boardCodeAndLinkSpans(value: string) {
   }))];
 }
 
+function bareUrl(candidate: string, quoted: boolean) {
+  let end = candidate.length;
+  const counts = new Map<string, number>();
+  const pairs: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{" };
+  for (const char of candidate) counts.set(char, (counts.get(char) ?? 0) + 1);
+  while (end) {
+    const last = candidate[end - 1];
+    if (/[.,;:!?…]/u.test(last)) end--;
+    else if (quoted && last === "'") {
+      quoted = false;
+      end--;
+    }
+    else if (pairs[last] && (counts.get(last) ?? 0) > (counts.get(pairs[last]) ?? 0)) {
+      counts.set(last, (counts.get(last) ?? 0) - 1);
+      end--;
+    } else break;
+  }
+  return candidate.slice(0, end);
+}
+
 export function parseBoardLinks(value: string): BoardLinkPart[] {
   let end = 0;
+  let code = 0;
+  const spans = codeSpans(value);
   const parts: BoardLinkPart[] = [];
-  for (const match of inlineLinks(value)) {
-    if (match.index > end) parts.push({ text: value.slice(end, match.index) });
+  function appendBareLinks(until: number) {
+    const urls = /(?<![\p{L}\p{N}_/@])https?:\/\/[^\s<>"`“”‘’]+/giu;
+    const start = end;
+    for (const match of value.slice(start, until).matchAll(urls)) {
+      const index = start + match.index;
+      while (spans[code] && spans[code].end <= index) code++;
+      if (spans[code]?.start <= index) continue;
+      const url = bareUrl(match[0], value[index - 1] === "'");
+      const part = webDestination(url, url);
+      if (!part.href) continue;
+      if (index > end) parts.push({ text: value.slice(end, index) });
+      parts.push(part);
+      end = index + url.length;
+    }
+    if (end < until) parts.push({ text: value.slice(end, until) });
+    end = until;
+  }
+  for (const match of inlineLinks(value, spans)) {
+    appendBareLinks(match.index);
     const label = match[1].replace(/\\([\[\]\\])/g, "$1");
     parts.push(destination(label, (match[2] ?? match[3]).replace(/\\([()])/g, "$1")));
     end = match.index + match[0].length;
   }
-  if (end < value.length) parts.push({ text: value.slice(end) });
+  appendBareLinks(value.length);
   return parts;
 }
 

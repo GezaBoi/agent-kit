@@ -49,12 +49,32 @@ The server shows diverging global IDs and marks a source stale after 30 days.
 `agent-kit board server unlink` offers to remove the published copy.
 Use `--keep-remote` to leave it on the server.
 
-To enable server answers, select **Receive server answers** when creating the
-token and pass `--server-person PERSON_ID` at link time. The owner can read
-the verified person ID from the signed-in `/session` response. The plugin
-matches that ID to the configured local project owner and applies the answer
-through the local Work Board. Local answers and withdrawals take precedence.
-The companion plugin handles receiving independently of Claude or Codex.
+To enable server Decisions, select **Receive server answers** when creating
+the token. At link time pass `--server-person PERSON_ID` for the verified
+server identity of the person who holds this source. The signed-in
+`/session` response contains their person ID. The source holder can approve
+sending a Decision question to its named decision-maker from the question
+card. For a member's source, the server requires that consent before it will
+accept a Decision. The named decision-maker must be the project owner or the
+source holder, according to the question's route.
+
+Use `agent-kit board ask` with `--intent input --requester PERSON_ID` for
+advisory feedback. For a routed Decision use `--intent decision`,
+`--requester PERSON_ID`, and either `--with-owner` or `--to PERSON_ID`.
+
+A Decision goes to the asking agent and appears in the verified requester's
+server inbox. Input and comments go to the requester through that inbox.
+The project owner can provide Input in this version. Local answers can win
+a race with a pending server Decision. In a combined reply the requester
+still receives the separate feedback. Withdrawing consent stops new sends.
+The plugin can still report delivery it already recorded. Delivery works
+with Claude, Codex, or both.
+
+Upgrade the server and Work Board plugin together. The server keeps
+acknowledged legacy responses as history and marks outstanding pending or
+uncertain legacy deliveries **Review and resubmit**. Review those responses
+before submitting a new Decision or Input. The new plugin waits for a
+compatible server before accepting server Decisions.
 
 Paseo 0.21.6 and later use durable message IDs to deduplicate retried answer
 delivery. The Work Board plugin uses the host's Paseo client at runtime, so
@@ -92,11 +112,11 @@ include a pre-rendered HTML or raster fixture.
 
 The owner reviews the destination and newly disclosed material before the
 first upload. Attachments are published with the snapshot and follow project
-access. The owner can send a comment, place a pin, or leave feedback with
-an answer. The plugin applies it to the original question and sends it
-through the same durable delivery path. A pin identifies the published
-attachment and position. HTML pins also include the screen and viewport,
-and an element path when the viewer could identify one.
+access. The owner can comment, place pins, or leave feedback alongside a
+Decision. Comments and pins appear in the verified requester's server
+inbox. A pin identifies the published attachment and position. HTML pins
+also include the screen and viewport, and an element path when the viewer
+could identify one.
 
 With a dedicated viewer origin, new links use interactive HTML by default.
 The owner can choose `--mockups static` to remove author scripts or

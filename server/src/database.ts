@@ -1,4 +1,4 @@
-import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration, mirrorMigration } from './migrations.ts';
+import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration, mirrorMigration, mirrorRoutingMigration } from './migrations.ts';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { boardHasHandle } from './hygiene.ts';
 import { MirrorEvents } from './mirror-events.ts';
@@ -89,6 +89,10 @@ export class BoardStore {
         if (!await db.get('SELECT version FROM migrations WHERE version = 6')) {
           await db.script(mirrorAssetsMigration);
           await db.run('INSERT INTO migrations VALUES (6)');
+        }
+        if (!await db.get('SELECT version FROM migrations WHERE version = 7')) {
+          await db.script(mirrorRoutingMigration);
+          await db.run('INSERT INTO migrations VALUES (7)');
         }
         await db.run('INSERT INTO erasure_key VALUES (1, ?) ON CONFLICT DO NOTHING', randomBytes(32).toString('hex'));
         return String((await db.get('SELECT key FROM erasure_key'))?.key);
@@ -299,6 +303,7 @@ export class BoardStore {
       await db.run('UPDATE accounts SET person = ? WHERE org = ? AND person = ?', survivor, org, retired);
       if (old?.name) await db.run('INSERT INTO aliases VALUES (?, ?, ?) ON CONFLICT DO NOTHING', org, retired, old.name);
       await db.run('UPDATE persons SET redirect = ?, name = NULL WHERE org = ? AND (id = ? OR redirect = ?)', survivor, org, retired, retired);
+      await this.mirrorEvents.erase(db, org, retired);
       await this.mirrors.scrub(db, org);
       await db.run("INSERT INTO registry_events VALUES (?, ?, 'merge', ?, ?)", org, viewer, retired, survivor);
     });

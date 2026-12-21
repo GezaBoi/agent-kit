@@ -1,7 +1,14 @@
 # Unreleased
 
+- Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
 - Show active workers, recorded prerequisites and the next milestone on Work Board goals. Group completed goals for owner review and let owners close or reopen them from Work Board.
 - Keep owner attention consistent across Queue, Goals and workspace badges. Show when a recorded Next action is stale, refers to a shipped release or awaits an answer already recorded.
+
+# 0.9.25
+
+- Publish owner-routed Work Board questions in the assigned agent’s timeline and keep answers and delivery receipts in conversation history.
+- Select Work Board answers before sending, keep Queue drafts while navigating, and show saved answers with their delivery receipts.
+- Make Work Board question text selectable on desktop and phone, and let owners open or copy bare URLs, Markdown web links, and design previews from question cards.
 - Keep Work Board workspace badges and goal counts in sync for owner requests, including requests from claimed work.
 
 # 0.9.24

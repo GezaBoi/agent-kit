@@ -4,11 +4,39 @@ import { test } from "node:test";
 import { mirrorEvent, type MirrorEvent, type MirrorLink } from "../shared/mirror";
 import type { BoardCli } from "./cli";
 import { mirrorEventSessions } from "./mirror-events";
+import { messageIdentity } from "./answer-delivery";
+import { receiveMirrorAnswer } from "./handlers";
 
 test("feedback events validate comment length in Unicode code points", () => {
   const event = (comment: string) => ({ sequence: 1, status: "pending", feedback: { comment, pins: [] } });
   assert.equal(mirrorEvent.safeParse(event("😀".repeat(4000))).success, true);
   assert.equal(mirrorEvent.safeParse(event("😀".repeat(4001))).success, false);
+});
+
+test("replays an accepted receipt after interrupted acknowledgement and consent withdrawal", async () => {
+  const link: MirrorLink = { key: "a".repeat(64), checkout: "/fixture", file: "alpha.json", source: "alpha",
+    origin: "https://board.example.test", receives: true };
+  const id = messageIdentity(link.origin, link.key, link.source, 1);
+  let recorded = true;
+  const cli: Pick<BoardCli, "mirrorReceipt" | "authorizeMirrorDecision" | "reserveMirrorAttempt"> = {
+    async mirrorReceipt(_link, deliverable, eventId) {
+      assert.equal(deliverable, "work");
+      assert.equal(eventId, id);
+      return { receipt: recorded ? { id, recipients: [{
+        agentId: "asker", workspaceId: "workspace", message: "Proceed", status: "accepted",
+      }] } : null };
+    },
+    async authorizeMirrorDecision() { assert.fail("Receipt replay must not authorize a new send"); },
+    async reserveMirrorAttempt() { assert.fail("Receipt replay must not reserve a second send"); },
+  };
+  const event = { sequence: 1, status: "pending", deliverable: "work", question: "q-1",
+    routingVersion: 2, intent: "decision", sourcePerson: "holder", actor: "owner", authorityPerson: "owner",
+    consentRevision: 1, authorityKind: "project_owner", questionVersion: "b".repeat(64), text: "Proceed" } as const;
+  assert.equal(await receiveMirrorAnswer(link, event, "holder", cli as BoardCli), "delivered");
+  const withdrawn = mirrorEvent.parse({ sequence: 1, status: "pending", deliverable: "work", reconcileOnly: true });
+  assert.equal(await receiveMirrorAnswer(link, withdrawn, "holder", cli as BoardCli), "delivered");
+  recorded = false;
+  assert.equal(await receiveMirrorAnswer(link, withdrawn, "holder", cli as BoardCli), "blocked");
 });
 
 test("answer streams multiplex by origin and resume feedback from the acknowledged cursor", async t => {
