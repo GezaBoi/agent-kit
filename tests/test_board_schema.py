@@ -34,6 +34,70 @@ class BoardSchemaTest(test_board.BoardTest):
         with self.assertRaises(InvalidValue):
             validator.validate({**relayed, 'source': {'channel': 'work-board-server'}}, 'BoardAnswer')
 
+    def test_decision_receipt_routing_fields_are_optional_and_bounded(self):
+        path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
+        validator = Validator(json.loads(path.read_text()))
+        receipt = {'id': 'decision', 'kind': 'answer', 'question_id': 'q-1', 'recipients': []}
+        validator.validate(receipt, 'DeliveryReceipt')
+        route = {
+            'routing_version': 2, 'intent': 'decision', 'authority_person': 'person-owner',
+            'authority_kind': 'project_owner', 'source_person': 'person-source',
+            'consent_revision': 0, 'question_version': 'a' * 64,
+        }
+        validator.validate({**receipt, **route}, 'DeliveryReceipt')
+        invalid = {
+            'routing_version': 1, 'intent': 'input', 'authority_person': '',
+            'authority_kind': 'member', 'source_person': 'x' * 129,
+            'consent_revision': -1, 'question_version': 'A' * 64,
+        }
+        for field, value in invalid.items():
+            with self.subTest(field=field), self.assertRaises(InvalidValue):
+                validator.validate({**receipt, **route, field: value}, 'DeliveryReceipt')
+
+    def test_question_context_publication_is_revision_bound_and_atomic(self):
+        validator = Validator(json.loads((test_board.ROOT/'schemas'/'work-board.schema.json').read_text()))
+        self.board('add', 'Work', '--deliverable', 'work')
+        choices = ('One', 'Two', 'Three', 'Four', 'Five', 'Six')
+        options = [part for choice in choices for part in ('--choice', choice)]
+        context = {
+            'summary': 'Choose the roll-out scope.',
+            'optionNotes': [{'optionId': 'Two', 'note': 'Broader'}, {'optionId': 'One', 'note': 'Narrower'}],
+            'sources': [{'kind': 'goal', 'ref': 'global-example', 'label': 'Release plan'}],
+        }
+        asked = self.board('ask', 'work', 'Which scope?', *options, '--context-stdin', input=json.dumps(context))
+        validator.validate(asked, 'ItemResult')
+        question = asked['question']
+        published = question['context']
+        self.assertEqual(published['contextRevision'], 1)
+        self.assertEqual(published['publishedBy'], question['asked_by_identity'])
+        self.assertEqual([row['optionId'] for row in published['optionNotes']], ['One', 'Two'])
+        revision = published['questionRevision']
+        command = ('question-context', 'work', question['id'])
+        self.rejected(*command, input=json.dumps(context), env={**self.env, 'PASEO_AGENT_ID': 'reviewer'})
+        path = self.state_file()
+        before = path.read_bytes()
+        over_limit = {'summary': '🍀' * 1000, 'optionNotes': [
+            {'optionId': choice, 'note': '🍀' * 500} for choice in choices
+        ]}
+        for invalid in (
+            {**context, 'contextRevision': 9},
+            {**context, 'optionNotes': [{'optionId': 'Other', 'note': 'Invalid choice'}]},
+            over_limit,
+        ):
+            with self.subTest(fields=sorted(invalid)):
+                self.rejected(*command, input=json.dumps(invalid, ensure_ascii=False))
+                self.assertEqual(path.read_bytes(), before)
+        updated = self.board(*command, input=json.dumps({**context, 'summary': 'New evidence.'}))
+        validator.validate(updated, 'ItemResult')
+        self.assertEqual(updated['question']['context']['contextRevision'], 2)
+        self.assertEqual(updated['question']['context']['questionRevision'], revision)
+        saved = json.loads(path.read_text())
+        saved['items']['work']['questions'][0]['text'] = 'Which scope and timing?'
+        path.write_text(json.dumps(saved))
+        self.assertNotIn('context', self.board('show', 'work')['item']['questions'][0])
+        exported = json.loads(self.run_cmd(test_board.CLI, 'board', 'export').stdout)
+        self.assertEqual(exported['items']['work']['questions'][0]['context']['questionRevision'], revision)
+
     def test_feedback_pins_retain_normalized_positions_and_html_screen_context(self):
         path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
         validator = Validator(json.loads(path.read_text()))

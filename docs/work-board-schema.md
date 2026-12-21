@@ -9,7 +9,7 @@ Goal mutations return `goal: BoardGoal`, and step mutations also return the chan
 `step: GoalStep`. Stale reports omit empty `goals` and `findings`. Readers can default
 missing collections to empty arrays.
 
-Regenerate the TypeScript schemas and Python types with `python3 tools/generate_board_schema.py`. CI checks both generated outputs and validates real CLI responses from isolated boards. Python uses its existing file and command checks at runtime.
+Run `python3 tools/generate_board_schema.py` for the plugin schemas and Python types. Run `npm run generate` from `server/` for the server types. The contract checks validate real CLI responses from isolated boards. Python uses its existing file and command checks at runtime.
 
 ## Compatibility
 
@@ -17,9 +17,19 @@ This is contract version 1. The board file’s existing `version` selects its di
 
 Writers retain display strings and local IDs. Structured actor references accompany them when available. Legacy labels keep their original text and can project as a `legacy` identity. Questions retain their existing `asker_identity` and `recipient_identity` fields.
 
+For questions addressed through a linked server, use `board ask --intent decision --requester PERSON_ID`. Add `--with-owner` to select the linked project's verified owner and mark the question for owner triage, or `--to PERSON_ID` to propose the named owner or source holder and keep ordinary triage. The server verifies the proposed recipient. Use `--intent input --requester PERSON_ID` for advisory input submitted on the server card. The requester is a server person ID, and `--by` still identifies the asking agent. Follow-ups inherit intent, requester, recipient and authority together unless explicitly replaced. Existing unflagged asks use the legacy Decision flow.
+
+Version 2 routed Decision receipts carry the routing version, intent, authority and source person IDs, authority kind, consent revision and the exact question revision fingerprint. A consent revision of zero identifies an owner-bound source without a consent row. Newly recorded routed Decisions carry `intent: decision` on their answer. Older answers and delivery receipts can omit these fields.
+
+Use `board ask --context-stdin` to publish optional context with a question or `board question-context DELIVERABLE QUESTION_ID` to replace it as the asking agent. Both read a JSON object with `summary` and optional `optionNotes` and `sources`. An option ID is the exact stored choice text. Each source carries its kind, global reference ID, label and optional source revision. The board assigns the question and context revisions, publication time and publisher, and rejects invalid input or a stored context over 12 KiB of UTF-8 before saving. Local board views omit context bound to an older question revision. Raw exports retain saved context for historical consumers. The server verifies source access when resolving links.
+
 Owner waits retain their `for` display label and can carry a `for_identity` reference. Repositories can expose `owner_aliases` for case-insensitive recipient matching. An answered linked wait can project `derived.answered_wait` with its question ID, and the goal can report `answered_wait_count`. A superseded item records its target, reason, timestamp and concrete actor in `superseded`. The item completes through the standard deliverable status.
 
 Typed blockers carry a kind, interval and due date. A dependency names a local deliverable or a PR on the repository origin. Its saved resolution and delivery dates let the reminder worker retry notification after the dependency is satisfied. Legacy text-only blockers project a fallback reason and check-in. Item projections expose `wait_reasons` and `needs_owner`; goals expose their reason and ownership counts.
+
+The contract supports optional `starts_after` prerequisites on an item or independent goal step. An item reference names a deliverable in the same repository, a step reference names its canonical goal and stable step ID, and a date reference stores an offset-aware timestamp. All prerequisites must be satisfied before the work can start. Independent steps can carry their own blockers and outside wait. A linked step inherits its deliverable's work.
+
+Optional CI run IDs, job IDs and wake times identify a typed blocker's condition. The check-in timestamp continues to control reminders. An attached job can expose its notification ID, submission, start and finish timestamps, and exit code alongside its label, kind and status. Job commands, arguments and log paths stay in local job tooling. The optional projected worker and Next timestamp represent known activity. `next_ref` binds a Next action to a question on the same item or a release tag.
 
 An unfinished deliverable needs an owner when it is unassigned or its assigned owner's Paseo record is marked archived. A current claim recorded under the assigned agent's identity confirms ownership until the claim is cleared. A closed session is resumable and stopping a turn preserves the assignment. The Board also counts a saved owner ID as needing an owner when a complete, readable local Paseo store scan finds no record for that ID. A saved record with unknown status or a store that could not be fully scanned preserves the assignment in the display.
 
