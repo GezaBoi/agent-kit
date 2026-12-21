@@ -1,3 +1,5 @@
+import { ownerQuestions } from "../shared/question-timeline";
+export { ownerQuestions } from "../shared/question-timeline";
 import { linkedOwnerRequest, type BoardItem } from "../shared/board";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 
@@ -20,11 +22,6 @@ export function questionState(question: Question, now: number, followedUp = fals
     return now - Date.parse(question.answer.at) >= waitingWarningMs ? "overdue" : "waiting";
   }
   return question.state;
-}
-
-export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state, derived, agent_check, outside_wait }) =>
-    state === "with_owner" && !outside_wait && !derived?.scheduled && agent_check?.state !== "checking");
 }
 
 export function visibleOwnerWait(item: BoardItem) {

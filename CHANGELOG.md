@@ -1,3 +1,8 @@
+# Unreleased
+
+- Publish owner-routed Work Board questions in the assigned agent’s timeline and keep answers and delivery receipts in conversation history.
+- Select Work Board answers before sending, keep Queue drafts while navigating, and show saved answers with their delivery receipts.
+
 # 0.9.24
 
 - Honor current owner claims, flag missing local owners in the Work Board, and send each orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.

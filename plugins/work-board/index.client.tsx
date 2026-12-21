@@ -1,7 +1,8 @@
 import type { PluginClientContext, PluginScreenParams, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { AgentBoardPanel, BoardScreen } from "./client/board";
-import { ChatQuestions } from "./client/chat-questions";
+import { TimelineQuestion } from "./client/timeline-question";
+import { questionTimelineKind, questionTimelineRef, questionTimelineVersion } from "./shared/question-timeline";
 import { registerBoardCommands } from "./client/commands";
 import { FileViewer } from "./client/file-viewer";
 import { GoalScreen } from "./client/goal-screen";
@@ -33,7 +34,7 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({ id: fileScreenId, title: "File preview", Component: FileViewer }),
     client.addScreen({ id: queueScreenId, title: "Queue", Component: QueueScreen }),
     ...choiceActions.flatMap((id, index) => [
-      client.addAction({ id, title: `Answer Queue choice ${index + 1}`, context: "global" }),
+      client.addAction({ id, title: `Select Queue choice ${index + 1}`, context: "global" }),
       client.addKeybinding({ action: id, combo: String(index + 1), when: { scope: queueActionScope } }),
     ]),
     client.addScreen({
@@ -75,8 +76,11 @@ export default function contribute(client: PluginClientContext) {
     ...registerBoardCommands(client),
   ];
 
-  if (client.addChatFooterItem) {
-    removers.push(client.addChatFooterItem({ id: "owner-questions", Component: ChatQuestions }));
+  if (client.addTimelineRenderer) {
+    removers.push(client.addTimelineRenderer({
+      kind: questionTimelineKind, version: questionTimelineVersion, schema: questionTimelineRef,
+      Component: (props) => <TimelineQuestion {...props} openScreen={client.openScreen} />,
+    }));
   }
 
   if (client.addWorkspaceRowBadgeItem) {

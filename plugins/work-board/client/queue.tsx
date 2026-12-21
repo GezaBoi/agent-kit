@@ -5,12 +5,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { boardMergeApprovalsRpc, boardMergeApproveRpc, boardNotBefore, boardQueueActionRpc, mergeApprovalKey } from "../shared/board";
 import { repeatsBoardText } from "../shared/board-links";
-import { ChatButton, confirmation, useDelivery, usePreview } from "./actions";
+import { ChatButton, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
 import { readableAgentName } from "./agent-name";
 import { BoardLinks, itemFileTarget } from "./board-links";
 import { Surface } from "./board";
 import { Disclosure } from "./board-summary";
-import { ChoiceNote } from "./choice-note";
+import { AnswerForm } from "./answer-form";
+import { answerDraftKey, emptyAnswerDraft, selectAnswerChoice, type AnswerDraft } from "./answer-draft";
 import { linkedDesignReview, openDesignReview } from "./design-review";
 import { boardKey, boardReadError, errorText, refreshBoardLists, updateBoardItem, useBoardList, useGoalList } from "./data";
 import { deliverableAbout } from "./deliverable-data";
@@ -20,7 +21,7 @@ import { OwnerWaitActions } from "./owner-wait-action";
 import { LiveQuestionCard } from "./live-question-card";
 import { checkLiveDispatch, openLiveChat, submitLiveQuestion, type LiveAnswer, type LiveCard } from "./live-questions";
 import { useBoardQuery } from "./query";
-import { choiceNeedsNote, ownerRequestCopy } from "../shared/question-copy";
+import { ownerRequestCopy } from "../shared/question-copy";
 import { OutsideAnswers, QuestionBlocks, QuestionSummary, QuestionDetails, RequestPoints } from "./question-details";
 import { QuestionDiscussion } from "./question-discussion";
 import {
@@ -29,13 +30,13 @@ import {
   type MergeApprovalCard, type QueueAnswer, type QueueCard, type QueueOutside, type QueueProject,
 } from "./queue-data";
 import {
-  ProjectLabel, QueueBody, QueueCardHeader, QueueChoices, QueueCountControl, QueueDisclosure, QueueIndex, QueueLayout,
+  ProjectLabel, QueueBody, QueueCardHeader, QueueCountControl, QueueDisclosure, QueueIndex, QueueLayout,
   type QueuePager,
 } from "./queue-layout";
 import { globalQueueScope, useQueueSource } from "./queue-source";
 import { boardRefreshMs, goalScreenId, screenId } from "./scope";
 import { BoardReadWarnings } from "./board-read-warnings";
-import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint } from "./ui";
+import { age, Button, Card, Chip, Copy, Input, styles } from "./ui";
 import { scopedTarget } from "./views";
 import { ApproveMergeCard } from "./merge-approval-card";
 import { activeSince } from "./view-data";
@@ -61,6 +62,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   const compact = layout.compact || (width > 0 && width < 720);
   const [tab, setTab] = useState<QueueTab>("waiting");
   const [project, setProject] = useState<QueueProject | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, AnswerDraft>>({});
   const [selected, setSelected] = useState<string>();
   const [showChecking, setShowChecking] = useState(false);
   const [showOutside, setShowOutside] = useState(false);
@@ -141,6 +143,7 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
   if (project && !displayedProjects.some((row) => row.key === project.key)) {
     displayedProjects.push({ ...project, count: undefined });
   }
+  const draftKey = card?.kind === "question" ? answerDraftKey(host.id, card.item, card.question) : undefined;
   const currentGoal = card?.kind === "question" || card?.kind === "wait"
     ? goalLabels.get(`${card.repo.repository_key}/${card.item.deliverable}`) : undefined;
   const lastAnswer = projection.answers.find(({ key }) => key === lastAnswerKey);
@@ -340,7 +343,9 @@ function QueueContent({ host, layout, theme, openScreen, navigation, params }: P
               submissionBlock={card.form ? directory.submissionBlock(card) : undefined}
               answer={(answers) => answerLive(card, answers)}
               skip={() => skip(card.key)} openChat={navigation ? () => openLiveChat(navigation, card) : undefined} />
-              : <CurrentCard key={card.key} card={card} project={activeProject} pager={pager} goal={currentGoal}
+              : <CurrentCard key={draftKey ?? card.key} card={card}
+                draft={draftKey ? drafts[draftKey] ?? emptyAnswerDraft : emptyAnswerDraft}
+                changeDraft={(draft) => { if (draftKey) setDrafts((previous) => ({ ...previous, [draftKey]: draft })); }} project={activeProject} pager={pager} goal={currentGoal}
                 host={host} desktop={layout.platform === "web"} compact={compact} navigation={navigation}
                 busy={pending} readOnly={!online} act={act} skip={() => skip(card.key)} answering={() => setLastAnswerKey(card.key)} />}
         </QueueBody> : requested ? <Card>
@@ -424,8 +429,8 @@ function OutsideRow({ row, compact, due, act, disabled }: {
 }
 
 function AnswerStatus({ row }: { row: QueueAnswer }) {
-  return <View style={styles.row}>
-    <Copy tone={row.tone}>{row.delivery}</Copy>
+  return <View style={styles.stack}>
+    <DeliveryStatus item={row.item} questionId={row.question.id} />
     {row.shipped && <Copy tone="success">Shipped</Copy>}
   </View>;
 }
@@ -438,7 +443,7 @@ function AskingAgent({ agentId, fallbackRole, title, since }: {
   return <Copy tone="muted">{readableAgentName(title || name, agentId, role || fallbackRole || "Board agent")} · {age(since)}</Copy>;
 }
 
-function CurrentCard({ card, project, pager, goal, host, desktop, compact, navigation, busy, readOnly, act, skip, answering }: {
+function CurrentCard({ card, project, pager, goal, host, desktop, compact, navigation, busy, readOnly, act, skip, answering, draft, changeDraft }: {
   card: QueueCard;
   project: QueueProject;
   pager: QueuePager;
@@ -452,6 +457,8 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   act: (label: string, run: () => Promise<unknown>) => Promise<void>;
   skip: () => void;
   answering: () => void;
+  draft: AnswerDraft;
+  changeDraft: (draft: AnswerDraft) => void;
 }) {
   const { item } = card;
   const hostId = host.id;
@@ -461,12 +468,9 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   const target = scopedTarget(card.repo, item);
   const files = itemFileTarget(item);
   const actionTarget = target && { ...target, revision: item.updated_at };
-  const [draft, setDraft] = useState("");
-  const [writingOther, setWritingOther] = useState(false);
-  const [noting, setNoting] = useState<number | null>(null);
+  const [inputFocused, setInputFocused] = useState(false);
   const [scheduling, setScheduling] = useState(false);
   const [date, setDate] = useState("");
-  const [inputFocused, setInputFocused] = useState(false);
   const [showBackground, setShowBackground] = useState(false);
   const preview = usePreview(!readOnly && actionTarget && question
     ? { ...actionTarget, kind: "answer", questionId: question.id } : null);
@@ -487,7 +491,6 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
   });
   const locked = busy || readOnly;
   const accept = !!(actionTarget && question && recipients) && !locked && !scheduling;
-  const canSend = accept && !!draft.trim();
   const scope = useActionScope(queueActionScope, { active: desktop && accept && !inputFocused });
   const agentId = question?.asked_by ?? item.owner;
   const doneBlocked = card.kind === "wait" && item.questions.some(({ answer, state, derived }) =>
@@ -514,16 +517,8 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
     });
   }
 
-  function sendDraft() {
-    answer(draft, question?.choices.length ? true : undefined);
-  }
-
   function choose(index: number) {
-    if (!question || !accept) return;
-    if (!choiceNeedsNote(question, index, item.owner_wait)) return answer(question.choices[index]);
-    setWritingOther(false);
-    setInputFocused(false);
-    setNoting(index);
+    if (accept && question?.choices[index] !== undefined) changeDraft(selectAnswerChoice(draft, index));
   }
 
   function saveLater() {
@@ -575,25 +570,8 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
         id={choiceActions[index]} scope={scope} enabled={desktop && accept && !inputFocused} answer={() => choose(index)} />)}
       {!readOnly && (target && preview.isError ? <Copy tone="warning">{errorText(preview.error)}</Copy>
         : target && !recipients && <Copy tone="muted">Checking recipient…</Copy>)}
-      <QueueChoices choices={question.choices} details={question.choice_details} target={files} disabled={!accept}
-        selected={noting === null ? undefined : question.choices[noting]} answer={choose} />
-      {noting !== null && <ChoiceNote key={noting} choice={question.choices[noting]} disabled={!accept}
-        submit={(note) => answer(question.choices[noting], undefined, note)} focus={setInputFocused}
-        cancel={() => { setNoting(null); setInputFocused(false); }} />}
-      {question.free_text_allowed && question.choices.length > 0 && <Button label="Other…" quiet
-        selected={writingOther} disabled={!accept} press={() => {
-          setNoting(null);
-          setInputFocused(false);
-          setWritingOther(!writingOther);
-        }} />}
-      {question.free_text_allowed && (writingOther || !question.choices.length) && <View style={styles.stack}>
-        <Input label={writingOther ? "Other answer" : "Your answer"} value={draft}
-          change={setDraft} focus={setInputFocused} disabled={!accept} submit={canSend ? sendDraft : undefined} />
-        <View style={styles.row}>
-          <Button label="Send answer" primary disabled={!canSend} press={sendDraft} />
-          <SubmitHint compact={compact} />
-        </View>
-      </View>}
+      <AnswerForm item={item} question={question} target={files} disabled={!accept} busy={busy}
+        submit={answer} draft={draft} changeDraft={changeDraft} compact={compact} queue focus={setInputFocused} />
     </>}
     {plainWait && target && <OwnerWaitActions key={plainWait.since} item={item} target={target}
       waitSince={plainWait.since} disabled={locked} run={(run) => act("Updating the owner wait", run)} />}
@@ -603,11 +581,11 @@ function CurrentCard({ card, project, pager, goal, host, desktop, compact, navig
         value={date} change={setDate} disabled={locked} singleLine />
       <View style={styles.row}>
         <Button label="Schedule" primary disabled={locked || !validDate || !target} press={saveLater} />
-        <Button label="Cancel" disabled={busy} press={() => { setScheduling(false); setInputFocused(false); }} />
+        <Button label="Cancel" disabled={busy} press={() => setScheduling(false)} />
       </View>
     </View> : <View style={styles.row}>
       {card.kind === "wait" && !plainWait && <Button label="Done" primary disabled={locked || !target || doneBlocked || waitingOutside} press={markDone} />}
-      {!plainWait && <Button label="Later" quiet disabled={locked || !target} press={() => setScheduling(true)} />}
+      {!plainWait && <Button label="Later" quiet disabled={locked || !target} press={() => { setInputFocused(false); setScheduling(true); }} />}
       {designReview && <Button label="Review design" disabled={locked || !navigation?.openBrowser} press={reviewDesign} />}
       {target && question && <QuestionDiscussion target={target} item={item} question={question}
         host={host} navigation={navigation} disabled={locked} />}

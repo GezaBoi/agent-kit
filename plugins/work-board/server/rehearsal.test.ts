@@ -11,7 +11,7 @@ import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenIn
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import type { input, output, ZodType } from "zod";
-import { chatQuestions } from "../client/chat-question-data";
+import { timelineQuestions } from "../shared/question-timeline";
 import { submitOnModifiedEnter } from "../client/web-keyboard";
 import { boardFileRpc } from "../shared/file-preview";
 import { collectPages } from "../shared/pages";
@@ -716,6 +716,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     { projectId: "project", projectRootPath: repo, projectKind: "git" },
     { projectId: "foreign", projectRootPath: foreign, projectKind: "git", projectDisplayName: "Foreign project" },
   ];
+  type TimelineItem = { type: "plugin"; id: string; kind: string; version: number; data: unknown; pluginId?: string };
+  const timelineRows = new Map<string, TimelineItem[]>();
   const paseo = {
     agents: {
       list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => {
@@ -729,6 +731,14 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
         };
       },
       ref: (id: string) => ({
+        timeline: {
+          refetch: async () => ({ entries: (timelineRows.get(id) ?? []).map((item) => ({ item })), hasOlder: false }),
+          append: async (item: TimelineItem) => {
+            const rows = timelineRows.get(id) ?? [];
+            timelineRows.set(id, [...rows, { ...item, pluginId: "work-board" }]);
+            return { seq: rows.length + 1, epoch: "fixture" };
+          },
+        },
         address: { serverId: "fixture", agentId: id },
         refresh: async () => {
           hooks.onRefresh(id);
@@ -768,13 +778,30 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   };
   type Handler = (value: unknown, context: { paseo: typeof paseo }) => unknown;
   const registered = new Map<string, Handler>();
+  type TurnHook = (event: { agent: Agent; turnId: string; outcome: { kind: "completed" } },
+    context: { paseo: typeof paseo }) => Promise<void>;
+  const turnHooks = new Set<TurnHook>();
   const stub = {
     handle(contract: { name: string }, handler: Handler) {
       registered.set(contract.name, handler);
     },
+    addHook(name: string, handler: TurnHook) {
+      assert.equal(name, "agent.turn.after");
+      turnHooks.add(handler);
+      return () => { turnHooks.delete(handler); };
+    },
   };
   const cleanup = contribute(stub as unknown as PluginServerContext);
-  t.after(cleanup);
+  t.after(() => {
+    cleanup?.();
+    assert.equal(turnHooks.size, 0);
+  });
+  async function finishTurn(id: string) {
+    const agent = agents.get(id);
+    assert.ok(agent);
+    assert.equal(turnHooks.size, 1);
+    for (const hook of turnHooks) await hook({ agent, turnId: "fixture-turn", outcome: { kind: "completed" } }, { paseo });
+  }
   async function rpc<I extends ZodType, O extends ZodType>(
     contract: PluginRpcContract<I, O>, value: input<I>,
   ): Promise<output<O>> {
@@ -795,7 +822,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     async (serverId) => serverId === "fixture");
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows };
 }
 
 test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
@@ -2187,12 +2214,14 @@ test("chat shows only its owner's routed questions and delivers a single wake-up
 
   const list = async () => (await f.rpc(boardListRpc, { scope: f.target.scope })).repositories[0].items;
   const before = await list();
-  const codex = chatQuestions(before, "lead", new Set());
-  const claude = chatQuestions(before, "reviewer", new Set());
-  assert.deepEqual(codex.map(({ question }) => question.id), ["q-codex"]);
-  assert.deepEqual(claude.map(({ question }) => question.id).sort(), ["q-claude", "q-elsewhere"]);
-  assert.equal(chatQuestions(before, "foreign", new Set()).length, 0);
-  assert.equal(chatQuestions(before, "parent", new Set()).length, 0);
+  const projectRows = (items: typeof before, agent: string) => timelineQuestions(items, f.target.repositoryKey, agent);
+  const codex = projectRows(before, "lead");
+  const claude = projectRows(before, "reviewer");
+  assert.deepEqual(codex.map(({ data }) => data.questionId), ["q-codex"]);
+  assert.deepEqual(claude.map(({ data }) => data.questionId).sort(), ["q-claude", "q-elsewhere"]);
+  assert.equal(projectRows(before, "foreign").length, 0);
+  assert.equal(projectRows(before, "parent").length, 0);
+  assert.equal(timelineQuestions(before, "b".repeat(64), "lead").length, 0);
 
   const wakes: string[] = [];
   f.hooks.onSend = async (id) => {
@@ -2201,30 +2230,62 @@ test("chat shows only its owner's routed questions and delivers a single wake-up
     agent.status = "idle";
     wakes.push(id);
   };
-  for (const [agentId, card] of [["lead", codex[0]], ["reviewer", claude.find(({ question }) => question.id === "q-claude")!]] as const) {
-    const { item } = (await f.rpc(boardShowRpc, { ...f.target, deliverable: card.item.deliverable }));
+  for (const [agentId, card] of [["lead", codex[0]], ["reviewer", claude.find(({ data }) => data.questionId === "q-claude")!]] as const) {
+    const { item } = (await f.rpc(boardShowRpc, { ...f.target, deliverable: card.data.deliverable }));
     const preview = { ...f.target, deliverable: item.deliverable, revision: item.updated_at,
-      kind: "answer", questionId: card.question.id } as const;
+      kind: "answer", questionId: card.data.questionId } as const;
     const input = { ...preview, text: "Ship", confirmedRecipients: await f.confirmation(preview) };
     const submit = () => f.rpc(boardActionRpc, input);
     const outcomes = await Promise.allSettled([submit(), submit()]);
     const successes = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
     assert.equal(successes.length, 1);
-    const version = successes[0].item.questions.find(({ id }) => id === card.question.id)?.answer?.at;
+    const version = successes[0].item.questions.find(({ id }) => id === card.data.questionId)?.answer?.at;
     assert.ok(version);
-    assert.equal(f.deliveryMessageIds.at(-1), messageIdentity(item.repository_key, item.deliverable, card.question.id, version));
+    assert.equal(f.deliveryMessageIds.at(-1), messageIdentity(item.repository_key, item.deliverable, card.data.questionId, version));
     assert.deepEqual(f.messages.filter(([id]) => id === agentId).map(([id]) => id), [agentId]);
     assert.equal(f.agents.get(agentId)!.status, "idle");
   }
   assert.deepEqual(wakes, ["lead", "reviewer"]);
   assert.deepEqual(f.deliveryBehaviors, ["queue", "queue"]);
-  assert.equal(chatQuestions(await list(), "lead", new Set()).length, 0);
-
+  assert.equal(projectRows(await list(), "lead").length, 0);
   f.cli(f.repo, "answer", "claude-work", "q-elsewhere", "--text", "Ship", "--by", "Casey");
-  const refreshed = chatQuestions(await list(), "reviewer", new Set(claude.map(({ key }) => key)));
-  assert.deepEqual(refreshed.map(({ question }) => [question.id, question.state]).sort(),
-    [["q-claude", "answered"], ["q-elsewhere", "answered"]]);
+  assert.equal(projectRows(await list(), "reviewer").length, 0);
   assert.equal(f.messages.length, 2);
+});
+
+test("the registered turn hook publishes from a workspace subdirectory and skips a foreign checkout", async (t) => {
+  const f = await fixture(t);
+  const agent = f.agents.get("lead")!;
+  const nested = join(f.linked, "subdirectory");
+  await mkdir(nested);
+  f.cli(f.repo, "add", "Attached work", "--deliverable", "attached", "--owner", "lead");
+  f.cli(f.repo, "ask", "attached", "Ship this?", "--id", "q-attached", "--by", "reviewer", "--choice", "Ship", "--with-owner");
+  agent.cwd = f.foreign;
+  await f.finishTurn("lead");
+  assert.equal(f.timelineRows.has("lead"), false);
+  agent.cwd = nested;
+  await f.finishTurn("lead");
+  await f.finishTurn("lead");
+  assert.deepEqual(f.timelineRows.get("lead"), [{
+    type: "plugin", pluginId: "work-board", kind: "board-question", version: 1,
+    id: f.target.repositoryKey + "/attached/q-attached",
+    data: { repositoryKey: f.target.repositoryKey, deliverable: "attached", questionId: "q-attached" },
+  }]);
+  assert.equal(f.timelineRows.has("reviewer"), false);
+});
+
+test("timeline attaches to the assigned chat and answer confirmation still names the asker", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "add", "Assigned work", "--deliverable", "assigned", "--owner", "lead");
+  f.cli(f.repo, "ask", "assigned", "Reviewer decision?", "--id", "q-reviewer", "--by", "reviewer",
+    "--choice", "Ship", "--with-owner");
+  const { item } = await f.rpc(boardShowRpc, { ...f.target, deliverable: "assigned" });
+  assert.equal(timelineQuestions([item], f.target.repositoryKey, "reviewer").length, 0);
+  assert.deepEqual(timelineQuestions([item], f.target.repositoryKey, "lead").map(({ data }) => data.questionId), ["q-reviewer"]);
+  const recipients = await f.confirmation({
+    ...f.target, deliverable: item.deliverable, revision: item.updated_at, kind: "answer", questionId: "q-reviewer",
+  });
+  assert.deepEqual(recipients.filter(({ kind }) => kind === "primary"), [{ kind: "primary", agentId: "reviewer" }]);
 });
 
 test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {

@@ -57,6 +57,15 @@ export function Copy({ children, tone = "normal", heading, lines }: {
   </Text>;
 }
 
+export function radioAccessibility(selected?: boolean, disabled?: boolean) {
+  const checked = selected ?? false;
+  return {
+    accessibilityRole: "radio",
+    accessibilityState: { checked, disabled },
+    "aria-checked": checked,
+  } as const;
+}
+
 export function Button({ label, accessibilityLabel, press, disabled, selected, primary, radio, quiet, note, badge, androidTouchTarget }: {
   label: string;
   accessibilityLabel?: string;
@@ -73,8 +82,7 @@ export function Button({ label, accessibilityLabel, press, disabled, selected, p
   const minimumSize = androidTouchTarget && layout.platform === "android" ? 48 : 44;
   return <Pressable
     accessibilityLabel={accessibilityLabel ?? (note || badge ? [label, badge, note].filter(Boolean).join(", ") : undefined)}
-    accessibilityRole={radio ? "radio" : "button"}
-    accessibilityState={radio ? { checked: selected, disabled } : { disabled, selected }}
+    {...(radio ? radioAccessibility(selected, disabled) : { accessibilityRole: "button", accessibilityState: { disabled, selected } })}
     disabled={disabled}
     onPress={press}
     style={({ pressed }) => ({
