@@ -1,4 +1,4 @@
-# Unreleased
+# 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
 - Show active workers, recorded prerequisites and the next milestone on Work Board goals. Group completed goals for owner review and let owners close or reopen them from Work Board.
