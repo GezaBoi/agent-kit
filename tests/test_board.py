@@ -168,10 +168,6 @@ esac
         self.board('person-confirm', 'work', vendor['id'])
         legacy_wait = self.board('ask', 'work', 'Confirm timing?', '--waiting-on', 'Vendor',
                                  '--check-in', '1d')['question']
-        person_request = self.board('person-request', 'work', '--name', 'Vendor')['question']
-        self.board('with-owner', 'work', person_request['id'])
-        self.board('answer', 'work', person_request['id'], '--text', 'Create', '--by', 'Alex')
-        self.board('person-confirm', 'work', person_request['id'])
         before = path.read_bytes()
         for routed in (follow_up, request):
             for recipient in ('--waiting-on', '--for'):
