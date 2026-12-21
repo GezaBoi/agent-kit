@@ -450,17 +450,16 @@ def ask(item, args, stamp, by, *, with_owner=False):
                             choices=list(dict.fromkeys(args.choice)),
                             free_text_allowed=args.free_text or not args.choice, **args.schedule)
     parent = answered_question(item, args.follow_up) if args.follow_up else None
-    if args.question_routing:
-        question.update(args.question_routing)
+    if routing := getattr(args, 'question_routing', None):
+        question.update(routing)
     elif parent:
         question.update({key: parent[key] for key in ('intent', 'requester_identity', 'decision_recipient_identity',
                                                      'decision_authority') if key in parent})
-    if question.get('intent') == 'input' and (with_owner or args.waiting_on):
+    waiting_on = getattr(args, 'waiting_on', None)
+    if question.get('intent') == 'input' and (with_owner or waiting_on):
         raise ValueError('Input uses the server card and cannot have a Decision recipient or outside wait')
-    if question.get('decision_recipient_identity') and args.waiting_on:
+    if question.get('decision_recipient_identity') and waiting_on:
         raise ValueError('a routed Decision cannot have an outside wait')
-    if args.context_stdin:
-        board_question_context.publish(question, args.context_input, stamp, {'kind': 'agent', 'id': agent_id(by)})
     if with_owner:
         require_active(item)
         question.update(seen_at=stamp, with_owner_at=stamp)
@@ -485,6 +484,8 @@ def ask(item, args, stamp, by, *, with_owner=False):
             valid = ', '.join(str(number) for number in range(1, len(question['choices']) + 1))
             raise ValueError(f'choice detail refers to a nonexistent choice; valid numbers: {valid or "none"}')
         question['choice_details'] = [details.get(index, {}) for index in range(1, len(args.choice)+1)]
+    if getattr(args, 'context_stdin', False):
+        board_question_context.publish(question, args.context_input, stamp, {'kind': 'agent', 'id': agent_id(by)})
     extras = {'question': question}
     preview_port = getattr(args, 'preview_port', None)
     helper_port = getattr(args, 'preview_helper_port', None)
@@ -504,7 +505,7 @@ def ask(item, args, stamp, by, *, with_owner=False):
         previous['resolution'] = {'note': 'Superseded by '+identifier, 'at': stamp, 'superseded_by': identifier}
         if (item['owner_wait'] or {}).get('question_id') == previous['id']:
             transition(item, 'in_progress', stamp)
-    if waiting_on := getattr(args, 'waiting_on', None):
+    if waiting_on:
         require_active(item)
         board_outside.start(question, waiting_on, args.check_in, question['text'], stamp, args.preview_repository)
     if preview_port is not None:
@@ -568,6 +569,8 @@ def question_answer(item, question, args, stamp, by):
     if question.get('resolution') is not None:
         raise ValueError('question is already closed')
     require_owner_question(question)
+    if question.get('decision_recipient_identity') and 'source_person' not in (getattr(args, 'remote_answer', None) or {}):
+        raise ValueError('submit the routed Decision on the linked Work Board server card')
     require_question_available(item, question, stamp)
     choices = question['choices']
     # Older plugin clients omitted the Other marker for a permitted custom answer.

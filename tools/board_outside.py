@@ -30,8 +30,13 @@ def date(value):
     return result if result.utcoffset() is not None else None
 
 
+def server_question(row):
+    return row.get('intent') == 'input' or bool(row.get('decision_recipient_identity'))
+
+
 def active(row):
-    if row.get('answer') is not None or row.get('resolution') is not None or row.get('status') == 'done':
+    if (server_question(row) or row.get('answer') is not None
+            or row.get('resolution') is not None or row.get('status') == 'done'):
         return None
     wait = row.get('outside_wait')
     if (isinstance(wait, dict) and isinstance(wait.get('person'), str) and wait['person'].strip()
@@ -45,6 +50,8 @@ def active(row):
 def start(row, person, seconds, reason, stamp, repository_key):
     from .board_store import iso, outside_person_id
 
+    if server_question(row):
+        raise ValueError('questions addressed through the server cannot have an outside wait')
     if not valid_person_name(person):
         raise ValueError('outside person requires a display name without contact details')
     previous = active(row)
