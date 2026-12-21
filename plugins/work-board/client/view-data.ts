@@ -1,7 +1,13 @@
 import { linkedOwnerRequest, type BoardItem } from "../shared/board";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
+import { decisionOpen, ownerQuestions } from "../shared/question-timeline";
+
+export { ownerQuestions } from "../shared/question-timeline";
 
 type Question = BoardItem["questions"][number];
+type OwnerRequest = { text: string; since: string } & (
+  { question: Question } | { question: null; wait: NonNullable<BoardItem["owner_wait"]> }
+);
 const waitingWarningMs = 2 * 60 * 60_000;
 
 export function projectItems(items: BoardItem[]) {
@@ -22,18 +28,8 @@ export function questionState(question: Question, now: number, followedUp = fals
   return question.state;
 }
 
-export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state, derived, agent_check, outside_wait }) =>
-    state === "with_owner" && !outside_wait && !derived?.scheduled && agent_check?.state !== "checking");
-}
-
 export function visibleOwnerWait(item: BoardItem) {
   return item.derived.owner_wait_suppressed || item.owner_wait?.derived?.scheduled ? null : item.owner_wait;
-}
-
-function decisionOpen(question: Question) {
-  return !question.answer && !question.resolution && !question.derived?.scheduled
-    && !question.outside_wait && question.agent_check?.state !== "checking";
 }
 
 export function activeDeliverableWait(item: BoardItem) {
@@ -42,19 +38,21 @@ export function activeDeliverableWait(item: BoardItem) {
   return linked && !item.questions.some((question) => question.id === linked && decisionOpen(question)) ? null : wait;
 }
 
-export function ownerRequests(item: BoardItem) {
-  const requests: { question: Question | null; text: string; since: string }[] = [];
-  if (item.status === "done") return requests;
-  for (const question of ownerQuestions(item)) {
-    requests.push({ question, text: question.text, since: ownerQuestionSince(question) });
-  }
+export function ownerRequests(item: BoardItem): OwnerRequest[] {
+  if (item.status === "done") return [];
+  const requests: OwnerRequest[] = ownerQuestions(item).map((question) => ({
+    question, text: question.text, since: ownerQuestionSince(question),
+  }));
   const wait = activeDeliverableWait(item);
-  if (!wait || item.claim || !item.derived.waiting_on_you) return requests;
+  if (!wait || !item.derived.waiting_on_you) return requests;
+  const since = activeSince(wait.since, wait.derived?.activation_at);
   const linked = wait.question_id ?? wait.derived?.linked_question_id;
-  if (linked && requests.some(({ question }) => question?.id === linked)) return requests;
-  if (wait.question_id && !linkedOwnerRequest(item, wait.question_id)) return requests;
-  const question = linked ? item.questions.find(({ id }) => id === linked) ?? null : null;
-  requests.push({ question, text: question?.text ?? wait.reason, since: activeSince(wait.since, wait.derived?.activation_at) });
+  if (!linked) {
+    requests.push({ question: null, wait, text: wait.reason, since });
+  } else if (linkedOwnerRequest(item, linked) && !requests.some(({ question }) => question?.id === linked)) {
+    const question = item.questions.find(({ id }) => id === linked);
+    if (question) requests.push({ question, text: question.text, since });
+  }
   return requests;
 }
 
@@ -100,13 +98,22 @@ export function scheduledFromLabel(input: string, year?: "numeric") {
   return `from ${day}${time ? ` at ${time}` : ""}`;
 }
 
-export function laterRows(item: BoardItem) {
+type LaterRow = ReturnType<typeof questionCopy> & {
+  key: string;
+  at: string;
+  label: string;
+  preview?: Question["preview"];
+  reviewUrl?: string;
+};
+
+export function laterRows(item: BoardItem): LaterRow[] {
   if (item.status === "done") return [];
-  const rows = [];
+  const rows: LaterRow[] = [];
   for (const question of item.questions) {
     const schedule = question.derived;
     if (!question.outside_wait && question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
       rows.push({ key: questionKey(item, question.id), ...questionCopy(question, "Review the scheduled question"),
+        preview: question.preview, reviewUrl: item.owner_wait?.question_id === question.id ? item.owner_wait.design_url : undefined,
         at: schedule.activation_at, label: scheduledFromLabel(schedule.activation_input) });
     }
   }

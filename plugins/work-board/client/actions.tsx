@@ -1,4 +1,4 @@
-import { BoardLinks, Choice, itemFileTarget } from "./board-links";
+import { BoardLinks, BoardText, itemFileTarget } from "./board-links";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -6,13 +6,16 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { boardActionRpc, boardChatRpc, boardPreviewRpc, type BoardItem } from "../shared/board";
-import { choiceNeedsNote, questionCopy } from "../shared/question-copy";
+import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
+import { questionCopy } from "../shared/question-copy";
+import type { FileTarget } from "../shared/file-preview";
 import { boardKey, errorText, goalKey, refreshBoardLists, updateBoardItem, type Target } from "./data";
 import { useBoardQuery } from "./query";
 import { linkedDesignReview, openDesignReview, type ReviewWorkspace } from "./design-review";
 import { QuestionBlocks, QuestionDetails, QuestionSummary } from "./question-details";
 import { QuestionDiscussion } from "./question-discussion";
-import { ChoiceNote } from "./choice-note";
+import { AnswerForm } from "./answer-form";
+import { answerVersion } from "./answer-draft";
 import { age, Button, Card, Chip, Copy, Input, styles, SubmitHint, useColors } from "./ui";
 import { ownerRequests, overviewAnswerMutationKey, questionKey, questionState, questionThreads } from "./view-data";
 import { readableAgentName, useAgentName } from "./agent-name";
@@ -91,6 +94,13 @@ export function useDelivery(preview: ReturnType<typeof usePreview>, overviewQues
   return { ...mutation, submit };
 }
 
+const deliveryLabels = {
+  accepted: "Accepted by Paseo",
+  pending: "Delivery pending",
+  unconfirmed: "Delivery unconfirmed",
+  not_sent: "Delivery failed",
+} as const;
+
 export function DeliveryStatus({ item, questionId, showAccepted = true }: {
   item: BoardItem; questionId?: string; showAccepted?: boolean;
 }) {
@@ -99,13 +109,14 @@ export function DeliveryStatus({ item, questionId, showAccepted = true }: {
   const visible = relevant.flatMap((receipt, index) => receipt.recipients
     .filter(({ status }) => status !== "accepted" || (showAccepted && index === relevant.length - 1))
     .map((recipient) => ({ key: receipt.id + "/" + recipient.agentId, recipient, kind: receipt.kind })));
-  if (!visible.length) return null;
+  const saved = questionId && item.questions.some((question) => question.id === questionId && question.answer);
+  if (!visible.length && !(saved && showAccepted)) return null;
   return <View accessibilityLiveRegion="polite" style={styles.stack}>
-    <Copy tone="muted">Saved to the board</Copy>
+    <Copy tone="muted">Saved to the board{saved && relevant.length === 0 ? " · No delivery receipt" : ""}</Copy>
     {visible.map(({ key, recipient, kind }) => <Copy key={key}
       tone={recipient.status === "accepted" ? "success" : "warning"}>
       {kind === "claim" ? "Claim · " : kind === "resume" ? "Resume · " : ""}
-      {readableAgentName(recipient.title, recipient.agentId, "Project agent")} · {recipient.status === "accepted" ? "Accepted by Paseo" : "Delivery unconfirmed"}
+      {readableAgentName(recipient.title, recipient.agentId, "Project agent")} · {deliveryLabels[recipient.status]}
     </Copy>)}
   </View>;
 }
@@ -144,26 +155,19 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
 }) {
   const { host, navigation, reviewWorkspace } = useBoardActions();
   const [reviewError, setReviewError] = useState<string>();
-  const [choice, setChoice] = useState<number | null>(null);
-  const [custom, setCustom] = useState(false);
-  const [draft, setDraft] = useState("");
   const checking = question.agent_check?.state === "checking";
   const outside = question.outside_wait;
   const closed = Boolean(question.answer || question.resolution);
-  const review = !closed && linkedDesignReview(question.id, item.owner_wait);
+  const review = linkedDesignReview(question.id, item.owner_wait);
   const input = target && !closed && !checking && !outside && !question.derived?.scheduled
     ? { ...target, revision: item.updated_at, kind: "answer" as const, questionId: question.id }
     : null;
   const preview = usePreview(input);
   const mutation = useDelivery(preview, overview ? questionKey(item, question.id) : undefined);
-  const editingNote = choice !== null && !custom;
   const answeredBy = useAgentName(question.answer?.by ?? null, null, "Board participant",
     question.recipient_identity?.kind === "owner" ? question.recipient_identity.name : undefined);
   const confirmedRecipients = confirmation(preview);
   const disabled = mutation.isPending || !confirmedRecipients;
-  const showInput = question.free_text_allowed && (custom || !question.choices.length);
-  const draftAnswer = draft.trim();
-  const canSendDraft = !disabled && Boolean(draftAnswer) && draftAnswer.length <= 4000 && !draftAnswer.includes("\0");
   const discussing = !closed && Boolean(question.discussion_started_at);
   const canDiscuss = Boolean(target && ownerRequests(item).some(({ question: asked }) => asked?.id === question.id));
   const state = questionState(question, now, followedUp);
@@ -172,12 +176,8 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     if (!input || !confirmedRecipients || disabled || !text || text.length > 4000 || text.includes("\0")) return;
     void mutation.submit({ ...input, text, note: explanation, other, confirmedRecipients });
   }
-  function sendDraft() {
-    submit(draftAnswer, custom && question.choices.length ? true : undefined);
-  }
-
   return <Card muted={Boolean(question.answer)}>
-    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} />
+    <QuestionSummary question={question} target={files} itemTitle={item.title} hideSummary={hideSummary} reviewUrl={review?.url} />
     <View style={styles.row}>
       {overview && !hideSummary && <Copy tone="muted">for <BoardLinks text={item.title} target={files} /></Copy>}
       {!hideSummary && <Copy tone="muted">Asked {age(question.asked_at, now)}</Copy>}
@@ -193,7 +193,7 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     </View>
     {!closed && item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
       <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
-    {review && navigation?.openBrowser && <Button label="Review design" press={() => {
+    {!closed && review && navigation?.openBrowser && <Button label="Review design" press={() => {
       try {
         openDesignReview(navigation, review, host.id, reviewWorkspace);
         setReviewError(undefined);
@@ -205,39 +205,19 @@ export function QuestionCard({ item, question, target, now, overview, followedUp
     <QuestionBlocks text={question.blocks} target={files} />
     {outside && <Copy tone="muted">{outside.person} · Check-in {new Date(outside.next_check_in_at).toLocaleString()}</Copy>}
     {question.answer && <>
-      <Copy tone="muted">{answeredBy} · {question.answer.other && "Other: "}
-        <BoardLinks text={question.answer.text} target={files} /> · Answered {age(question.answer.at, now)}</Copy>
-      {question.answer.note && <Copy><BoardLinks text={question.answer.note} target={files} /></Copy>}
+      <BoardText tone="muted" prefix={`${answeredBy} · ${question.answer.other ? "Other: " : ""}`}
+        text={question.answer.text} target={files} suffix={` · Answered ${age(question.answer.at, now)}`} />
+      {question.answer.note && <BoardText text={question.answer.note} target={files} />}
     </>}
     {input && <>
       <Recipients preview={preview} />
-      {question.choices.length > 0 && <View style={styles.row}>
-        {question.choices.map((label, index) => <Choice key={index} text={label} target={files}
-          selected={editingNote && choice === index} disabled={disabled}
-          press={() => {
-            if (!choiceNeedsNote(question, index, item.owner_wait)) return submit(label);
-            setChoice(index);
-            setCustom(false);
-          }} />)}
-        {question.free_text_allowed && <Button label="Other…" selected={custom}
-          press={() => setCustom(true)} disabled={disabled} />}
-      </View>}
-      {editingNote && <ChoiceNote key={choice} choice={question.choices[choice]} disabled={disabled}
-        submit={(note) => submit(question.choices[choice], undefined, note)} cancel={() => setChoice(null)} />}
-      {showInput && <>
-        <Input label="Your answer" value={draft} change={setDraft} disabled={mutation.isPending}
-          submit={canSendDraft ? sendDraft : undefined} />
-        <View style={styles.row}>
-          <Button label={mutation.isPending ? "Sending…" : "Send answer"} primary
-            disabled={!canSendDraft} press={sendDraft} />
-          <SubmitHint />
-        </View>
-      </>}
+      <AnswerForm key={answerVersion(question, item.owner_wait)} item={item} question={question}
+        target={files} disabled={disabled} busy={mutation.isPending} submit={submit} />
       {canDiscuss && target && <QuestionDiscussion target={target} item={item} question={question} disabled={mutation.isPending}
         host={host} navigation={navigation} />}
     </>}
     {!target && !closed && !checking && !outside && <Copy tone="muted">Open the work board from the intended workspace to answer.</Copy>}
-    {question.resolution && <Copy><BoardLinks text={question.resolution.note} target={files} /></Copy>}
+    {question.resolution && <BoardText text={question.resolution.note} target={files} />}
     <QuestionDetails question={question} target={files} />
     {mutation.isError && <Copy tone="warning">{errorText(mutation.error)} Check the refreshed board before acting again.</Copy>}
     <DeliveryStatus item={item} questionId={question.id} />
@@ -249,11 +229,25 @@ function FollowedUpQuestion({ item, question, target, now }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   return <View style={styles.stack}>
-    <Button label={`${questionCopy(question).headline} · Followed up`} selected={expanded}
-      press={() => setExpanded(!expanded)} />
+    <FollowedUpHeading headline={questionCopy(question).headline} target={itemFileTarget(item, target?.scope)}
+      expanded={expanded} toggle={() => setExpanded(!expanded)} />
     {expanded ? <QuestionCard item={item} question={question} target={target} now={now} followedUp />
       : <DeliveryStatus item={item} questionId={question.id} showAccepted={false} />}
   </View>;
+}
+
+export function FollowedUpHeading({ headline, target, expanded, toggle }: {
+  headline: string; target: FileTarget; expanded: boolean; toggle: () => void;
+}) {
+  const linked = parseBoardLinks(headline).some(({ path, href }) => path || href);
+  const action = expanded ? "Hide followed-up question" : "Show followed-up question";
+  const title = boardLinkLabels(headline);
+  return <>
+    {linked && !expanded && <BoardText heading="item" text={headline} target={target} />}
+    <Button label={linked ? action : `${title} · Followed up`}
+      accessibilityLabel={linked ? `${action} · ${title}` : undefined}
+      selected={expanded} selectable={!linked} press={toggle} />
+  </>;
 }
 
 export function QuestionThreads({ item, target, now, threads = questionThreads(item.questions) }: {

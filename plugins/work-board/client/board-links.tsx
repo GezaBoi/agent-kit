@@ -1,6 +1,8 @@
 import { openExternalUrl, type PluginScreenParams } from "@getpaseo/plugin/client";
+import { copyText, useToast } from "@getpaseo/plugin/client/ui";
+import type { ComponentProps } from "react";
 import { Text, View } from "react-native";
-import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
+import { boardLinkLabels, isLoopbackBoardUrl, parseBoardLinks, webDestination, type BoardLinkPart } from "../shared/board-links";
 import type { BoardItem, BoardScope } from "../shared/board";
 import type { FileTarget } from "../shared/file-preview";
 import { fileScreenId } from "./scope";
@@ -24,17 +26,62 @@ function locationParams(target: FileTarget): PluginScreenParams {
 export function BoardLinks({ text, target, documentLabels }: {
   text: string; target?: FileTarget | null; documentLabels?: boolean;
 }) {
+  return <InlineLinks parts={parseBoardLinks(text)} target={target} documentLabels={documentLabels} />;
+}
+
+function InlineLinks({ parts, target, documentLabels, selectable }: {
+  parts: BoardLinkPart[]; target?: FileTarget | null; documentLabels?: boolean; selectable?: boolean;
+}) {
   const { theme, openScreen } = useAppearance();
-  return <>{parseBoardLinks(text).map(({ text, path, href }, index) => {
+  return <>{parts.map(({ text, path, href }, index) => {
     const press = path && target && openScreen
       ? () => openScreen({ screenId: fileScreenId, params: { ...locationParams(target), path } })
-      : href ? () => { void openExternalUrl(href).catch(() => {}); } : undefined;
+      : href && !(selectable && isLoopbackBoardUrl(href)) ? () => { void openExternalUrl(href).catch(() => {}); } : undefined;
     const file = path?.split("/").pop();
     const webFile = documentLabels && href ? new URL(href).pathname.split("/").pop() : undefined;
     const label = documentLabels ? file || (webFile?.includes(".") ? webFile : "Document ›") : text;
-    return press ? <Text key={index} accessibilityRole="link" onPress={press}
+    return press ? <Text key={index} accessibilityRole="link" onPress={press} selectable={selectable}
       style={{ color: theme.colors.foreground, textDecorationLine: "underline" }}>{label}</Text> : text;
   })}</>;
+}
+
+type BoardTextProps = Pick<ComponentProps<typeof Copy>, "heading" | "tone"> & { prefix?: string; suffix?: string };
+
+export function BoardText({ text, ...props }: BoardTextProps & { text: string; target?: FileTarget | null }) {
+  return <SelectableLinks {...props} parts={parseBoardLinks(text)} />;
+}
+
+export function PreviewBoardLink({ label, url }: { label: string; url: string }) {
+  const part = webDestination(label, url);
+  if (!part.href) return null;
+  const openLabel = isLoopbackBoardUrl(part.href) ? label : `Open ${label.toLowerCase()}`;
+  return <SelectableLinks parts={[{ ...part, text: openLabel }]} copyLabel={label} />;
+}
+
+function SelectableLinks({ parts, target, heading, tone, prefix, suffix, copyLabel }: BoardTextProps & {
+  parts: BoardLinkPart[]; target?: FileTarget | null; copyLabel?: string;
+}) {
+  const links = [...new Map(parts.flatMap(({ text, href }) => href ? [[href, text] as const] : []))];
+  return <>
+    <Copy heading={heading} tone={tone} selectable>
+      {prefix}<InlineLinks parts={parts} target={target} selectable />{suffix}
+    </Copy>
+    {links.length > 0 && <View style={styles.row}>
+      {links.map(([href, label]) => <CopyLink key={href} href={href} label={copyLabel ?? label}
+        showLabel={Boolean(copyLabel) || links.length > 1} />)}
+    </View>}
+    {links.some(([href]) => isLoopbackBoardUrl(href)) &&
+      <Copy tone="muted">Loopback addresses refer to the Work Board host.</Copy>}
+  </>;
+}
+
+function CopyLink({ href, label, showLabel }: { href: string; label: string; showLabel: boolean }) {
+  const toast = useToast();
+  return <Button quiet label={showLabel ? `Copy link · ${label}` : "Copy link"} accessibilityLabel={`Copy link to ${label}`}
+    press={() => {
+      void copyText(href).then(() => toast.show("Link copied", { variant: "success" }),
+        () => toast.error("Couldn’t copy link."));
+    }} />;
 }
 
 export function Choice({ text, index, target, press, disabled, radio, selected, recommended, consequence, androidTouchTarget }: {
@@ -45,12 +92,15 @@ export function Choice({ text, index, target, press, disabled, radio, selected, 
   const label = prefix + boardLinkLabels(text);
   const badge = recommended ? "Recommended" : undefined;
   const note = consequence ? boardLinkLabels(consequence) : undefined;
-  if (!parseBoardLinks(text).some(({ path, href }) => href || (path && target))) {
-    return <Button label={label} press={press} disabled={disabled} radio={radio} selected={selected} badge={badge} note={note} androidTouchTarget={androidTouchTarget} />;
+  const hasLinks = (value: string) => parseBoardLinks(value).some(({ path, href }) => href || (path && target));
+  if (!hasLinks(text) && !(consequence && hasLinks(consequence))) {
+    return <Button label={label} press={press} disabled={disabled} radio={radio} selected={selected}
+      badge={badge} note={note} androidTouchTarget={androidTouchTarget} selectable />;
   }
   const picking = radio || selected !== undefined;
-  return <View style={styles.row}>
-    <Copy>{prefix}<BoardLinks text={text} target={target} /></Copy>
+  return <View style={styles.stack}>
+    <BoardText prefix={prefix} text={text} target={target} />
+    {consequence && <BoardText tone="muted" text={consequence} target={target} />}
     <Button label={picking ? (selected ? "Selected" : "Select") : "Answer"} accessibilityLabel={[`${picking ? "Select" : "Answer"} ${label}`, badge, note].filter(Boolean).join(", ")}
       press={press} disabled={disabled} radio={radio} selected={selected} badge={badge} note={note} androidTouchTarget={androidTouchTarget} />
   </View>;

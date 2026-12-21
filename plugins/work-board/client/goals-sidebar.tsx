@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { boardLinkLabels, parseBoardLinks } from "../shared/board-links";
 import type { FileTarget } from "../shared/file-preview";
-import { BoardLinks, itemFileTarget } from "./board-links";
+import { BoardLinks, BoardText, itemFileTarget } from "./board-links";
 import { discussionReceipt, type BoardGoal, type BoardScope, type GoalRepository } from "../shared/board";
 import { boardReadError, errorText, useGoalList } from "./data";
 import { goalOverview, goalProgress, goalStatusLabel, sinceLabel, type GoalAsk } from "./goal-data";
@@ -13,18 +13,21 @@ import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import { Later } from "./later";
 import { ProjectWalkthrough } from "./walkthrough";
 import { QuestionCard } from "./actions";
+import { linkedDesignReview } from "./design-review";
 import { StandaloneWait } from "./owner-wait-action";
+import { QuestionPreviewLinks } from "./question-details";
 import { scopedTarget } from "./views";
 
 // The SDK's theme type omits the typography tokens exposed by newer clients.
 type Theme = PluginSidebarViewProps["theme"] & { fontSize?: { sm?: number; base?: number } };
 type OpenGoal = (params: PluginScreenParams) => void;
 
-function RowText({ theme, text, small, muted, warning, target, lines = 1 }: {
+function RowText({ theme, text, small, muted, warning, target, lines = 1, selectable }: {
   theme: Theme; text: string; small?: boolean; muted?: boolean; warning?: boolean; target?: FileTarget; lines?: number;
+  selectable?: boolean;
 }) {
   const linked = target && hasLinks(text);
-  return <Text numberOfLines={linked || !lines ? undefined : lines} style={{
+  return <Text selectable={selectable} numberOfLines={linked || !lines ? undefined : lines} style={{
     color: warning ? theme.colors.statusWarning : muted ? theme.colors.foregroundMuted : theme.colors.foreground,
     fontSize: theme.fontSize?.sm ?? 12, lineHeight: small ? 15 : 17,
     fontWeight: small ? "400" : "600", flexShrink: 1, minWidth: 0,
@@ -97,6 +100,9 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
   const { headline, parts } = ask.question ? questionCopy(ask.question, fallback)
     : { ...ownerRequestCopy(ask.text, fallback), parts: [] };
   const title = boardLinkLabels(headline);
+  const files = itemFileTarget(ask.item, scope);
+  const linkedTitle = Boolean(ask.question && hasLinks(headline));
+  const action = inline ? (expanded ? "Hide question" : "Show question") : "Open question";
   const wait = `${sinceLabel(ask.since, now)}${ask.aged ? ` · ${Math.floor((now - Date.parse(ask.since)) / 86_400_000)}d` : ""}`;
   const openGoal = () => open({
     repositoryKey: ask.repo.repository_key, goalId: ask.goal.id, askDeliverable: ask.item.deliverable,
@@ -104,17 +110,21 @@ function WaitRow({ ask, theme, now, open, compact, scope, inline }: {
   });
   return <View style={{ minHeight: 44, paddingHorizontal: 10, paddingVertical: 7, gap: 3, borderBottomWidth: 1,
     borderColor: colors.border, backgroundColor: colors.surface1 }}>
-    <Pressable accessibilityRole="button" accessibilityLabel={`${title}, ${where}, ${wait}`}
+    {linkedTitle && <BoardText heading="item" text={headline} target={files} />}
+    <Pressable accessibilityRole="button" accessibilityLabel={`${linkedTitle ? `${action} · ` : ""}${title}, ${where}, ${wait}`}
       accessibilityState={inline ? { expanded } : undefined}
       onPress={() => inline ? setExpanded(!expanded) : openGoal()}
       style={{ flexDirection: "row", alignItems: "center", minHeight: 44, justifyContent: "space-between", gap: 6, minWidth: 0 }}>
-      <View style={{ flex: 1, minWidth: 0 }}><RowText theme={theme} text={title} lines={0} /></View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <RowText theme={theme} text={linkedTitle ? action : title} lines={0} selectable={Boolean(ask.question) && !linkedTitle} />
+      </View>
       {!compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
       <Text accessible={false} style={{ color: colors.foregroundMuted }}>{inline && expanded ? "⌄" : "›"}</Text>
     </Pressable>
     <RowText theme={theme} text={where} lines={0} small muted />
-    {parts.map((part, index) => <RowText key={index} theme={theme}
-      text={`• ${boardLinkLabels(part)}`} lines={0} small />)}
+    {parts.map((part, index) => <BoardText key={index} prefix="• " text={part} target={files} />)}
+    {ask.question && !expanded && <QuestionPreviewLinks preview={ask.question.preview}
+      reviewUrl={linkedDesignReview(ask.question.id, ask.item.owner_wait)?.url} />}
     {compact && <RowText theme={theme} text={wait} small muted warning={ask.aged} />}
     {ask.question?.discussion_started_at && !expanded &&
       <RowText theme={theme} text="Discussing with orchestrator" lines={0} small warning />}

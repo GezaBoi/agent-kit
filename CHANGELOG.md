@@ -2,6 +2,13 @@
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
 
+# 0.9.25
+
+- Publish owner-routed Work Board questions in the assigned agent’s timeline and keep answers and delivery receipts in conversation history.
+- Select Work Board answers before sending, keep Queue drafts while navigating, and show saved answers with their delivery receipts.
+- Make Work Board question text selectable on desktop and phone, and let owners open or copy bare URLs, Markdown web links, and design previews from question cards.
+- Keep Work Board workspace badges and goal counts in sync for owner requests, including requests from claimed work.
+
 # 0.9.24
 
 - Honor current owner claims, flag missing local owners in the Work Board, and send each orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.

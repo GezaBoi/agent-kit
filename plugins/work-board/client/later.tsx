@@ -3,9 +3,9 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { boardLinkLabels } from "../shared/board-links";
 import type { FileTarget } from "../shared/file-preview";
-import { BoardLinks } from "./board-links";
+import { BoardLinks, BoardText } from "./board-links";
 import { Disclosure } from "./board-summary";
-import { RequestPoints } from "./question-details";
+import { QuestionPreviewLinks, RequestPoints } from "./question-details";
 import type { laterRows } from "./view-data";
 
 type Row = ReturnType<typeof laterRows>[number] & { title?: string; target?: FileTarget; open?: () => void };
@@ -23,7 +23,7 @@ export function Later({ rows, theme }: { rows: readonly Row[]; theme: PluginScre
   </View>;
 }
 
-export function LaterRow({ row: { title, headline, details, parts, label, open, target }, theme }: {
+export function LaterRow({ row: { title, headline, details, parts, label, open, target, preview, reviewUrl }, theme }: {
   row: Row; theme: PluginScreenProps["theme"];
 }) {
   const { colors } = theme;
@@ -33,11 +33,12 @@ export function LaterRow({ row: { title, headline, details, parts, label, open, 
         <Text style={{ color: colors.foreground, fontWeight: "600" }}>{boardLinkLabels(title)} ›</Text>
       </Pressable>
       : <Text style={{ color: colors.foreground, fontWeight: "600" }}><BoardLinks text={title} target={target} /></Text>)}
-    <Text style={{ color: colors.foreground }}><BoardLinks text={headline} target={target} /></Text>
+    <BoardText text={headline} target={target} />
     {target && <RequestPoints parts={parts} target={target} />}
     <Text style={{ color: colors.foregroundMuted }}>{label}</Text>
     {details && <Disclosure label="Background">
-      <Text style={{ color: colors.foreground }}><BoardLinks text={details} target={target} /></Text>
+      <BoardText text={details} target={target} />
     </Disclosure>}
+    <QuestionPreviewLinks preview={preview} reviewUrl={reviewUrl} />
   </View>;
 }
