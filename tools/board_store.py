@@ -1023,7 +1023,8 @@ def goal_waits(item, owner):
 
 
 def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None,
-                 repository_matches=None, merged_wait=None, dependencies=None):
+                 repository_matches=None, merged_wait=None, dependencies=None, review_interval=None):
+    from . import board_goal_review
     items = sorted(items, key=lambda row: row['deliverable'])
     repository_matches = repository_matches or cache(same_repository)
     deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches,
@@ -1035,6 +1036,9 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     steps = project_steps(goal['steps'], deliverables)
     remaining = [step for step in steps if step['completed_at'] is None]
     done_at = goal_done_at(goal, deliverables, steps)
+    if review_interval is None:
+        review_interval = timedelta(days=board_goal_review.DEFAULT_DAYS)
+    ready_at = board_goal_review.ready_at(goal, deliverables, steps, timestamp, review_interval)
     activities = agent_activity or {}
     if dependencies is None:
         from .board_dependencies import Dependencies
@@ -1084,7 +1088,9 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
             subjects = {(reason['kind'], reason['subject']) for reason in item['derived'].get('wait_reasons', [])}
             for kind, subject in sorted(subjects):
                 waiting[kind, subject] = waiting.get((kind, subject), 0) + 1
-    return {**goal, 'status': status, 'done_at': done_at, 'steps': steps,
+    return {**{key: value for key, value in goal.items() if not key.startswith('_')},
+            **({'ready_to_close_at': ready_at} if ready_at else {}),
+            'status': status, 'done_at': done_at, 'steps': steps,
             'remaining_steps': remaining, 'scheduled_only': status == 'scheduled',
             'activation_at': activation, 'idle_hours': idle_hours,
             'deliverables': deliverables, 'owner_waits': waits, 'running_status': running,

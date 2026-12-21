@@ -13,7 +13,7 @@ import { boardVersionsRpc } from "../shared/versions";
 import { boardBusyMessage } from "../shared/board-diagnostics";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
-  boardItem, boardRepository, boardShowResult, goalRepository, repositoryKey, slug,
+  boardGoalReviewRpc, boardItem, boardRepository, boardShowResult, goalRepository, repositoryKey, slug,
   type boardActionRpc, type boardDiscussionRpc, type boardPreviewRpc, type boardQueueActionRpc,
 } from "../shared/board";
 
@@ -505,6 +505,13 @@ export class BoardCli {
 
   goals(cwd: string) {
     return this.run(cwd, ["goal", "list"], goalRepository, "Could not read the goals for this repository.");
+  }
+
+  reviewGoal(cwd: string, input: RpcInput<typeof boardGoalReviewRpc>) {
+    const args = ["goal", "review-action", input.goalId, "--review-action", input.kind,
+      "--repository-key", input.repositoryKey, "--if-revision", input.revision, "--if-state-at", input.stateAt];
+    if (input.kind === "reopen") args.push(`--reason=${input.reason}`);
+    return this.run(cwd, args, boardGoalReviewRpc.output, "The goal review could not be recorded. Refresh Work Board and try again.");
   }
 
   goalsAll(allowPartial = false) {

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, board_waits, preview
-from . import board_dependencies, board_export, board_question_context, board_server, board_server_answer, board_workers
+from . import board_dependencies, board_export, board_goal_review, board_question_context, board_server, board_server_answer, board_workers
 from . import board_store as store
 from .agent_liveness import paseo_json
 from . import design_enrollment, reserved_actions
@@ -1277,6 +1277,12 @@ def parser():
     goal_command('attach').add_argument('deliverable', type=slug)
     main_text(goal_command('park'), '--reason', convert=one_line)
     goal_command('reopen')
+    review = goal_command('review-action')
+    review.add_argument('--review-action', choices=('close', 'reopen'), required=True)
+    review.add_argument('--repository-key', required=True)
+    review.add_argument('--if-revision', required=True)
+    review.add_argument('--if-state-at', required=True)
+    review.add_argument('--reason', type=one_line)
     about_options(goal_command('about'), edit=True)
     goal_done = goal_command('done')
     authority = goal_done.add_mutually_exclusive_group(required=True)
@@ -1665,13 +1671,20 @@ def mutate_goal(args, directory, root, common, repo):
         args.prerequisites = prerequisites(args, root, common)
     if args.goal == 'step' and args.step == 'block':
         prepare_blocker(args, root, common, repo)
+    review_interval = board_goal_review.delay(repo, root, common)
     with store.transaction(directory, repo, root, common) as data:
         timestamp = store.now()
-        identifier = change_goal(data, args, data['repository'], store.iso(timestamp))
+        if args.goal == 'review-action':
+            if data['repository']['repository_key'] != args.repository_key:
+                raise ValueError('goal does not belong to this board repository')
+            members, items = locate_goal(data, args.goal_id)
+            identifier = board_goal_review.record(members, items, data['repository'], timestamp, review_interval, args)
+        else:
+            identifier = change_goal(data, args, data['repository'], store.iso(timestamp))
     members, items = locate_goal(data, identifier)
     activities = board_workers.read(items)
     goal = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, args.viewer, activities,
-                              dependencies=board_dependencies.Dependencies(data))
+                              dependencies=board_dependencies.Dependencies(data), review_interval=review_interval)
     result = {'goal': goal}
     if step := getattr(args, 'changed_step', None):
         result['step'] = store.project_steps([step], items)[0]
@@ -1686,6 +1699,8 @@ def mutate_goal(args, directory, root, common, repo):
         args.confirmation = 'Updated About' if goal.get('about') else 'Cleared About'
     elif args.goal == 'done':
         args.confirmation = 'Marked done'
+    elif args.goal == 'review-action':
+        args.confirmation = 'Closed goal' if args.review_action == 'close' else 'Reopened goal'
     return result
 
 
@@ -1694,12 +1709,13 @@ def goal_listing(data, repo, args, timestamp, activities, repository_matches=Non
     viewer = args.viewer or repo['project_owner']
     repository_matches = repository_matches or cache(store.same_repository)
     dependencies = board_dependencies.Dependencies(data)
+    interval = board_goal_review.delay(repo)
     merged_wait = None if args.verb == 'check' else board_lint.PullRequests(
         repo['cwd'], repo['repository_key'], deadline=args.pr_read_deadline).merged_wait
     for members, items in store.goal_groups(data):
         projected = store.project_goal(store.combined_goal(members, items), items, repo, timestamp, viewer, activities,
                                        repository_matches=repository_matches, merged_wait=merged_wait,
-                                       dependencies=dependencies)
+                                       dependencies=dependencies, review_interval=interval)
         if args.verb == 'check':
             stale = store.stale_goal(projected, timestamp, args.days)
             if stale is None:

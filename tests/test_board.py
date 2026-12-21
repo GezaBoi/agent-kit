@@ -1016,6 +1016,51 @@ esac
         self.board('done', 'work')
         self.assertEqual(self.board('goal', 'done', 'onboarding', '--as-owner')['goal']['closure']['by'], 'Alex')
 
+    def test_goal_owner_review_checks_eligibility_and_records_reopening(self):
+        created = self.board('goal', 'create', 'Delivery', '--id', 'delivery', '--step', 'Confirm result')['goal']
+        self.assertNotIn('ready_to_close_at', created)
+        step, = created['steps']
+        key = self.board('identity')['repository_key']
+        ready = self.board('goal', 'step', 'complete', 'delivery', step['id'])['goal']
+
+        def action(kind, goal, state_at):
+            return ('goal', 'review-action', goal['id'], '--review-action', kind, '--repository-key', key,
+                    '--if-revision', goal['updated_at'], '--if-state-at', state_at)
+
+        close = action('close', ready, ready['ready_to_close_at'])
+        self.board('add', 'Extra verification', '--deliverable', 'extra', '--goal-id', ready['id'])
+        before = self.state_file().read_bytes()
+        self.assertIn('no longer ready', self.rejected(*close))
+        self.assertEqual(self.state_file().read_bytes(), before)
+        self.board('done', 'extra')
+        ready, = self.board('goal', 'list')['goals']
+        close = action('close', ready, ready['ready_to_close_at'])
+        closed = self.board(*close)['goal']
+        self.assertEqual(self.board(*close)['goal'], closed)
+        self.assertNotIn('_owner_review', closed)
+        self.assertNotIn('ready_to_close_at', closed)
+        self.assertEqual(closed['closure']['by_identity'], {'kind': 'owner', 'name': 'Alex'})
+        self.assertEqual(closed['closure']['role'], 'owner')
+        reopen = action('reopen', closed, closed['closure']['at'])
+        self.assertIn('requires a reason', self.rejected(*reopen))
+        opened = self.board(*reopen, '--reason', 'Check the outcome with a second team')['goal']
+        self.assertIsNone(opened['closure'])
+        history, = opened['prior_closures']
+        self.assertEqual(history['reopened']['by'], closed['closure']['by_identity'])
+        self.assertEqual(history['reopened']['reason'], 'Check the outcome with a second team')
+        self.assertEqual(opened['ready_to_close_at'], history['reopened']['at'])
+        self.assertIn('goal changed', self.rejected(*close))
+
+    def test_empty_goals_become_eligible_after_configured_interval(self):
+        self.board('goal', 'create', 'Empty', '--id', 'empty')
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        stored['goals']['empty']['created_at'] = '2000-01-01T00:00:00.000000Z'
+        path.write_text(json.dumps(stored))
+        (self.repo/'agent-kit.toml').write_text('[work_board]\ngoal_close_days = 4\n')
+        goal, = self.board('goal', 'list')['goals']
+        self.assertEqual(goal['ready_to_close_at'], '2000-01-05T00:00:00.000000Z')
+
     def test_linked_steps_follow_deliverable_completion_and_keep_manual_state(self):
         created = self.board('goal', 'create', 'Delivery', '--id', 'delivery', '--step', 'Check docs')['goal']
         manual, = created['steps']

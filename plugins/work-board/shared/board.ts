@@ -129,6 +129,16 @@ export const boardGoalLeadRpc = defineRpc({
   output: z.object({ lead: z.object({ agentId: id, title: z.string() }).nullable() }),
 });
 
+const goalReviewTarget = { scope: boardScope, repositoryKey, goalId: slug, revision: timestamp, stateAt: timestamp };
+export const boardGoalReviewRpc = defineRpc({
+  name: "board.goal-review",
+  input: z.discriminatedUnion("kind", [
+    z.strictObject({ ...goalReviewTarget, kind: z.literal("close") }),
+    z.strictObject({ ...goalReviewTarget, kind: z.literal("reopen"), reason: z.string().trim().min(1).max(500) }),
+  ]),
+  output: z.object({ goal: boardGoal }),
+});
+
 const target = {
   scope: boardScope,
   repositoryKey,

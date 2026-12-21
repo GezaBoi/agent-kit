@@ -7,6 +7,7 @@ import {
   boardDiscussionRpc,
   boardGoalLeadRpc,
   boardGoalListRpc,
+  boardGoalReviewRpc,
   boardListRpc,
   boardMergeApprovalsRpc,
   boardMergeApproveRpc,
@@ -318,6 +319,18 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
       throw new Error("The selected goal does not belong to this board repository.");
     }
     return { lead: await resolveGoalLead(paseo, cli, repositoryKey, goal) };
+  });
+
+  server.handle(boardGoalReviewRpc, async (input, { paseo }) => {
+    const cli = await BoardCli.forRequest(legacySend);
+    const { scope, repositoryKey } = input;
+    const { cwd } = scope.kind === "global"
+      ? await globalLocation(paseo, cli, repositoryKey)
+      : await resolveScope(paseo, scope);
+    if (await cli.identity(cwd) !== repositoryKey) {
+      throw new Error("The selected goal does not belong to this board repository.");
+    }
+    return cli.reviewGoal(cwd, input);
   });
 
   server.handle(boardShowRpc, async (input, { paseo }) => {
