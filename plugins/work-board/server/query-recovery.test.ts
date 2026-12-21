@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { boardReadRetry, refreshAfterHostReconnect } from "../client/query-recovery";
+import { boardReadError, boardReadRetry, errorText, refreshAfterHostReconnect } from "../client/query-recovery";
 
 test("Work Board reads retry transient transport errors with bounded backoff", async () => {
   const cache = new QueryClient();
@@ -55,6 +55,50 @@ test("Work Board reads surface permission and validation errors without retrying
     }), error);
     assert.equal(attempts, 1);
   }
+});
+
+test("a saturated Work Board refresh retries quietly and keeps the cached result until recovery", async (t) => {
+  const cache = new QueryClient();
+  const busy = new Error("Request failed: The work board is busy. Try again shortly. requestType=plugin.rpc.invoke.request code=handler_error");
+  let attempts = 0;
+  const observer = new QueryObserver(cache, {
+    queryKey: ["board-list"],
+    ...boardReadRetry,
+    retryDelay: () => 0,
+    initialData: "saved action",
+    staleTime: Infinity,
+    queryFn: async () => {
+      if (++attempts < 3) throw busy;
+      return "refreshed board";
+    },
+  });
+  const visibleErrors: unknown[] = [];
+  t.after(observer.subscribe(({ error }) => { if (error) visibleErrors.push(error); }));
+  t.after(() => cache.clear());
+
+  const result = await observer.refetch();
+  assert.equal(result.data, "refreshed board");
+  assert.equal(attempts, 3);
+  assert.deepEqual(visibleErrors, []);
+});
+
+test("an exhausted transient refresh keeps the board readable and initial and permanent errors stay visible", () => {
+  const busy = Object.assign(new Error("Request failed: The work board is busy. Try again shortly. requestType=plugin.rpc.invoke.request code=handler_error"), {
+    code: "handler_error",
+    userMessage: "Request failed: The work board is busy. Try again shortly.",
+  });
+  const permanent = new Error("Could not read the work board.");
+  assert.equal(boardReadRetry.retry(0, busy), true);
+  assert.equal(boardReadRetry.retry(3, busy), false);
+  assert.equal(boardReadError({ data: [], error: busy }), null);
+  assert.equal(boardReadError({ data: undefined, error: busy }), busy);
+  assert.equal(boardReadError({ data: [], error: permanent }), permanent);
+});
+
+test("owner diagnostics preserve the action error and drop the Paseo request suffix", () => {
+  const failure = "The deliverable changed. Refresh Queue before acting.";
+  assert.equal(errorText(new Error(`Request failed: ${failure} requestType=plugin.rpc.invoke.request code=handler_error`)), failure);
+  assert.equal(errorText(new Error("The file contains code=example")), "The file contains code=example");
 });
 
 test("a host reconnect refreshes its active enabled Work Board reads once", async (t) => {

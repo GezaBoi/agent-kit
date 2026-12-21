@@ -21,6 +21,10 @@ Owner waits retain their `for` display label and can carry a `for_identity` refe
 
 Typed blockers carry a kind, interval and due date. A dependency names a local deliverable or a PR on the repository origin. Its saved resolution and delivery dates let the reminder worker retry notification after the dependency is satisfied. Legacy text-only blockers project a fallback reason and check-in. Item projections expose `wait_reasons` and `needs_owner`; goals expose their reason and ownership counts.
 
+An unfinished deliverable needs an owner when it is unassigned or its assigned owner's Paseo record is marked archived. A current claim recorded under the assigned agent's identity confirms ownership until the claim is cleared. A closed session is resumable and stopping a turn preserves the assignment. The Board also counts a saved owner ID as needing an owner when a complete, readable local Paseo store scan finds no record for that ID. A saved record with unknown status or a store that could not be fully scanned preserves the assignment in the display.
+
+For a saved owner ID, only archival can trigger an orphan reminder. The reminder worker routes notices to an unarchived orchestrator in the same repository. It prefers the owner's local parent chain and falls back to a unique eligible repository orchestrator. Both routes exclude the assigned owner. The saved notice key uses the owner and reason, so activity timestamps alone cannot rearm the notice. All automated Work Board reminders are sent without a Paseo source agent ID, regardless of which agent starts the worker or runs the reminder command.
+
 An outside person entry contains a display name and opaque ID. Contact details have no place in Board records or free text. The outside-answer shape reserves optional `answered_by`, `recorded_by`, and `source` with an opaque `message_ref`. The existing outside-answer command uses the recorded wait to establish the outside person and applies the answer to that wait alone.
 
 An owner follow-up advances an overdue outside wait by its saved interval and

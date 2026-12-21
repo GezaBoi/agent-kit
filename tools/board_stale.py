@@ -243,7 +243,7 @@ def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline):
 
 def warn_open_items(identifiers):
     """Warn before archive without projecting checkpoints or contacting Paseo."""
-    def unavailable():
+    def unavailable(_key=None):
         print('Warning: could not check all work boards for open deliverables.', file=sys.stderr)
 
     try:

@@ -473,13 +473,7 @@ def discovery(directory, *, configured_owner=None, on_error=None):
         if REPO_KEY.fullmatch(path.stem):
             try:
                 data = read_board(directory, path.stem)
-            except (OSError, ValueError, RecursionError):
-                if on_error is None:
-                    raise
-                on_error()
-                continue
-            if data is not None:
-                if deadline is not None:
+                if data is not None and deadline is not None:
                     repository = data['repository']
                     overlay = current_owner_overlay(repository, deadline)
                     if overlay is not None:
@@ -490,6 +484,12 @@ def discovery(directory, *, configured_owner=None, on_error=None):
                             'project_owner_identity': {'kind': 'owner', 'name': owner},
                             **({'owner_aliases': aliases} if aliases else {}),
                         })
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                if on_error is None:
+                    raise
+                on_error(path.stem)
+                continue
+            if data is not None:
                 yield data
 
 

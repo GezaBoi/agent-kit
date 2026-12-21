@@ -35,6 +35,7 @@ class BoardTest(unittest.TestCase):
         paseo.write_text("""#!/bin/sh
 if [ "$1" = send ]; then
   [ "$4" = --behavior ] && [ "$5" = queue ] && [ "$6" = --no-wait ] || exit 99
+  printf '%s\n' "${PASEO_AGENT_ID-unattributed}" >> "$BOARD_TEST_SENDERS"
   printf '%s\t%s\n' "$2" "$3" >> "$BOARD_TEST_SENDS"
   exit 0
 fi
@@ -43,7 +44,7 @@ case "$2" in
   lead|lead-full)
     [ -z "${BOARD_TEST_PROBE_FAILURE:-}" ] && [ -z "${PASEO_HOST:-}" ] || exit 99
     printf '{"Id":"lead-full","Provider":"codex","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "$BOARD_TEST_AGENT_CWD" ;;
-  project-orchestrator) printf '%s' '{"Id":"project-orchestrator","Provider":"claude"}' ;;
+  project-orchestrator) printf '{"Id":"project-orchestrator","Provider":"claude","Cwd":"%s"}' "${BOARD_TEST_ORCHESTRATOR_CWD:-$BOARD_TEST_AGENT_CWD}" ;;
   reviewer|reviewer-full) printf '{"Id":"reviewer-full","Cwd":"%s","Labels":{"role":"Reviewer","deliverable":"work"}}' "${BOARD_TEST_WATCHER_CWD:-}" ;;
   slow) sleep 5 ;;
   malformed) printf 'not json' ;;
@@ -53,6 +54,8 @@ esac
 """)
         self.sends = self.base/'sends'
         self.env['BOARD_TEST_SENDS'] = str(self.sends)
+        self.senders = self.base/'senders'
+        self.env['BOARD_TEST_SENDERS'] = str(self.senders)
         paseo.chmod(0o700)
         self.repo = self.make_repo('repo')
         self.env['BOARD_TEST_AGENT_CWD'] = str(self.repo)
@@ -392,6 +395,10 @@ esac
         started = self.board(*command, item['updated_at'], input=payload)
         self.assertIn('has already been submitted',
                       self.rejected(*command, started['item']['updated_at'], input=payload))
+        renewed = self.board('waiting', 'work', '--reason', 'Start the setup with the revised plan')['item']
+        self.assertIn('has already been submitted',
+                      self.rejected(*command, renewed['updated_at'], input=payload))
+        self.board('start', 'work', '--next', 'Set up the first workspace')
         replacement = self.board('waiting', 'work', '--reason', 'Start the next setup')['item']
         self.assertIn('owner wait changed',
                       self.rejected(*command, replacement['updated_at'], input=payload))
@@ -941,7 +948,7 @@ esac
         self.assertEqual((scheduled['status'], scheduled['activation_at']), ('scheduled', '2099-12-15T23:00:00.000000Z'))
         self.assertIn('scheduled (2099-12-15T23:00:00.000000Z)', self.run_cmd(CLI, 'board', 'goal', 'list').stdout)
         self.board('block', 'work', '--text', 'Need access')
-        self.board('waiting', 'second', '--reason', 'Review now')
+        self.board('waiting', 'second', '--reason', 'Review now', '--not-before', '2000-01-01')
         self.assertEqual(team()['status'], 'waiting_on_owner')
         record = self.agent_record('lead-full', lastStatus='running')
         self.assertEqual(team()['status'], 'active')
@@ -1333,6 +1340,80 @@ esac
         self.assertEqual(closed['withdrawal']['reason'], 'Unneeded')
         self.assertEqual(self.board('show', 'work')['item']['waiting_on_others'], [])
 
+    def test_owner_wait_renewal_keeps_start_and_reschedules_from_update(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        original = self.board('waiting', 'work', '--reason', 'Review initial draft', '--check-in', '1d')['item']
+        renewed = self.board('waiting', 'work', '--reason', 'Review updated draft', '--check-in', '2h')['item']
+        self.assertNotEqual(original['updated_at'], renewed['updated_at'])
+        self.assertEqual(renewed['owner_wait']['since'], original['owner_wait']['since'])
+        self.assertEqual(renewed['owner_wait']['reason'], 'Review updated draft')
+        self.assertEqual(datetime.fromisoformat(renewed['owner_wait']['next_check_in_at'])
+                         - datetime.fromisoformat(renewed['updated_at']), timedelta(hours=2))
+
+        question = self.board('ask', 'work', 'Approve the draft?')['question']
+        replacement = self.board('waiting', 'work', '--question', question['id'],
+                                 '--reason', 'Approve the draft')['item']
+        self.assertEqual(replacement['owner_wait']['since'], replacement['updated_at'])
+
+    def test_deferred_wait_renewal_retains_schedule_and_rejects_stale_actions(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        original = self.board('waiting', 'work', '--reason', 'Review initial draft',
+                              '--not-before', '2099-01-02')['item']
+        renewed = self.board('waiting', 'work', '--reason', 'Review updated draft', '--check-in', '2h')['item']
+        first, current = original['owner_wait'], renewed['owner_wait']
+        for field in ('since', 'not_before', 'not_before_input'):
+            self.assertEqual(current[field], first[field])
+        self.assertTrue(renewed['derived']['scheduled'])
+        self.assertFalse(renewed['derived']['waiting_on_you'])
+        self.assertEqual(datetime.fromisoformat(current['next_check_in_at'])
+                         - datetime.fromisoformat(current['not_before']), timedelta(hours=2))
+        replacement = self.board('waiting', 'work', '--reason', 'Review updated draft',
+                                 '--not-before', '2099-01-03')['item']['owner_wait']
+        self.assertEqual(replacement['not_before_input'], '2099-01-03')
+        self.assertEqual(replacement['since'], first['since'])
+
+        for verb, options in (('done', ()), ('defer', ('--not-before', '2099-01-04'))):
+            with self.subTest(verb=verb):
+                command = (verb, 'work', '--if-owner-wait-since', first['since'], *options)
+                self.assertIn('requires --if-updated-at', self.rejected(*command))
+                self.assertIn('deliverable changed',
+                              self.rejected(*command, '--if-updated-at', original['updated_at']))
+
+    def test_outside_wait_renewal_keeps_start_for_the_same_person(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        original = self.board('waiting', 'work', '--waiting-on', 'Venue coordinator',
+                              '--check-in', '1d', '--reason', 'Get opening hours')['item']
+        renewed = self.board('waiting', 'work', '--waiting-on', 'Venue coordinator',
+                             '--check-in', '3h', '--reason', 'Get weekend hours')['item']
+        wait, = renewed['waiting_on_others']
+        self.assertEqual(wait['since'], original['waiting_on_others'][0]['since'])
+        self.assertEqual(wait['reason'], 'Get weekend hours')
+        self.assertEqual(datetime.fromisoformat(wait['next_check_in_at'])
+                         - datetime.fromisoformat(renewed['updated_at']), timedelta(hours=3))
+
+        replacement = self.board('waiting', 'work', '--waiting-on', 'Venue manager',
+                                 '--check-in', '1d', '--reason', 'Confirm opening hours')['item']
+        self.assertEqual(replacement['waiting_on_others'][0]['since'], replacement['updated_at'])
+
+    def test_blocker_renewal_keeps_identity_and_other_blockers(self):
+        self.board('add', 'Review', '--deliverable', 'work')
+        self.board('add', 'Dependency', '--deliverable', 'setup')
+        flags = ('block', 'work', '--wait-kind', 'dependency', '--depends-on', 'setup')
+        original = self.board(*flags, '--reason', 'Wait for setup')['item']['blockers'][0]
+        self.board('block', 'work', '--wait-kind', 'ci', '--reason', 'Wait for checks')
+        renewed = self.board(*flags, '--reason', 'Wait for the setup result', '--check-in', '3h')['item']
+        blocker, other = renewed['blockers']
+        self.assertEqual(blocker['since'], original['since'])
+        self.assertEqual(blocker['id'], original['id'])
+        self.assertEqual(blocker['text'], 'Wait for the setup result')
+        self.assertEqual(datetime.fromisoformat(blocker['next_check_in_at'])
+                         - datetime.fromisoformat(renewed['updated_at']), timedelta(hours=3))
+        self.assertEqual(other['text'], 'Wait for checks')
+        again = self.board('block', 'work', '--wait-kind', 'ci', '--reason', 'Wait for checks',
+                           '--check-in', '4h')['item']
+        self.assertEqual(len(again['blockers']), 2)
+        self.assertEqual(again['blockers'][1]['since'], other['since'])
+
     def test_due_outside_check_in_becomes_owner_todo_without_sending(self):
         self.board('add', 'Venue review')
         self.board('ask', 'work', 'Confirm entrance hours', '--waiting-on', 'Venue coordinator', '--check-in', '3d')
@@ -1399,8 +1480,10 @@ esac
                                              '--depends-on', 'dependent', '--reason', 'Wait for result'))
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.board('done', 'dependency')
-        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        foreign = {**self.env, 'PASEO_AGENT_ID': 'foreign-orchestrator'}
+        self.assertEqual(self.board('reminders', env=foreign)['check_ins_queued'], 1)
         sends = self.wait_for_sends(1)
+        self.assertEqual(self.senders.read_text().splitlines(), ['unattributed'])
         self.assertIn('project-orchestrator\t', sends[0])
         self.assertIn('dependent is ready after dependency completed', sends[0])
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
@@ -1444,13 +1527,106 @@ esac
         self.assertEqual(goal['needs_owner_count'], 1)
         self.assertEqual(goal['waiting_reasons'][0]['count'], 1)
 
-    def test_reminders_keep_closed_resumable_owner_assigned(self):
+    def test_reminders_keep_unclaimed_work_assigned_to_the_project_orchestrator(self):
         owner = 'project-orchestrator'
         self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
-        self.agent_record(owner, status='closed', labels={'role': 'Orchestrator'}, cwd=str(self.repo))
+        for status in ('running', 'closed', 'stopped', 'unknown'):
+            with self.subTest(status=status):
+                self.agent_record(owner, status=status, labels={'role': 'Orchestrator'},
+                                  cwd=str(self.repo), updatedAt='2020-01-01T00:00:00Z')
+                item = self.board('show', 'work')['item']
+                self.assertEqual(item['owner'], owner)
+                self.assertIsNone(item['claim'])
+                self.assertNotIn('needs_owner', item['derived'])
+                self.assertNotIn('needs_owner_count', self.board('goal', 'list')['goals'][0])
+                self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+                self.assertFalse(self.sends.exists())
+
+    def test_missing_owner_is_visible_only_after_a_complete_local_scan(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        agents = Path(self.env['PASEO_HOME'])/'agents'
+        agents.parent.mkdir(exist_ok=True)
+        agents.touch()  # The configured store cannot be scanned as a directory.
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['owner'], 'lead-full')
+        self.assertNotIn('needs_owner', item['derived'])
+        self.assertNotIn('needs_owner_count', self.board('goal', 'list')['goals'][0])
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+
+        agents.unlink()
+        self.agent_record('project-orchestrator', status='idle', labels={'role': 'Orchestrator'})
+        item = self.board('show', 'work')['item']
+        self.assertEqual(item['owner'], 'lead-full')
+        self.assertEqual(item['derived']['needs_owner'], 'unknown')
+        self.assertEqual(self.board('goal', 'list')['goals'][0]['needs_owner_count'], 1)
+        repositories = self.board('goal', 'list', '--all')['repositories']
+        self.assertEqual(repositories[0]['goals'][0]['needs_owner_count'], 1)
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+
+    def test_reminders_notify_archived_owners_orchestrator_once_across_activity(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        archived = {'status': 'closed', 'archivedAt': '2026-01-01T00:00:00Z', 'labels': {'role': 'Lead'}}
+        self.agent_record('lead-full', **archived, updatedAt='2026-01-01T00:00:01Z')
+        self.agent_record('project-orchestrator', status='closed', labels={'role': 'Orchestrator'})
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.agent_record('lead-full', **archived, updatedAt='2026-01-01T00:00:02Z')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        saved['items']['work']['_orphan_notice'] = 'lead-full/archived/2026-01-01 00:00:01+00:00'
+        path.write_text(json.dumps(saved))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertEqual(self.sends.read_text().splitlines(), [
+            'project-orchestrator\tWork Board work needs an owner. Assign an active agent to resume it.',
+        ])
+
+    def test_reminders_route_only_to_the_same_repository(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        self.agent_record('lead-full', archived=True, labels={'role': 'Lead'})
+        self.agent_record('project-orchestrator', labels={'role': 'Orchestrator'})
+        self.env['BOARD_TEST_ORCHESTRATOR_CWD'] = str(self.make_repo('other'))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+
+        self.env['BOARD_TEST_WATCHER_CWD'] = str(self.linked())
+        self.agent_record('reviewer-full', labels={'role': 'Orchestrator'})
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertEqual(self.sends.read_text().splitlines(), [
+            'reviewer-full\tWork Board work needs an owner. Assign an active agent to resume it.',
+        ])
+
+    def test_reminders_honor_current_claim_by_assigned_owner(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        claimed = self.board('claim', 'work')['item']
+        self.assertEqual(claimed['claim']['by_identity'], {'kind': 'agent', 'id': 'lead-full'})
+        self.agent_record('lead-full', archived=True, labels={'role': 'Lead'})
+        self.agent_record('project-orchestrator', labels={'role': 'Orchestrator'})
         self.assertNotIn('needs_owner', self.board('show', 'work')['item']['derived'])
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.assertFalse(self.sends.exists())
+
+        self.board('resume', 'work')
+        self.board('claim', 'work', env={**self.env, 'PASEO_AGENT_ID': 'reviewer'})
+        self.assertEqual(self.board('show', 'work')['item']['derived']['needs_owner'], 'archived')
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+
+    def test_reminders_exclude_owner_from_parent_and_fallback_routing(self):
+        owner = 'project-orchestrator'
+        self.board('add', 'Work', '--deliverable', 'work', '--owner', owner)
+        # Simulate inspect still reporting the owner as unarchived after the local record changed.
+        self.agent_record(owner, archivedAt='2026-01-01T00:00:00Z', labels={'role': 'Orchestrator'},
+                          cwd=str(self.repo))
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
+        self.assertFalse(self.sends.exists())
+        self.env['BOARD_TEST_WATCHER_CWD'] = str(self.repo)
+        self.agent_record('reviewer-full', status='idle', labels={'role': 'Orchestrator'})
+        self.assertEqual(self.board('reminders')['check_ins_queued'], 1)
+        self.assertEqual(self.sends.read_text().splitlines(), [
+            'reviewer-full\tWork Board work needs an owner. Assign an active agent to resume it.',
+        ])
 
     def test_partial_dependency_does_not_send_a_ready_prompt(self):
         agents = Path(self.env['PASEO_HOME'])/'agents'/'codex'
@@ -1464,8 +1640,10 @@ esac
         self.assertEqual(self.board('reminders')['check_ins_queued'], 0)
         self.assertEqual(self.board('show', 'work')['item']['status'], 'blocked')
         self.addCleanup(self.board, 'reminders', '--stop-for', self.env['PASEO_HOME'])
-        self.board('done', 'second', env={**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1'})
+        self.board('done', 'second', env={**self.env, 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '1',
+                                          'PASEO_AGENT_ID': 'foreign-orchestrator'})
         self.assertIn('work is ready after second completed', self.wait_for_sends(1)[0])
+        self.assertEqual(self.senders.read_text().splitlines(), ['unattributed'])
 
     def test_completed_dependency_does_not_announce_readiness_during_owner_wait(self):
         self.agent_record('lead-full', status='idle')

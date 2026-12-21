@@ -2073,6 +2073,20 @@
         "goal"
       ]
     },
+    "BoardReadError": {
+      "type": "object",
+      "properties": {
+        "repository_key": {
+          "$ref": "#/$defs/RepositoryKey"
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository_key"
+      ]
+    },
     "AllListResult": {
       "type": "object",
       "properties": {
@@ -2080,6 +2094,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/ListResult"
+          }
+        },
+        "repository_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardReadError"
           }
         }
       },
@@ -2097,6 +2117,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/GoalListResult"
+          }
+        },
+        "repository_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardReadError"
           }
         }
       },
@@ -2136,6 +2162,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/AttentionCount"
+          }
+        },
+        "repository_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardReadError"
           }
         }
       },

@@ -2,6 +2,15 @@
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
 
+# 0.9.24
+
+- Honor current owner claims, flag missing local owners in the Work Board, and send each orphan reminder once to a different orchestrator in the same repository. Send automated reminders without inheriting the caller’s Paseo identity.
+- Retry a transient file-creation error when concurrent friction writers initialize the directory index or project history.
+- Keep the original start date and replace the check-in when renewing a Work Board wait or blocker.
+- Keep healthy projects visible on the global Work Board and identify unreadable project boards.
+- Hide empty owner-attention counts, remove repeated text in Queue Later, and show scheduled dates with a time only when one was entered.
+- Let Work Board reads wait longer and retry quietly under load, and keep action failures tied to the action that failed.
+
 # 0.9.23
 
 - Fix Work Board plugin startup and reload on machines without a plugin-local `node_modules` directory.

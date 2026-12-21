@@ -25,6 +25,28 @@ def new_blocker(args, stamp):
     return blocker
 
 
+def blocker_key(blocker):
+    kind = blocker.get('kind', 'legacy')
+    dependency = blocker.get('depends_on')
+    pr = blocker.get('pr_number')
+    return kind, dependency, pr, None if dependency or pr else blocker['text']
+
+
+def record_blocker(blockers, args, stamp):
+    renewed = new_blocker(args, stamp)
+    key = blocker_key(renewed)
+    for index, previous in enumerate(blockers):
+        if not previous.get('resolved_at') and blocker_key(previous) == key:
+            renewed['since'] = previous['since']
+            if 'id' in previous:
+                renewed['id'] = previous['id']
+            blockers[index] = renewed
+            break
+    else:
+        blockers.append(renewed)
+    return renewed
+
+
 def blocker_check_in(blocker):
     return blocker.get('next_check_in_at') or deadline(blocker['since'], DEFAULT_CHECK_IN)
 
@@ -104,9 +126,12 @@ def ownership_issue(item, activities):
     owner = item.get('owner')
     if not owner:
         return 'unassigned'
+    claim = (item.get('claim') or {}).get('by_identity') or {}
+    if claim.get('kind') == 'agent' and claim.get('id') == owner:
+        return None
     if activity := activities.get(owner):
         if activity['archived']:
             return 'archived'
-        if activity['status'] in {'stopped', 'unknown'}:
-            return activity['status']
+        if activity.get('missing'):
+            return 'unknown'
     return None

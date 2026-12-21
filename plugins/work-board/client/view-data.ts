@@ -91,12 +91,13 @@ export function urgentItemOrder(a: BoardItem, b: BoardItem) {
     || Date.parse(urgency(a)) - Date.parse(urgency(b));
 }
 
-function fromLabel(input: string) {
+export function scheduledFromLabel(input: string, year?: "numeric") {
   // Format the original wall date in UTC so the viewer's time zone cannot change it.
   const day = new Intl.DateTimeFormat("en-GB", {
-    weekday: "short", day: "numeric", month: "short", timeZone: "UTC",
+    weekday: "short", day: "numeric", month: "short", year, timeZone: "UTC",
   }).format(new Date(input.slice(0, 10))).replace(",", "");
-  return `from ${day}${input.length > 10 ? ` at ${input.slice(11)}` : ""}`;
+  const time = input.split("T")[1];
+  return `from ${day}${time ? ` at ${time}` : ""}`;
 }
 
 export function laterRows(item: BoardItem) {
@@ -106,7 +107,7 @@ export function laterRows(item: BoardItem) {
     const schedule = question.derived;
     if (!question.outside_wait && question.agent_check?.state !== "checking" && schedule?.scheduled && schedule.activation_at && schedule.activation_input) {
       rows.push({ key: questionKey(item, question.id), ...questionCopy(question, "Review the scheduled question"),
-        at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
+        at: schedule.activation_at, label: scheduledFromLabel(schedule.activation_input) });
     }
   }
   const wait = item.owner_wait;
@@ -115,7 +116,7 @@ export function laterRows(item: BoardItem) {
     && schedule.activation_input && !schedule.linked_question_id) {
     rows.push({ key: questionKey(item, "wait/standalone"), ...ownerRequestCopy(wait.reason, "Review the scheduled request"),
       parts: [],
-      at: schedule.activation_at, label: fromLabel(schedule.activation_input) });
+      at: schedule.activation_at, label: scheduledFromLabel(schedule.activation_input) });
   }
   return rows;
 }
