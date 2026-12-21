@@ -718,6 +718,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   ];
   type TimelineItem = { type: "plugin"; id: string; kind: string; version: number; data: unknown; pluginId?: string };
   const timelineRows = new Map<string, TimelineItem[]>();
+  const turnMessages = new Map<string, { turnId: string; item: { type: "assistant_message" | "user_message"; text: string } }[]>();
   const paseo = {
     agents: {
       list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => {
@@ -732,7 +733,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
       },
       ref: (id: string) => ({
         timeline: {
-          refetch: async () => ({ entries: (timelineRows.get(id) ?? []).map((item) => ({ item })), hasOlder: false }),
+          refetch: async (options: { wholeTurns?: boolean }) => ({
+            entries: options.wholeTurns ? turnMessages.get(id) ?? [] : (timelineRows.get(id) ?? []).map((item) => ({ item })),
+            hasOlder: false,
+          }),
           append: async (item: TimelineItem) => {
             const rows = timelineRows.get(id) ?? [];
             timelineRows.set(id, [...rows, { ...item, pluginId: "work-board" }]);
@@ -796,11 +800,11 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     cleanup?.();
     assert.equal(turnHooks.size, 0);
   });
-  async function finishTurn(id: string) {
+  async function finishTurn(id: string, turnId = "fixture-turn") {
     const agent = agents.get(id);
     assert.ok(agent);
     assert.equal(turnHooks.size, 1);
-    for (const hook of turnHooks) await hook({ agent, turnId: "fixture-turn", outcome: { kind: "completed" } }, { paseo });
+    for (const hook of turnHooks) await hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
   }
   async function rpc<I extends ZodType, O extends ZodType>(
     contract: PluginRpcContract<I, O>, value: input<I>,
@@ -822,7 +826,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     async (serverId) => serverId === "fixture");
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, turnMessages };
 }
 
 test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
@@ -2319,6 +2323,50 @@ test("timeline attaches to the assigned chat and answer confirmation still names
     ...f.target, deliverable: item.deliverable, revision: item.updated_at, kind: "answer", questionId: "q-reviewer",
   });
   assert.deepEqual(recipients.filter(({ kind }) => kind === "primary"), [{ kind: "primary", agentId: "reviewer" }]);
+});
+
+test("the orchestrator walkthrough presents one source question on each completed turn", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.cli(f.repo, "ask", "work", "Ship now?", "--id", "q-next", "--by", "reviewer", "--choice", "Ship", "--with-owner");
+  f.cli(f.repo, "add", "Orchestrator work", "--deliverable", "other", "--owner", "parent");
+  f.cli(f.repo, "ask", "other", "Other decision?", "--id", "q-other", "--by", "parent", "--choice", "Yes", "--with-owner");
+  f.cli(f.repo, "add", "Design setup", "--deliverable", "design-enrollment", "--owner", "lead");
+  f.cli(f.repo, "ask", "design-enrollment", "Enable the detector?", "--id", "q-design", "--by", "reviewer", "--choice", "Enable", "--with-owner");
+
+  const first = "Work Board walk-through · work/q-rate";
+  const second = "Work Board walk-through · work/q-next";
+  async function turn(agent: string, turnId: string, prompt: string, text: string) {
+    f.turnMessages.set(agent, [
+      { turnId: "previous", item: { type: "assistant_message", text: second } },
+      { turnId, item: { type: "user_message", text: prompt } },
+      { turnId, item: { type: "assistant_message", text } },
+    ]);
+    await f.finishTurn(agent, turnId);
+  }
+  const published = () => f.timelineRows.get("parent")?.map(({ id }) => id.split("/").at(-1)) ?? [];
+  await turn("reviewer", "other-role", "/o", first);
+  assert.equal(f.timelineRows.has("reviewer"), false);
+  await turn("parent", "info", "/o", "Say continue for the next Work Board item.");
+  assert.deepEqual(published(), []);
+  await turn("parent", "consent", "/o design-enrollment", "Work Board walk-through · design-enrollment/q-design");
+  assert.deepEqual(published(), []);
+  await turn("parent", "typed", "/o work", "One item to review.\n\n" + first);
+  await turn("parent", "button", "/o", first);
+  assert.deepEqual(published(), ["q-rate"]);
+
+  const target = { ...f.target, scope: { kind: "workspace", workspaceId: "main" } as const };
+  const { item } = await f.rpc(boardShowRpc, target);
+  const preview = { ...target, revision: item.updated_at, kind: "answer", questionId: "q-rate" } as const;
+  const confirmedRecipients = await f.confirmation(preview);
+  assert.deepEqual(confirmedRecipients, [{ kind: "primary", agentId: "reviewer" }]);
+  await f.rpc(boardActionRpc, { ...preview, confirmedRecipients, text: "Per-IP" });
+  assert.equal(f.messages.length, 1);
+  assert.equal(f.messages[0][0], "reviewer");
+  await turn("parent", "next", "Continue", second);
+  assert.deepEqual(published(), ["q-rate", "q-next"]);
+  await turn("parent", "closed", "/o", first);
+  assert.deepEqual(published(), ["q-rate", "q-next"]);
 });
 
 test("owner confirmation returns a receipt bound to the exact reserved action", async (t) => {

@@ -13,10 +13,22 @@ export function ownerQuestions(item: BoardItem) {
   return item.questions.filter((question) => question.state === "with_owner" && decisionOpen(question));
 }
 
+function timelineQuestion(repositoryKey: string, deliverable: string, questionId: string) {
+  return {
+    id: [repositoryKey, deliverable, questionId].join("/"),
+    data: { repositoryKey, deliverable, questionId },
+  };
+}
+
 export function timelineQuestions(items: readonly BoardItem[], repository: string, agentId: string) {
   return items.filter((item) => item.repository_key === repository && item.owner === agentId && item.status !== "done")
-    .flatMap((item) => ownerQuestions(item).map((question) => ({
-      id: [repository, item.deliverable, question.id].join("/"),
-      data: { repositoryKey: repository, deliverable: item.deliverable, questionId: question.id },
-    })));
+    .flatMap((item) => ownerQuestions(item).map((question) => timelineQuestion(repository, item.deliverable, question.id)));
+}
+
+export function walkthroughQuestion(items: readonly BoardItem[], repository: string, deliverable: string, questionId: string) {
+  // Guided-setup consent stays in Queue.
+  if (deliverable === "design-enrollment" && questionId === "q-design") return [];
+  const item = items.find((row) => row.repository_key === repository && row.deliverable === deliverable && row.status !== "done");
+  return item && ownerQuestions(item).some(({ id }) => id === questionId)
+    ? [timelineQuestion(repository, deliverable, questionId)] : [];
 }

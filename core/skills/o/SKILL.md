@@ -7,7 +7,7 @@ argument-hint: "[goal or deliverable to start with]"
 
 # /o — owner walk-through
 
-`/o` walks through the open items on this project's Work Board. First reconcile the board, then walk the owner through what needs them, **one item at a time**. The command can be sent by the plugin or by the owner.
+`/o` walks through the open items on this project's Work Board. The typed command and the Work Board button follow the same steps. Reconcile the board, then cover **one owner item per turn**. Never call a blocking question tool during this walk-through.
 
 If `agent-kit` is unavailable on PATH, use the absolute launcher from the kickoff for every agent-kit command.
 After each successful CLI answer, send the asker or their Lead the question ID and decision once. Confirmed plugin answers already attempt delivery.
@@ -50,57 +50,36 @@ Do this quietly. Don't ask the owner anything yet.
    4. other goals or deliverables that need an owner decision.
 
    Include independent to-dos from the goal's `owner_waits` rows without a `question_id` when the corresponding deliverable has `derived.waiting_on_you: true`. Leave out items that need nothing from the owner. If the owner passed an argument, put that goal or deliverable first.
-5. Write a short check summary:
-   - meaningful fixes to active work, one line per completed fix. Keep Later
-     lint details private. If the check also led to an independent fix, report
-     the fix itself;
-   - the agenda as a numbered list, one line per item;
-   - a single Later count when nonzero. Sum `derived.scheduled_count` once per open
-     deliverable across open goals. Keep Later entries out of the agenda.
-
-   Post it right before the first item's brief. Do all checking and fixing before it, so no tool call comes between the summary and the first question. If the agenda is empty, end your turn with the summary.
+5. Keep the agenda in your working context. If there are no owner items, end the turn with a short summary of meaningful fixes and any Later count. Sum `derived.scheduled_count` once per open deliverable across open goals. Keep individual Later entries and lint details private.
 
 ## Phase 2 — Walk through, one item at a time
 
-For the current item only:
+1. Pick only the current item. Follow the Owner questions rule for recording decisions. Reuse its existing open question, or file one on the source deliverable. Use `board ask ... --with-owner` or `board with-owner DELIVERABLE QUESTION_ID` before presenting it. Put the decision, recommendation and concrete consequences in the question so the card stands on its own. Preserve the recorded choices and any required notes.
+2. Brief the current item in at most eight lines. Explain why it matters, where it stands and what you recommend. If the answer goes to another agent, tell the owner to say `continue` here after answering. Finish with the exact plain-text line below, replacing both placeholders with the filed question's IDs. Use one reference, at the end of the final message, with no tool call after it.
 
-For the canonical guided-setup consent card `design-enrollment` / `q-design`, do not call the question tool or repeat the prompt in chat. Point the owner to that card, using a supported card link or the locator Work Board → Queue → project → `design-enrollment` → `q-design`. This applies in Phase 2 even when `owner_wait` contains the full prompt. End the turn so the owner can answer it on Work Board.
+   ```text
+   Work Board walk-through · DELIVERABLE/QUESTION_ID
+   ```
 
-Follow the Owner questions rule on each turn. Record each owner decision on its deliverable and route it with `board ask ... --with-owner` or `board with-owner` before presenting it. Reuse an existing question. Use a blocking question tool only when the question is filed and the turn's origin confirms that the owner's own chat message started it. A queued plugin prompt, the text `/o` alone, and an unclear origin are insufficient. Otherwise point to the Board question in your final message and end the turn. For informational steps without a Board question, use plain chat and end the turn.
+   The plugin uses that reference to show the same Board question in the orchestrator's chat at turn end. The owner can answer in the inline row or in Queue. End the turn.
 
-If the blocking question tool is available and allowed, write the brief as normal text immediately before calling it, with no intervening tool calls. Make the question stand on its own.
-
-1. Call the question tool with **exactly one question, about this item only**. Never put several agenda items in one call. Never ask several questions in one call.
-   - The brief, at most 8 lines:
-     - what the item is and why it matters;
-     - where it really stands, with the evidence;
-     - your recommendation: what problem it solves, whether it fixes the cause or only patches a symptom, and what happens if the owner says no.
-   - The question text repeats the core in 2–4 short lines (the point, the recommendation and the decision needed), so it reads on its own.
-   - Option descriptions state what happens after each choice.
-   - Options: 2–3 concrete choices, with your recommended choice first and marked "(Recommended)". Use recorded choices when required. Then "Skip for now".
-   - End the question text with "(or type a question)". The free-text answer is how the owner asks back.
-   - The header is the item's short name, at most 12 characters.
-2. If the answer is a question, an objection, a request to explain, or unclear:
-   - investigate first if you need to;
-   - answer in text immediately before the new question, and repeat the core of the answer in the new question text;
-   - start the new question with what is new ("You asked X: …"), and change the options when what you now know changes them. Never repeat the previous question with the same options.
-
-   Repeat until the owner decides or skips. Leave skipped questions unanswered. There is no limit on rounds. Depth on one item beats speed through the list.
-3. Once the owner decides, act right away:
-   - if the board question is unanswered, record the decision with `board answer DELIVERABLE QUESTION_ID --text "DECISION" --by "PROJECT OWNER"`, using the exact recorded choice when required. Once handled, use `board resolve` or `board ask --follow-up`. Route a follow-up that needs the owner with `board with-owner`;
+   For an informational item, use plain chat and finish with the exact line `Say continue for the next Work Board item.` For the guided-setup consent `design-enrollment` / `q-design`, give only the supported card link or locator Work Board → Queue → project → `design-enrollment` → `q-design`. Use the same plain-chat ending and leave the consent prompt and choices in Queue.
+3. On the next turn, read the current question from Work Board before acting. An answer from the row or Queue is already recorded. If the owner gives an explicit decision in chat and the question is still unanswered, use `board answer DELIVERABLE QUESTION_ID --text "DECISION" --by "PROJECT OWNER"`, with the exact recorded choice when required. Once handled, use `board resolve` or `board ask --follow-up`. Route a follow-up that needs the owner with `board with-owner`.
+   - If the owner asks a question or raises an objection, explain and stay on this item. Update the filed question or follow up when new information changes the decision. End the turn with the current question reference.
+   - If the owner says to skip, leave the question unanswered and move to the next item on this turn. A skipped item returns on the next `/o`.
+4. Once the owner decides, act right away:
    - update other board state as needed with `board next`, `board goal park|reopen|step`, or `board goal done GOAL --owner-approval "/o <date>: <decision>"`;
    - start any work the decision authorizes, following the routing rules;
    - if the decision gives the owner something to do (send a message, run a query, approve later), record it with `board waiting <deliverable> --for "<resolved viewer>" --reason "<the to-do, with any time window>"` so it shows under "Waiting on you" and comes back at the next `/o`. When the owner names an earliest date or time, add `--not-before YYYY-MM-DD` or `--not-before YYYY-MM-DDTHH:MM` here or on `board ask`. Use `--question q-N` or `--pr N` when the wait depends on that question or PR. One marker per deliverable, so combine the owner's to-dos for the same deliverable into one reason;
    - save any draft the owner has to send or use (a message, a query) to a file under `agent-kit evidence path <deliverable> --create`, then reference that path in the reason. Never leave a draft only in the chat;
-   - confirm in one line;
-   - move to the next item.
+   - confirm in one line. If there is a next item, present only that item on this turn and end with its question reference or the plain-chat ending.
 
    Do not prepare later items while the current one is open.
-4. If the owner says stop, or writes something unrelated, end the walk-through. Leave the remaining items as they are.
+5. If the owner says stop or writes something unrelated, end the walk-through. Leave the remaining items as they are.
 
 ## Wrap-up
 
-Make all board writes first, so the wrap-up is your final message of the turn with no tool call after it. Otherwise Paseo collapses it. Post a compact table with one row per item: the item, the decision (or "skipped"), and the board change or work you started. For `design-enrollment` / `q-design`, keep the row locator-only and do not reproduce the consent prompt or choices; use Work Board → Queue → project → `design-enrollment` → `q-design` or a supported card link. Then list the owner's to-dos as recorded on the board, with each draft's file path. If a to-do is not on the board, record it first. Then list what is still open and when it will come back:
+When the walk-through ends, make any board writes before your final message. Summarize only the items covered, with their decisions and next actions. For `design-enrollment` / `q-design`, keep the summary locator-only. Include the owner's recorded to-dos and draft file paths. Give a count of unvisited items and leave their details on Work Board:
 - skipped items show up again on the next `/o`;
 - dispatched work reports back through the board.
 

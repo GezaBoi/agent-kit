@@ -1,3 +1,7 @@
+# Unreleased
+
+- Walk through one Work Board item per turn with `/o` from chat or the Work Board button. The filed question appears inline in the orchestrator’s chat and stays answerable after the turn ends.
+
 # 0.9.25
 
 - Publish owner-routed Work Board questions in the assigned agent’s timeline and keep answers and delivery receipts in conversation history.
