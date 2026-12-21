@@ -3,6 +3,7 @@ import { register } from "node:module";
 import { test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
+import type { ReactElement } from "react";
 import type { BoardGoal, BoardItem } from "../shared/board";
 import { boardQuestion } from "../shared/board";
 import type { Repository } from "../client/data";
