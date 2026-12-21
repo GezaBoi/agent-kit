@@ -2007,6 +2007,27 @@ test("Queue answers a choice through the asking agent and derives Shipped on rel
   assert.equal(shipped.answers[0].delivery, answered.answers[0].delivery);
 });
 
+test("answer routing sends only to the asker in Claude-only, Codex-only, and mixed projects", async (t) => {
+  const f = await fixture(t);
+  const scope = { kind: "global" } as const;
+  const cases = [
+    ["claude", "claude"], ["codex", "codex"], ["claude", "codex"], ["codex", "claude"],
+  ] as const;
+  for (const [asker, other] of cases) {
+    f.agents.get("reviewer")!.provider = asker;
+    f.agents.get("lead")!.provider = other;
+    f.agents.get("parent")!.provider = other;
+    const questionId = `q-${asker}-${other}`;
+    f.cli(f.repo, "ask", "work", "Which option?", "--id", questionId, "--by", "reviewer", "--choice", "Proceed");
+    f.cli(f.repo, "with-owner", "work", questionId);
+    const action = { ...await f.actionTarget(), scope, kind: "answer", questionId } as const;
+    const confirmedRecipients = await f.confirmation(action);
+    const sent = f.messages.length;
+    await f.rpc(boardActionRpc, { ...action, text: "Proceed", confirmedRecipients });
+    assert.deepEqual(f.messages.slice(sent).map(([id]) => id), ["reviewer"], `${asker} asker and ${other} Lead`);
+  }
+});
+
 test("Queue records explicit and older Work Board Other answers with the usual delivery receipts", async (t) => {
   const f = await fixture(t);
   f.cli(f.repo, "ask", "work", "What should we verify?", "--by", "reviewer", "--id", "q-check",
