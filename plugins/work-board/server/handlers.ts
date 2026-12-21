@@ -540,15 +540,26 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
 }
 
 
-export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, sourceHolder: string) {
+export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, sourceHolder: string, receiptCli: BoardCli) {
   const deliverable = slug.safeParse(event.deliverable);
+  if (!deliverable.success) return "blocked" as const;
+  const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
+  const target = { repositoryKey: link.key, deliverable: deliverable.data, scope: { kind: "global" as const } };
+  let saved = (await receiptCli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+  const recorded = saved?.recipients[0];
+  if (recorded?.status === "accepted") return "delivered" as const;
+  if (recorded?.status === "unconfirmed") return "uncertain" as const;
+  if (recorded?.status === "not_sent") return "blocked" as const;
+  if (event.reconcileOnly) {
+    if (recorded) await receiptCli.recordDelivery(link.checkout, target, eventId, recorded.agentId, "not_sent");
+    return "blocked" as const;
+  }
   const questionId = slug.safeParse(event.question);
-  if (!deliverable.success || !questionId.success || !event.text || event.feedback || !event.questionVersion ||
+  if (!questionId.success || !event.text || event.feedback || !event.questionVersion ||
       event.routingVersion !== 2 || event.intent !== "decision" || event.sourcePerson !== sourceHolder ||
       !event.actor || event.actor !== event.authorityPerson || !event.authorityKind || event.consentRevision === undefined) return "blocked" as const;
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const cli = await BoardCli.forRequest(legacySend);
-  const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
   const verifyAuthority = async (recorded = false) => {
     const verdict = await cli.authorizeMirrorDecision(link, event.sequence,
       recorded ? { id: eventId, deliverable: deliverable.data } : undefined);
@@ -558,8 +569,6 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
   const daemon = await connectLocalDaemon();
   try {
     const { paseo, durable } = daemon;
-    const target = { repositoryKey: link.key, deliverable: deliverable.data, scope: { kind: "global" as const } };
-    let saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
     if (!saved && event.retryOf) {
       const previous = messageIdentity(link.origin, link.key, link.source, event.retryOf);
       try {

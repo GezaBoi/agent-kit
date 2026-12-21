@@ -35,6 +35,7 @@ export type MirrorLink = z.output<typeof mirrorBindings>["links"][number];
 export const mirrorEvent = z.object({
   sequence: z.number().int().positive(),
   status: z.string(),
+  reconcileOnly: z.literal(true).optional(),
   deliverable: z.string().optional(),
   question: z.string().optional(),
   questionVersion: fingerprint.optional(),

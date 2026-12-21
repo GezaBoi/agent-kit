@@ -232,7 +232,11 @@ for (const backend of backends) {
     assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
     await consent(member, 'approve');
     assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
-    assert.deepEqual(await read(), [{ sequence: 1, status: 'blocked' }]);
+    assert.deepEqual(await read(), [{ sequence: 1, status: 'pending', deliverable: 'deliverable-beta', reconcileOnly: true }]);
+    // Paseo accepted the send before withdrawal, but the first acknowledgement was interrupted.
+    await store.mirrorEvents.acknowledge(scope, grant.token, 1, 'delivered', 2);
+    await store.mirrorEvents.acknowledge(scope, grant.token, 1, 'delivered', 2);
+    assert.deepEqual(await read(), [{ sequence: 1, status: 'delivered' }]);
     await store.mirrorEvents.consent(scope, member, 'deliverable-beta', ownDecision.id,
       questionDisplayVersion(ownDecision), 'approve');
     const self = await store.mirrorEvents.submit(scope, member, 'deliverable-beta', ownDecision.id,

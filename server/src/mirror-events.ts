@@ -425,7 +425,7 @@ export class MirrorEvents {
   }
 
   read(scope: AnswerScope, token: string, after: number, version: unknown) {
-    return this.#engine.transaction(true, async db => {
+    return this.#engine.transaction(false, async db => {
       await authorize(db, scope, token);
       if (version !== routingVersion || (await sourceRow(db, scope)).routing_version !== routingVersion) {
         throw new StoreError('answer_delivery_disabled');
@@ -446,11 +446,9 @@ export class MirrorEvents {
           batch.push(event(row));
         } catch (error) {
           if (!(error instanceof StoreError)) throw error;
-          await db.run(`
-            UPDATE mirror_answer_events SET status = 'blocked', updated_at = ?
-            WHERE org = ? AND project = ? AND source = ? AND sequence = ? AND status = 'pending'
-          `, new Date().toISOString(), ...scopeArgs(scope), sequence);
-          batch.push({ sequence, status: 'blocked' });
+          // A send may already have succeeded on the machine. Give it only the
+          // coordinates needed to report its saved outcome.
+          batch.push({ sequence, status: 'pending', deliverable: String(row.deliverable), reconcileOnly: true });
         }
       }
       return batch;
