@@ -640,6 +640,9 @@ def checkpoint_projection(item, saved, repository, repository_matches=same_repos
         elif description:
             next_actions.append(description)
     if next_actions and stamp >= (saved.get('_next_at') or ''):
+        if next_actions[0] != item['next']:
+            item['next_updated_at'] = stamp
+            item.pop('next_ref', None)
         item['next'] = next_actions[0]
     outside = board_outside.pending(item)
     outside_questions = {question['text'] for question in item['questions'] if board_outside.active(question)}
@@ -783,6 +786,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
             question['agent_check'] = check
     item['repository_key'] = repository['repository_key']
     item['project'] = repository['project']
+    if next_at := next_updated_at(saved):
+        item['next_updated_at'] = iso(next_at)
     if discover_design:
         refresh_design(item, repository)
     checkpoint_projection(item, saved, repository, repository_matches)
@@ -891,6 +896,18 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
         for answer in row.get('outside_answers', []):
             answer['person'] = board_outside.person_label(answer)
     return item
+
+
+def next_updated_at(item):
+    action = text(item.get('next'))
+    if not action or action == DEFAULT_NEXT:
+        return None
+    if at := board_outside.date(item.get('_next_at')):
+        return at
+    for row in item.get('activity', []):
+        if row.get('text') in ('Updated next action', 'Started work') and (at := board_outside.date(row.get('at'))):
+            return at
+    return board_outside.date(item.get('updated_at'))
 
 
 def goal_id(item):

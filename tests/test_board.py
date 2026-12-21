@@ -120,6 +120,35 @@ esac
         wait.pop('for_identity', None)
         path.write_text(json.dumps(data))
 
+    def test_next_check_uses_material_update_time_and_explicit_references(self):
+        self.board('add', 'Work', '--deliverable', 'work', '--next', 'Update the guide')
+        path = self.state_file()
+        stored = json.loads(path.read_text())
+        old = '2000-01-01T00:00:00Z'
+        stored['items']['work']['_next_at'] = old
+        path.write_text(json.dumps(stored))
+        self.board('log', 'work', 'Recorded test output')
+        unchanged = self.board('next', 'work', 'Update the guide')['item']
+        self.assertEqual(datetime.fromisoformat(unchanged['next_updated_at']), datetime.fromisoformat(old))
+        findings = self.board('check', '--stale')['findings']
+        self.assertIn('next_stale', [row['code'] for row in findings])
+
+        question = self.board('ask', 'work', 'Which guide?')['question']
+        self.board('next', 'work', 'Use the guide selection', '--next-question', question['id'])
+        self.board('answer', 'work', question['id'], '--text', 'Setup guide')
+        findings = self.board('check', '--stale')['findings']
+        self.assertIn(('next_question_answered', question['id']),
+                      [(row['code'], row.get('question_id')) for row in findings])
+
+        self.run_cmd('git', 'tag', 'v1.2.3')
+        changed = self.board('next', 'work', 'Check the release', '--next-release', '1.2.3')['item']
+        self.assertEqual(changed['next_ref'], {'kind': 'release', 'tag': 'v1.2.3'})
+        findings = self.board('check', '--stale')['findings']
+        self.assertIn(('next_already_released', 'v1.2.3'), [(row['code'], row.get('tag')) for row in findings])
+        fresh = self.board('next', 'work', 'Write the new example')['item']
+        self.assertNotIn('next_ref', fresh)
+        self.assertFalse(any(row['code'].startswith('next_') for row in self.board('check', '--stale').get('findings', [])))
+
     def test_explicit_question_routes_and_follow_up_inheritance(self):
         self.board('add', 'Work', '--deliverable', 'work')
         path = self.state_file()

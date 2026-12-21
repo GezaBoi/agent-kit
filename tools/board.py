@@ -214,14 +214,37 @@ def require_active(item):
 
 def start(item, args, stamp, by):
     transition(item, 'in_progress', stamp)
-    item.update(next=args.next, _next_at=stamp, blockers=[])
+    update_next(item, args, stamp)
+    item['blockers'] = []
     return 'Started work', {}
 
 
 def mark_next(item, args, stamp, by):
     require_active(item)
-    item.update(next=args.next, _next_at=stamp)
+    update_next(item, args, stamp)
     return 'Updated next action', {}
+
+
+def update_next(item, args, stamp):
+    reference = None
+    if args.next_question:
+        find(item['questions'], args.next_question, 'question')
+        reference = {'kind': 'question', 'question_id': args.next_question}
+    elif args.next_release:
+        reference = {'kind': 'release', 'tag': args.next_release}
+    if args.next == item['next'] and (reference is None or reference == item.get('next_ref')):
+        return
+    item.update(next=args.next, _next_at=stamp)
+    if reference is None:
+        item.pop('next_ref', None)
+    else:
+        item['next_ref'] = reference
+
+
+def next_release(value):
+    if not re.fullmatch(r'v?' + board_stale.VERSION, value):
+        raise argparse.ArgumentTypeError('expected a release version such as v1.2.3')
+    return 'v' + value.removeprefix('v')
 
 
 def block(item, args, stamp, by):
@@ -1070,8 +1093,12 @@ def parser():
     reminder_mode.add_argument('--wake', action='store_true', help='start background delivery for pending waits')
     reminder_mode.add_argument('--stop-for', metavar='PASEO_HOME', type=Path,
                                help='stop background delivery for an isolated Paseo home')
-    main_text(mutation('start', start), '--next')
-    main_text(mutation('next', mark_next), '--next')
+    for action, handler in (('start', start), ('next', mark_next)):
+        next_action = mutation(action, handler)
+        main_text(next_action, '--next')
+        reference = next_action.add_mutually_exclusive_group()
+        reference.add_argument('--next-question', type=question_reference, metavar='QUESTION_ID')
+        reference.add_argument('--next-release', type=next_release, metavar='VERSION')
     blocker = mutation('block', block)
     main_text(blocker, '--reason', '--text', dest='text')
     blocker.add_argument('--severity', type=nonempty, default='normal')

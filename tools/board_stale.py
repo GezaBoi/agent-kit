@@ -20,6 +20,9 @@ NEXT_ACTION = re.compile(
     rf'(?: into (?P<destination>[\w./-]+))?[.!]?', re.I)
 VERSION_ACTION = re.compile(
     rf'(?:release|ship|cut(?: the)? release) (?:in )?(?:version )?v?(?P<version>{VERSION})[.!]?', re.I)
+AFTER_RELEASE = re.compile(
+    rf'(?:plan|start|continue|resume|proceed) after v?(?P<version>{VERSION}) (?:ships|is released)[.!]?', re.I)
+QUESTION_ACTION = re.compile(r'(?:wait|waiting) for (?:an answer to )?(?P<id>q-[a-z0-9_-]+)[.!]?', re.I)
 MERGED_RELEASE = re.compile(rf'merged commit (?P<commit>{OID}),? release in (?:the )?next version[.!]?', re.I)
 ORIGIN_REF = re.compile(r'refs/remotes/origin/(?!HEAD\Z)[A-Za-z0-9_][\w./-]*\Z')
 GIT_PROBE_SECONDS = 0.5
@@ -175,21 +178,22 @@ class LocalGit:
         return None
 
 
-def next_finding(item, git):
-    action = store.text(item.get('next'))
-    if item['status'] == 'done' or len(action) > 256:
+def next_release_finding(action, reference, git):
+    if len(action) > 256 and reference.get('kind') != 'release':
         return None
     parsed_action = action[:-1] if action.endswith('.') else action
-    version = VERSION_ACTION.fullmatch(parsed_action)
+    tagged = re.fullmatch('v?(' + VERSION + ')', store.text(reference.get('tag')))
+    version_action = VERSION_ACTION.fullmatch(parsed_action) or AFTER_RELEASE.fullmatch(parsed_action)
+    version = tagged[1] if tagged and reference.get('kind') == 'release' else (
+        version_action['version'] if version_action else None)
     match = NEXT_ACTION.fullmatch(parsed_action)
     merged_release = MERGED_RELEASE.fullmatch(parsed_action)
     if not (version or match or merged_release) or not git.verify():
         return None
     if version:
-        number = version['version']
-        evidence = git.release_version(number)
+        evidence = git.release_version(version)
         if evidence:
-            return dict(code='next_already_released', version=number, next=action, **evidence)
+            return dict(code='next_already_released', version=version, next=action, **evidence)
         return None
 
     if match:
@@ -214,6 +218,30 @@ def next_finding(item, git):
     return None
 
 
+def next_finding(item, git, timestamp, stale_hours):
+    updated = store.next_updated_at(item)
+    if item['status'] == 'done' or updated is None:
+        return None
+    action = store.text(item['next'])
+    reference = item.get('next_ref')
+    if not isinstance(reference, dict):
+        reference = {}
+    question_id = reference.get('question_id') if reference.get('kind') == 'question' else None
+    if not reference and (waiting := QUESTION_ACTION.fullmatch(action)):
+        question_id = waiting['id'].lower()
+    if question_id:
+        question = next((row for row in item['questions'] if row['id'] == question_id), None)
+        if question and question.get('answer') is not None:
+            return dict(code='next_question_answered', next=action, question_id=question_id,
+                        next_updated_at=store.iso(updated), suggested_action='Update Next using the recorded answer.')
+    if finding := next_release_finding(action, reference, git):
+        return {**finding, 'next_updated_at': store.iso(updated)}
+    if (timestamp - updated).total_seconds() >= stale_hours * 3600:
+        return dict(code='next_stale', next=action, next_updated_at=store.iso(updated),
+                    suggested_action='Confirm the current action and update Next.')
+    return None
+
+
 def goal_findings(data):
     for members, items in store.goal_groups(data):
         goal = store.combined_goal(members, items)
@@ -231,10 +259,17 @@ def goal_findings(data):
 
 def findings(data, repo, cwd, activity, timestamp, idle_hours, deadline):
     git = LocalGit(cwd, repo['repository_key'], deadline)
+    settings = store.project_overlay(identity=(git.cwd, git.common)).get('work_board', {}) if git.verify() else {}
+    if not isinstance(settings, dict):
+        raise ValueError('agent-kit.toml work_board must be a table')
+    stale_hours = settings.get('stale_next_hours', 24)
+    if type(stale_hours) is not int or stale_hours <= 0:
+        raise ValueError('work_board.stale_next_hours must be a positive integer')
     result = []
     for deliverable, item in sorted(data['items'].items()):
         identifier = store.goal_id(item)
-        for finding in (owner_finding(item, activity, timestamp, idle_hours), next_finding(item, git)):
+        for finding in (owner_finding(item, activity, timestamp, idle_hours),
+                        next_finding(item, git, timestamp, stale_hours)):
             if finding:
                 result.append(dict(finding, deliverable=deliverable, goal_id=identifier))
     result.extend(goal_findings(data))
