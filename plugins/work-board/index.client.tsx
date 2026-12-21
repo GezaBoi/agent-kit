@@ -5,7 +5,6 @@ import { ChatQuestions } from "./client/chat-questions";
 import { registerBoardCommands } from "./client/commands";
 import { FileViewer } from "./client/file-viewer";
 import { GoalScreen } from "./client/goal-screen";
-import { goalGraphId, goalGraphParams, GoalDependencyScreen } from "./client/goal-graph";
 import { GoalsOverview } from "./client/goals-sidebar";
 import { OwnerWaitBadge, ownerWaitIcon } from "./client/owner-wait-badge";
 import { BoardPill } from "./client/pills";
@@ -32,11 +31,6 @@ export default function contribute(client: PluginClientContext) {
   const removers = [
     client.addComposerPillItem({ id: "board", title: "Work board", Component: BoardPill }),
     client.addScreen({ id: fileScreenId, title: "File preview", Component: FileViewer }),
-    client.addScreen({ id: goalGraphId, title: "Dependencies", Component: GoalDependencyScreen }),
-    client.addWorkspacePanel({
-      id: goalGraphId, title: "Dependencies", icon: "GitBranch", locations: ["workspace"],
-      params: goalGraphParams, Component: GoalDependencyScreen,
-    }),
     client.addScreen({ id: queueScreenId, title: "Queue", Component: QueueScreen }),
     ...choiceActions.flatMap((id, index) => [
       client.addAction({ id, title: `Answer Queue choice ${index + 1}`, context: "global" }),
