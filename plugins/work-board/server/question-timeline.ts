@@ -34,10 +34,9 @@ export function registerQuestionTimeline(server: PluginServerContext) {
     try {
       const { cwd } = await resolveScope(paseo, { kind: "workspace", workspaceId: agent.workspaceId });
       const cli = await BoardCli.forRequest();
-      const checked = await cli.checkoutIdentities([cwd, agent.cwd]);
+      const checked = await cli.checkoutIdentities([...new Set([cwd, agent.cwd])]);
       const workspace = verifiedWorkspaceCheckout(checked, cwd);
-      const checkout = verifiedWorkspaceCheckout(checked, agent.cwd);
-      if (!workspace || !checkout || workspace.repositoryKey !== checkout.repositoryKey) return;
+      if (!workspace || checked.get(agent.cwd)?.repositoryKey !== workspace.repositoryKey) return;
       const board = await cli.list(workspace.cwd);
       if (board.repository_key !== workspace.repositoryKey) return;
       await publishQuestions(paseo.agents.ref(agent.id).timeline, timelineQuestions(board.items, board.repository_key, agent.id));

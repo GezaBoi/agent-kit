@@ -716,6 +716,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     { projectId: "project", projectRootPath: repo, projectKind: "git" },
     { projectId: "foreign", projectRootPath: foreign, projectKind: "git" },
   ];
+  type TimelineItem = { type: "plugin"; id: string; kind: string; version: number; data: unknown; pluginId?: string };
+  const timelineRows = new Map<string, TimelineItem[]>();
   const paseo = {
     agents: {
       list: async ({ filter }: { filter: { projectKeys: string[]; labels: Record<string, string> } }) => {
@@ -729,6 +731,14 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
         };
       },
       ref: (id: string) => ({
+        timeline: {
+          refetch: async () => ({ entries: (timelineRows.get(id) ?? []).map((item) => ({ item })), hasOlder: false }),
+          append: async (item: TimelineItem) => {
+            const rows = timelineRows.get(id) ?? [];
+            timelineRows.set(id, [...rows, { ...item, pluginId: "work-board" }]);
+            return { seq: rows.length + 1, epoch: "fixture" };
+          },
+        },
         address: { serverId: "fixture", agentId: id },
         refresh: async () => {
           hooks.onRefresh(id);
@@ -768,13 +778,30 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   };
   type Handler = (value: unknown, context: { paseo: typeof paseo }) => unknown;
   const registered = new Map<string, Handler>();
+  type TurnHook = (event: { agent: Agent; turnId: string; outcome: { kind: "completed" } },
+    context: { paseo: typeof paseo }) => Promise<void>;
+  const turnHooks = new Set<TurnHook>();
   const stub = {
     handle(contract: { name: string }, handler: Handler) {
       registered.set(contract.name, handler);
     },
+    addHook(name: string, handler: TurnHook) {
+      assert.equal(name, "agent.turn.after");
+      turnHooks.add(handler);
+      return () => { turnHooks.delete(handler); };
+    },
   };
   const cleanup = contribute(stub as unknown as PluginServerContext);
-  t.after(cleanup);
+  t.after(() => {
+    cleanup?.();
+    assert.equal(turnHooks.size, 0);
+  });
+  async function finishTurn(id: string) {
+    const agent = agents.get(id);
+    assert.ok(agent);
+    assert.equal(turnHooks.size, 1);
+    for (const hook of turnHooks) await hook({ agent, turnId: "fixture-turn", outcome: { kind: "completed" } }, { paseo });
+  }
   async function rpc<I extends ZodType, O extends ZodType>(
     contract: PluginRpcContract<I, O>, value: input<I>,
   ): Promise<output<O>> {
@@ -795,7 +822,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     async (serverId) => serverId === "fixture");
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows };
 }
 
 test("the rehearsal fixture stops its background reminder worker during teardown", async (t) => {
@@ -2088,6 +2115,27 @@ test("chat shows only its owner's routed questions and delivers a single wake-up
   f.cli(f.repo, "answer", "claude-work", "q-elsewhere", "--text", "Ship", "--by", "Casey");
   assert.equal(projectRows(await list(), "reviewer").length, 0);
   assert.equal(f.messages.length, 2);
+});
+
+test("the registered turn hook publishes from a workspace subdirectory and skips a foreign checkout", async (t) => {
+  const f = await fixture(t);
+  const agent = f.agents.get("lead")!;
+  const nested = join(f.linked, "subdirectory");
+  await mkdir(nested);
+  f.cli(f.repo, "add", "Attached work", "--deliverable", "attached", "--owner", "lead");
+  f.cli(f.repo, "ask", "attached", "Ship this?", "--id", "q-attached", "--by", "reviewer", "--choice", "Ship", "--with-owner");
+  agent.cwd = f.foreign;
+  await f.finishTurn("lead");
+  assert.equal(f.timelineRows.has("lead"), false);
+  agent.cwd = nested;
+  await f.finishTurn("lead");
+  await f.finishTurn("lead");
+  assert.deepEqual(f.timelineRows.get("lead"), [{
+    type: "plugin", pluginId: "work-board", kind: "board-question", version: 1,
+    id: f.target.repositoryKey + "/attached/q-attached",
+    data: { repositoryKey: f.target.repositoryKey, deliverable: "attached", questionId: "q-attached" },
+  }]);
+  assert.equal(f.timelineRows.has("reviewer"), false);
 });
 
 test("timeline attaches to the assigned chat and answer confirmation still names the asker", async (t) => {
