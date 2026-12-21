@@ -5,9 +5,12 @@ export const questionTimelineKind = "board-question";
 export const questionTimelineVersion = 1;
 export const questionTimelineRef = z.object({ repositoryKey, deliverable: slug, questionId: slug });
 
+export function decisionOpen({ answer, resolution, derived, outside_wait, agent_check }: BoardItem["questions"][number]) {
+  return !answer && !resolution && !derived?.scheduled && !outside_wait && agent_check?.state !== "checking";
+}
+
 export function ownerQuestions(item: BoardItem) {
-  return item.questions.filter(({ state, derived, agent_check, outside_wait, answer, resolution }) =>
-    state === "with_owner" && !answer && !resolution && !outside_wait && !derived?.scheduled && agent_check?.state !== "checking");
+  return item.questions.filter((question) => question.state === "with_owner" && decisionOpen(question));
 }
 
 export function timelineQuestions(items: readonly BoardItem[], repository: string, agentId: string) {

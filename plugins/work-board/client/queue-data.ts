@@ -1,5 +1,5 @@
 import type { RpcOutput } from "@getpaseo/plugin";
-import { linkedOwnerRequest, mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
+import { mergeApprovalKey, type boardMergeApprovalsRpc, type BoardItem } from "../shared/board";
 import { boardLinkLabels, repeatsBoardText } from "../shared/board-links";
 import { ownerRequestCopy, questionCopy } from "../shared/question-copy";
 import type { FileTarget } from "../shared/file-preview";
@@ -7,7 +7,7 @@ import type { BoardList, Repository, QueueWorkspace } from "./data";
 import type { goalLabelsByDeliverable } from "./goal-data";
 import type { LiveDirectory } from "./live-question-directory";
 import type { LiveCard } from "./live-questions";
-import { activeDeliverableWait, activeSince, laterRows, ownerQuestions, ownerQuestionSince, questionKey, urgentItemOrder } from "./view-data";
+import { laterRows, ownerRequests, ownerQuestionSince, questionKey, urgentItemOrder } from "./view-data";
 
 export { questionCopy } from "../shared/question-copy";
 
@@ -83,20 +83,12 @@ export function projectQueue(repositories: readonly Repository[], goalLabels?: R
         outside.push({ repo, item, project: boardProject(repo), wait, question,
           key: questionKey(item, wait.question_id ?? "outside/standalone") });
       }
-      const owner = ownerQuestions(item);
-      for (const question of owner) {
-        questions.push({ kind: "question", repo, item, question, since: ownerQuestionSince(question), key: questionKey(item, question.id) });
-      }
-      const wait = activeDeliverableWait(item);
-      if (item.derived.waiting_on_you && wait) {
-        const linked = wait.question_id ?? wait.derived?.linked_question_id;
-        if (!linked) waits.push({ kind: "wait", repo, item, wait, key: questionKey(item, "wait/standalone") });
-        else if (linkedOwnerRequest(item, linked)) {
-          const question = item.questions.find(({ id }) => id === linked);
-          if (question && !owner.includes(question)) {
-            questions.push({ kind: "question", repo, item, question, since: activeSince(wait.since, wait.derived?.activation_at),
-              key: questionKey(item, question.id) });
-          }
+      for (const request of ownerRequests(item)) {
+        if (request.question) {
+          questions.push({ kind: "question", repo, item, question: request.question, since: request.since,
+            key: questionKey(item, request.question.id) });
+        } else {
+          waits.push({ kind: "wait", repo, item, wait: request.wait, key: questionKey(item, "wait/standalone") });
         }
       }
       for (const row of laterRows(item)) {

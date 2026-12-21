@@ -3,6 +3,7 @@
 - Publish owner-routed Work Board questions in the assigned agent’s timeline and keep answers and delivery receipts in conversation history.
 - Select Work Board answers before sending, keep Queue drafts while navigating, and show saved answers with their delivery receipts.
 - Make Work Board question text selectable on desktop and phone, and let owners open or copy bare URLs, Markdown web links, and design previews from question cards.
+- Keep Work Board workspace badges and goal counts in sync for owner requests, including requests from claimed work.
 
 # 0.9.24
 
