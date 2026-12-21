@@ -110,12 +110,21 @@ def read_record(path, identifier):
         return None
     if any(row.get(key) is not None and not isinstance(row[key], str) for key in ('status', 'lastStatus')):
         return None
-    return {
+    result = {
         'status': row.get('status') or row.get('lastStatus'),
         'archived': any(row.get(key) for key in ('archived', 'archivedAt', 'archived_at')),
         'last_activity_at': (activity_time(row.get('lastActivityAt')) or activity_time(row.get('updatedAt'))
                              or activity_time(row.get('createdAt'))),
     }
+    labels = row.get('labels')
+    role = labels.get('role') if isinstance(labels, dict) else None
+    for key, value, limit in (
+        ('title', row.get('title'), 160), ('role', role, 160),
+        ('cwd', row.get('cwd'), 4096), ('host', row.get('host'), 160),
+    ):
+        if isinstance(value, str) and 0 < len(value) <= limit and value.isprintable():
+            result[key] = value
+    return result
 
 
 def read_agent_activity(identifiers, *, include_missing=False):

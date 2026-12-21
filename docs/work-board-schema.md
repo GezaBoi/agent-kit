@@ -37,6 +37,8 @@ Use `board block` or `board goal step block` with `--wait-kind ci --run-id RUN`,
 
 Attach a long job with `agent-kit heavy CLASS --background --notify AGENT_ID --deliverable ITEM --label "Short description" -- COMMAND`. Job state is recorded on the source item before the completion notification.
 
+A projected worker comes from the current claim and verified local Paseo evidence. When an item has no claim, an assigned worker can provide that evidence. An ended or unverified claimant never falls through to the administrative owner. The projection preserves an explicit agent identity with an unknown status when no matching evidence is available.
+
 Set a reference with `board next --next-question QUESTION_ID` or `board next --next-release VERSION`. The same flags work with `board start`. `board check --stale` reports a Next action that names an answered question, names a verified shipped release, or has aged past `work_board.stale_next_hours` in the project configuration. The default is 24 hours. Logs and repeated writes of the same action and reference preserve its timestamp.
 
 An unfinished deliverable needs an owner when it is unassigned or its assigned owner's Paseo record is marked archived. A current claim recorded under the assigned agent's identity confirms ownership until the claim is cleared. A closed session is resumable and stopping a turn preserves the assignment. The Board also counts a saved owner ID as needing an owner when a complete, readable local Paseo store scan finds no record for that ID. A saved record with unknown status or a store that could not be fully scanned preserves the assignment in the display.

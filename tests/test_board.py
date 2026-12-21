@@ -469,6 +469,46 @@ esac
         path.write_text(json.dumps({'id': identifier, **fields}))
         return path
 
+    def test_goal_worker_and_live_wait_use_claim_before_administrative_owner(self):
+        worker_id = '22222222-2222-4222-8222-222222222222'
+        activity_at = '2026-01-03T11:00:00+00:00'
+        self.board('goal', 'create', 'Delivery', '--id', 'delivery')
+        self.board('add', 'Ship the guide', '--deliverable', 'work', '--goal-id', 'delivery')
+        other_repo = self.make_repo('unrelated')
+
+        def goal():
+            return self.board('goal', 'list')['goals'][0]
+
+        self.board('claim', 'work', '--by', worker_id)
+        for owner_provider, worker_provider in (('claude', 'claude'), ('codex', 'codex'), ('claude', 'codex')):
+            with self.subTest(owner_provider=owner_provider, worker_provider=worker_provider):
+                admin = self.agent_record('lead-full', owner_provider, status='running',
+                                          cwd=str(self.repo), labels={'role': 'Orchestrator'})
+                missing = goal()
+                self.assertEqual(missing['status'], 'idle')
+                self.assertEqual(missing['deliverables'][0]['derived']['worker']['status'], 'unknown')
+                worker = self.agent_record(worker_id, worker_provider, status='running', cwd=str(self.repo),
+                                           title='Release worker', lastActivityAt=activity_at)
+                working = goal()
+                self.assertEqual(working['status'], 'active')
+                self.assertEqual(working['deliverables'][0]['derived']['worker'], {
+                    'agent': {'kind': 'agent', 'id': worker_id, 'name': 'Release worker'},
+                    'status': 'running', 'last_activity_at': activity_at,
+                })
+                self.agent_record(worker_id, worker_provider, status='running', cwd=str(other_repo))
+                self.assertEqual(goal()['deliverables'][0]['derived']['worker']['status'], 'unknown')
+                self.agent_record(worker_id, worker_provider, status='running', cwd=str(self.repo), archived=True)
+                self.assertEqual(goal()['deliverables'][0]['derived']['worker']['status'], 'inactive')
+                admin.unlink()
+                worker.unlink()
+
+        step = self.board('goal', 'step', 'add', 'delivery', 'Confirm timing')['step']['id']
+        self.board('goal', 'step', 'start-after', 'delivery', step, '--date', '2099-12-17')
+        self.assertEqual(goal()['status'], 'blocked')
+        self.board('goal', 'step', 'start-after', 'delivery', step, '--clear')
+        self.board('waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d', '--reason', 'Check timing')
+        self.assertEqual(goal()['status'], 'blocked')
+
     def test_legacy_pr_review_survives_start_history_and_ci_refresh(self):
         self.board('add', 'Work', '--deliverable', 'work')
         self.board('start', 'work', '--next', 'Update the guide')

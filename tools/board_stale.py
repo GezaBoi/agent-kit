@@ -30,15 +30,6 @@ GIT_REPORT_SECONDS = 4
 RELEASE_TAG_LIMIT = 32
 
 
-def owner_activity(boards):
-    owners = {owner for board in boards for item in board['items'].values()
-              if item['status'] in OPEN_STATUSES and isinstance(owner := item.get('owner'), str) and owner}
-    if not owners:
-        return {}
-    from .agent_liveness import read_agent_activity
-    return read_agent_activity(owners)
-
-
 def owner_finding(item, activity, timestamp, idle_hours):
     owner = item.get('owner')
     if item['status'] not in OWNER_CHECK_STATUSES or not isinstance(owner, str) or owner not in activity:

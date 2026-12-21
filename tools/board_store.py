@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .agent_liveness import LIVE_STATUSES
-from . import board_outside, board_waits
+from . import board_outside, board_waits, board_workers
 from .board_types import EXTENSION_FORBIDDEN_PATTERN, EXTENSION_NAMESPACE_PATTERN
 from .machine import config_dir, project_overlay
 
@@ -848,6 +848,8 @@ def project_item(saved, repository, timestamp, viewer, *, discover_design=False,
     }
     if answered_wait:
         item['derived']['answered_wait'] = answered_wait
+    if worker := board_workers.project(item, agent_activity or {}, repository['repository_key'], repository_matches):
+        item['derived']['worker'] = worker
     if issue := board_waits.ownership_issue(item, agent_activity or {}):
         item['derived']['needs_owner'] = issue
     if milestone := lifecycle_evidence(saved):
@@ -1021,7 +1023,7 @@ def goal_waits(item, owner):
 
 
 def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None,
-                 repository_matches=None, merged_wait=None):
+                 repository_matches=None, merged_wait=None, dependencies=None):
     items = sorted(items, key=lambda row: row['deliverable'])
     repository_matches = repository_matches or cache(same_repository)
     deliverables = [project_item(item, repository, timestamp, viewer, repository_matches=repository_matches,
@@ -1034,22 +1036,32 @@ def project_goal(goal, items, repository, timestamp, viewer, agent_activity=None
     remaining = [step for step in steps if step['completed_at'] is None]
     done_at = goal_done_at(goal, deliverables, steps)
     activities = agent_activity or {}
-    live = []
-    for item in open_items:
-        activity = activities.get(item.get('owner'))
-        if activity and not activity['archived'] and activity['status'] in LIVE_STATUSES:
-            live.append(item)
+    if dependencies is None:
+        from .board_dependencies import Dependencies
+        dependencies = Dependencies({'goals': {goal['id']: goal}, 'items': {row['deliverable']: row for row in items}})
+    live = [item for item in open_items if
+            (item['derived'].get('worker') or {}).get('status') in LIVE_STATUSES
+            or any(job.get('status') in ('queued', 'in_progress') for job in item.get('jobs', []) if isinstance(job, dict))]
     running = next((status for status in RUNNING if any(item['status'] == status for item in items)), None)
     live_running = next((status for status in RUNNING
                          if any(item['status'] == status for item in live)), None)
     owner_waiting = any(owner_wait_matches(wait, repository, repository['project_owner']) for wait in waits)
+    owner_waiting = owner_waiting or any(
+        not item['derived']['owner_wait_suppressed'] and not wait.get('question_id')
+        and owner_wait_matches(wait, repository, repository['project_owner'])
+        for item in open_items if (wait := item['owner_wait']))
     scheduled_slugs = {item['deliverable'] for item in open_items if item['derived']['scheduled_only']}
     scheduled = (bool(open_items) and len(scheduled_slugs) == len(open_items)
                  and all(step.get('deliverable') in scheduled_slugs for step in remaining))
     outside_slugs = {item['deliverable'] for item in open_items if item['derived']['outside_only']}
     outside_only = (bool(open_items) and len(outside_slugs) == len(open_items)
                     and all(step.get('deliverable') in outside_slugs for step in remaining))
-    blocked = any(item['status'] == 'blocked' or item['blockers'] for item in open_items)
+    blocked = (any(item['status'] == 'blocked' or item['blockers'] or item['waiting_on_others']
+                   or any(reason['kind'] == 'outside' for reason in item['derived'].get('wait_reasons', []))
+                   or next(dependencies.unmet(item, timestamp), None) for item in open_items)
+               or any(not step.get('deliverable') and (
+                   step.get('blockers') or step.get('outside_wait') or next(dependencies.unmet(step, timestamp), None))
+                      for step in remaining))
     status = ('done' if done_at else 'idle' if goal['parked'] else 'active' if live else 'waiting_on_owner' if owner_waiting
               else 'scheduled' if scheduled else 'blocked' if blocked else 'idle')
     activation = None
