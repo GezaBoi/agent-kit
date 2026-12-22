@@ -625,7 +625,8 @@ def configured_owner(root, common):
 
 def owner_choice(question, proposal, current_owner):
     answer = question.get('answer')
-    if (not isinstance(answer, dict) or answer.get('other') is True or answer.get('text') not in ('Yes', 'No')
+    if (not isinstance(answer, dict) or 'source' in answer
+            or answer.get('other') is True or answer.get('text') not in ('Yes', 'No')
             or not isinstance(answer.get('at'), str) or answer['at'] < question['asked_at']):
         return None
     recorded_by = answer.get('by')

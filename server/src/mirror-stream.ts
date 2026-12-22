@@ -49,10 +49,10 @@ export function registerMirrorStream(app: FastifyInstance, store: MirrorEvents) 
       return reply.code(204).send();
     });
 
-  app.post<{ Params: AnswerScope & { sequence: string } }>(
+  app.post<{ Params: AnswerScope & { sequence: string }; Body: { binding?: unknown } }>(
     '/orgs/:org/projects/:project/mirrors/:source/events/:sequence/authorize', async request => {
       const credential = request.headers.authorization?.match(/^Bearer (akm_[A-Za-z0-9_-]{43})$/)?.[1] ?? '';
-      return store.authorizeDelivery(request.params, credential, sequence(request.params.sequence));
+      return store.authorizeDelivery(request.params, credential, sequence(request.params.sequence), request.body?.binding === true);
     });
 
   app.post<{ Body: { subscriptions?: unknown } }>('/mirror-events/stream',

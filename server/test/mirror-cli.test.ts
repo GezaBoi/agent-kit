@@ -85,6 +85,21 @@ for (const backend of backends) {
         const inbox = await firstStore.mirrorEvents.inbox(a.org, first.person);
         assert.equal(inbox.entries.find(entry => entry.id === reply.inputId)?.feedback?.comment, 'Keep this advisory note');
 
+        let retrySequence: number | undefined;
+        for (const [id, text, hashes] of [['layout', 'Proceed', [attachment]], ['unchanged', 'Yes', []]] as const) {
+          const current = questions.find(row => object(row) && row.id === id);
+          assert.ok(object(current));
+          const submitted = await firstStore.mirrorEvents.submit(a, first.person, 'work', id, text, null, false, undefined,
+            questionDisplayVersion(current, [...hashes]));
+          if (id === 'unchanged') retrySequence = submitted.sequence;
+        }
+        driver.stdin.write('answer-evidence\n');
+        assert.equal((await lines.next()).value, 'ok', failure);
+        assert.ok(retrySequence);
+        await firstStore.mirrorEvents.resend(a, first.person, retrySequence);
+        driver.stdin.write('retry-evidence\n');
+        assert.equal((await lines.next()).value, 'ok', failure);
+
         await firstStore.mirrorGrants.revoke(first.scope.org, first.person, first.grant.id);
         driver.stdin.end('revoked\n');
         assert.equal((await lines.next()).value, 'ok', failure);

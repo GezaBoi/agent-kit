@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Scope } from './database.ts';
+import { organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { StoreError } from './store-error.ts';
 import type { Engine, Sql } from './sql.ts';
 
@@ -47,14 +48,15 @@ export class MirrorGrants {
       const mirrors = await db.all(`
         SELECT grant_id, project, machine FROM mirror_sources WHERE org = ? AND board IS NOT NULL ORDER BY project, machine, source
       `, org);
+      const handles = await organizationHandles(db, org);
       return {
         projects: projects.map(project => String(project.id)),
         grants: grants.map(grant => ({
-          id: String(grant.id), label: String(grant.label), revoked: grant.revoked === 1,
+          id: String(grant.id), label: publicDisplayName(String(grant.label), handles), revoked: grant.revoked === 1,
           projects: scopes.filter(project => project.grant_id === grant.id).map(project => String(project.project)),
           receiveAnswers: scopes.some(project => project.grant_id === grant.id && project.receive_answers === 1),
           mirrors: mirrors.filter(mirror => mirror.grant_id === grant.id).map(mirror => ({
-            project: String(mirror.project), machine: String(mirror.machine),
+            project: String(mirror.project), machine: publicDisplayName(String(mirror.machine), handles),
           })),
         })),
       };

@@ -21,7 +21,8 @@ import {
   allGoalListResultSchema, allListResultSchema, attentionResultSchema, boardReadErrorSchema, itemResultSchema,
 } from "../shared/board.generated";
 
-import { mirrorBindings, mirrorEvents, mirrorStatus, type MirrorEvent, type MirrorLink } from "../shared/mirror";
+import { mirrorBindings, mirrorEvents, mirrorStatus, type MirrorEvent, type MirrorLink,
+  type MirrorReceiptTarget, type RemoteDecision } from "../shared/mirror";
 
 const exec = promisify(execFile);
 function partialReadSchema<Schema extends z.ZodType>(repository: Schema) {
@@ -48,6 +49,10 @@ function partialReadSchema<Schema extends z.ZodType>(repository: Schema) {
 }
 const itemResult = itemResultSchema.extend({ item: boardItem });
 const plannedResult = itemResult.extend({ receipt_id: slug });
+function mirrorReceiptArgs({ deliverable, question, remote, previous }: MirrorReceiptTarget) {
+  return ["--deliverable", deliverable, "--question", question, "--event", remote.event, "--binding-stdin",
+    ...(previous ? ["--previous", previous] : [])];
+}
 type Plan = (RpcOutput<typeof boardPreviewRpc>["recipients"][number] & { message: string })[];
 type CheckoutIdentity = {
   repositoryKey: string;
@@ -396,11 +401,11 @@ export class BoardCli {
       mirrorEvents, "Could not read Work Board answer events.");
   }
 
-  authorizeMirrorDecision(link: MirrorLink, sequence: number, recorded?: { id: string; deliverable: string }) {
+  authorizeMirrorDecision(link: MirrorLink, sequence: number, recorded?: MirrorReceiptTarget) {
     return this.run(link.checkout, ["server", "internal", "authorize", "--source", link.source,
-      "--sequence", String(sequence), ...(recorded ? ["--event", recorded.id, "--deliverable", recorded.deliverable] : [])], z.object({
+      "--sequence", String(sequence), ...(recorded ? mirrorReceiptArgs(recorded) : [])], z.object({
       authorized: z.boolean(), consentRevision: z.number().int().nonnegative().optional(),
-    }), "Could not verify Work Board Decision authority.");
+    }), "Could not verify Work Board Decision authority.", recorded?.remote);
   }
 
   acknowledgeMirrorEvent(link: MirrorLink, sequence: number, outcome?: string) {
@@ -442,20 +447,22 @@ export class BoardCli {
       z.object({ reserved: z.boolean() }), "Could not reserve the Work Board answer delivery.");
   }
 
-  recordMirrorResend(link: MirrorLink, deliverable: string, event: string, previous: string) {
+  recordMirrorResend(link: MirrorLink, sequence: number, target: MirrorReceiptTarget) {
     return this.run(link.checkout, ["server", "internal", "resend", "--source", link.source,
-      "--deliverable", deliverable, "--event", event, "--previous", previous], z.object({ recorded: z.literal(true) }),
-    "Could not record the explicit Work Board answer resend.");
+      "--sequence", String(sequence), ...mirrorReceiptArgs(target)], z.object({ recorded: z.boolean() }),
+    "Could not record the explicit Work Board answer resend.", target.remote);
   }
 
-  mirrorReceipt(link: MirrorLink, deliverable: string, event: string) {
+  mirrorReceipt(link: MirrorLink, target: MirrorReceiptTarget) {
     return this.run(link.checkout, ["server", "internal", "receipt", "--source", link.source,
-      "--deliverable", deliverable, "--event", event], z.object({
+      ...mirrorReceiptArgs(target)], z.object({
+      mismatch: z.boolean().optional(),
+      attempted: z.boolean().optional(),
       receipt: z.object({ id: slug, recipients: z.array(z.object({
         agentId: z.string(), workspaceId: z.string(), message: z.string(),
         status: z.enum(["pending", "accepted", "unconfirmed", "not_sent"]),
       })) }).nullable(),
-    }), "Could not read the Work Board answer delivery receipt.");
+    }), "Could not read the Work Board answer delivery receipt.", target.remote);
   }
 
   versions() {
@@ -622,8 +629,7 @@ export class BoardCli {
   }
 
   mutate(cwd: string, action: RpcInput<typeof boardActionRpc>, plan: Plan, ownerName: string,
-    remote?: { event: string; source: string; actor: string; version: string;
-      source_person: string; authority: "project_owner" | "source_holder"; consent_revision: number },
+    remote?: RemoteDecision,
     feedback?: MirrorEvent["feedback"]) {
     const guard = [
       "--repository-key", action.repositoryKey, "--if-updated-at", action.revision,

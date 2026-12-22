@@ -991,9 +991,10 @@ the bundle. A bundled response adds `questions` in command order and retains
 the first result in `question`.
 
 Use display names for outside people. Work Board rejects contact details in
-questions, answers and mirror updates. A linked server Decision applies to its
-original question. Deployment and integration publication require their
-guarded local Work Board approval.
+questions, question context, answers and mirror updates. A linked server
+Decision applies to the question and evidence shown when it was submitted.
+Deployment, integration publication and instruction proposals use their
+guarded local Work Board approvals.
 
 For a question waiting on an outside person, use
 `board ask DELIVERABLE "QUESTION" --waiting-on "PERSON" --check-in 3d`.

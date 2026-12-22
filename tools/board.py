@@ -660,6 +660,8 @@ def question_answer(item, question, args, stamp, by):
                 or not design_enrollment.has_primary_recipient(args.delivery_plan, question.get('asked_by'))):
             raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if not other and (choices or not question['free_text_allowed']) and args.text not in choices:
+        if board_outside.has_contact_details(choices):
+            raise ValueError('answer must be one of the recorded choices')
         raise ValueError('answer must be one of the recorded choices: '+', '.join(map(repr, choices)))
     if other and any(args.text.casefold() == label.casefold() and choice_requires_note(item, question, index)
                      for index, label in enumerate(choices)):
@@ -1961,7 +1963,11 @@ def mutate(args, directory, root, common, repo):
                 if previous:
                     if previous.get('question_id') != question['id']:
                         raise ValueError('server answer was already recorded on a different question')
-                    board_server_answer.provenance(remote, question)
+                    if 'source_person' in remote:
+                        if not board_server_answer.matching_receipt(previous, remote, question['id'], item['delivery_receipts']):
+                            raise ValueError('server answer does not match the recorded Decision receipt')
+                    else:
+                        board_server_answer.provenance(remote, question)
                     return {'item': store.project_item(item, repo, store.now(), args.viewer),
                             'receipt_id': previous['id']}
                 if feedback := getattr(args, 'remote_feedback', None):
@@ -1969,6 +1975,8 @@ def mutate(args, directory, root, common, repo):
             revision = getattr(args, 'if_updated_at', None)
             if revision is not None and revision != item['updated_at']:
                 raise ValueError('deliverable changed; refresh the board before acting')
+            if remote and 'source_person' in remote:
+                board_server_answer.verify_display(remote, binding, data, item, question)
             wait_since = getattr(args, 'if_owner_wait_since', None)
             if wait_since is not None:
                 projected = store.project_item(item, repo, datetime.fromisoformat(stamp), args.viewer)
@@ -2056,9 +2064,7 @@ def mutate(args, directory, root, common, repo):
                 receipt = {'id': receipt_id, 'kind': args.verb, 'recipients': plan,
                            'question_id': getattr(args, 'question_id', None)}
                 if remote and 'source_person' in remote:
-                    receipt.update(routing_version=2, intent='decision', authority_person=remote['actor'],
-                                   authority_kind=remote['authority'], source_person=remote['source_person'],
-                                   consent_revision=remote['consent_revision'], question_version=remote['version'])
+                    receipt.update(board_server_answer.decision_receipt(remote, args.question_id))
                 if args.verb == 'answer' and 'approval_subject' in extras['question'] and not getattr(args, 'remote_feedback', None):
                     receipt['approval_binding'] = reserved_actions.answer_binding(extras['question'])
                 if args.verb == 'discuss' and wait_since is not None:

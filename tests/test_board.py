@@ -489,16 +489,11 @@ raise SystemExit(4)
         retry = 'd' * 64
         resend = ('server', 'internal', 'resend', '--source', source, '--deliverable', 'work',
                   '--event', retry, '--previous', event)
-        self.assertTrue(self.board(*resend)['recorded'])
-        self.assertTrue(self.board(*resend)['recorded'])
-        reserve_retry = ('server', 'internal', 'reserve', '--source', source, '--event', retry)
-        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
-        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
-        self.assertFalse(self.board(*reserve_retry)['reserved'])
+        self.assertIn('requires a bound server Decision', self.rejected(*resend))
+        original = self.board('server', 'internal', 'receipt', '--source', source, '--deliverable', 'work', '--event', event)
+        self.assertEqual(original['receipt']['recipients'][0]['status'], 'unconfirmed')
         receipts = self.board('show', 'work')['item']['delivery_receipts']
-        self.assertEqual([receipt['id'] for receipt in receipts], [event, retry])
-        self.assertEqual(receipts[1]['retry_of'], event)
-        self.board('delivery', 'work', retry, 'project-orchestrator', 'not_sent', '--repository-key', path.stem)
+        self.assertEqual([receipt['id'] for receipt in receipts], [event])
         local = self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']
         revision = self.board('show', 'work')['item']['updated_at']
         next_command = (*command[:-1], revision)

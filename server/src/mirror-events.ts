@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { hasContactDetails, isFeedbackPin, object, unsafeField } from './contract.ts';
+import { hasContactDetails, isFeedbackPin, normalize, object, unsafeField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { readMirrorBundle } from './mirror-bundle.ts';
+import { organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { activeProjectPerson, namedDecision, questionPerson, routingVersion } from './mirror-routing.ts';
@@ -20,8 +21,7 @@ function scopeArgs({ org, project, source }: AnswerScope) {
 
 async function responseHasContact(db: Sql, org: string, value: unknown) {
   if (hasContactDetails(value)) return true;
-  const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ?', org))
-    .map(row => String(row.handle)));
+  const handles = await organizationHandles(db, org);
   return unsafeField(value, handles);
 }
 
@@ -168,7 +168,7 @@ function currentQuestionContext(question: JsonObject) {
 }
 
 export function questionDisplayVersion(question: JsonObject, hashes: string[] = [], linkedReview = false) {
-  return createHash('sha256').update(JSON.stringify([
+  return createHash('sha256').update(normalize([
     questionVersion(question), question.headline ?? null, question.choice_details ?? null,
     question.preview ?? null, hashes, linkedReview, currentQuestionContext(question) ?? null,
   ])).digest('hex');
@@ -199,11 +199,10 @@ function cleanAnswer(text: unknown, note: unknown, other: unknown, question: Jso
   return { choice, reason, writeIn };
 }
 
-function event(row: Row) {
+function eventBinding(row: Row) {
   return {
     sequence: Number(row.sequence), deliverable: String(row.deliverable), question: String(row.question),
-    questionVersion: String(row.question_version), actor: String(row.actor), text: row.text, note: row.note,
-    other: row.other === 1, createdAt: String(row.created_at), status: String(row.status),
+    questionVersion: String(row.question_version), displayedVersion: String(row.displayed_version), actor: String(row.actor),
     routingVersion: routingVersion, intent: 'decision',
     authorityPerson: row.authority_person, authorityKind: row.authority_kind,
     sourcePerson: row.source_person, consentRevision: Number(row.consent_revision),
@@ -264,8 +263,11 @@ export class MirrorEvents {
         if (!(error instanceof StoreError)) throw error;
         return null;
       });
+      const handles = await organizationHandles(db, scope.org);
+      if (hasContactDetails(question, handles)) throw new StoreError('unsafe_board');
       const consent = route?.needsConsent && route.holder === actor && !question.resolution && !question.approval_subject ? {
-        name: route.name, approved: !!approval, machine: String(source.machine),
+        name: publicDisplayName(route.name, handles), approved: !!approval,
+        machine: publicDisplayName(String(source.machine), handles),
       } : null;
       const requesterId = questionPerson(question.requester_identity);
       const requester = requesterId ? await activeProjectPerson(db, scope, requesterId) : undefined;
@@ -283,7 +285,8 @@ export class MirrorEvents {
       `, ...scopeArgs(scope), deliverable, id, actor);
       const blocked = decisionBlock(question);
       return { question, context: currentQuestionContext(question), version, consent, canGiveInput, blocked,
-        linkedReview, requesterName: requester?.name, decision, input,
+        linkedReview, requesterName: requester && !hasContactDetails(requester.name, handles) ? requester.name : undefined,
+        decision, input,
         canDecide: approval?.person === actor && !blocked &&
           !['pending', 'uncertain', 'delivered'].includes(String(decision?.status)), assets };
     });
@@ -422,7 +425,7 @@ export class MirrorEvents {
     }
   }
 
-  authorizeDelivery(scope: AnswerScope, token: string, sequence: number) {
+  authorizeDelivery(scope: AnswerScope, token: string, sequence: number, includeBinding = false) {
     return this.#engine.transaction(false, async db => {
       await authorize(db, scope, token);
       const row = await db.get(`
@@ -431,7 +434,9 @@ export class MirrorEvents {
       if (!row || row.status !== 'pending') return { authorized: false };
       try {
         await this.#authorizeEvent(db, scope, row);
-        return { authorized: true, consentRevision: Number(row.consent_revision) };
+        const binding = includeBinding ? eventBinding(row) : undefined;
+        if (binding && hasContactDetails(binding, await organizationHandles(db, scope.org))) return { authorized: false };
+        return { authorized: true, consentRevision: Number(row.consent_revision), ...(binding ? { binding } : {}) };
       } catch (error) {
         if (error instanceof StoreError) return { authorized: false };
         throw error;
@@ -449,6 +454,7 @@ export class MirrorEvents {
         SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence > ?
         ORDER BY sequence LIMIT ?
       `, ...scopeArgs(scope), after, eventLimit);
+      const handles = await organizationHandles(db, scope.org);
       const batch = [];
       for (const row of rows) {
         const sequence = Number(row.sequence);
@@ -456,14 +462,18 @@ export class MirrorEvents {
           batch.push({ sequence, status: row.status });
           continue;
         }
+        const coordinates = eventBinding(row);
+        const safe = !hasContactDetails(coordinates, handles);
         try {
+          if (!safe) throw new StoreError('response_contact');
           await this.#authorizeEvent(db, scope, row);
-          batch.push(event(row));
+          batch.push({ ...coordinates, text: row.text, note: row.note, other: row.other === 1,
+            createdAt: String(row.created_at), status: 'pending' });
         } catch (error) {
           if (!(error instanceof StoreError)) throw error;
           // A send may already have succeeded on the machine. Give it only the
           // coordinates needed to report its saved outcome.
-          batch.push({ sequence, status: 'pending', deliverable: String(row.deliverable), reconcileOnly: true });
+          batch.push({ ...(safe ? coordinates : { sequence }), status: 'pending', reconcileOnly: true });
         }
       }
       return batch;
@@ -499,6 +509,7 @@ export class MirrorEvents {
         )) AND (feedback.created_at < ? OR (feedback.created_at = ? AND feedback.row_key < ?))
         ORDER BY feedback.created_at DESC, feedback.row_key DESC LIMIT 50
       `, org, requester, org, requester, org, requester, cursor[0], cursor[0], cursor[1]);
+      const handles = await organizationHandles(db, org);
       const visible = [];
       for (const row of rows) {
         const scope = { org, project: String(row.project) };
@@ -506,6 +517,13 @@ export class MirrorEvents {
         const question = storedQuestion(board, String(row.deliverable), String(row.question), true);
         const author = typeof row.actor === 'string' ? await activeProjectPerson(db, scope, row.actor) : undefined;
         const feedback = typeof row.feedback === 'string' ? JSON.parse(row.feedback) : null;
+        const entry = {
+          id: String(row.id), intent: String(row.intent), status: row.status, project: scope.project,
+          question: String(question?.headline ?? question?.text ?? row.question), author: author?.name ?? null,
+          text: row.text, note: row.note, feedback,
+          at: String(row.created_at),
+        };
+        if (hasContactDetails(entry, handles)) continue;
         if (feedback?.pins?.length) {
           const assets = await db.all(`
             SELECT hash FROM mirror_asset_refs
@@ -514,16 +532,12 @@ export class MirrorEvents {
           const hashes = new Set(assets.map(asset => asset.hash));
           feedback.pins = feedback.pins.filter((pin: { attachment_hash: string }) => hashes.has(pin.attachment_hash));
         }
-        visible.push({
-          id: String(row.id), intent: String(row.intent), status: row.status, project: scope.project,
-          question: String(question?.headline ?? question?.text ?? row.question), author: author?.name ?? null,
-          text: row.text, note: row.note, feedback,
-          at: String(row.created_at),
-        });
+        visible.push(entry);
       }
       const last = rows.length === 50 ? rows.at(-1) : null;
       return { entries: visible,
-        before: last ? Buffer.from(String(last.created_at) + '|' + String(last.row_key)).toString('base64url') : null };
+        before: last && !hasContactDetails(last.row_key, handles)
+          ? Buffer.from(String(last.created_at) + '|' + String(last.row_key)).toString('base64url') : null };
     });
   }
 
@@ -549,7 +563,8 @@ export class MirrorEvents {
         FROM history WHERE position = 1 OR status IN ('pending', 'uncertain', 'review_required')
         ORDER BY sequence DESC
       `, ...scopeArgs(scope));
-      return { enabled: !!enabled, statuses };
+      const handles = await organizationHandles(db, scope.org);
+      return { enabled: !!enabled, statuses: statuses.filter(row => !hasContactDetails(row, handles)) };
     });
   }
 

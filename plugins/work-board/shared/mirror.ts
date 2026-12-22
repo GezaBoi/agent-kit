@@ -39,6 +39,7 @@ export const mirrorEvent = z.object({
   deliverable: z.string().optional(),
   question: z.string().optional(),
   questionVersion: fingerprint.optional(),
+  displayedVersion: fingerprint.optional(),
   actor: z.string().optional(),
   routingVersion: z.literal(2).optional(),
   intent: z.literal("decision").optional(),
@@ -62,3 +63,21 @@ export const mirrorEvents = z.object({
   server_person: z.string().optional(),
 });
 export type MirrorEvent = z.output<typeof mirrorEvent>;
+
+export type RemoteDecision = {
+  event: string;
+  source: string;
+  actor: string;
+  version: string;
+  displayed_version: string;
+  source_person: string;
+  authority: "project_owner" | "source_holder";
+  consent_revision: number;
+};
+
+export type MirrorReceiptTarget = {
+  deliverable: string;
+  question: string;
+  remote: RemoteDecision;
+  previous?: string;
+};

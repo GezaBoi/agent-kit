@@ -1,6 +1,6 @@
 # Unreleased
 
-- Bind relayed Work Board Decisions to their own questions, keep reserved approvals local, and reject outside contact details in questions, answers and mirror updates.
+- Bind relayed Decisions and delivery retries to the reviewed Work Board evidence, keep reserved approvals local, and protect outside contact details in local context and mirror reads.
 - Deliver integration gate completion notices after removing the temporary checkout.
 
 # 0.9.26

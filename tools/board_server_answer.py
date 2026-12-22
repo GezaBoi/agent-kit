@@ -12,12 +12,17 @@ class FeedbackWithdrawn(ValueError):
 
 def original_receipt_id(receipt, receipts):
     by_id = {row['id']: row for row in receipts}
-    visited = set()
+    visited = {receipt['id']}
+    routed = receipt.get('routing_version') == 2
     while previous := receipt.get('retry_of'):
         if previous in visited or previous not in by_id:
             raise ValueError('invalid delivery retry history')
         visited.add(previous)
-        receipt = by_id[previous]
+        parent = by_id[previous]
+        if routed and (any(receipt.get(key) != parent.get(key) for key in _DECISION_RECEIPT_FIELDS)
+                       or not any(row['status'] == 'unconfirmed' for row in parent['recipients'])):
+            raise ValueError('invalid delivery retry history')
+        receipt = parent
     return receipt['id']
 
 
@@ -41,7 +46,7 @@ def version(question, routed=False):
 
 def validate(value):
     required = {'event', 'source', 'actor', 'version'}
-    routed = {'source_person', 'authority', 'consent_revision'}
+    routed = {'source_person', 'authority', 'consent_revision', 'displayed_version'}
     if not isinstance(value, dict) or set(value) not in (required, required | routed):
         raise ValueError('invalid server answer provenance')
     from .board_server import _SOURCE
@@ -53,10 +58,79 @@ def validate(value):
     if 'source_person' in value and (
             not isinstance(value['source_person'], str)
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', value['source_person'])
+            or not isinstance(value['displayed_version'], str)
+            or not _FINGERPRINT.fullmatch(value['displayed_version'])
             or value['authority'] not in ('project_owner', 'source_holder')
             or type(value['consent_revision']) is not int or value['consent_revision'] < 0):
         raise ValueError('invalid server Decision authority')
     return value
+
+
+def decision_receipt(remote, question_id):
+    return {'kind': 'answer', 'routing_version': 2, 'intent': 'decision', 'question_id': question_id,
+            'authority_person': remote['actor'], 'authority_kind': remote['authority'],
+            'source_person': remote['source_person'], 'consent_revision': remote['consent_revision'],
+            'question_version': remote['version'], 'displayed_version': remote['displayed_version']}
+
+
+_DECISION_RECEIPT_FIELDS = (
+    'kind', 'routing_version', 'intent', 'question_id', 'authority_person', 'authority_kind', 'source_person',
+    'consent_revision', 'question_version', 'displayed_version',
+)
+
+
+def matching_receipt(receipt, remote, question_id, receipts, previous=None):
+    return (receipt['id'] == remote['event'] and receipt.get('retry_of') == previous
+            and all(receipt.get(key) == value for key, value in decision_receipt(remote, question_id).items())
+            and len(receipt['recipients']) == 1
+            and valid_lineage(receipt, receipts))
+
+
+def valid_lineage(receipt, receipts):
+    try:
+        original_receipt_id(receipt, receipts)
+    except ValueError:
+        return False
+    return True
+
+
+def verify_display(remote, binding, board, item, question):
+    from .board_server_mockup import collect, mode_for
+    from .board_question_context import current
+    hashes = []
+    mode = mode_for(binding)
+    if mode in ('static', 'interactive'):
+        published = {ref['input_hash']: ref['hash'] for ref in binding.get('mockup_refs', ())
+                     if ref['deliverable'] == item['deliverable'] and ref['question'] == question['id']}
+        try:
+            _, local = collect(board, mode, deliverable=item['deliverable'], question=question['id'])
+        except (OSError, ValueError):
+            raise ValueError('server Decision displayed evidence changed') from None
+        if {ref['input_hash'] for ref in local} != published.keys():
+            raise ValueError('server Decision displayed evidence changed')
+        hashes = sorted(set(published.values()))
+    wait = item.get('owner_wait') or {}
+    linked_review = bool(wait.get('question_id') == question['id'] and wait.get('design_url')
+                         and wait.get('design_workspace'))
+    # Match the server's normalized JSON for the complete displayed snapshot.
+    parts = [version(question, routed=True), question.get('headline'), question.get('choice_details'),
+             question.get('preview'), hashes, linked_review, question['context'] if current(question) else None]
+    payload = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    if hashlib.sha256(payload.encode('utf-8')).hexdigest() != remote['displayed_version']:
+        raise ValueError('server Decision displayed evidence changed')
+
+
+def verify_pending_receipt(remote, binding, board, item, receipt, receipts):
+    question = next((row for row in item.get('questions', ()) if row['id'] == receipt['question_id']), None)
+    answer = question.get('answer') if question else None
+    source = {'channel': 'work-board-server', 'message_ref': original_receipt_id(receipt, receipts)}
+    if (not question or question.get('resolution') or question.get('withdrawal') or question.get('approval_subject') or not answer
+            or answer.get('source') != source or answer.get('recorded_by') != {'kind': 'agent', 'id': remote['source']}
+            or answer.get('answered_by') != {'kind': 'person', 'id': remote['actor']}
+            or version(question, routed=True) != remote['version']):
+        raise ValueError('server Decision delivery no longer matches the recorded question')
+    verify_decision(remote, question, receipt['recipients'])
+    verify_display(remote, binding, board, item, question)
 
 
 def authorize(remote, directory, repository_key):

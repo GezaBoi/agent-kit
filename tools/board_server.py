@@ -63,6 +63,8 @@ def add_parser(verbs):
     internal.add_argument('--sequence', type=int)
     internal.add_argument('--event')
     internal.add_argument('--previous')
+    internal.add_argument('--question')
+    internal.add_argument('--binding-stdin', action='store_true')
     internal.add_argument('--durable', action='store_true')
     internal.add_argument('--deliverable')
     internal.add_argument('--outcome')
@@ -593,50 +595,115 @@ def _scan(board_directory):
 
 
 
+def _decision_binding(args, directory, path):
+    from .board import read_payload
+    from .board_server_answer import authorize, validate
+    try:
+        remote = validate(read_payload())
+    except (OSError, ValueError, RecursionError):
+        raise ValueError('invalid server Decision binding') from None
+    if ('displayed_version' not in remote or remote['source'] != args.source or remote['event'] != args.event
+            or not isinstance(args.question, str) or not _SLUG.fullmatch(args.question)
+            or not isinstance(args.deliverable, str) or not _SLUG.fullmatch(args.deliverable)
+            or (args.previous is not None and (not _ACCOUNT.fullmatch(args.previous) or args.previous == args.event))):
+        raise ValueError('invalid server Decision binding')
+    authorize(remote, directory.parent / 'board', path.stem)
+    return remote
+
+
+def _event_authorization(args, directory, path, binding, remote):
+    target = _mirror_path(binding) + '/events'
+    if type(args.sequence) is not int or args.sequence <= binding.get('answer_cursor', 0):
+        raise ValueError('answer event cursor must advance')
+    status, content = _response(directory, binding, 'POST', f'{target}/{args.sequence}/authorize',
+                                {'binding': True} if remote else {})
+    if status != 200 or len(content) > _LIMIT:
+        raise ValueError('answer authorization could not be checked')
+    verdict = json.loads(content)
+    if not isinstance(verdict, dict) or type(verdict.get('authorized')) is not bool:
+        raise ValueError('server returned an invalid answer authorization')
+    if not verdict['authorized']:
+        return {'authorized': False}
+    revision = verdict.get('consentRevision')
+    if type(revision) is not int or revision < 0:
+        raise ValueError('server returned an invalid answer authorization')
+    if not remote:
+        return {'authorized': True, 'consentRevision': revision}
+    coordinates = verdict.get('binding')
+    if not isinstance(coordinates, dict):
+        return {'authorized': False}
+
+    def event_id(sequence):
+        if type(sequence) is int and sequence > 0:
+            return _fingerprint(['work-board-answer', binding['origin'], path.stem, args.source, sequence])
+        return None
+
+    expected = {'sequence': args.sequence, 'deliverable': args.deliverable, 'question': args.question,
+                'questionVersion': remote['version'], 'displayedVersion': remote['displayed_version'],
+                'actor': remote['actor'], 'authorityPerson': remote['actor'], 'authorityKind': remote['authority'],
+                'sourcePerson': remote['source_person'], 'consentRevision': remote['consent_revision'],
+                'intent': 'decision', 'routingVersion': 2}
+    previous = coordinates.get('retryOf')
+    if previous is not None and (type(previous) is not int or not 0 < previous < args.sequence):
+        return {'authorized': False}
+    if (revision != remote['consent_revision'] or event_id(args.sequence) != remote['event'] or event_id(previous) != args.previous
+            or any(coordinates.get(key) != value for key, value in expected.items())):
+        return {'authorized': False}
+    return {'authorized': True, 'consentRevision': remote['consent_revision']}
+
+
 def _event_action(args, directory, path, binding):
+    from .board_server_answer import matching_receipt, verify_pending_receipt
     if (not binding or not binding.get('server_person') or not binding['revision']
             or binding['source'] != args.source):
         raise ValueError('answer link changed or is disabled')
+    remote = _decision_binding(args, directory, path) if args.binding_stdin else None
     if args.operation == 'resend':
-        from .board_server_answer import FeedbackWithdrawn, authorize_feedback, original_receipt_id
         from .board_store import context, transaction
-        if not all(isinstance(value, str) and _ACCOUNT.fullmatch(value) for value in (args.event, args.previous)):
-            raise ValueError('invalid resend receipt')
+        if not remote or not args.previous:
+            raise ValueError('resend requires a bound server Decision')
+        if not _event_authorization(args, directory, path, binding, remote).get('authorized'):
+            print('{"recorded":false}')
+            return
         root, common, repo = context(Path.cwd())
         with transaction(directory.parent / 'board', repo, root, common, preserve_repository=True) as board:
             item = board['items'].get(args.deliverable) or {}
             receipts = item.get('delivery_receipts', [])
-            if not any(row['id'] == args.event for row in receipts):
-                original = next((row for row in receipts if row['id'] == args.previous and row['kind'] == 'answer'), None)
-                if not original or not original.get('question_id'):
-                    raise ValueError('missing original answer delivery receipt')
-                if not any(recipient['status'] == 'unconfirmed' for recipient in original['recipients']):
-                    raise FeedbackWithdrawn('the original delivery is no longer uncertain')
-                question = next((row for row in item['questions'] if row['id'] == original['question_id']), None)
-                if not question or question.get('resolution'):
-                    raise FeedbackWithdrawn('question is no longer available to send')
-                event = original_receipt_id(original, receipts)
-                note = next((note for note in question.get('feedback_notes', ())
-                             if note.get('source', {}).get('message_ref') == event), None)
-                if note:
-                    authorize_feedback(binding, board, args.deliverable, question['id'], note.get('pins', []))
-                elif not question.get('answer'):
-                    raise FeedbackWithdrawn('answer is no longer available to send')
-                receipts.append({
-                    **original, 'id': args.event, 'retry_of': args.previous, 'recipients': [
-                        {**recipient, 'status': 'pending'} for recipient in original['recipients']
-                    ],
-                })
-        print('{"recorded":true}')
+            existing = next((row for row in receipts if row['id'] == args.event), None)
+            if existing:
+                recorded = matching_receipt(existing, remote, args.question, receipts, args.previous)
+            else:
+                original = next((row for row in receipts if row['id'] == args.previous), None)
+                candidate = {**original, 'id': args.event, 'retry_of': args.previous} if original else None
+                recorded = bool(candidate and matching_receipt(candidate, remote, args.question, receipts, args.previous))
+                if recorded:
+                    try:
+                        verify_pending_receipt(remote, binding, board, item, candidate, receipts)
+                    except ValueError:
+                        recorded = False
+                if recorded:
+                    receipts.append({**candidate, 'recipients': [
+                        {**recipient, 'status': 'pending'} for recipient in candidate['recipients']
+                    ]})
+        print(json.dumps({'recorded': recorded}))
         return
     if args.operation == 'receipt':
         if not isinstance(args.event, str) or not _ACCOUNT.fullmatch(args.event):
             raise ValueError('invalid delivery receipt ID')
         board = board_export.read(directory.parent / 'board', path.stem)
         item = board['items'].get(args.deliverable) or {}
-        receipt = next((row for row in item.get('delivery_receipts', []) if row['id'] == args.event), None)
+        receipts = item.get('delivery_receipts', [])
+        receipt = next((row for row in receipts if row['id'] == args.event), None)
+        if remote and receipt and (not matching_receipt(receipt, remote, args.question, receipts, args.previous)
+                                   or board_outside.has_contact_details(receipt)):
+            print('{"receipt":null,"mismatch":true}')
+            return
         board_outside.reject_contact_details(receipt)
-        print(json.dumps({'receipt': receipt}))
+        result = {'receipt': receipt}
+        if remote and receipt:
+            result['attempted'] = any((directory / (args.event + suffix)).exists()
+                                      for suffix in ('.attempt', '.durable-attempt'))
+        print(json.dumps(result))
         return
     if args.operation == 'reserve':
         if not isinstance(args.event, str) or not _ACCOUNT.fullmatch(args.event):
@@ -680,30 +747,35 @@ def _event_action(args, directory, path, binding):
         for index, event in enumerate(events):
             if board_outside.has_contact_details(event):
                 # Preserve the sequence so the dispatcher can acknowledge it without receiving the contact data.
-                safe = {'sequence': event['sequence'], 'status': 'pending', 'reconcileOnly': True}
-                if isinstance(deliverable := event.get('deliverable'), str) and _SLUG.fullmatch(deliverable):
-                    safe['deliverable'] = deliverable
+                fields = ('sequence', 'deliverable', 'question', 'questionVersion', 'displayedVersion', 'actor',
+                          'routingVersion', 'intent', 'authorityPerson', 'authorityKind', 'sourcePerson',
+                          'consentRevision', 'retryOf')
+                safe = {key: event[key] for key in fields if key in event
+                        and not board_outside.has_contact_details(event[key])}
+                safe.update(status='pending', reconcileOnly=True)
                 events[index] = safe
         print(json.dumps({'events': events, 'server_person': binding['server_person'], 'cursor': cursor}))
         return
     if type(args.sequence) is not int or args.sequence <= cursor:
         raise ValueError('answer event cursor must advance')
     if args.operation == 'authorize':
-        if args.event is not None:
-            from .board_server_answer import version
+        if args.event is not None and not remote:
+            print('{"authorized":false}')
+            return
+        verdict = _event_authorization(args, directory, path, binding, remote)
+        if remote and verdict.get('authorized'):
             board = board_export.read(directory.parent / 'board', path.stem)
-            item = (board or {}).get('items', {}).get(args.deliverable, {})
-            receipt = next((row for row in item.get('delivery_receipts', ()) if row['id'] == args.event), None)
-            question = next((row for row in item.get('questions', ())
-                             if receipt and row['id'] == receipt.get('question_id')), None)
-            if (not receipt or receipt.get('routing_version') != 2 or not question or question.get('resolution')
-                    or version(question, routed=True) != receipt.get('question_version')):
-                print('{"authorized":false}')
-                return
-        status, content = _response(directory, binding, 'POST', f'{target}/{args.sequence}/authorize', {})
-        if status != 200 or len(content) > _LIMIT:
-            raise ValueError('answer authorization could not be checked')
-        print(json.dumps(json.loads(content)))
+            item = board['items'].get(args.deliverable) or {}
+            receipts = item.get('delivery_receipts', ())
+            receipt = next((row for row in receipts if row['id'] == args.event), None)
+            try:
+                if (not receipt or not matching_receipt(receipt, remote, args.question, receipts, args.previous)
+                        or not any(recipient['status'] == 'pending' for recipient in receipt['recipients'])):
+                    raise ValueError('no matching pending Decision receipt')
+                verify_pending_receipt(remote, binding, board, item, receipt, receipts)
+            except ValueError:
+                verdict = {'authorized': False}
+        print(json.dumps(verdict))
         return
     if args.outcome:
         status, _ = _response(directory, binding, 'PUT', f'{target}/{args.sequence}',

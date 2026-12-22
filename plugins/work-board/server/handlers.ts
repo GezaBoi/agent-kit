@@ -24,7 +24,7 @@ import {
 import { choiceNeedsNote, discussionContext, ownerWaitDiscussionContext, quoteBoardMessage as quote } from "../shared/question-copy";
 import { boardFileRpc } from "../shared/file-preview";
 import { boardVersionsRpc } from "../shared/versions";
-import { BoardCli, MirrorFeedbackWithdrawn } from "./cli";
+import { BoardCli } from "./cli";
 import {
   approvalNumber, changedApproval, configuredApprover, MergeApprovalGitHub, mergeApprovalCheckout, type ReviewAttempts,
 } from "./merge-approval";
@@ -33,7 +33,7 @@ import { resolveScope, verifiedBoardDirectory, verifiedLocations, verifiedWorksp
 
 import { deliverRecordedAnswer, messageIdentity } from "./answer-delivery";
 import { connectLocalDaemon } from "./local-daemon";
-import type { MirrorEvent, MirrorLink } from "../shared/mirror";
+import type { MirrorEvent, MirrorLink, MirrorReceiptTarget } from "../shared/mirror";
 import { slug } from "../shared/board";
 
 type Target = RpcInput<typeof boardShowRpc>;
@@ -561,44 +561,50 @@ export function registerBoardHandlers(server: Pick<PluginServerContext, "handle"
 export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, sourceHolder: string, receiptCli: BoardCli,
   connectDaemon = connectLocalDaemon) {
   const deliverable = slug.safeParse(event.deliverable);
-  if (!deliverable.success) return "blocked" as const;
+  const questionId = slug.safeParse(event.question);
+  if (!deliverable.success || !questionId.success || !event.questionVersion || !event.displayedVersion ||
+      event.routingVersion !== 2 || event.intent !== "decision" || event.sourcePerson !== sourceHolder ||
+      !event.actor || event.actor !== event.authorityPerson || !event.authorityKind || event.consentRevision === undefined ||
+      (event.retryOf !== undefined && event.retryOf >= event.sequence)) return "blocked" as const;
   const eventId = messageIdentity(link.origin, link.key, link.source, event.sequence);
   const target = { repositoryKey: link.key, deliverable: deliverable.data, scope: { kind: "global" as const } };
-  let saved = (await receiptCli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
-  const recorded = saved?.recipients[0];
+  const receiptTarget: MirrorReceiptTarget = {
+    deliverable: deliverable.data, question: questionId.data,
+    remote: { event: eventId, source: link.source, actor: event.actor, version: event.questionVersion,
+      displayed_version: event.displayedVersion, source_person: sourceHolder,
+      authority: event.authorityKind, consent_revision: event.consentRevision },
+    previous: event.retryOf === undefined ? undefined : messageIdentity(link.origin, link.key, link.source, event.retryOf),
+  };
+  let saved = await receiptCli.mirrorReceipt(link, receiptTarget);
+  if (saved.mismatch) return "blocked" as const;
+  const recorded = saved.receipt?.recipients[0];
   if (recorded?.status === "accepted") return "delivered" as const;
   if (recorded?.status === "unconfirmed") return "uncertain" as const;
   if (recorded?.status === "not_sent") return "blocked" as const;
-  if (event.reconcileOnly) {
-    if (recorded) await receiptCli.recordDelivery(link.checkout, target, eventId, recorded.agentId, "not_sent");
-    return "blocked" as const;
-  }
-  const questionId = slug.safeParse(event.question);
-  if (!questionId.success || !event.text || event.feedback || !event.questionVersion ||
-      event.routingVersion !== 2 || event.intent !== "decision" || event.sourcePerson !== sourceHolder ||
-      !event.actor || event.actor !== event.authorityPerson || !event.authorityKind || event.consentRevision === undefined) return "blocked" as const;
+  const stopPending = async (agentId: string) => {
+    const outcome = saved.attempted ? "unconfirmed" : "not_sent";
+    await receiptCli.recordDelivery(link.checkout, target, eventId, agentId, outcome);
+    return outcome === "unconfirmed" ? "uncertain" as const : "blocked" as const;
+  };
+  if (event.reconcileOnly) return recorded ? stopPending(recorded.agentId) : "blocked" as const;
+  if (!event.text || event.feedback) return "blocked" as const;
   const legacySend = process.env.AGENT_KIT_WORK_BOARD_SEND === "true";
   const cli = await BoardCli.forRequest(legacySend);
   const verifyAuthority = async (recorded = false) => {
     const verdict = await cli.authorizeMirrorDecision(link, event.sequence,
-      recorded ? { id: eventId, deliverable: deliverable.data } : undefined);
+      recorded ? receiptTarget : undefined);
     return verdict.authorized && verdict.consentRevision === event.consentRevision;
   };
-  if (!await verifyAuthority()) return "blocked" as const;
+  if (!await verifyAuthority(!!recorded)) return recorded ? stopPending(recorded.agentId) : "blocked" as const;
   const daemon = await connectDaemon();
   try {
     const { paseo, durable } = daemon;
-    if (!saved && event.retryOf) {
-      const previous = messageIdentity(link.origin, link.key, link.source, event.retryOf);
-      try {
-        await cli.recordMirrorResend(link, deliverable.data, eventId, previous);
-      } catch (error) {
-        if (error instanceof MirrorFeedbackWithdrawn) return "withdrawn" as const;
-        throw error;
-      }
-      saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+    if (!saved.receipt && receiptTarget.previous) {
+      if (!(await cli.recordMirrorResend(link, event.sequence, receiptTarget)).recorded) return "blocked" as const;
+      saved = await cli.mirrorReceipt(link, receiptTarget);
+      if (saved.mismatch || !saved.receipt) return "blocked" as const;
     }
-    if (!saved) {
+    if (!saved.receipt) {
       const current = await readTarget(paseo, cli, target);
       const question = current.item.questions.find(row => row.id === questionId.data);
       if (!question || question.resolution) return "withdrawn" as const;
@@ -626,30 +632,26 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
       const actor = event.authorityKind === "project_owner" ? "Project owner" : "Source holder";
       const message = messages(prepared.item, action, actor).primary;
       try {
-        await cli.mutate(prepared.location.cwd, action, [{ ...recipient, message }], ownerName, {
-          event: eventId, source: link.source, actor: event.actor, version: event.questionVersion,
-          source_person: sourceHolder, authority: event.authorityKind, consent_revision: event.consentRevision,
-        });
+        await cli.mutate(prepared.location.cwd, action, [{ ...recipient, message }], ownerName, receiptTarget.remote);
       } catch {
         const latest = (await cli.show(prepared.location.cwd, deliverable.data)).item;
         const fresh = latest.questions.find(row => row.id === questionId.data);
         if (!fresh || fresh.resolution) return "withdrawn" as const;
-        saved = (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
-        if (!saved && fresh.answer) return "answered_locally" as const;
-        if (!saved && latest.updated_at !== prepared.item.updated_at) throw new Error("Work Board changed before the answer was saved.");
-        if (!saved) return "blocked" as const;
+        saved = await cli.mirrorReceipt(link, receiptTarget);
+        if (saved.mismatch) return "blocked" as const;
+        if (!saved.receipt && fresh.answer) return "answered_locally" as const;
+        if (!saved.receipt && latest.updated_at !== prepared.item.updated_at) throw new Error("Work Board changed before the answer was saved.");
+        if (!saved.receipt) return "blocked" as const;
       }
-      saved ??= (await cli.mirrorReceipt(link, deliverable.data, eventId)).receipt;
+      if (!saved.receipt) saved = await cli.mirrorReceipt(link, receiptTarget);
     }
-    const recipient = saved?.recipients[0];
+    if (saved.mismatch) return "blocked" as const;
+    const recipient = saved.receipt?.recipients[0];
     if (!recipient) throw new Error("Work Board answer has no delivery receipt.");
     if (recipient.status === "accepted") return "delivered" as const;
     if (recipient.status === "unconfirmed") return "uncertain" as const;
     if (recipient.status === "not_sent") return "blocked" as const;
-    if (!await verifyAuthority(true)) {
-      await cli.recordDelivery(link.checkout, target, eventId, recipient.agentId, "not_sent");
-      return "blocked" as const;
-    }
+    if (!await verifyAuthority(true)) return stopPending(recipient.agentId);
     const { reserved } = await cli.reserveMirrorAttempt(link, eventId, durable);
     const outcome = reserved ? await deliverRecordedAnswer(paseo, cli, link.key,
       { ...recipient, handle: paseo.agents.ref(recipient.agentId) }, recipient.message, durable ? eventId : undefined)

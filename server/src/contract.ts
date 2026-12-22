@@ -60,14 +60,14 @@ export function unsafeField(value: unknown, handles: ReadonlySet<string>, inExte
     (inExtension && extensionSecret.test(key)) || unsafeField(child, handles, inExtension || key === 'ext'));
 }
 
-export function hasContactDetails(value: unknown): boolean {
+export function hasContactDetails(value: unknown, handles?: ReadonlySet<string>): boolean {
   if (typeof value === 'string') {
     const text = value.replace(adapterDiffLine, '');
-    return contactDetails.some(pattern => pattern.test(text));
+    return contactDetails.some(pattern => pattern.test(text)) || (!!handles && hasHandle(value, handles));
   }
-  if (Array.isArray(value)) return value.some(hasContactDetails);
+  if (Array.isArray(value)) return value.some(child => hasContactDetails(child, handles));
   return value !== null && typeof value === 'object' &&
-    Object.entries(value).some(([key, child]) => hasContactDetails(key) || hasContactDetails(child));
+    Object.entries(value).some(([key, child]) => hasContactDetails(key, handles) || hasContactDetails(child, handles));
 }
 
 export function foldLabel(value: string): string {

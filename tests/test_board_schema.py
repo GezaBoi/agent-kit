@@ -42,13 +42,13 @@ class BoardSchemaTest(test_board.BoardTest):
         route = {
             'routing_version': 2, 'intent': 'decision', 'authority_person': 'person-owner',
             'authority_kind': 'project_owner', 'source_person': 'person-source',
-            'consent_revision': 0, 'question_version': 'a' * 64,
+            'consent_revision': 0, 'question_version': 'a' * 64, 'displayed_version': 'b' * 64,
         }
         validator.validate({**receipt, **route}, 'DeliveryReceipt')
         invalid = {
             'routing_version': 1, 'intent': 'input', 'authority_person': '',
             'authority_kind': 'member', 'source_person': 'x' * 129,
-            'consent_revision': -1, 'question_version': 'A' * 64,
+            'consent_revision': -1, 'question_version': 'A' * 64, 'displayed_version': 'B' * 64,
         }
         for field, value in invalid.items():
             with self.subTest(field=field), self.assertRaises(InvalidValue):
@@ -99,6 +99,44 @@ class BoardSchemaTest(test_board.BoardTest):
         self.assertNotIn('context', self.board('show', 'work')['item']['questions'][0])
         exported = json.loads(self.run_cmd(test_board.CLI, 'board', 'export').stdout)
         self.assertEqual(exported['items']['work']['questions'][0]['context']['questionRevision'], revision)
+
+    def test_question_context_publication_rejects_contact_in_initial_and_replacement_context(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        initial = ('ask', 'work', 'Decide?', '--choice', 'Yes', '--context-stdin')
+        question = self.board(*initial, input='{"summary":"Original context"}')['question']
+        replace = ('question-context', 'work', question['id'])
+        path = self.state_file()
+        before = path.read_bytes()
+        fixtures = [
+            ('partner@example.test', {'summary': 'Contact partner@example.test'}),
+            ('@fixture-partner', {'optionNotes': [{'optionId': 'Yes', 'note': '@fixture-partner'}]}),
+            ('+1 (202) 555-0142', {'sources': [{'kind': 'project', 'ref': 'plan', 'label': '+1 (202) 555-0142'}]}),
+            ('partner@example.test', {'sources': [{'kind': 'project', 'ref': 'partner@example.test', 'label': 'Plan'}]}),
+        ]
+        for contact, fields in fixtures:
+            for command in (replace, initial):
+                with self.subTest(contact=contact, command=command[0]):
+                    error = self.rejected(*command, input=json.dumps({'summary': 'New evidence', **fields}))
+                    self.assertIn('contact details', error)
+                    self.assertNotIn(contact, error)
+                    self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.board(*replace, input='{"summary":"New evidence"}')['question']['context']['contextRevision'], 2)
+
+    def test_old_contact_choice_is_hidden_in_answer_diagnostic(self):
+        self.board('add', 'Work', '--deliverable', 'work')
+        question = self.board('ask', 'work', 'Decide?', '--choice', 'Yes', '--choice', 'No')['question']
+        command = ('answer', 'work', question['id'], '--text', 'Unknown')
+        self.assertIn("'Yes', 'No'", self.rejected(*command))
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        contact = 'partner@example.test'
+        saved['items']['work']['questions'][0]['choices'].append(contact)
+        path.write_text(json.dumps(saved))
+        before = path.read_bytes()
+        error = self.rejected(*command)
+        self.assertIn('recorded choices', error)
+        self.assertNotIn(contact, error)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_feedback_pins_retain_normalized_positions_and_html_screen_context(self):
         path = test_board.ROOT / 'schemas' / 'work-board.schema.json'

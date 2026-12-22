@@ -2523,7 +2523,7 @@ test("assigned timeline questions publish when the optional walkthrough role loo
   assert.deepEqual(f.timelineRows.get("lead")?.map(({ id }) => id.split("/").at(-1)) ?? [], ["q-rate"]);
 });
 
-test("registered mirror dispatch applies only the exact routed Decision through the CLI", { timeout: 60_000 }, async (t) => {
+test("registered mirror dispatch applies only the exact routed Decision through the CLI", { timeout: 90_000 }, async (t) => {
   const contacts = ["partner@example.test", "@fixture-partner", "+1 (202) 555-0142"];
   let wake = () => {};
   const faults: string[] = [];
@@ -2545,6 +2545,8 @@ test("registered mirror dispatch applies only the exact routed Decision through 
   const key = f.target.repositoryKey;
   const events: MirrorEvent[] = [];
   const outcomes: Array<[number, string]> = [];
+  const authorizations = new Map<number, number>();
+  let droppedAcknowledgement = false;
   const digest = (value: string) => createHash("sha256").update(value).digest("hex");
   const mirror = createServer(async (req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
@@ -2553,14 +2555,27 @@ test("registered mirror dispatch applies only the exact routed Decision through 
       res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": connected\n\n");
       wake = () => { if (!res.destroyed) res.write("data: [0]\n\n"); };
     } else if (url.pathname.endsWith("/events") && req.method === "GET") {
-      respond({ events: events.filter(event => event.sequence > Number(url.searchParams.get("after"))) });
+      respond({ events: events.filter(event => event.sequence > Number(url.searchParams.get("after")))
+        .map(event => droppedAcknowledgement && event.sequence === 6
+          ? { ...event, reconcileOnly: true, text: undefined } : event) });
     } else if (url.pathname.endsWith("/authorize") && req.method === "POST") {
-      respond({ authorized: true, consentRevision: 1 });
+      const sequence = Number(url.pathname.split("/").at(-2));
+      const count = (authorizations.get(sequence) ?? 0) + 1;
+      authorizations.set(sequence, count);
+      if (sequence === 7 && count === 2) publishContext("resume", "Updated before delivery resumes");
+      const event = events.find(row => row.sequence === sequence);
+      respond({ authorized: true, consentRevision: 1, binding: { ...event, text: undefined, note: undefined } });
     } else if (/\/events\/\d+$/.test(url.pathname) && req.method === "PUT") {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const request = JSON.parse(Buffer.concat(chunks).toString());
-      outcomes.push([Number(url.pathname.split("/").at(-1)), request.status]);
+      const sequence = Number(url.pathname.split("/").at(-1));
+      outcomes.push([sequence, request.status]);
+      if (sequence === 6 && !droppedAcknowledgement) {
+        droppedAcknowledgement = true;
+        res.writeHead(500).end();
+        return;
+      }
       res.writeHead(204).end();
     } else if (req.method === "PUT" && url.pathname.endsWith(source)) {
       req.resume();
@@ -2588,6 +2603,12 @@ test("registered mirror dispatch applies only the exact routed Decision through 
   await writeFile(join(dir, account + ".secret"), token, { mode: 0o600 });
   // Route the questions with the CLI first. Publish the binding to the watcher after the events are ready.
   await writeFile(bindingPath, JSON.stringify({ ...binding, checkout: undefined }), { mode: 0o600 });
+  const publishContext = (id: string, summary: string) => {
+    const result = JSON.parse(execFileSync(join(kit, "agent-kit"), ["board", "question-context", "work", id,
+      "--json"], { cwd: f.repo, input: JSON.stringify({ summary }), encoding: "utf8",
+      env: { ...process.env, PASEO_AGENT_ID: "reviewer" }, timeout: 5000 }));
+    return boardQuestion.parse(result.question);
+  };
   const ask = (id: string, text: string) => {
     f.cli(f.repo, "ask", "work", text, "--id", id, "--by", "reviewer",
       "--requester", holder, "--to", owner);
@@ -2596,19 +2617,57 @@ test("registered mirror dispatch applies only the exact routed Decision through 
   };
   const routed = ask("decision", "Proceed with the fixture?");
   const other = ask("different", "Confirm a different decision?");
+  ask("stale", "Choose a direction?");
+  const stale = publishContext("stale", "Shown before republishing");
+  publishContext("stale", "Changed after the mirror copy");
+  const resume = ask("resume", "Resume the pending Decision?");
   const version = (q: typeof routed) => digest(JSON.stringify([
     q.id, q.global_id, q.asked_by, q.asked_at, q.text, q.choices, q.free_text_allowed, [],
     "decision", holder, owner, "project_owner",
   ]));
+  const displayVersion = (q: typeof routed) => digest(JSON.stringify([
+    version(q), q.headline ?? null, q.choice_details ?? null, q.preview ?? null, [], false, q.context ?? null,
+  ], (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value));
   const decision: Omit<MirrorEvent, "sequence" | "question" | "questionVersion"> = {
     status: "pending", deliverable: "work", actor: owner, authorityPerson: owner, sourcePerson: holder,
     consentRevision: 1, authorityKind: "project_owner", routingVersion: 2, intent: "decision", text: "Proceed",
   };
+  const eventFor = (sequence: number, q: typeof routed) => ({
+    ...decision, sequence, question: q.id, questionVersion: version(q), displayedVersion: displayVersion(q),
+  });
+  const file = join(dir, "../board", key + ".json");
+  const original = JSON.parse(await readFile(file, "utf8"));
+  const receipts = original.items.work.delivery_receipts ??= [];
+  const statuses = ["pending", "accepted", "unconfirmed", "not_sent"] as const;
+  for (const [index, status] of statuses.entries()) {
+    const sequence = 8 + index;
+    receipts.push({
+      id: messageIdentity(origin, key, source, sequence), kind: "answer", question_id: other.id,
+      routing_version: 2, intent: "decision", authority_person: owner, authority_kind: "project_owner",
+      source_person: holder, consent_revision: 1, question_version: version(other), displayed_version: displayVersion(other),
+      recipients: [{ kind: "primary", agentId: "reviewer", workspaceId: "linked", title: "Reviewer", status,
+        message: "Earlier Decision" }],
+    });
+  }
+  const previous = receipts.at(-2).id;
+  receipts.push({ ...receipts[1], id: messageIdentity(origin, key, source, 14), displayed_version: undefined });
+  original.items.work.questions.find((q: typeof routed) => q.id === other.id).answer = {
+    text: "Earlier Decision", by: "Fixture owner", at: other.asked_at,
+    source: { channel: "work-board-server", message_ref: previous },
+    answered_by: { kind: "person", id: owner }, recorded_by: { kind: "agent", id: source },
+  };
+  await writeFile(file, JSON.stringify(original));
   events.push(
-    { ...decision, sequence: 1, question: other.id, questionVersion: version(routed) },
-    ...contacts.map((contact, index) => ({ ...decision, sequence: index + 2, question: other.id,
-      questionVersion: version(other), text: "Contact " + contact })),
-    { ...decision, sequence: 5, question: routed.id, questionVersion: version(routed) },
+    { ...eventFor(1, stale), questionVersion: version(routed) },
+    ...contacts.map((contact, index) => ({ ...eventFor(index + 2, stale), text: "Contact " + contact })),
+    eventFor(5, stale), eventFor(6, routed), eventFor(7, resume),
+    eventFor(8, stale),
+    { ...eventFor(9, other), reconcileOnly: true, text: undefined, displayedVersion: "e".repeat(64) },
+    { ...eventFor(10, other), questionVersion: version(routed) },
+    { ...eventFor(11, other), consentRevision: 2 },
+    { ...eventFor(12, stale), retryOf: 10 }, { ...eventFor(13, other), text: "Earlier Decision", retryOf: 10 },
+    eventFor(14, other),
   );
   const { stdout, stderr } = await promisify(execFile)(join(kit, "agent-kit"),
     ["board", "server", "internal", "events", "--source", source, "--json"], { cwd: f.repo, timeout: 10_000 });
@@ -2616,23 +2675,26 @@ test("registered mirror dispatch applies only the exact routed Decision through 
   const ready = bindingPath + ".ready";
   await writeFile(ready, JSON.stringify(binding), { mode: 0o600 });
   await rename(ready, bindingPath);
-  for (let attempt = 0; attempt < 600; ++attempt) {
+  for (let attempt = 0; attempt < 1000; ++attempt) {
     if (JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === events.at(-1)?.sequence) break;
     await delay(50);
   }
-  assert.deepEqual(outcomes, [[1, "blocked"], [2, "blocked"], [3, "blocked"], [4, "blocked"], [5, "delivered"]]);
-  const file = join(dir, "../board", key + ".json");
+  assert.deepEqual(outcomes, [[1, "blocked"], [2, "blocked"], [3, "blocked"], [4, "blocked"], [5, "blocked"],
+    [6, "delivered"], [6, "delivered"], [7, "blocked"], [8, "blocked"], [9, "blocked"], [10, "blocked"],
+    [11, "blocked"], [12, "blocked"], [13, "delivered"], [14, "blocked"]]);
   const stored = await readFile(file, "utf8");
   const item = JSON.parse(stored).items.work;
   const answer = item.questions.find((q: typeof routed) => q.id === routed.id).answer;
   assert.equal(answer.text, "Proceed");
   assert.deepEqual(answer.answered_by, { kind: "person", id: owner });
   assert.deepEqual(answer.recorded_by, { kind: "agent", id: source });
-  assert.deepEqual(answer.source, { channel: "work-board-server", message_ref: messageIdentity(origin, key, source, 5) });
-  assert.deepEqual(item.questions.filter((q: typeof routed) => q.id !== routed.id).map((q: typeof routed) => q.answer),
-    [null, null]);
-  assert.equal(item.delivery_receipts.length, 1);
-  assert.equal(f.messages.length, 1);
+  assert.deepEqual(answer.source, { channel: "work-board-server", message_ref: messageIdentity(origin, key, source, 6) });
+  assert.equal(item.questions.find((q: typeof routed) => q.id === stale.id).answer, null);
+  assert.deepEqual(item.delivery_receipts.slice(0, statuses.length).map((receipt: { recipients: { status: string }[] }) =>
+    receipt.recipients[0].status), statuses);
+  assert.equal(item.delivery_receipts.length, statuses.length + 4);
+  assert.equal(item.delivery_receipts.at(-1).retry_of, previous);
+  assert.equal(f.messages.length, 2);
   assert.ok(faults.includes("Could not process Work Board answer events. Retrying."));
   const logs = await readFile(f.argvLog, "utf8");
   for (const contact of contacts) assert.ok(!stored.includes(contact) && !logs.includes(contact) &&

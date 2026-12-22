@@ -19,9 +19,11 @@ test("replays an accepted receipt after interrupted acknowledgement and consent 
   const id = messageIdentity(link.origin, link.key, link.source, 1);
   let recorded = true;
   const cli: Pick<BoardCli, "mirrorReceipt" | "authorizeMirrorDecision" | "reserveMirrorAttempt"> = {
-    async mirrorReceipt(_link, deliverable, eventId) {
+    async mirrorReceipt(_link, { deliverable, question, remote }) {
       assert.equal(deliverable, "work");
-      assert.equal(eventId, id);
+      assert.equal(question, "q-1");
+      assert.equal(remote.event, id);
+      assert.equal(remote.displayed_version, "c".repeat(64));
       return { receipt: recorded ? { id, recipients: [{
         agentId: "asker", workspaceId: "workspace", message: "Proceed", status: "accepted",
       }] } : null };
@@ -31,9 +33,10 @@ test("replays an accepted receipt after interrupted acknowledgement and consent 
   };
   const event = { sequence: 1, status: "pending", deliverable: "work", question: "q-1",
     routingVersion: 2, intent: "decision", sourcePerson: "holder", actor: "owner", authorityPerson: "owner",
-    consentRevision: 1, authorityKind: "project_owner", questionVersion: "b".repeat(64), text: "Proceed" } as const;
+    consentRevision: 1, authorityKind: "project_owner", questionVersion: "b".repeat(64),
+    displayedVersion: "c".repeat(64), text: "Proceed" } as const;
   assert.equal(await receiveMirrorAnswer(link, event, "holder", cli as BoardCli), "delivered");
-  const withdrawn = mirrorEvent.parse({ sequence: 1, status: "pending", deliverable: "work", reconcileOnly: true });
+  const withdrawn = mirrorEvent.parse({ ...event, reconcileOnly: true, text: undefined });
   assert.equal(await receiveMirrorAnswer(link, withdrawn, "holder", cli as BoardCli), "delivered");
   recorded = false;
   assert.equal(await receiveMirrorAnswer(link, withdrawn, "holder", cli as BoardCli), "blocked");

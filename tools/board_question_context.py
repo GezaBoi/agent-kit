@@ -1,6 +1,7 @@
 """Publish and project revision-bound question context."""
 import json
 
+from .board_outside import reject_contact_details
 from .board_server_answer import version
 
 
@@ -57,6 +58,7 @@ def publish(question, value, stamp, publisher):
     context = {**value, 'questionRevision': version(question),
                'contextRevision': revision + 1,
                'publishedAt': stamp, 'publishedBy': publisher}
+    reject_contact_details(context)
     encoded = json.dumps(context, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
     if len(encoded) > MAX_BYTES:
         raise ValueError('question context exceeds 12 KiB of UTF-8')

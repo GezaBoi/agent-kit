@@ -1,5 +1,6 @@
 """Interactive fixture driver for the public agent-kit board server CLI."""
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -102,7 +103,8 @@ def answer_race(repo, env, binding, repository_key):
         'text': event['text'], 'by': 'Fixture owner',
         'remote': {'event': 'a' * 64, 'source': binding['source'], 'actor': event['actor'],
                    'version': event['questionVersion'], 'source_person': event['sourcePerson'],
-                   'authority': event['authorityKind'], 'consent_revision': event['consentRevision']},
+                   'authority': event['authorityKind'], 'consent_revision': event['consentRevision'],
+                   **({'displayed_version': event['displayedVersion']} if 'displayedVersion' in event else {})},
         'delivery_plan': [{'kind': 'primary', 'agentId': 'fixture-agent', 'workspaceId': 'fixture',
                            'title': 'Asker', 'message': event['text']}],
     })
@@ -115,6 +117,91 @@ def answer_race(repo, env, binding, repository_key):
     command(repo, env, 'server', 'internal', 'ack', '--source', binding['source'],
             '--sequence', str(event['sequence']), '--outcome', 'answered_locally', '--json')
     command(repo, env, 'server', 'push')
+
+
+def event_id(binding, repository_key, sequence):
+    values = ['work-board-answer', binding['origin'], repository_key, binding['source'], sequence]
+    return hashlib.sha256(json.dumps(values, separators=(',', ':')).encode()).hexdigest()
+
+
+def event_binding(event, binding, state_file):
+    remote = {'event': event_id(binding, state_file.stem, event['sequence']), 'source': binding['source'],
+              'actor': event['actor'], 'version': event['questionVersion'], 'source_person': event['sourcePerson'],
+              'authority': event['authorityKind'], 'consent_revision': event['consentRevision']}
+    if 'displayedVersion' in event:
+        remote['displayed_version'] = event['displayedVersion']
+    return remote
+
+
+def answer_evidence(repo, env, binding, state_file, attachment):
+    source = binding['source']
+    stale, unchanged = json.loads(command(repo, env, 'server', 'internal', 'events', '--source', source, '--json'))['events']
+    assert [stale['question'], unchanged['question']] == ['layout', 'unchanged']
+
+    def relay(event, *, succeeds):
+        remote = event_binding(event, binding, state_file)
+        payload = {'text': event['text'], 'by': 'Fixture owner', 'remote': remote,
+                   'delivery_plan': [{'kind': 'primary', 'agentId': 'fixture-agent', 'workspaceId': 'fixture',
+                                      'title': 'Asker', 'message': event['text']}]}
+        revision = json.loads(command(repo, env, 'show', 'work', '--json'))['item']['updated_at']
+        return command(repo, env, 'answer', 'work', event['question'], '--payload-stdin',
+                       '--repository-key', state_file.stem, '--if-updated-at', revision, '--json',
+                       succeeds=succeeds, payload=json.dumps(payload))
+
+    snapshot = state_file.read_bytes()
+    command(repo, {**env, 'PASEO_AGENT_ID': 'fixture-agent'}, 'question-context', 'work', 'layout',
+            payload='{"summary":"Updated after the server copied the card."}')
+    changed = state_file.read_bytes()
+    assert 'displayed evidence changed' in relay(stale, succeeds=False)
+    assert state_file.read_bytes() == changed
+    state_file.write_bytes(snapshot)
+    original = attachment.read_bytes()
+    try:
+        attachment.write_text('<main>Updated after the server copied the mock-up</main>')
+        assert 'displayed evidence changed' in relay(stale, succeeds=False)
+        assert state_file.read_bytes() == snapshot
+    finally:
+        attachment.write_bytes(original)
+    assert json.loads(relay(stale, succeeds=True))['question']['answer']['text'] == stale['text']
+    applied = json.loads(relay(unchanged, succeeds=True))
+    assert applied['question']['answer']['text'] == unchanged['text']
+    recorded = event_binding(unchanged, binding, state_file)
+    authorize = ('server', 'internal', 'authorize', '--source', source, '--sequence', str(unchanged['sequence']),
+                 '--deliverable', 'work', '--event', recorded['event'], '--question', unchanged['question'],
+                 '--binding-stdin', '--json')
+    assert json.loads(command(repo, env, *authorize, payload=json.dumps(recorded)))['authorized']
+    wrong_version = {**recorded, 'displayed_version': 'd' * 64}
+    assert not json.loads(command(repo, env, *authorize, payload=json.dumps(wrong_version)))['authorized']
+    assert json.loads(relay(unchanged, succeeds=True))['receipt_id'] == applied['receipt_id']
+
+    command(repo, env, 'delivery', 'work', recorded['event'], 'fixture-agent', 'unconfirmed',
+            '--repository-key', state_file.stem)
+    for event, outcome in ((stale, 'delivered'), (unchanged, 'uncertain')):
+        command(repo, env, 'server', 'internal', 'ack', '--source', source,
+                '--sequence', str(event['sequence']), '--outcome', outcome, '--json')
+
+
+def retry_evidence(repo, env, binding, state_file):
+    source = binding['source']
+    retry, = json.loads(command(repo, env, 'server', 'internal', 'events', '--source', source, '--json'))['events']
+    remote = event_binding(retry, binding, state_file)
+    previous_id = event_id(binding, state_file.stem, retry['retryOf'])
+
+    def resend(question, previous):
+        return json.loads(command(repo, env, 'server', 'internal', 'resend', '--source', source, '--deliverable', 'work',
+                                  '--sequence', str(retry['sequence']), '--event', remote['event'], '--previous', previous,
+                                  '--question', question, '--binding-stdin', '--json', payload=json.dumps(remote)))['recorded']
+
+    before_retry = state_file.read_bytes()
+    assert not resend('layout', previous_id)
+    assert state_file.read_bytes() == before_retry
+    assert resend(retry['question'], previous_id)
+    assert resend(retry['question'], previous_id)
+    after_retry = state_file.read_bytes()
+    assert not resend(retry['question'], 'b' * 64)
+    assert state_file.read_bytes() == after_retry
+    command(repo, env, 'server', 'internal', 'ack', '--source', source,
+            '--sequence', str(retry['sequence']), '--outcome', 'delivered', '--json')
 
 
 def main():
@@ -134,6 +221,10 @@ def main():
         command(first, env, 'ask', 'work', 'Review the layout?', '--id', 'layout', '--free-text', '--by', 'fixture-agent')
         command(first, env, 'ask', 'work', 'Which approach?', '--id', 'race', '--by', 'fixture-agent',
                 '--choice', 'Local choice', '--choice', 'Server choice')
+        command(first, env, 'ask', 'work', 'Choose scope?', '--id', 'unchanged', '--by', 'fixture-agent',
+                '--choice', 'Yes', '--choice', 'No', '--recommend-choice', '1', '--context-stdin',
+                payload=json.dumps({'summary': 'Scope “A” is ready 🍀', 'optionNotes': [{'optionId': 'Yes', 'note': 'First'}],
+                                    'sources': [{'kind': 'project', 'ref': 'plan', 'label': 'Plan'}]}))
         repository_key = json.loads(command(first, env, 'list', '--json'))['repository_key']
         state_file = base / 'state' / 'agent-kit' / 'board' / (repository_key + '.json')
         board = json.loads(state_file.read_text())
@@ -202,6 +293,10 @@ def main():
                 assert 'revision 2' in command(first, env, 'server', 'push')
             elif line.strip() == 'answer-race':
                 answer_race(first, env, local, repository_key)
+            elif line.strip() == 'answer-evidence':
+                answer_evidence(first, env, local, state_file, design / 'index.html')
+            elif line.strip() == 'retry-evidence':
+                retry_evidence(first, env, local, state_file)
             elif line.strip() == 'revoked':
                 command(first, env, 'waiting', 'work', '--waiting-on', 'Vendor', '--check-in', '1d',
                         '--reason', 'Confirm availability')

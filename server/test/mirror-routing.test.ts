@@ -36,6 +36,100 @@ test('only current published context contributes to the displayed question revis
 });
 
 for (const backend of backends) {
+  test(backend + ': historic mirror and inbox responses hide outside contacts on public routes', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'mirror-contact-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const config = await testDatabase(t, backend, join(directory, 'store.sqlite'));
+    const store = await BoardStore.open(config);
+    t.after(() => store.close());
+    const scope = { org: 'fixture-org', project: 'fixture-project', source: randomUUID() };
+    const peer = { ...scope, source: randomUUID() };
+    const origin = 'https://board.example.test';
+    const actor = { provider: 'oidc', instance: origin, subject: 'fixture-owner' } as const;
+    const session = await store.auth.signIn(scope, actor, actor, null, Date.now());
+    assert.ok(session);
+    const viewer = await store.auth.session(session, Date.now());
+    assert.ok(viewer);
+    const owner = viewer.id;
+    const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, {
+      scope, origin: new URL(origin), firstProvider: actor.provider, firstSubject: actor.subject, trustProxy: [],
+    }, [{ name: actor.provider, instance: actor.instance } as Provider]) });
+    t.after(() => app.close());
+    const browser = { cookie: '__Host-agent-kit-session=' + session };
+    const grant = await store.mirrorGrants.issue(scope.org, owner, 'Fixture', [scope.project], true);
+    const headers = { authorization: 'Bearer ' + grant.token };
+    const board = fixture('kit');
+    assert.ok(object(board.items));
+    const item = board.items['deliverable-beta'];
+    assert.ok(object(item) && Array.isArray(item.questions) && object(item.questions[0]));
+    const question = { ...item.questions[0], id: String(item.questions[0].id), text: 'Clean fixture question', answer: null,
+      requester_identity: { kind: 'person', id: owner }, intent: 'input' };
+    item.questions = [question];
+    const snapshot = { board, machine: 'Clean fixture machine', routingVersion: 2, sourcePerson: owner, revision: 0 };
+    await store.mirrors.push(scope, grant.token, snapshot);
+    const contact = { email: 'partner@example.test', phone: '+1 (202) 555-0142', handle: 'fixtureOutsideContact' };
+    item.title = 'Peer conflict';
+    await store.mirrors.push(peer, grant.token, { ...snapshot, machine: contact.handle });
+    await store.addAccount(scope.org, owner, owner, {
+      type: 'chat', instance: 'fixture', handle: contact.handle, verified: false,
+    });
+    const engine = openEngine(config);
+    t.after(() => engine.close());
+    const urls = {
+      api: `/orgs/${scope.org}/projects/${scope.project}/mirrors/`,
+      page: `/mirrors/${scope.project}/`,
+      inbox: '/mirrors/feedback',
+    };
+    const dbKeys = [scope.org, scope.project, scope.source];
+    await engine.transaction(true, async db => {
+      for (const [id, text, note, feedback] of [
+        ['fixture-clean', 'Clean feedback response', null, { comment: 'Clean fixture comment', pins: [] }],
+        ['fixture-text', contact.email, null, null],
+        ['fixture-note', 'Keep private', contact.phone, null],
+        ['fixture-feedback', 'Keep this private too', null, { comment: contact.handle, pins: [] }],
+      ] as const) {
+        await db.run(`INSERT INTO mirror_question_inputs
+          (org, project, source, id, deliverable, question, question_version, actor, requester_person,
+           text, note, feedback, other, created_at)
+          VALUES (?, ?, ?, ?, 'deliverable-beta', ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        ...dbKeys, id, question.id, questionDisplayVersion(question), owner, owner,
+        text, note, feedback && JSON.stringify(feedback), '2026-01-02T03:04:05.000Z');
+      }
+      await db.run(`INSERT INTO mirror_answer_events
+        (org, project, source, sequence, deliverable, question, question_version, actor, requester_person,
+         text, note, other, created_at, updated_at, status)
+        VALUES (?, ?, ?, 1, 'deliverable-beta', ?, ?, ?, ?, 'Historic Decision', ?, 0, ?, ?, 'delivered')`,
+      ...dbKeys, question.id, questionVersion(question), owner, owner, contact.handle,
+      '2026-01-02T03:04:05.000Z', '2026-01-02T03:04:05.000Z');
+    });
+    const inbox = await app.inject({ url: urls.inbox, headers: browser });
+    const listing = await app.inject({ url: '/mirrors', headers: browser });
+    const clean = await app.inject({ url: urls.api + scope.source, headers });
+    for (const [response, expected] of [[inbox, 'Clean feedback response'], [listing, 'Clean fixture machine'],
+      [clean, 'Clean fixture question']] as const) {
+      assert.equal(response.statusCode, 200);
+      assert.ok(response.body.includes(expected));
+      for (const privateText of Object.values(contact)) assert.ok(!response.body.includes(privateText));
+    }
+    assert.ok(clean.json().conflicts.length > 0);
+    assert.ok(!inbox.body.includes('Historic Decision'));
+
+    // Historic contents were written before the current validators or registry entry.
+    question.text = 'Contact ' + contact.email;
+    const oldBoard = JSON.stringify(board);
+    await engine.transaction(true, db => db.run(
+      'UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?', oldBoard, ...dbKeys));
+    for (const [url, access] of [[urls.api + scope.source, headers], [urls.page + scope.source, browser],
+      [urls.page + scope.source + '/questions/deliverable-beta/' + question.id, browser]] as const) {
+      const response = await app.inject({ url, headers: access });
+      assert.equal(response.statusCode, 400);
+      assert.ok(!response.body.includes(contact.email));
+    }
+    const stored = await engine.transaction(false, db => db.get(
+      'SELECT board FROM mirror_sources WHERE org = ? AND project = ? AND source = ?', ...dbKeys));
+    assert.equal(stored?.board, oldBoard);
+  });
+
   test(backend + ': pre-routing responses with pending delivery require human review', async t => {
     const directory = await mkdtemp(join(tmpdir(), 'mirror-routing-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
@@ -236,7 +330,7 @@ for (const backend of backends) {
     assert.ok(existing.inputId);
     const events = await read();
     assert.equal(events.length, 1);
-    assert.ok('intent' in events[0]);
+    assert.ok('intent' in events[0] && 'text' in events[0]);
     assert.equal(events[0].intent, 'decision');
     assert.equal(events[0].actor, owner);
     assert.equal(events[0].sourcePerson, member);
@@ -262,7 +356,10 @@ for (const backend of backends) {
     assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
     await consent(member, 'approve');
     assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
-    assert.deepEqual(await read(), [{ sequence: 1, status: 'pending', deliverable: 'deliverable-beta', reconcileOnly: true }]);
+    assert.deepEqual(await read(), [{ sequence: 1, status: 'pending', deliverable: 'deliverable-beta',
+      question: decision.id, questionVersion: questionVersion(decision), displayedVersion: questionDisplayVersion(decision),
+      routingVersion: 2, intent: 'decision', actor: owner, authorityPerson: owner, sourcePerson: member,
+      authorityKind: 'project_owner', consentRevision: 1, retryOf: undefined, reconcileOnly: true }]);
     // Paseo accepted the send before withdrawal, but the first acknowledgement was interrupted.
     await store.mirrorEvents.acknowledge(scope, grant.token, 1, 'delivered', 2);
     await store.mirrorEvents.acknowledge(scope, grant.token, 1, 'delivered', 2);

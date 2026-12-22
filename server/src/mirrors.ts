@@ -3,6 +3,7 @@ import { hasContactDetails, isBoard, normalize, object, unsafeField } from './co
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
+import { organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import { activeProjectPerson, personId, routingVersion } from './mirror-routing.ts';
 import type { Engine, Row, Sql } from './sql.ts';
@@ -129,8 +130,7 @@ export class Mirrors {
 
       checkDepth(input.board);
       if (!isBoard(input.board)) throw new StoreError('invalid_board');
-      const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ?', scope.org))
-        .map(row => String(row.handle)));
+      const handles = await organizationHandles(db, scope.org);
       if (hasContactDetails([input.board, machine]) || unsafeField(input.board, handles) || unsafeField(machine, handles) ||
           containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
@@ -180,8 +180,9 @@ export class Mirrors {
           AND (assignment.person IS NOT NULL OR m.role = 'owner')
         ORDER BY s.project, s.machine, s.source
       `, person, org);
+      const handles = await organizationHandles(db, org);
       return rows.map(row => ({
-        ...metadata(row, this.#now()), project: String(row.project),
+        ...metadata(row, this.#now()), machine: publicDisplayName(String(row.machine), handles), project: String(row.project),
         canRead: row.assignment !== null, canRemove: row.role === 'owner',
       }));
     });
@@ -194,6 +195,9 @@ export class Mirrors {
       const row = await sourceRow(db, scope);
       if (!row || row.board === null) throw new StoreError('not_found');
       const board = JSON.parse(String(row.board)) as JsonObject;
+      const handles = await organizationHandles(db, scope.org);
+      if (hasContactDetails(board, handles)) throw new StoreError('unsafe_board');
+      const machine = publicDisplayName(String(row.machine), handles);
       const { records, placements } = decompose(board, scope.source);
       const disagreements = new Map<string, Set<string>>();
       function compare(key: string, payload: string, source: string) {
@@ -210,12 +214,12 @@ export class Mirrors {
       `, ...keys(scope));
       for (const peer of peers) {
         const contributions = decompose(JSON.parse(String(peer.board)), String(peer.source)).records;
-        for (const { key, payload } of contributions.values()) compare(key, payload, String(peer.machine));
+        for (const { key, payload } of contributions.values()) compare(key, payload, publicDisplayName(String(peer.machine), handles));
       }
       const conflicts = [...disagreements.keys()].map(key => (JSON.parse(key) as [string, string])[1]).sort();
       const conflictDetails = placements.flatMap(({ path, key }) => {
         const sources = disagreements.get(key);
-        return sources ? [{ ...recordLabel(board, path), sources: [String(row.machine), ...[...sources].sort()] }] : [];
+        return sources ? [{ ...recordLabel(board, path), sources: [machine, ...[...sources].sort()] }] : [];
       });
       const attachments = 'person' in viewer ? (await db.all(`
         SELECT r.deliverable, r.question, r.hash, a.mime FROM mirror_asset_refs r
@@ -225,7 +229,8 @@ export class Mirrors {
         deliverable: String(asset.deliverable), question: String(asset.question), hash: String(asset.hash),
         bundle: asset.mime === 'application/vnd.agent-kit.mockup+json',
       })) : [];
-      return { ...metadata(row, this.#now()), board, conflicts, conflictDetails, attachments };
+      return { ...metadata(row, this.#now()), machine, board, conflicts, conflictDetails,
+        attachments: attachments.filter(asset => !hasContactDetails(asset, handles)) };
     });
   }
 
