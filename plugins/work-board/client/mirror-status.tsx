@@ -42,14 +42,17 @@ export function MirrorStatus({ hostId, repositoryKey }: { hostId: string; reposi
     onError: () => { void query.refetch(); },
   });
   const mirror = query.data;
-  if (!mirror?.linked || !mirror.pending_since) return null;
+  if (!mirror?.linked || (!mirror.pending_since && !mirror.erasure_pending)) return null;
   const disclosure = mirror.disclosure;
   const entries = mirror.disclosure_entries ?? [];
   const destination = new URL(mirror.origin).host;
-  const timestamp = new Date(mirror.pending_since);
+  const timestamp = mirror.pending_since ? new Date(mirror.pending_since) : null;
   return <View style={[styles.section, { marginBottom: 16 }]}>
-    <Copy tone="warning">Server copy {lagSince(timestamp)} behind</Copy>
-    <Copy tone="muted">Changes pending since {timestamp.toLocaleString()} · {destination}</Copy>
+    {mirror.erasure_pending && <Copy tone="warning">Server erasure recorded. Local history cleanup is pending.</Copy>}
+    {timestamp && <>
+      <Copy tone="warning">Server copy {lagSince(timestamp)} behind</Copy>
+      <Copy tone="muted">Changes pending since {timestamp.toLocaleString()} · {destination}</Copy>
+    </>}
     {mirror.reason && <Copy>{mirror.reason === "disclosure" && mirror.disclosure_includes_mockups
       ? "The first mock-up upload needs your approval. Files can contain private information."
       : reasons[mirror.reason] ?? reasons.refused}</Copy>}

@@ -106,6 +106,11 @@ event coordinates and a receipt binding without answer or message text.
 A conflicting local receipt keeps the observed send outcome in private state and
 prevents replay. A previously committed server proof can still be recovered in
 order. A temporary fetch failure retries from the same cursor on the open stream.
+A fresh second Decision for a question with a verified earlier non-delivery
+receipt receives its own blocked proof. The first answer and receipt stay on
+the Board. The item activity records the block after the proof is committed,
+and later Decisions continue in source order. A potentially attempted event
+with missing or contradictory evidence remains on hold for review.
 
 Mirror views, answer forms and the requester inbox withhold historic records
 or rejected drafts containing contact details. Contact accounts are stored in the
@@ -113,9 +118,14 @@ person registry. Work Board routing uses person IDs and displays validated names
 after access checks. The CLI and server use the same contact token grammar for
 new content, and the server also checks registered handles before projecting
 records and authorizing delivery.
-Person erasure removes matching historic mirror and inbox content while the
-registry still has the account handles. Ordered Decision proofs and the safe
-coordinates of withdrawn or review-required events remain available.
+Person erasure removes matching historic mirror and inbox content. The server
+keeps protected organization-scoped fingerprints and uses them on later
+uploads, imports and submissions. Affected question evidence is withheld
+while a separate clean question can keep its own reference to the same asset.
+Ordered Decision proofs and the safe coordinates of withdrawn or review-required
+events remain available. Linked Work Boards check for erasure on unchanged
+syncs as well as uploads. `agent-kit board server status` reports pending local
+history cleanup.
 
 ## Share mock-ups and collect feedback
 

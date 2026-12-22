@@ -3,6 +3,7 @@ import { contactKeyName, hasHandle as hasContactToken, hasProseHandle, unsafeTex
 import { readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FeedbackPin, StoredBoard } from './board.generated.ts';
+import type { ErasureText, Match } from './erasure-text.ts';
 
 export type Json = null | boolean | number | string | Json[] | JsonObject;
 export interface JsonObject { [key: string]: Json }
@@ -52,6 +53,9 @@ type Shape = {
   anyOf?: Shape[];
   oneOf?: Shape[];
   allOf?: Shape[];
+  enum?: unknown[];
+  const?: unknown;
+  format?: string;
 };
 
 function shapes(shape: Shape | undefined): Shape[] {
@@ -109,6 +113,69 @@ function declared(value: Json, shape: Shape | undefined, extension: boolean): Js
 
 export function declaredRecord(value: JsonObject, definition: string): JsonObject {
   return declared(value, schema.$defs[definition], false) as JsonObject;
+}
+
+// These fields carry protocol coordinates even when a historical display label
+// happens to have the same spelling. Map keys still use the text policy.
+const coordinateTypes = new Set(['GlobalId', 'RepositoryKey', 'RoutingPersonId', 'ContentHash', 'Timestamp', 'Slug']);
+const coordinateFields = new Set(['question_id', 'source_person', 'authority_person', 'consent_revision',
+  'question_version', 'displayed_version', 'questionRevision', 'message_ref', 'attachment_hash', 'retry_of']);
+const identityTypes = new Set(['PersonIdentity', 'AgentIdentity', 'ProjectRef', 'DeliveryReceipt']);
+const definitionName = (shape?: Shape) => shape?.$ref?.split('/').at(-1) ?? '';
+
+export function projectErased(value: Json, policy: ErasureText, definition = 'StoredBoard', preserveIncomplete = false) {
+  let matches = 0;
+  let unfinished = 0;
+  let removedKey = false;
+  if (!policy.revision) return { value, matches, incomplete: false, removedKey };
+
+  function check(text: string): Match {
+    const result = policy.match(text);
+    if (result === 'match') matches++;
+    if (result === 'incomplete') unfinished++;
+    return result;
+  }
+  function visit(value: Json, shape?: Shape, position?: string, parent?: Shape): Json {
+    const expanded = shapes(shape);
+    if (typeof value === 'string') {
+      const questionKey = position === 'id' && definitionName(parent) === 'StoredQuestion';
+      if ((!questionKey && coordinateTypes.has(definitionName(shape))) || (shape && position && coordinateFields.has(position))
+          || (position === 'id' && identityTypes.has(definitionName(parent)))
+          || (position === 'id' && objectIdentity(parent))
+          || expanded.some(member => member.const === value || member.enum?.includes(value) || member.format === 'date-time')) {
+        return value;
+      }
+      const result = check(value);
+      return result === 'match' || (result === 'incomplete' && !preserveIncomplete) ? 'deleted person' : value;
+    }
+    if (Array.isArray(value)) {
+      const element = expanded.find(member => member.items)?.items;
+      return value.flatMap(child => {
+        const before = matches + (preserveIncomplete ? 0 : unfinished);
+        const projected = visit(child, element);
+        const detachable = ['StoredQuestion', 'Activity'].includes(definitionName(element));
+        return detachable && matches + (preserveIncomplete ? 0 : unfinished) !== before ? [] : [projected];
+      });
+    }
+    if (!object(value)) return value;
+    return Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
+      const fieldPosition = field(expanded, key);
+      if (!fieldPosition.fixed) {
+        const result = check(key);
+        if (result === 'match' || (result === 'incomplete' && !preserveIncomplete)) {
+          removedKey = true;
+          return [];
+        }
+      }
+      return [[key, visit(child, fieldPosition.child, fieldPosition.fixed ? key : undefined, shape)]];
+    }));
+  }
+  function objectIdentity(shape?: Shape) {
+    return shapes(shape).some(member => member.properties?.kind?.const === 'person' ||
+      member.properties?.kind?.const === 'agent');
+  }
+  const projected = visit(value, { $ref: '#/$defs/' + definition });
+  return { value: projected, matches, incomplete: unfinished > 0, removedKey };
 }
 
 export function foldLabel(value: string): string {

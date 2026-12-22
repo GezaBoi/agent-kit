@@ -141,7 +141,8 @@ def _observe_conflict(board, binding, event, attempt_id, outcome):
 
 
 def _has_conflict(board, binding, event):
-    return _event_key(binding, event) in board.get('_relay_observations', {})
+    observation = board.get('_relay_observations', {}).get(_event_key(binding, event))
+    return observation is not None and observation.get('resolution') != 'prior_not_sent'
 
 
 def _question(board, event):
@@ -338,18 +339,84 @@ def _terminal(board, binding, event, outcome, reason=None):
     return True
 
 
-def _reserve(directory, board_path, admission, board, authorized):
+def _prior_answer_record(board, event):
+    _, question = _question(board, event)
+    if not question or event.get('retryOf') is not None:
+        return None
+    answer = question.get('answer') or {}
+    source = answer.get('source') or {}
+    if source.get('channel') != 'work-board-server':
+        return None
+    return board.get('_relay_receipts', {}).get(source.get('message_ref'))
+
+
+def _prior_proof(directory, board, binding, event, cursor):
+    prior = _prior_answer_record(board, event)
+    if (not prior or not _integer(prior.get('sequence'), 1)
+            or not prior['sequence'] <= cursor < event['sequence']
+            or prior.get('reference') == event['reference']
+            or prior.get('claim', {}).get('outcome') != 'not_sent'
+            or any(prior.get(field) != event[field] for field in ('org', 'project', 'source', 'deliverable', 'question'))):
+        return None
+    after = prior['sequence'] - 1
+    try:
+        rows = server._read_event(directory, binding, after)
+        if rows:
+            validate_offer(binding, rows[0], after)
+            return rows[0].get('proof')
+    except server.MirrorRequestError:
+        raise
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def _record_distinct_non_send(board, admission, proof):
+    event, binding, key = admission.event, admission.binding, admission.key
+    prior = _prior_answer_record(board, event)
+    observation = board.get('_relay_observations', {}).get(key)
+    if (not proof or not prior or _record(board, binding, event)
+            or (observation is not None and (
+                observation.keys() - {'attempt', 'outcome', 'review_reported'}
+                or 'attempt' not in observation or observation['attempt'] is not None
+                or observation.get('outcome') != 'unconfirmed'))):
+        return False
+    claim = prior.get('claim', {})
+    if (proof['status'] != 'blocked' or proof['claim'] != claim or claim.get('outcome') != 'not_sent'
+            or any(proof[field] != prior.get(field) for field in _COORDINATES)
+            or any(prior.get(field) != event[field] for field in ('org', 'project', 'source', 'deliverable', 'question'))
+            or prior['sequence'] >= event['sequence'] or prior['reference'] == event['reference']
+            or prior.get('attempt', {}).get('generation') != server._generation(binding)
+            or not _matches_claim(prior, _event_key(binding, prior), claim)
+            or _has_conflict(board, binding, prior)
+            or not _bound_receipt(board, binding, prior, 'not_sent')):
+        return False
+    if not _terminal(board, binding, event, 'not_sent', 'policy'):
+        return False
+    record = _record(board, binding, event)
+    record['blocked_item'] = event['deliverable']
+    record['generation'] = server._generation(binding)
+    if observation is not None:
+        observation['resolution'] = 'prior_not_sent'
+    return True
+
+
+def _reserve(directory, board_path, admission, board, authorized, prior_proof):
     event, binding, key = admission.event, admission.binding, admission.key
     existing = _record(board, binding, event)
-    if _has_conflict(board, binding, event) or (existing and existing.get('claim')):
+    if existing and existing.get('claim'):
         return None
+    conflict = _has_conflict(board, binding, event)
     attempt = (existing or {}).get('attempt')
     if event.get('reconcileOnly') is True or not authorized:
-        if attempt:
+        if attempt and not conflict:
             _terminal(board, binding, event, 'unconfirmed')
         return None
     item, question = _question(board, event)
     if attempt:
+        if conflict:
+            _review_offer(board, binding, event, item)
+            return None
         try:
             if not question or not _bound_receipt(board, binding, existing, 'pending', event=event):
                 raise ValueError('original Decision is unavailable')
@@ -359,15 +426,23 @@ def _reserve(directory, board_path, admission, board, authorized):
                     or attempt['generation'] != server._generation(binding)):
                 raise ValueError('original attempt cannot be replayed')
         except (ValueError, OSError):
-            _terminal(board, binding, event, 'unconfirmed')
+            if not _terminal(board, binding, event, 'unconfirmed'):
+                _review_offer(board, binding, event, item)
             return None
         return _reservation(attempt, replay=True)
 
     old_id = server._fingerprint(['work-board-answer', binding['origin'], board_path.stem,
                                   event['source'], event['sequence']])
     if (any((directory / (old_id + suffix)).exists() for suffix in ('.attempt', '.durable-attempt'))
-            or _receipt(item, old_id)):
+            or _receipt(item, old_id) or _receipt(item, key)):
         _observe_conflict(board, binding, event, None, 'unconfirmed')
+        board['_relay_observations'][key]['legacy_evidence'] = True
+        _review_offer(board, binding, event, item)
+        return None
+    if _record_distinct_non_send(board, admission, prior_proof):
+        return None
+    if conflict:
+        _review_offer(board, binding, event, item)
         return None
     if not question or question.get('resolution') or item.get('status') == 'done':
         _terminal(board, binding, event, 'not_sent', 'local_closed')
@@ -383,6 +458,7 @@ def _reserve(directory, board_path, admission, board, authorized):
         if answer.get('source', {}).get('channel') == 'work-board-server':
             # An old, unbound recording cannot establish whether a send ran.
             _observe_conflict(board, binding, event, None, 'unconfirmed')
+            _review_offer(board, binding, event, item)
         else:
             _terminal(board, binding, event, 'not_sent', 'local_answer')
         return None
@@ -390,6 +466,13 @@ def _reserve(directory, board_path, admission, board, authorized):
         _terminal(board, binding, event, 'not_sent', 'recipient')
         return None
     return 'record'
+
+
+def _review_offer(board, binding, event, item):
+    observation = board.get('_relay_observations', {}).get(_event_key(binding, event))
+    if item and observation and not observation.get('review_reported'):
+        store.record_activity(item, 'Work Board Decision delivery needs review.', store.iso(store.now()), None)
+        observation['review_reported'] = True
 
 
 def _retry(admission, board, item, question):
@@ -497,8 +580,13 @@ def _session(args, board_directory, root, common, key, directory, lease):
                 raise ValueError('relay event changed')
             admission = Admission(binding, event, request)
             authorized = _authorization(state, binding, event)
+            prior_proof = None
+            if authorized:
+                snapshot = store.read_board(board_directory, key) or {'items': {}}
+                prior_proof = _prior_proof(state, snapshot, binding, event, cursor)
             with store.transaction(board_directory, repo, root, common, preserve_repository=True) as board:
-                reserved = _reserve(state, path, admission, board, authorized)
+                server._check_event_link(args, server._load(path))
+                reserved = _reserve(state, path, admission, board, authorized, prior_proof)
             if reserved == 'record':
                 try:
                     reserved = _initial(admission, board_directory, root, common, repo)
@@ -553,8 +641,52 @@ def _session(args, board_directory, root, common, key, directory, lease):
         _emit({'terminal': terminal})
 
 
+@contextmanager
+def _status_board(state):
+    root, common, repo = store.context(Path.cwd())
+    with store.transaction(state.parent / 'board', repo, root, common, preserve_repository=True) as board:
+        yield board
+
+
+def _ready_status(record, binding, cursor):
+    proof = record.get('committed_proof')
+    if (not record.get('blocked_item') or not proof or record.get('generation') != server._generation(binding)
+            or any(record.get(field) != binding[field] for field in ('org', 'project', 'source'))
+            or record['sequence'] > cursor):
+        return False
+    try:
+        _validate_proof(record, proof)
+        claim = record['claim']
+        return (proof['claim'] == claim and claim.get('reason') == 'policy'
+                and _matches_claim(record, _event_key(binding, record), claim))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def finalize_status(state, path, binding, cursor):
+    snapshot = store.read_board(state.parent / 'board', path.stem) or {}
+    if not any(_ready_status(record, binding, cursor) and not record.get('status_reported')
+               for record in snapshot.get('_relay_receipts', {}).values()):
+        return
+    with _status_board(state) as board:
+        for record in board.get('_relay_receipts', {}).values():
+            if not _ready_status(record, binding, cursor) or record.get('status_reported'):
+                continue
+            item = board['items'].get(record['blocked_item'])
+            if item:
+                store.record_activity(item, 'A second Work Board Decision was blocked because this question already had an answer.',
+                                      store.iso(store.now()), None)
+            record['status_reported'] = True
+
+
 def acknowledge(args, state, path, binding, cursor):
     if args.sequence <= cursor:
+        finalize_status(state, path, binding, cursor)
+        board = store.read_board(state.parent / 'board', path.stem) or {}
+        record = _record(board, binding, {'reference': args.reference}) or {}
+        if _ready_status(record, binding, cursor) and record['sequence'] == args.sequence:
+            _emit({'cursor': cursor})
+            return
         raise ValueError('answer link cursor already advanced')
     events = server._read_event(state, binding, cursor)
     if not events:
@@ -597,6 +729,14 @@ def acknowledge(args, state, path, binding, cursor):
         raise ValueError('server proof does not match the terminal receipt')
     if server._load(path) != binding or binding.get('answer_cursor', 0) != cursor:
         raise ValueError('answer link changed before advancing the cursor')
+    if local and local.get('blocked_item'):
+        with _status_board(state) as board:
+            saved = _record(board, binding, event)
+            if saved != local or saved.get('generation') != server._generation(binding):
+                raise ValueError('relay status changed before advancing the cursor')
+            saved['committed_proof'] = proof
     binding['answer_cursor'] = args.sequence
     server._save(path, binding)
+    if local and local.get('blocked_item'):
+        finalize_status(state, path, binding, args.sequence)
     _emit({'cursor': args.sequence})

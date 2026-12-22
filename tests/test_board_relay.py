@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from threading import Thread
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 CLI = Path(__file__).resolve().parents[1] / 'agent-kit'
 SOURCE = '11111111-1111-4111-8111-111111111111'
@@ -42,6 +43,9 @@ class RelayTests(unittest.TestCase):
         self.offered = {}
         self.authorized = True
         self.proof = None
+        self.history = {}
+        self.fail_history = False
+        self.drop_ack = False
         self.after_authorization = lambda: None
         owner = self
 
@@ -57,6 +61,18 @@ class RelayTests(unittest.TestCase):
                 self.wfile.write(data)
 
             def do_GET(self):
+                after = int(parse_qs(urlsplit(self.path).query)['after'][0])
+                prior = next((row for sequence, row in sorted(owner.history.items()) if after < sequence), None)
+                if prior:
+                    if owner.fail_history:
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    self.response({'events': [prior]})
+                    return
+                if owner.offered and after >= owner.offered['sequence']:
+                    self.response({'events': []})
+                    return
                 if owner.proof:
                     event = {key: owner.offered[key] for key in ('org', 'project', 'source', 'sequence', 'reference')}
                     event.update(status=owner.proof['status'], reconcileOnly=True, proof=owner.proof)
@@ -69,6 +85,10 @@ class RelayTests(unittest.TestCase):
                 event = {key: owner.offered[key] for key in ('org', 'project', 'source', 'sequence', 'reference')}
                 status = {'accepted': 'delivered', 'unconfirmed': 'uncertain', 'not_sent': 'blocked'}[claim['outcome']]
                 owner.proof = {**event, 'status': status, 'claim': claim}
+                if owner.drop_ack:
+                    owner.drop_ack = False
+                    self.close_connection = True
+                    return
                 self.response(owner.proof)
 
             def do_POST(self):
@@ -138,7 +158,7 @@ class RelayTests(unittest.TestCase):
         self.revision = self.board('show', 'work')['item']['updated_at']
 
     @contextmanager
-    def session(self, durable, *, plan=True):
+    def session(self, durable, *, plan=True, exit_code=0):
         generation = digest([self.binding['generation'], self.binding['account']])
         proc = subprocess.Popen([CLI, 'board', 'server', 'internal', 'delivery-session',
                                  '--source', SOURCE, '--generation', generation,
@@ -154,7 +174,7 @@ class RelayTests(unittest.TestCase):
             yield proc
             proc.stdin.close()
             code = proc.wait(timeout=15)
-            self.assertEqual(code, 0, proc.stderr.read())
+            self.assertEqual(code, exit_code, proc.stderr.read())
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -300,6 +320,116 @@ class RelayTests(unittest.TestCase):
             self.frame(proc, {'attempt': retry['attempt'], 'outcome': 'accepted'})
             self.assertEqual(self.frame(proc), {'terminal': True})
         self.assertEqual(self.ack().returncode, 0)
+
+    def second_offer_after_refusal(self):
+        self.offer()
+        with self.session(True) as proc:
+            first = self.frame(proc)
+            self.assertTrue(first['reserved'])
+            self.frame(proc, {'attempt': first['attempt'], 'outcome': 'not_sent'})
+            self.assertEqual(self.frame(proc), {'terminal': True})
+        self.assertEqual(self.ack().returncode, 0)
+        first_proof = self.proof
+        self.assertEqual(first_proof['status'], 'blocked')
+        self.assertEqual(first_proof['claim']['reason'], 'recipient')
+        first_item, first_receipt = self.saved()
+        self.history[1] = {
+            **{key: first_proof[key] for key in ('org', 'project', 'source', 'sequence', 'reference', 'status')},
+            'reconcileOnly': True, 'proof': first_proof,
+        }
+        event = {key: value for key, value in self.offered.items() if key not in ('status', 'binding')}
+        event.update(sequence=2, reference='2' * 32)
+        self.offered = {**event, 'status': 'pending', 'binding': digest(event)}
+        self.proof = None
+        return first_item, first_receipt
+
+    def test_distinct_second_offer_reconciles_after_proven_recipient_refusal(self):
+        first_item, first_receipt = self.second_offer_after_refusal()
+        with self.session(False, plan=False) as proc:
+            self.assertEqual(self.frame(proc), {'reserved': False})
+        first_ack = self.ack()
+        if first_ack.returncode:
+            with self.session(False, plan=False) as proc:
+                self.assertEqual(self.frame(proc), {'reserved': False})
+        restarted_ack = self.ack()
+        cursor = json.loads(self.binding_path.read_text())['answer_cursor']
+        self.assertEqual((first_ack.returncode, restarted_ack.returncode, cursor), (0, 0, 2),
+                         restarted_ack.stderr)
+        self.assertEqual(self.proof['claim']['reason'], 'policy')
+        item, receipt = self.saved()
+        self.assertEqual(item['questions'][0]['answer'], first_item['questions'][0]['answer'])
+        self.assertEqual(receipt, first_receipt)
+
+    def test_distinct_offer_retries_proof_read_and_recovers_lost_ack_and_status(self):
+        first_item, first_receipt = self.second_offer_after_refusal()
+        key = digest([[self.binding[field] for field in ('origin', 'org', 'project', 'source')], self.offered['reference']])
+        self.fail_history = True
+        with self.session(False, plan=False, exit_code=2):
+            pass
+        saved = json.loads(self.state.read_text())
+        self.assertNotIn(key, saved.get('_relay_observations', {}))
+        self.assertNotIn(key, saved['_relay_receipts'])
+        self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 1)
+
+        # An older process saved this observation without evidence of an attempt.
+        saved.setdefault('_relay_observations', {})[key] = {'attempt': None, 'outcome': 'unconfirmed'}
+        self.state.write_text(json.dumps(saved))
+        self.fail_history = False
+        for _ in range(2):
+            with self.session(False, plan=False) as proc:
+                self.assertEqual(self.frame(proc), {'reserved': False})
+        self.drop_ack = True
+        self.assertEqual(self.ack().returncode, 2)
+        self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 1)
+        self.assertEqual(self.proof['claim']['reason'], 'policy')
+        self.assertEqual(self.ack().returncode, 0)
+        self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 2)
+        saved = json.loads(self.state.read_text())
+        self.assertEqual(saved['_relay_observations'][key],
+                         {'attempt': None, 'outcome': 'unconfirmed', 'resolution': 'prior_not_sent'})
+        text = 'second Work Board Decision was blocked'
+        activity = saved['items']['work']['activity']
+        self.assertEqual(sum(text in row['text'] for row in activity), 1)
+
+        # Restore the durable state immediately after cursor save, before the
+        # separate Board transaction that projects the status.
+        saved['_relay_receipts'][key].pop('status_reported')
+        saved['items']['work']['activity'] = [row for row in activity if text not in row['text']]
+        self.state.write_text(json.dumps(saved))
+        for _ in range(2):
+            result = self.board('server', 'internal', 'events', '--source', SOURCE,
+                                '--generation', digest([self.binding['generation'], self.binding['account']]))
+            self.assertEqual(result['events'], [])
+            self.assertEqual(result['cursor'], 2)
+        item, receipt = self.saved()
+        self.assertEqual(sum(text in row['text'] for row in item['activity']), 1)
+        self.assertEqual(item['questions'][0]['answer'], first_item['questions'][0]['answer'])
+        self.assertEqual(receipt, first_receipt)
+
+    def test_distinct_offer_with_legacy_evidence_holds_despite_prior_proof(self):
+        self.second_offer_after_refusal()
+        legacy = digest(['work-board-answer', self.binding['origin'], self.key, SOURCE, 2])
+        for suffix in ('.attempt', '.durable-attempt'):
+            with self.subTest(suffix=suffix):
+                initial = self.state.read_text()
+                marker = self.links / (legacy + suffix)
+                marker.touch(mode=0o600)
+                with self.session(False, plan=False) as proc:
+                    self.assertEqual(self.frame(proc), {'reserved': False})
+                self.assertIn('conflicts', self.ack().stderr)
+                marker.unlink()
+                self.state.write_text(initial)
+        with self.change_state() as (item, _):
+            item['delivery_receipts'].append({'id': legacy, 'kind': 'answer', 'question_id': 'decision',
+                                              'recipients': [{'kind': 'primary', 'agentId': 'fixture-asker',
+                                                              'workspaceId': 'fixture-workspace', 'title': 'Asker',
+                                                              'message': 'Legacy fixture Decision.', 'status': 'pending'}]})
+        for _ in range(2):
+            with self.session(False, plan=False) as proc:
+                self.assertEqual(self.frame(proc), {'reserved': False})
+            self.assertIn('conflicts', self.ack().stderr)
+        self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 1)
+        self.assertIsNone(self.proof)
 
     def test_changed_or_removed_receipt_cannot_claim_acceptance_or_replay(self):
         changes = {

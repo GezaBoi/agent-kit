@@ -20,7 +20,7 @@ export interface Erasures {
 }
 
 export function maskErased(value: Json, erased: Erasures, extension = false, display = false): Json {
-  if (typeof value === 'string') return (extension || display) && erased.label(value) ? deleted : value;
+  if (typeof value === 'string') return !extension && display && erased.label(value) ? deleted : value;
   if (Array.isArray(value)) return value.map(child => maskErased(child, erased, extension));
   if (!object(value)) return value;
   const output: JsonObject = Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
@@ -29,7 +29,6 @@ export function maskErased(value: Json, erased: Erasures, extension = false, dis
         ? Object.fromEntries(Object.entries(child).map(([id, record]) => [id, maskErased(record, erased)]))
         : child]];
     }
-    if (extension && erased.label(key)) return [];
     return [[key, !extension && structuralObjects.has(key) ? child :
       maskErased(child, erased, extension || key === 'ext', displayFields.has(key))]];
   }));

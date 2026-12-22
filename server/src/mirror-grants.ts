@@ -1,5 +1,6 @@
-import { hasProseHandle, unsafeText } from './board-contact.ts';
+import { unsafeText } from './board-contact.ts';
 import { organizationHandles, publicDisplayName } from './mirror-contact.ts';
+import { erasureText } from './erasure-text.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Scope } from './database.ts';
 import { StoreError } from './store-error.ts';
@@ -50,14 +51,17 @@ export class MirrorGrants {
         SELECT grant_id, project, machine FROM mirror_sources WHERE org = ? AND board IS NOT NULL ORDER BY project, machine, source
       `, org);
       const handles = await organizationHandles(db, org);
+      const erased = await erasureText(db, org);
+      const display = (label: unknown) => erased.match(String(label)) === 'clear'
+        ? publicDisplayName(String(label), handles) : 'Name withheld';
       return {
         projects: projects.map(project => String(project.id)),
         grants: grants.map(grant => ({
-          id: String(grant.id), label: publicDisplayName(String(grant.label), handles), revoked: grant.revoked === 1,
+          id: String(grant.id), label: display(grant.label), revoked: grant.revoked === 1,
           projects: scopes.filter(project => project.grant_id === grant.id).map(project => String(project.project)),
           receiveAnswers: scopes.some(project => project.grant_id === grant.id && project.receive_answers === 1),
           mirrors: mirrors.filter(mirror => mirror.grant_id === grant.id).map(mirror => ({
-            project: String(mirror.project), machine: publicDisplayName(String(mirror.machine), handles),
+            project: String(mirror.project), machine: display(mirror.machine),
           })),
         })),
       };
@@ -73,7 +77,10 @@ export class MirrorGrants {
     const selected = [...new Set<string>(projects)];
     return this.#engine.transaction(true, async db => {
       await requireMirrorOwner(db, org, owner);
-      if (unsafeText(label, await organizationHandles(db, org))) throw new StoreError('invalid_grant');
+      const erased = await erasureText(db, org);
+      if (unsafeText(label, await organizationHandles(db, org)) || erased.match(label.trim()) !== 'clear') {
+        throw new StoreError('invalid_grant');
+      }
       for (const project of selected) {
         if (!await db.get('SELECT id FROM projects WHERE org = ? AND id = ?', org, project)) {
           throw new StoreError('invalid_grant');
@@ -100,9 +107,10 @@ export class MirrorGrants {
     });
   }
 
-  async eraseContacts(db: Sql, org: string, handles: ReadonlySet<string>) {
+  async scrubErased(db: Sql, org: string) {
+    const erased = await erasureText(db, org);
     for (const row of await db.all('SELECT id, label FROM mirror_grants WHERE org = ?', org)) {
-      if (hasProseHandle(String(row.label), handles)) {
+      if (erased.match(String(row.label)) === 'match') {
         await db.run('UPDATE mirror_grants SET label = ? WHERE org = ? AND id = ?', 'Name withheld', org, row.id);
       }
     }

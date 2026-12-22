@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { declaredRecord, isFeedbackPin, mirrorFieldHasHandle, normalize, object, unsafeMirrorField } from './contract.ts';
+import { declaredRecord, isFeedbackPin, normalize, object, projectErased, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { FeedbackPin } from './board.generated.ts';
 import type { Scope } from './database.ts';
@@ -8,7 +8,9 @@ import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirr
 import type { Engine, Row, Sql } from './sql.ts';
 import { activeProjectPerson, namedDecision, questionPerson, routingVersion } from './mirror-routing.ts';
 import { organizationHandles, publicDisplayName, questionWithheld } from './mirror-contact.ts';
-import { hasHandle, hasProseHandle, unsafeText } from './board-contact.ts';
+import { unsafeText } from './board-contact.ts';
+import { erasureText } from './erasure-text.ts';
+import type { ErasureText } from './erasure-text.ts';
 import { StoreError } from './store-error.ts';
 
 export type AnswerScope = Scope & { source: string };
@@ -19,14 +21,23 @@ const referencePattern = /^[a-f0-9]{32}$/u;
 const notSentReasons = new Set(['local_answer', 'local_closed', 'policy', 'recipient']);
 export const receiptVersion = 1;
 
-function safeText(values: readonly unknown[], handles: ReadonlySet<string>) {
-  return values.every(value => typeof value !== 'string' || !unsafeText(value, handles));
+function safeText(values: readonly unknown[], handles: ReadonlySet<string>, erased: ErasureText) {
+  return values.every(value => typeof value !== 'string' || (!unsafeText(value, handles) && erased.match(value) === 'clear'));
 }
 
-function safePins(pins: unknown, handles: ReadonlySet<string>): pins is FeedbackPin[] {
-  return Array.isArray(pins) && pins.every(pin => isFeedbackPin(pin) && !unsafeMirrorField(pin, handles, 'FeedbackPin'));
+function erasedField(value: Json, erased: ErasureText, definition: string) {
+  const projection = projectErased(value, erased, definition);
+  return projection.matches > 0 || projection.incomplete;
 }
 
+function safePins(pins: unknown, handles: ReadonlySet<string>, erased: ErasureText): pins is FeedbackPin[] {
+  return Array.isArray(pins) && pins.every(pin => isFeedbackPin(pin) && !unsafeMirrorField(pin, handles, 'FeedbackPin') &&
+    !erasedField(pin as unknown as Json, erased, 'FeedbackPin'));
+}
+
+function visibleName(value: string, handles: ReadonlySet<string>, erased: ErasureText) {
+  return erased.match(value) === 'clear' ? publicDisplayName(value, handles) : 'Name withheld';
+}
 function scopeArgs({ org, project, source }: AnswerScope) {
   return [org, project, source] as const;
 }
@@ -73,6 +84,7 @@ async function feedbackPayload(db: Sql, scope: AnswerScope, deliverable: string,
     SELECT r.hash, a.mime, r.input_hashes FROM mirror_asset_refs r
     JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
     WHERE r.org = ? AND r.project = ? AND r.source = ? AND r.deliverable = ? AND r.question = ?
+      AND NOT EXISTS (SELECT 1 FROM mirror_asset_erasures e WHERE e.org = r.org AND e.project = r.project AND e.hash = r.hash)
   `, ...scopeArgs(scope), deliverable, question);
   if (!rows.length) throw new StoreError('invalid_mockup_feedback');
   const assets = new Map(rows.map(row => [row.hash, row.mime]));
@@ -108,17 +120,21 @@ async function routedQuestion(db: Sql, scope: AnswerScope, deliverable: string, 
   if (!question) throw new StoreError('question_closed');
   const item = object(board.items) ? board.items[deliverable] : undefined;
   const handles = await organizationHandles(db, scope.org);
+  const erased = await erasureText(db, scope.org);
   const itemFields = object(item) ? { ...item, questions: [] } : item;
-  const withheld = questionWithheld(question, handles) || unsafeMirrorField(itemFields, handles, 'StoredItem');
+  const withheld = questionWithheld(question, handles) || unsafeMirrorField(itemFields, handles, 'StoredItem') ||
+    !safeText([deliverable, id], handles, erased) || erasedField(question, erased, 'StoredQuestion') ||
+    (object(item) && erasedField({ ...item, activity: [], questions: [] }, erased, 'StoredItem'));
   const wait = object(item) ? item.owner_wait : undefined;
   const linkedReview = object(wait) && wait.question_id === id && !!wait.design_url && !!wait.design_workspace;
   const assets = await db.all(`
     SELECT r.hash, a.mime, r.input_hashes FROM mirror_asset_refs r
     JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
     WHERE r.org = ? AND r.project = ? AND r.source = ? AND r.deliverable = ? AND r.question = ?
+      AND NOT EXISTS (SELECT 1 FROM mirror_asset_erasures e WHERE e.org = r.org AND e.project = r.project AND e.hash = r.hash)
     ORDER BY r.hash
   `, ...scopeArgs(scope), deliverable, id);
-  return { source, question, assets, linkedReview, handles, withheld,
+  return { source, question, assets, linkedReview, handles, erased, withheld,
     version: questionDisplayVersion(question, assets.flatMap(asset =>
       asset.input_hashes ? (JSON.parse(String(asset.input_hashes)) as string[])
         .map(input => String(asset.hash) + ':' + input) : [String(asset.hash)]).sort(), linkedReview) };
@@ -276,9 +292,9 @@ export class MirrorEvents {
 
   questionCard(scope: AnswerScope, actor: string, deliverable: string, id: string, draft?: Record<string, string | undefined>) {
     return this.#engine.transaction(false, async db => {
-      const { source, question, assets, linkedReview, version, handles, withheld } = await routedQuestion(db, scope, deliverable, id, true);
       const viewer = await activeProjectPerson(db, scope, actor);
       if (!viewer) throw new StoreError('forbidden');
+      const { source, question, assets, linkedReview, version, handles, erased, withheld } = await routedQuestion(db, scope, deliverable, id, true);
       const route = await namedDecision(db, scope, question, source.source_person).catch(error => {
         if (!(error instanceof StoreError)) throw error;
         return null;
@@ -292,8 +308,8 @@ export class MirrorEvents {
         return null;
       });
       const consent = route?.needsConsent && route.holder === actor && !question.resolution && !question.approval_subject ? {
-        name: publicDisplayName(route.name, handles), approved: !!approval,
-        machine: publicDisplayName(String(source.machine), handles),
+        name: visibleName(route.name, handles, erased), approved: !!approval,
+        machine: visibleName(String(source.machine), handles, erased),
       } : null;
       const requesterId = questionPerson(question.requester_identity);
       const requester = requesterId ? await activeProjectPerson(db, scope, requesterId) : undefined;
@@ -312,23 +328,23 @@ export class MirrorEvents {
       const blocked = decisionBlock(question);
       const decisionStatus = decision && {
         sequence: decision.sequence,
-        status: safeText([decision.text, decision.note], handles) ? decision.status : 'review_required',
+        status: safeText([decision.text, decision.note], handles, erased) ? decision.status : 'review_required',
       };
       const publicQuestion = declaredRecord(question, 'StoredQuestion');
       const draftFields = Object.entries(draft ?? {}).filter(([key]) =>
         ['selection', 'choice', 'note', 'other', 'comment', 'asset', 'x', 'y'].includes(key))
         .map(([key, value]) => key === 'selection' ? value?.replace(/^choice:/u, '') : value);
-      let draftAllowed = safeText(draftFields, handles);
+      let draftAllowed = safeText(draftFields, handles, erased);
       for (const key of ['feedback_pins', 'html_pin']) {
         const serialized = draft?.[key];
         if (!serialized) continue;
         try {
           const value = JSON.parse(serialized);
-          draftAllowed &&= safePins(key === 'html_pin' ? [value] : value, handles);
+          draftAllowed &&= safePins(key === 'html_pin' ? [value] : value, handles, erased);
         } catch { draftAllowed = false; }
       }
       return { question: publicQuestion, context: currentQuestionContext(publicQuestion), version, consent, canGiveInput, blocked,
-        linkedReview, requesterName: requester ? publicDisplayName(String(requester.name), handles) : undefined,
+        linkedReview, requesterName: requester ? visibleName(String(requester.name), handles, erased) : undefined,
         decision: decisionStatus, input, draftAllowed,
         canDecide: source.receipt_version === receiptVersion && approval?.person === actor && !blocked &&
           !['pending', 'uncertain', 'delivered'].includes(String(decision?.status)), assets };
@@ -372,7 +388,7 @@ export class MirrorEvents {
     expectedVersion?: unknown) {
     const result = await this.#engine.transaction(true, async db => {
       if (!await activeProjectPerson(db, scope, actor)) throw new StoreError('forbidden');
-      const { source, question, linkedReview, version, handles, withheld } = await routedQuestion(db, scope, deliverable, id);
+      const { source, question, linkedReview, version, handles, erased, withheld } = await routedQuestion(db, scope, deliverable, id);
       if (withheld) throw new StoreError('unsafe_board');
       if (version !== expectedVersion) throw new StoreError('question_changed');
       const answer = typeof text === 'string' && text.trim() ? cleanAnswer(text, note, other, question, linkedReview) : null;
@@ -386,8 +402,8 @@ export class MirrorEvents {
       let sequence: number | undefined;
       let inputId: string | undefined;
 
-      if (!safeText([answer?.choice, answer?.reason, feedback?.comment], handles) ||
-          (feedback?.pins !== undefined && !safePins(feedback.pins, handles))) {
+      if (!safeText([answer?.choice, answer?.reason, feedback?.comment], handles, erased) ||
+          (feedback?.pins !== undefined && !safePins(feedback.pins, handles, erased))) {
         throw new StoreError('invalid_answer');
       }
       if (direction) {
@@ -465,8 +481,8 @@ export class MirrorEvents {
 
     const deliverable = String(row.deliverable);
     const id = String(row.question);
-    const { source, question, version, handles, withheld } = await routedQuestion(db, scope, deliverable, id);
-    if (withheld || !safeText([row.text, row.note], handles) ||
+    const { source, question, version, handles, erased, withheld } = await routedQuestion(db, scope, deliverable, id);
+    if (withheld || !safeText([row.text, row.note], handles, erased) ||
         !row.event_binding || eventBinding(scope, row) !== row.event_binding) throw new StoreError('unsafe_board');
     if (version !== row.displayed_version || questionVersion(question) !== row.question_version ||
         row.routing_version !== routingVersion || source.receipt_version !== receiptVersion) {
@@ -560,6 +576,7 @@ export class MirrorEvents {
         ORDER BY feedback.created_at DESC, feedback.row_key DESC LIMIT 50
       `, org, requester, org, requester, org, requester, cursor[0], cursor[0], cursor[1]);
       const handles = await organizationHandles(db, org);
+      const erased = await erasureText(db, org);
       const visible = [];
       let withheld = 0;
       for (const row of rows) {
@@ -572,7 +589,7 @@ export class MirrorEvents {
           if (typeof row.feedback === 'string') {
             const value = JSON.parse(row.feedback);
             if (!object(value) || Object.keys(value).some(key => key !== 'comment' && key !== 'pins') ||
-                typeof value.comment !== 'string' || !safePins(value.pins, handles)) throw new Error('invalid feedback');
+                typeof value.comment !== 'string' || !safePins(value.pins, handles, erased)) throw new Error('invalid feedback');
             feedback = { comment: value.comment,
               pins: value.pins.map(pin => declaredRecord(pin as unknown as JsonObject, 'FeedbackPin') as unknown as FeedbackPin) };
           }
@@ -580,8 +597,8 @@ export class MirrorEvents {
           withheld++;
           continue;
         }
-        if ((question && questionWithheld(question, handles)) ||
-            !safeText([row.text, row.note, feedback?.comment, row.question, row.project], handles)) {
+        if ((question && (questionWithheld(question, handles) || erasedField(question, erased, 'StoredQuestion'))) ||
+            !safeText([row.text, row.note, feedback?.comment, row.deliverable, row.question, row.project], handles, erased)) {
           withheld++;
           continue;
         }
@@ -595,7 +612,7 @@ export class MirrorEvents {
         }
         visible.push({
           id: String(row.id), intent: String(row.intent), status: row.status, project: scope.project,
-          question: String(question?.headline ?? question?.text ?? row.question), author: author ? publicDisplayName(String(author.name), handles) : null,
+          question: String(question?.headline ?? question?.text ?? row.question), author: author ? visibleName(String(author.name), handles, erased) : null,
           text: row.text, note: row.note, feedback,
           at: String(row.created_at),
         });
@@ -629,12 +646,13 @@ export class MirrorEvents {
         ORDER BY sequence DESC
       `, ...scopeArgs(scope));
       const handles = await organizationHandles(db, scope.org);
+      const erased = await erasureText(db, scope.org);
       return { enabled: !!enabled && row.receipt_version === receiptVersion,
-        statuses: statuses.filter(status => safeText([status.deliverable, status.question], handles))
+        statuses: statuses.filter(status => safeText([status.deliverable, status.question], handles, erased))
           .map(row => ({
             sequence: row.sequence, deliverable: row.deliverable, question: row.question, actor: row.actor,
             has_answer: row.has_answer, has_feedback: row.has_feedback,
-            status: safeText([row.text, row.note], handles) ? row.status : 'review_required',
+            status: safeText([row.text, row.note], handles, erased) ? row.status : 'review_required',
           })) };
     });
   }
@@ -756,34 +774,41 @@ export class MirrorEvents {
     `, new Date().toISOString(), org, org, actor, actor);
   }
 
-  async eraseContacts(db: Sql, org: string, handles: ReadonlySet<string>, hidden: ReadonlySet<string>) {
-    function includesContact(row: Row) {
+  async scrubErased(db: Sql, org: string, hidden: ReadonlySet<string>) {
+    const erased = await erasureText(db, org);
+    function includesErasure(row: Row) {
       const location = [row.project, row.source, row.deliverable];
-      if (hidden.has(JSON.stringify(location)) || hidden.has(JSON.stringify([...location, row.question])) ||
-          [row.deliverable, row.question].some(value => hasHandle(String(value), handles)) ||
-          [row.text, row.note].some(value => typeof value === 'string' && hasProseHandle(value, handles))) return true;
+      if (hidden.has(JSON.stringify([...location, row.question])) ||
+          [row.deliverable, row.question, row.text, row.note].some(value =>
+            typeof value === 'string' && erased.match(value) === 'match')) return true;
       if (typeof row.feedback !== 'string') return false;
       try {
         const feedback = JSON.parse(row.feedback);
-        if (!object(feedback)) return hasProseHandle(row.feedback, handles);
+        if (!object(feedback)) return erased.match(row.feedback) === 'match';
         const { comment, ...rest } = feedback;
-        return mirrorFieldHasHandle({ ...rest, text: comment }, handles, 'FeedbackNote');
+        return projectErased({ ...rest, text: comment }, erased, 'FeedbackNote').matches > 0;
       } catch {
-        return hasProseHandle(row.feedback, handles);
+        return erased.match(row.feedback) === 'match';
       }
     }
     const inputs = await db.all('SELECT project, source, id, deliverable, question, text, note, feedback FROM mirror_question_inputs WHERE org = ?', org);
-    for (const row of inputs.filter(includesContact)) {
+    for (const row of inputs.filter(includesErasure)) {
       await db.run('DELETE FROM mirror_question_inputs WHERE org = ? AND project = ? AND source = ? AND id = ?',
         org, row.project, row.source, row.id);
     }
     const decisions = await db.all('SELECT project, source, sequence, deliverable, question, text, note, feedback FROM mirror_answer_events WHERE org = ?', org);
-    for (const row of decisions.filter(includesContact)) {
+    for (const row of decisions.filter(includesErasure)) {
       await db.run(`UPDATE mirror_answer_events SET text = NULL, note = NULL, feedback = NULL,
         status = CASE WHEN ${pending} THEN 'review_required' ELSE status END, deliverable = ?, question = ?
         WHERE org = ? AND project = ? AND sequence = ?`,
-      hasHandle(String(row.deliverable), handles) ? 'withheld' : row.deliverable,
-      hasHandle(String(row.question), handles) ? 'withheld' : row.question, org, row.project, row.sequence);
+      erased.match(String(row.deliverable)) === 'match' ? 'withheld' : row.deliverable,
+      erased.match(String(row.question)) === 'match' ? 'withheld' : row.question, org, row.project, row.sequence);
+    }
+    const consents = await db.all('SELECT project, source, deliverable, question, question_version FROM mirror_decision_consents WHERE org = ?', org);
+    for (const row of consents.filter(includesErasure)) {
+      await db.run(`DELETE FROM mirror_decision_consents
+        WHERE org = ? AND project = ? AND source = ? AND deliverable = ? AND question = ? AND question_version = ?`,
+      org, row.project, row.source, row.deliverable, row.question, row.question_version);
     }
   }
 }

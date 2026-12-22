@@ -4,6 +4,7 @@
 - Preserve uncertain deliveries through interrupts and daemon changes. Review and resubmit outstanding Decisions from older relay versions.
 - Withhold contact-bearing Work Board records and drafts from mirrors and requester inboxes.
 - Keep withheld history private through account erasure, and recover ordered Decisions after temporary fetch failures.
+- Keep erased Work Board fields withheld across mirror uploads. Advance past a second Decision when the first has a verified non-delivery receipt, and record the block on the local item.
 - Require local approval for reserved actions, and send integration gate completion after candidate cleanup.
 
 # 0.9.26

@@ -9,6 +9,26 @@ const contactKey = new RegExp(spec.contactKey, 'i');
 const word = /[\p{L}\p{M}\p{N}_]/u;
 const mirrorSecret = /akm_[A-Za-z0-9_-]{43}/u;
 
+export function lexicalSpans(text: string) {
+  const spans: Array<[number, number]> = [];
+  let start = -1;
+  let offset = 0;
+  for (const char of text) {
+    const end = offset + char.length;
+    const next = text.codePointAt(end);
+    if (word.test(char) || (start >= 0 && spec.joiners.includes(char.normalize('NFKC'))
+        && next !== undefined && word.test(String.fromCodePoint(next)))) {
+      if (start < 0) start = offset;
+    } else if (start >= 0) {
+      spans.push([start, offset]);
+      start = -1;
+    }
+    offset = end;
+  }
+  if (start >= 0) spans.push([start, offset]);
+  return spans;
+}
+
 function tokenCharacters(value: string) {
   return value.replace(/[^\x00-\x7f]/gu, char => /[\p{L}\p{M}]/u.test(char) ? 'a' : /\p{N}/u.test(char) ? '0' : ' ');
 }

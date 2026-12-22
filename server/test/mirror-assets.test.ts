@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import { createApp } from '../src/app.ts';
 import { object } from '../src/contract.ts';
+import { BoardStore } from '../src/database.ts';
+import { eraseMirrorAssets } from '../src/mirror-assets.ts';
 import { questionDisplayVersion } from '../src/mirror-events.ts';
 import { createAuth } from '../src/auth.ts';
 import type { Provider } from '../src/providers.ts';
+import { openEngine } from '../src/sql.ts';
 import { fixture } from './fixture.ts';
-import { backends, openTestStore } from './storage.ts';
+import { backends, testDatabase } from './storage.ts';
 
 const origin = new URL('https://board.example.test');
 const actor = { provider: 'oidc', instance: 'fixture-provider', subject: 'fixture-owner' } as const;
@@ -16,7 +22,13 @@ const scope = { org: 'org-alpha', project: 'project-beta' };
 
 for (const backend of backends) {
   test(backend + ': raster staging deduplicates and only published source references can be read', async t => {
-    const store = await openTestStore(t, backend);
+    const directory = await mkdtemp(join(tmpdir(), 'mirror-evidence-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const config = await testDatabase(t, backend, join(directory, 'fixture.sqlite'));
+    const store = await BoardStore.open(config);
+    const engine = openEngine(config);
+    t.after(() => engine.close());
+    t.after(() => store.close());
     const session = await store.auth.signIn(scope, actor, actor, null, Date.now());
     assert.ok(session);
     const viewer = await store.auth.session(session, Date.now());
@@ -90,11 +102,24 @@ for (const backend of backends) {
     assert.deepEqual(await store.mirrorAssets.lookup(scoped, grant.token, [digest]), {});
     await store.mirrorAssets.stage(scoped, grant.token, digest, input, 'image/png');
     assert.equal((await push(2, attachments)).json().revision, 3);
+    const clean = { ...question, id: 'q-2', global_id: 'clean-question', text: 'Keep this example?', answer: null };
+    item.questions.push(clean);
+    const shared = [...attachments, { ...attachments[0], question: 'q-2' }];
+    assert.equal((await push(3, shared)).json().revision, 4);
     await store.deletePerson(scope.org, viewer.id, outsider);
+    assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 200);
+    assert.equal((await app.inject({ url: asset })).statusCode, 404);
+    const refs = await engine.transaction(false, db => db.all(
+      'SELECT question FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?', scope.org, scope.project, source));
+    assert.deepEqual(refs.map(row => row.question), ['q-2']);
+
+    // An independently authorized erasure of the existing shared asset has
+    // project-wide effect. The historical question alone did not authorize it.
+    await engine.transaction(true, db => eraseMirrorAssets(db, scope, [hash], Date.now()));
     assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 404);
     assert.deepEqual(await store.mirrorAssets.lookup(scoped, grant.token, [digest]), {});
     assert.deepEqual(await store.mirrorAssets.stage(scoped, grant.token, digest, input, 'image/png'), { hash });
-    assert.equal((await push(3, attachments)).json().revision, 3);
+    assert.equal((await push(4, shared)).json().revision, 4);
     assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 404);
   });
 }

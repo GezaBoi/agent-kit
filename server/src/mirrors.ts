@@ -1,10 +1,11 @@
 import { mirrorProjection, organizationHandles, publicDisplayName } from './mirror-contact.ts';
-import { hasProseHandle } from './board-contact.ts';
-import { decompose } from './board.ts';
+import { BoardConflict, decompose } from './board.ts';
 import { isBoard, normalize, object, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
-import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
+import { collectMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
+import { erasureText } from './erasure-text.ts';
+import type { ErasureText } from './erasure-text.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import { activeProjectPerson, personId, routingVersion } from './mirror-routing.ts';
 import type { Engine, Row, Sql } from './sql.ts';
@@ -21,10 +22,30 @@ export type MirrorInput = {
   revision?: unknown; machine?: unknown; board?: unknown; attachments?: unknown;
   routingVersion?: unknown; receiptVersion?: unknown; sourcePerson?: unknown;
 };
-type BoardPolicy = (db: Sql, org: string, board: JsonObject) => Promise<{
+type BoardPolicy = (db: Sql, org: string, board: JsonObject, text: ErasureText, repair?: boolean) => Promise<{
   board: JsonObject;
-  maskedDeliverables: ReadonlySet<string>;
+  incomplete: boolean;
+  withheld: boolean;
 }>;
+
+function withheldQuestions(original: JsonObject, projected: JsonObject) {
+  const withheld = new Set<string>();
+  if (!object(original.items) || !object(projected.items)) return withheld;
+  for (const [deliverable, item] of Object.entries(original.items)) {
+    if (!object(item) || !Array.isArray(item.questions)) continue;
+    const current = projected.items[deliverable];
+    const questions = new Map(object(current) && Array.isArray(current.questions)
+      ? current.questions.filter(object).map(question => [question.id, normalize(question)]) : []);
+    for (const question of item.questions.filter(object)) {
+      if (questions.get(question.id) !== normalize(question)) withheld.add(JSON.stringify([deliverable, question.id]));
+    }
+  }
+  return withheld;
+}
+
+function safeMachine(name: string, text: ErasureText) {
+  return text.match(name) === 'clear' ? name : 'Name withheld';
+}
 
 export class RevisionConflict extends Error {
   readonly revision: number;
@@ -131,7 +152,7 @@ export class Mirrors {
         throw new StoreError('forbidden');
       }
       if (person && !await activeProjectPerson(db, scope, person)) throw new StoreError('forbidden');
-      const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
+      let machine = typeof input.machine === 'string' ? input.machine.trim() : '';
       if (!machine || machine.length > 100 || /[\p{Cc}]/u.test(machine)) throw new StoreError('invalid_machine');
 
       checkDepth(input.board);
@@ -141,8 +162,21 @@ export class Mirrors {
           containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
       }
-      const { board, maskedDeliverables } = await this.#registryPolicy(db, scope.org, input.board);
+      const original = input.board;
+      const text = await erasureText(db, scope.org);
+      try {
+        if (decompose(original, scope.source).records.size > mirrorRecordLimit) throw new StoreError('mirror_record_limit');
+      } catch (error) {
+        if (error instanceof BoardConflict) throw new BoardConflict(error.keys.filter(key => text.match(key) === 'clear'));
+        throw error;
+      }
+      const machineMatch = text.match(machine);
+      const projection = await this.#registryPolicy(db, scope.org, original, text);
+      const { board } = projection;
+      if (projection.incomplete || machineMatch === 'incomplete') throw new StoreError('erasure_check_incomplete');
       if (!isBoard(board)) throw new StoreError('invalid_erasure');
+      if (machineMatch === 'match') machine = 'Name withheld';
+      const withheld = projection.withheld ? withheldQuestions(original, board) : new Set<string>();
       const records = decompose(board, scope.source).records.size;
       if (records > mirrorRecordLimit) throw new StoreError('mirror_record_limit');
 
@@ -152,11 +186,11 @@ export class Mirrors {
       const scopeKeys = keys(scope);
       const identical = old && old.board === payload && old.machine === machine &&
         old.routing_version === version && old.source_person === person && old.receipt_version === receipts;
-      if (identical && !await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables, receipts === 1)) {
+      if (identical && !await replaceMirrorAssets(db, scope, grant, original, input.attachments, now, withheld, receipts === 1)) {
         await db.run('UPDATE mirror_sources SET last_pushed = ? WHERE org = ? AND project = ? AND source = ?',
           lastPushed, ...scopeKeys);
         return { revision: Number(old.revision), lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}),
-          ...(receipts === 1 ? { receiptVersion: 1 } : {}) };
+          ...(receipts === 1 ? { receiptVersion: 1 } : {}), erasureRevision: text.revision };
       }
       const revision = Number(old?.revision ?? 0) + 1;
       await db.run(`
@@ -168,11 +202,11 @@ export class Mirrors {
           routing_version = excluded.routing_version, source_person = excluded.source_person,
           receipt_version = excluded.receipt_version
       `, ...scopeKeys, grant, revision, machine, lastPushed, payload, version, person, receipts);
-      if (!identical) await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables, receipts === 1);
+      if (!identical) await replaceMirrorAssets(db, scope, grant, original, input.attachments, now, withheld, receipts === 1);
       await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
         ...scopeKeys, revision, 'pushed', records, lastPushed);
       return { revision, lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}),
-          ...(receipts === 1 ? { receiptVersion: 1 } : {}) };
+        ...(receipts === 1 ? { receiptVersion: 1 } : {}), erasureRevision: text.revision };
     });
   }
 
@@ -190,10 +224,22 @@ export class Mirrors {
         ORDER BY s.project, s.machine, s.source
       `, person, org);
       const handles = await organizationHandles(db, org);
+      const text = await erasureText(db, org);
       return rows.map(row => ({
-        ...metadata(row, this.#now()), machine: publicDisplayName(String(row.machine), handles), project: String(row.project),
+        ...metadata(row, this.#now()), machine: safeMachine(publicDisplayName(String(row.machine), handles), text), project: String(row.project),
         canRead: row.assignment !== null, canRemove: row.role === 'owner',
       }));
+    });
+  }
+
+  erasureStatus(scope: MirrorScope, token: string) {
+    return this.#engine.transaction(false, async db => {
+      const grant = await authorizeGrant(db, scope, token);
+      const source = await sourceRow(db, scope);
+      if (!source || source.board === null) throw new StoreError('not_found');
+      if (source.grant_id !== grant) throw new StoreError('forbidden');
+      const count = await db.get('SELECT count(*) AS revision FROM erased_labels WHERE org = ?', scope.org);
+      return { erasureRevision: Number(count?.revision ?? 0) };
     });
   }
 
@@ -204,8 +250,13 @@ export class Mirrors {
       const row = await sourceRow(db, scope);
       if (!row || row.board === null) throw new StoreError('not_found');
       const handles = await organizationHandles(db, scope.org);
-      const { board, withheld } = mirrorProjection(JSON.parse(String(row.board)), handles);
-      const machine = publicDisplayName(String(row.machine), handles);
+      const text = await erasureText(db, scope.org);
+      const original = JSON.parse(String(row.board)) as JsonObject;
+      const erased = await this.#registryPolicy(db, scope.org, original, text);
+      if (!isBoard(erased.board)) throw new StoreError('not_found');
+      const { board, withheld } = mirrorProjection(erased.board, handles);
+      const hidden = erased.withheld || erased.incomplete ? withheldQuestions(original, erased.board) : new Set<string>();
+      const machine = safeMachine(publicDisplayName(String(row.machine), handles), text);
       const { records, placements } = decompose(board, scope.source);
       const disagreements = new Map<string, Set<string>>();
       function compare(key: string, payload: string, source: string) {
@@ -216,14 +267,21 @@ export class Mirrors {
         }
       }
       const imports = await db.all('SELECT key, payload FROM board_records WHERE org = ? AND project = ?', scope.org, scope.project);
-      for (const imported of imports) compare(String(imported.key), String(imported.payload), 'Imported Work Board');
+      for (const imported of imports) {
+        const key = String(imported.key);
+        if (records.has(key) && text.match(key) === 'clear') compare(key, String(imported.payload), 'Imported Work Board');
+      }
       const peers = await db.all(`
         SELECT source, machine, board FROM mirror_sources WHERE org = ? AND project = ? AND source <> ? AND board IS NOT NULL
       `, ...keys(scope));
       for (const peer of peers) {
-        const projection = mirrorProjection(JSON.parse(String(peer.board)), handles);
+        const erasedPeer = await this.#registryPolicy(db, scope.org, JSON.parse(String(peer.board)), text);
+        if (!isBoard(erasedPeer.board)) continue;
+        const projection = mirrorProjection(erasedPeer.board, handles);
         const contributions = decompose(projection.board, String(peer.source)).records;
-        for (const { key, payload } of contributions.values()) compare(key, payload, publicDisplayName(String(peer.machine), handles));
+        for (const { key, payload } of contributions.values()) {
+          if (text.match(key) === 'clear') compare(key, payload, safeMachine(publicDisplayName(String(peer.machine), handles), text));
+        }
       }
       const conflicts = [...disagreements.keys()].map(key => (JSON.parse(key) as [string, string])[1]).sort();
       const conflictDetails = placements.flatMap(({ path, key }) => {
@@ -233,16 +291,19 @@ export class Mirrors {
       const attachments = 'person' in viewer ? (await db.all(`
         SELECT r.deliverable, r.question, r.hash, a.mime FROM mirror_asset_refs r
         JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
-        WHERE r.org = ? AND r.project = ? AND r.source = ? ORDER BY r.deliverable, r.question, r.hash
+        WHERE r.org = ? AND r.project = ? AND r.source = ?
+          AND NOT EXISTS (SELECT 1 FROM mirror_asset_erasures e WHERE e.org = r.org AND e.project = r.project AND e.hash = r.hash)
+        ORDER BY r.deliverable, r.question, r.hash
       `, ...keys(scope))).filter(asset => {
         const item = object(board.items) ? board.items[String(asset.deliverable)] : undefined;
-        return object(item) && Array.isArray(item.questions) &&
+        return !hidden.has(JSON.stringify([asset.deliverable, asset.question])) && object(item) && Array.isArray(item.questions) &&
           item.questions.some(question => object(question) && question.id === asset.question);
       }).map(asset => ({
         deliverable: String(asset.deliverable), question: String(asset.question), hash: String(asset.hash),
         bundle: asset.mime === 'application/vnd.agent-kit.mockup+json',
       })) : [];
-      return { ...metadata(row, this.#now()), machine, board, withheld, conflicts, conflictDetails, attachments };
+      return { ...metadata(row, this.#now()), machine, board, withheld: withheld || erased.withheld || erased.incomplete,
+        conflicts, conflictDetails, attachments };
     });
   }
 
@@ -271,55 +332,53 @@ export class Mirrors {
   }
 
   async scrub(db: Sql, org: string) {
-    const rows = await db.all('SELECT project, source, board FROM mirror_sources WHERE org = ? AND board IS NOT NULL', org);
-    for (const row of rows) {
-      const { board, maskedDeliverables } = await this.#registryPolicy(db, org, JSON.parse(String(row.board)));
-      if (!isBoard(board)) throw new StoreError('invalid_erasure');
-      if (maskedDeliverables.size) {
-        const refs = await db.all('SELECT deliverable, hash FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?',
-          org, row.project, row.source);
-        const hashes = refs.filter(ref => maskedDeliverables.has(String(ref.deliverable))).map(ref => String(ref.hash));
-        if (hashes.length) await eraseMirrorAssets(db, { org, project: String(row.project) }, hashes, this.#now());
-      }
-      await db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
-        normalize(board), org, row.project, row.source);
-    }
-  }
-
-  async eraseContacts(db: Sql, org: string, handles: ReadonlySet<string>) {
     const hidden = new Set<string>();
     const rows = await db.all('SELECT project, source, board, machine FROM mirror_sources WHERE org = ? AND board IS NOT NULL', org);
     for (const row of rows) {
       const source = [org, String(row.project), String(row.source)] as const;
       const original = JSON.parse(String(row.board)) as JsonObject;
-      const { board, withheld } = mirrorProjection(original, handles, true);
-      const machine = hasProseHandle(String(row.machine), handles) ? 'Name withheld' : row.machine;
-      if (!withheld && machine === row.machine) continue;
-      if (object(original.items) && object(board.items)) {
-        for (const [deliverable, previous] of Object.entries(original.items)) {
-          const current = board.items[deliverable];
-          const scope = [String(row.project), String(row.source), deliverable];
-          if (!object(current)) {
-            hidden.add(JSON.stringify(scope));
-            await db.run('DELETE FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ? AND deliverable = ?',
-              ...source, deliverable);
-          } else if (object(previous) && Array.isArray(previous.questions) && Array.isArray(current.questions)) {
-            const ids = new Set(current.questions.filter(object).map(question => question.id));
-            for (const question of previous.questions.filter(object)) {
-              if (ids.has(question.id)) continue;
-              hidden.add(JSON.stringify([...scope, question.id]));
-              await db.run(`DELETE FROM mirror_asset_refs
-                WHERE org = ? AND project = ? AND source = ? AND deliverable = ? AND question = ?`,
-              ...source, deliverable, String(question.id));
-            }
-          }
-        }
+      const text = await erasureText(db, org);
+      const machineMatch = text.match(String(row.machine));
+      const { board } = await this.#registryPolicy(db, org, original, text, true);
+      const machine = machineMatch === 'match' ? 'Name withheld' : row.machine;
+      if (!isBoard(board)) {
+        // Keep the source inaccessible on reads while an invalid envelope awaits repair.
+        continue;
       }
-      if (!isBoard(board)) throw new StoreError('invalid_erasure');
+      const withheld = withheldQuestions(original, board);
+      for (const key of withheld) {
+        const [deliverable, question] = JSON.parse(key) as [string, string];
+        hidden.add(JSON.stringify([String(row.project), String(row.source), deliverable, question]));
+        await db.run(`DELETE FROM mirror_asset_refs
+          WHERE org = ? AND project = ? AND source = ? AND deliverable = ? AND question = ?`,
+        ...source, deliverable, question);
+      }
+      if (normalize(board) === row.board && machine === row.machine) continue;
       await db.run('UPDATE mirror_sources SET board = ?, machine = ? WHERE org = ? AND project = ? AND source = ?',
         normalize(board), machine, ...source);
       await collectMirrorAssets(db, { org, project: String(row.project) }, this.#now());
     }
     return hidden;
+  }
+
+  async visibleEvidence(db: Sql, scope: MirrorScope, hash: string) {
+    const row = await sourceRow(db, scope);
+    if (!row || row.board === null) return false;
+    const text = await erasureText(db, scope.org);
+    const original = JSON.parse(String(row.board)) as JsonObject;
+    const erased = await this.#registryPolicy(db, scope.org, original, text);
+    if (!isBoard(erased.board)) return false;
+    const withheld = withheldQuestions(original, erased.board);
+    const handles = await organizationHandles(db, scope.org);
+    const { board } = mirrorProjection(erased.board, handles);
+    const references = await db.all(`SELECT deliverable, question FROM mirror_asset_refs
+      WHERE org = ? AND project = ? AND source = ? AND hash = ?
+      AND NOT EXISTS (SELECT 1 FROM mirror_asset_erasures e WHERE e.org = ? AND e.project = ? AND e.hash = ?)`,
+    ...keys(scope), hash, scope.org, scope.project, hash);
+    return references.some(ref => {
+      if (withheld.has(JSON.stringify([ref.deliverable, ref.question]))) return false;
+      const item = object(board.items) ? board.items[String(ref.deliverable)] : undefined;
+      return object(item) && Array.isArray(item.questions) && item.questions.some(q => object(q) && q.id === ref.question);
+    });
   }
 }

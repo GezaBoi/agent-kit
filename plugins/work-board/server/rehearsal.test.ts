@@ -3490,6 +3490,9 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     let raced = false;
     let streams = 0;
     let readyForTransient = false;
+    let readyForDistinct = false;
+    let firstProofReads = 0;
+    let refusedRecipient = false;
     let settled = false;
     const transientCursors: number[] = [];
     let wake = () => {};
@@ -3506,6 +3509,7 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
       } else if (url.pathname.endsWith("/events") && req.method === "GET") {
         const after = Number(url.searchParams.get("after"));
         const compatible = url.searchParams.has("receiptVersion");
+        if (readyForDistinct && after === 5 && proofs.has(6)) firstProofReads++;
         if (after === 4 && readyForTransient) {
           transientCursors.push(after);
           if (transientCursors.length === 1) {
@@ -3514,7 +3518,8 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
           }
         }
         if (after === 4 && !readyForTransient) settled = true;
-        const selected = events.filter(event => Number(event.sequence) > after && (readyForTransient || event.sequence !== 5));
+        const selected = events.filter(event => Number(event.sequence) > after &&
+          (readyForTransient || event.sequence !== 5) && (readyForDistinct || Number(event.sequence) < 6));
         respond({ events: compatible ? selected.slice(0, 1).map(event => {
           const proof = proofs.get(Number(event.sequence));
           return proof ? { org, project, source, sequence: event.sequence, reference: event.reference,
@@ -3532,6 +3537,13 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
           // Commit new local context before making that authorization visible to the sender.
           form("stale", "Republished after the authorization decision");
           raced = true;
+        }
+        if (sequence === 6) {
+          f.hooks.onRefresh = id => {
+            if (id !== "reviewer" || refusedRecipient) return;
+            refusedRecipient = true;
+            throw new Error("Fixture recipient refresh failed before send");
+          };
         }
         if (compatible) respond({ authorized: true, event, binding });
         else respond({ authorized: true, consentRevision: 0 });
@@ -3573,7 +3585,7 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     };
     await writeFile(join(dir, account + ".secret"), token, { mode: 0o600 });
     await writeFile(bindingPath, JSON.stringify(binding), { mode: 0o600 });
-    for (const [index, id] of ["stale", "clean", "large", "after-large", "after-outage"].entries()) {
+    for (const [index, id] of ["stale", "clean", "large", "after-large", "after-outage", "repeated", "after-blocked"].entries()) {
       const question = id === "large" ? "Large review " + "details ".repeat(10_000) + "Proceed?" : "Proceed with " + id + "?";
       f.cli(f.repo, "ask", "work", question, "--id", id, "--by", "reviewer",
         "--requester", owner, "--to", owner, "--choice", "Proceed");
@@ -3585,13 +3597,17 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
       ]));
       const displayVersion = digest(canonical([questionVersion, null, null, null, [], false, q.context]));
       const event = {
-        org, project, source, sequence: index + 1, reference: String(index + 1).repeat(32),
+        org, project, source, sequence: index < 6 ? index + 1 : 8, reference: String(index < 6 ? index + 1 : 8).repeat(32),
         deliverable: "work", question: id, questionVersion, displayVersion,
         actor: owner, authorityPerson: owner, authorityKind: "source_holder", sourcePerson: owner,
         consentRevision: 0, text: "Proceed", note: null, other: false, routingVersion: 2,
         intent: "decision", retryOf: null,
       };
       events.push({ ...event, status: "pending", binding: digest(canonical(event)) });
+      if (id === "repeated") {
+        const second = { ...event, sequence: 7, reference: "7".repeat(32) };
+        events.push({ ...second, status: "pending", binding: digest(canonical(second)) });
+      }
     }
     const ready = bindingPath + ".ready";
     await writeFile(ready, JSON.stringify({ ...binding, checkout: f.repo }), { mode: 0o600 });
@@ -3628,5 +3644,23 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
       assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 5);
       assert.equal(f.messages.length, 4);
     }
+    const sentBeforeDistinct = f.messages.length;
+    readyForDistinct = true;
+    wake();
+    for (let attempt = 0; attempt < 450; attempt++) {
+      if (JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === 8) break;
+      await delay(50);
+    }
+    assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 8);
+    assert.ok(refusedRecipient && firstProofReads > 0);
+    assert.equal((proofs.get(6)?.claim as { reason: string }).reason, "recipient");
+    assert.equal((proofs.get(7)?.claim as { reason: string }).reason, "policy");
+    assert.equal(proofs.get(8)?.status, "delivered");
+    assert.equal(f.messages.length, sentBeforeDistinct + 1);
+    assert.match(f.messages.at(-1)![1], /after-blocked/);
+    const visible = (await f.rpc(boardShowRpc, f.target)).item;
+    assert.equal(visible.activity.filter(row => row.text.includes("second Work Board Decision was blocked")).length, 1);
+    assert.equal(visible.questions.find(q => q.id === "repeated")?.answer?.text, "Proceed");
+    assert.equal(visible.delivery_receipts.filter(row => row.question_id === "repeated").length, 1);
   });
 }

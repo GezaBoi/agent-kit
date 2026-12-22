@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { createApp } from '../src/app.ts';
 import { createAuth } from '../src/auth.ts';
@@ -37,6 +38,66 @@ test('only current published context contributes to the displayed question revis
 });
 
 for (const backend of backends) {
+  test(backend + ': delayed publication admits a distinct Decision for a delegated holder and advances past it',
+    { timeout: 50_000 }, async t => {
+      const store = await openTestStore(t, backend);
+      const scope = { org: 'org-alpha', project: 'fixture-project', source: randomUUID() };
+      const identity = { provider: 'oidc', instance: 'fixture', subject: 'fixture-owner' } as const;
+      const session = await store.auth.signIn(scope, identity, identity, null, Date.now());
+      assert.ok(session);
+      const viewer = await store.auth.session(session, Date.now());
+      assert.ok(viewer);
+      const holder = await store.createPerson(scope.org, viewer.id, 'Fixture delegated holder');
+      await store.setOrgMember(scope.org, viewer.id, holder, 'member');
+      await store.setProjectMember(scope, viewer.id, holder, true);
+      const grant = await store.mirrorGrants.issue(scope.org, viewer.id, 'Fixture grant', [scope.project], true);
+      const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, {
+        scope, origin: new URL('https://board.example.test'), firstProvider: identity.provider,
+        firstSubject: identity.subject, trustProxy: [],
+      }, [{ name: identity.provider, instance: identity.instance } as Provider]) });
+      t.after(() => app.close());
+      const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+      const driver = spawn('python3', [new URL('./cli-fixture.py', import.meta.url).pathname, '--receipt-liveness'],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+      const closed = once(driver, 'close');
+      let diagnostics = '';
+      driver.stderr.setEncoding('utf8').on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-2000); });
+      t.after(() => { if (driver.exitCode === null) driver.kill(); });
+      const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
+      driver.stdin.write(JSON.stringify({ ...scope, token: grant.token, person: holder, owner: viewer.id, origin }) + '\n');
+      const published = await lines.next();
+      if (published.done) assert.fail('CLI did not publish the fixture: ' + JSON.stringify(await closed) + ' ' + diagnostics);
+      assert.equal(published.value, 'published');
+      const read = (after: number) => store.mirrorEvents.read(scope, grant.token, after, 2, 1);
+      let firstProof: unknown;
+      for (const [sequence, question, text, expectedStatus, reason] of [
+        [1, 'first', 'Proceed', 'blocked', 'recipient'],
+        [2, 'first', 'Revise', 'blocked', 'policy'],
+        [3, 'next', 'Proceed', 'delivered', undefined],
+      ] as const) {
+        const card = await store.mirrorEvents.questionCard(scope, holder, 'work', question);
+        if (sequence !== 2) await store.mirrorEvents.consent(scope, holder, 'work', question, card.version, 'approve');
+        assert.equal((await store.mirrorEvents.submit(scope, holder, 'work', question, text, null, false,
+          undefined, card.version)).sequence, sequence);
+        driver.stdin.write('continue\n');
+        assert.equal((await lines.next()).value, String(sequence));
+        const [row] = await read(sequence - 1);
+        assert.ok(row && 'proof' in row);
+        assert.equal(row.status, expectedStatus);
+        assert.equal(row.proof.claim.reason, reason);
+        assert.equal(row.proof.sequence, sequence);
+        if (sequence === 1) firstProof = row.proof;
+        else {
+          const [original] = await read(0);
+          assert.ok(original && 'proof' in original);
+          assert.deepEqual(original.proof, firstProof);
+        }
+      }
+      driver.stdin.end();
+      assert.equal((await closed)[0], 0, diagnostics);
+      assert.deepEqual(await read(3), []);
+    });
+
   test(backend + ': populated v7 source replays safe terminal proofs from a previous nonzero CLI cursor',
     { timeout: 45_000 }, async t => {
       const directory = await mkdtemp(join(tmpdir(), 'mirror-receipt-cutover-'));

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHmac, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { test, type TestContext } from 'node:test';
 import { createApp } from '../src/app.ts';
 import { createAuth } from '../src/auth.ts';
@@ -81,6 +84,150 @@ async function tempDatabase(t: TestContext) {
 }
 
 for (const backend of backends) {
+  test(backend + ': CLI title-only reupload cannot restore an erased question or machine label', { timeout: 45_000 }, async t => {
+    const f = await setup(t, backend);
+    // Let the real CLI create its own first snapshot and save its push fingerprint.
+    const source = randomUUID();
+    const api = f.api.replace(f.source, source);
+    const origin = await f.app.listen({ host: '127.0.0.1', port: 0 });
+    const driver = spawn('python3', [new URL('./cli-fixture.py', import.meta.url).pathname, '--erasure-resync'],
+      { stdio: ['pipe', 'pipe', 'inherit'] });
+    const closed = once(driver, 'close');
+    t.after(() => { if (driver.exitCode === null) driver.kill(); });
+    const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
+    driver.stdin.write(JSON.stringify({ ...scope, source, person: f.viewer.id, token: f.grant.token, origin }) + '\n');
+    assert.equal((await lines.next()).value, 'uploaded');
+    const erased = await f.store.createPerson(scope.org, f.viewer.id, 'Erased fixture contact');
+    await f.engine.transaction(true, async db => {
+      const key = String((await db.get('SELECT key FROM erasure_key'))?.key);
+      const digest = createHmac('sha256', key).update(JSON.stringify([scope.org, name])).digest('hex');
+      await db.run('INSERT INTO erased_labels VALUES (?, ?, ?)', scope.org, digest, erased);
+      await db.run('UPDATE persons SET deleted = 1, name = NULL WHERE org = ? AND id = ?', scope.org, erased);
+      const row = await db.get('SELECT board FROM mirror_sources WHERE org = ? AND project = ? AND source = ?',
+        scope.org, scope.project, source);
+      const board = JSON.parse(String(row?.board));
+      board.items.work.questions = board.items.work.questions.filter((q: { id: string }) => q.id !== 'historic');
+      await db.run('UPDATE mirror_sources SET board = ?, machine = ? WHERE org = ? AND project = ? AND source = ?',
+        JSON.stringify(board).replaceAll(name, 'withheld'), 'Withheld', scope.org, scope.project, source);
+    });
+    async function read(revision: number, title: string) {
+      const response = await f.app.inject({ url: api, headers: f.bearer });
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().revision, revision);
+      assert.equal(response.json().board.items.work.title, title);
+      assert.match(response.body, /Keep the clean question/);
+      assert.deepEqual([JSON.stringify(response.json().board).includes(name), response.json().machine.includes(name)],
+        [false, false], 'erased question and machine label must remain withheld');
+    }
+    driver.stdin.write('continue\n');
+    assert.equal((await lines.next()).value, 'unchanged');
+    await read(1, 'Initial title');
+    driver.stdin.write('continue\n');
+    assert.equal((await lines.next()).value, 'changed');
+    await read(2, 'Changed title');
+    driver.stdin.write('continue\n');
+    assert.equal((await lines.next()).value, 'changed again');
+    await read(3, 'Changed again');
+    driver.stdin.end('continue\n');
+    assert.equal((await lines.next()).value, 'machine changed');
+    await read(4, 'Changed again');
+    assert.equal((await f.app.inject({ url: api, headers: f.bearer })).json().machine, 'Clean changed machine');
+    assert.equal((await closed)[0], 0);
+  });
+
+  test(backend + ': both write orders protect compatibility spellings, and exhaustion preserves stored clean fields', async t => {
+    const f = await setup(t, backend);
+    const erasedLabel = 'Ｆｉｘｔｕｒｅ．Ｐｅｒｓｏｎ';
+    const erased = await f.store.createPerson(scope.org, f.viewer.id, erasedLabel);
+    const imported = fixture('kit');
+    const historic = { ...f.question, text: 'Ask (' + erasedLabel + '), then continue.' };
+    const board = fixture('kit');
+    const item = (board.items as Record<string, typeof board>)['deliverable-beta'];
+    item.questions = [historic, f.clean];
+    board.ext = { 'x-fixture': { [erasedLabel]: 'Private extension value', title: 'Clean extension' } };
+    const send = (revision: number, candidate = board) => f.app.inject({ method: 'PUT', url: f.api, headers: f.bearer,
+      payload: { board: candidate, machine: 'Machine for (' + erasedLabel + ').', revision, routingVersion: 2,
+        receiptVersion: 1, sourcePerson: f.viewer.id } });
+    const get = () => f.app.inject({ url: f.api, headers: f.bearer });
+    assert.equal((await send(1)).json().revision, 2);
+    assert.match((await get()).body, /Ｆｉｘｔｕｒｅ/);
+    imported.ext = { 'x-fixture': { [erasedLabel]: 'Private extension value', title: 'Clean extension' } };
+    await f.store.importBoard(scope, f.viewer.id, 'prior-source', imported);
+    await f.store.deletePerson(scope.org, f.viewer.id, erased);
+    const persisted = await f.engine.transaction(false, db => db.get(
+      'SELECT board, machine FROM mirror_sources WHERE org = ? AND project = ? AND source = ?', scope.org, scope.project, f.source));
+    assert.doesNotMatch(JSON.stringify(persisted), /Ｆｉｘｔｕｒｅ|Private extension value/);
+    assert.match(await f.store.exportBoard(scope, f.viewer.id, 'prior-source'), /Clean extension/);
+    await assert.rejects(f.store.importBoard(scope, f.viewer.id, 'new-source', imported), /unsafe_board/);
+    historic.text = 'Ask (Fixture.Person), then continue.';
+    item.title = 'New title';
+    const reupload = await send(2);
+    assert.equal(reupload.statusCode, 200);
+    const visible = await get();
+    assert.match(visible.body, /New title.*|Keep the clean question/);
+    assert.doesNotMatch(visible.body, /Fixture\.Person|Ｆｉｘｔｕｒｅ|Private extension value/);
+    assert.match(visible.body, /Keep the clean question/);
+    assert.equal(visible.json().revision, 3);
+
+    const longClean = Array.from({ length: 110 }, (_, index) => 'clean' + index).join(' ');
+    const longBoard = structuredClone(board);
+    ((longBoard.items as Record<string, typeof board>)['deliverable-beta']).questions = [f.clean, { ...historic, text: longClean }];
+    const exhausted = await send(3, longBoard);
+    assert.equal(exhausted.json().error, 'erasure_check_incomplete');
+    assert.equal((await get()).json().revision, 3);
+    // A long clean row saved before the tombstone remains intact in storage.
+    await f.engine.transaction(true, db => db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
+      JSON.stringify(longBoard), scope.org, scope.project, f.source));
+    assert.match((await get()).body, /Keep the clean question/);
+    assert.doesNotMatch((await get()).body, /clean109/);
+    const after = await f.engine.transaction(false, db => db.get(
+      'SELECT board FROM mirror_sources WHERE org = ? AND project = ? AND source = ?', scope.org, scope.project, f.source));
+    assert.match(String(after?.board), /clean109/);
+  });
+
+  test(backend + ': erasure matches whole and multiword labels without rebinding a separate typed identity', async t => {
+    const f = await setup(t, backend);
+    const label = 'Fixture shared label';
+    const shared = await f.store.createPerson(scope.org, f.viewer.id, label);
+    const separate = await f.store.createPerson(scope.org, f.viewer.id, label);
+    await f.store.deletePerson(scope.org, f.viewer.id, shared);
+    const budget = Array.from({ length: 95 }, (_, index) => 'historic' + index).join(' ');
+    const long = await f.store.createPerson(scope.org, f.viewer.id, budget);
+    await f.store.deletePerson(scope.org, f.viewer.id, long);
+    const fixed = await f.store.createPerson(scope.org, f.viewer.id, 'title');
+    await f.store.deletePerson(scope.org, f.viewer.id, fixed);
+    const state = fixture('kit');
+    const item = (state.items as Record<string, typeof state>)['deliverable-beta'];
+    item.owner = label;
+    item.owner_identity = { kind: 'person', id: separate, name: label };
+    item.questions = [{ ...f.question, text: budget }, { ...f.clean, text: 'Ask (' + label + '), then continue.' },
+      { ...f.clean, id: 'q-3', global_id: 'similar-question', text: 'Ask Fixture shared labeling?' }];
+    state.ext = { 'x-fixture': { title: 'Erase this extension entry', kept: 'Keep this example' } };
+    const response = await f.app.inject({ method: 'PUT', url: f.api, headers: f.bearer, payload: {
+      revision: 1, machine: 'Clean fixture machine', board: state, routingVersion: 2, receiptVersion: 1, sourcePerson: f.viewer.id,
+    } });
+    assert.equal(response.statusCode, 200);
+    const published = (await f.app.inject({ url: f.api, headers: f.bearer })).json().board;
+    const projected = published.items['deliverable-beta'];
+    assert.equal(projected.title, item.title);
+    assert.equal(projected.owner_identity.id, separate);
+    assert.equal(projected.owner_identity.name, 'deleted person');
+    assert.deepEqual(projected.questions.map((q: { id: string }) => q.id), ['q-3']);
+    assert.deepEqual(published.ext, { 'x-fixture': { kept: 'Keep this example' } });
+
+    const otherOwner = await f.store.createOrganization('other-org', 'Owner');
+    const other = { org: 'other-org', project: scope.project };
+    await f.store.createProject(other, otherOwner, otherOwner);
+    const grant = await f.store.mirrorGrants.issue(other.org, otherOwner, 'Fixture grant', [other.project]);
+    const source = { ...other, source: randomUUID() };
+    const clean = fixture('kit');
+    ((clean.items as Record<string, typeof clean>)['deliverable-beta']).title = label;
+    await f.store.mirrors.push(source, grant.token, { revision: 0, board: clean, machine: label });
+    const separateMirror = await f.store.mirrors.read(source, { token: grant.token });
+    assert.equal(separateMirror.machine, label);
+    assert.match(JSON.stringify(separateMirror.board), /Fixture shared label/);
+  });
+
   test(backend + ': historic mirror JSON and HTML withhold contact-bearing questions', async t => {
     const f = await setup(t, backend);
     f.question.text = 'Contact ' + name + '.';

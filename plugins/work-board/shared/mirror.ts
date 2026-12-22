@@ -10,7 +10,7 @@ export const mirrorStatus = z.discriminatedUnion("linked", [
     last_pushed: z.string().nullable(), pending_since: z.string().nullable(),
     reason: z.string().nullable(), disclosure: fingerprint.nullable(), disclosure_entries: z.array(z.string()).optional(),
     disclosure_includes_mockups: z.boolean().optional(), disclosure_includes_people: z.boolean().optional(),
-    disclosure_interactive: z.boolean().optional() }),
+    disclosure_interactive: z.boolean().optional(), erasure_pending: z.boolean().optional() }),
 ]);
 
 export const mirrorStatusRpc = defineRpc({

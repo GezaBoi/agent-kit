@@ -214,3 +214,8 @@ export const mirrorReceiptMigration = `
   UPDATE mirror_answer_events SET status = 'review_required', text = NULL, note = NULL, feedback = NULL
   WHERE status IN ('pending', 'uncertain');
 `;
+
+export const erasureSweepMigration = `
+  CREATE TABLE erasure_sweep (org TEXT PRIMARY KEY REFERENCES orgs);
+  INSERT INTO erasure_sweep SELECT DISTINCT org FROM erased_labels;
+`;

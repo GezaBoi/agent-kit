@@ -19,6 +19,10 @@ export function registerMirrorRoutes(app: FastifyInstance, store: BoardStore, au
   const route = '/orgs/:org/projects/:project/mirrors/:source';
   app.get<{ Params: Source }>(route + '/decision-authority', request =>
     store.mirrorEvents.decisionAuthority(request.params, bearer(request)));
+  app.get<{ Params: Source }>(route + '/erasure-status', { config: { rateLimit: false } }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return store.mirrors.erasureStatus(request.params, bearer(request));
+  });
   app.get<{ Params: Source }>(route + '/mockup-mode', async request => {
     await store.mirrorAssets.authorize(request.params, bearer(request));
     return { mode: auth.mockupOrigin ? 'interactive' : 'static' };

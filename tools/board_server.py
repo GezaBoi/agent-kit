@@ -489,7 +489,26 @@ def _status(binding, board=None):
             'disclosure_entries': entries if reviewed else [],
             'disclosure_includes_mockups': reviewed and bool(assets),
             'disclosure_includes_people': reviewed and bool(outside),
-            'disclosure_interactive': reviewed and bool(assets) and board_server_mockup.mode_for(binding) == 'interactive'}
+            'disclosure_interactive': reviewed and bool(assets) and board_server_mockup.mode_for(binding) == 'interactive',
+            'erasure_pending': binding.get('erasure_revision', 0) > 0}
+
+
+def _remember_erasure(binding, result):
+    revision = result.get('erasureRevision') if isinstance(result, dict) else None
+    if type(revision) is int and 0 <= revision <= 2**53 - 1:
+        binding['erasure_revision'] = max(revision, binding.get('erasure_revision', 0))
+
+
+def _check_erasure(directory, binding):
+    if not binding['revision']:
+        return
+    try:
+        status, content = _response(directory, binding, 'GET', _mirror_path(binding) + '/erasure-status')
+        if status == 200 and len(content) <= 128:
+            _remember_erasure(binding, json.loads(content))
+    except (ValueError, RecursionError):
+        # Older servers and temporarily unavailable peers leave the last indication intact.
+        return
 
 
 def _push(directory, path, binding, board, *, automatic=False, approved=None):
@@ -514,16 +533,20 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
         if not automatic:
             raise
         return
-    snapshot = _fingerprint([board, references]) if references else _fingerprint(board)
+    snapshot = _fingerprint([board, binding['machine'], references])
     entries = _outside_entries(board)
     _, pending_assets, disclosure_labels, disclosure = _review(binding, entries, references)
     if approved and approved != disclosure:
         raise ValueError('server disclosure changed. Review the current board before approving.')
     if (automatic and not approved and snapshot == binding.get('last_snapshot')
             and binding.get('receipt_version') == 1):
+        previous_erasure = binding.get('erasure_revision')
+        _check_erasure(directory, binding)
         if binding.get('pending_since'):
             for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
                 binding.pop(field, None)
+            _save(path, binding)
+        elif previous_erasure != binding.get('erasure_revision'):
             _save(path, binding)
         return
     if 'pending_since' not in binding:
@@ -565,6 +588,7 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
                    revision=result['revision'], last_pushed=result['lastPushed'], last_snapshot=snapshot,
                    outside_confirmed=list(entries), routing_version=2 if result.get('routingVersion') == 2 else 1,
                    mockup_refs=[{**ref, 'hash': asset['hash']} for ref, asset in zip(references, attachments)])
+    _remember_erasure(binding, result)
     for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
         binding.pop(field, None)
     _save(path, binding)
@@ -633,6 +657,7 @@ def _event_action(args, directory, path, binding):
     _check_event_link(args, binding)
     cursor = binding.get('answer_cursor', 0)
     if args.operation == 'events':
+        board_relay.finalize_status(directory, path, binding, cursor)
         try:
             events = _read_event(directory, binding, cursor)
             for event in events:
@@ -736,6 +761,8 @@ def run(args, board_directory):
                     print('Last pushed ' + binding['last_pushed'] if 'last_pushed' in binding else 'No push recorded.')
                     if binding.get('pending_since'):
                         print(f"Copy out of date since {binding['pending_since']} ({binding['pending_reason']}).")
+                    if binding.get('erasure_revision', 0) > 0:
+                        print('Server erasure recorded. Local history cleanup is pending.')
             elif action == 'internal':
                 if args.operation == 'events':
                     if not path:

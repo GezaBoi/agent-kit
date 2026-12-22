@@ -70,7 +70,7 @@ export async function eraseMirrorAssets(db: Sql, scope: Scope, hashes: string[],
 }
 
 export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string, board: JsonObject,
-  input: unknown, now: number, masked: ReadonlySet<string>, receiptProtocol = false) {
+  input: unknown, now: number, withheld: ReadonlySet<string>, receiptProtocol = false) {
   if (input === undefined) input = [];
   if (!Array.isArray(input) || input.length > 500) throw new StoreError('invalid_mockup_manifest');
   const questions = new Map<string, Set<string>>();
@@ -82,6 +82,7 @@ export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string,
     }
   }
   const rows = new Map<string, Reference>();
+  const validated = new Set<string>();
   const counts = new Map<string, number>();
   const erased = new Set((await db.all('SELECT hash FROM mirror_asset_erasures WHERE org = ? AND project = ?',
     ...project(scope))).map(row => String(row.hash)));
@@ -90,14 +91,27 @@ export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string,
     const { deliverable, question, hash, input_hash, manifest_hash } = candidate as Record<string, unknown>;
     if (typeof deliverable !== 'string' || typeof question !== 'string' || typeof hash !== 'string' ||
         !digest.test(hash) || !questions.get(deliverable)?.has(question)) throw new StoreError('invalid_mockup_manifest');
-    if (masked.has(deliverable) || erased.has(hash)) continue;
     if (receiptProtocol) {
       if (typeof input_hash !== 'string' || !digest.test(input_hash) ||
-          typeof manifest_hash !== 'string' || !digest.test(manifest_hash) ||
-          !await db.get('SELECT 1 FROM mirror_asset_inputs WHERE org = ? AND project = ? AND input_hash = ? AND hash = ?',
-            ...project(scope), input_hash, hash)) throw new StoreError('invalid_mockup_manifest');
+          typeof manifest_hash !== 'string' || !digest.test(manifest_hash)) throw new StoreError('invalid_mockup_manifest');
+      if (!erased.has(hash) && !await db.get('SELECT 1 FROM mirror_asset_inputs WHERE org = ? AND project = ? AND input_hash = ? AND hash = ?',
+        ...project(scope), input_hash, hash)) throw new StoreError('invalid_mockup_manifest');
     }
     const questionKey = JSON.stringify([deliverable, question]);
+    if (erased.has(hash)) continue;
+    if (!validated.has(hash)) {
+      const allowed = await db.get(`
+        SELECT 1 FROM mirror_assets a WHERE a.org = ? AND a.project = ? AND a.hash = ?
+          AND (EXISTS (SELECT 1 FROM mirror_asset_staging s
+              WHERE s.org = a.org AND s.project = a.project AND s.hash = a.hash AND s.source = ?
+              AND s.grant_id = ? AND s.expires > ?)
+            OR EXISTS (SELECT 1 FROM mirror_asset_refs r
+              WHERE r.org = a.org AND r.project = a.project AND r.hash = a.hash AND r.source = ?))
+      `, ...project(scope), hash, scope.source, grant, now, scope.source);
+      if (!allowed) throw new StoreError('unknown_mockup_asset');
+      validated.add(hash);
+    }
+    if (withheld.has(questionKey)) continue;
     const rowKey = JSON.stringify([deliverable, question, hash]);
     const previous = rows.get(rowKey);
     const input = receiptProtocol ? String(input_hash) + ':' + String(manifest_hash) : null;
@@ -122,14 +136,8 @@ export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string,
   const distinct = new Set([...rows.values()].map(({ hash }) => hash));
   let total = 0;
   for (const hash of distinct) {
-    const row = await db.get(`
-      SELECT a.size FROM mirror_assets a WHERE a.org = ? AND a.project = ? AND a.hash = ?
-        AND (EXISTS (SELECT 1 FROM mirror_asset_staging s
-            WHERE s.org = a.org AND s.project = a.project AND s.hash = a.hash AND s.source = ?
-              AND s.grant_id = ? AND s.expires > ?)
-          OR EXISTS (SELECT 1 FROM mirror_asset_refs r
-            WHERE r.org = a.org AND r.project = a.project AND r.hash = a.hash AND r.source = ?))
-    `, ...project(scope), hash, scope.source, grant, now, scope.source);
+    const row = await db.get('SELECT size FROM mirror_assets WHERE org = ? AND project = ? AND hash = ?',
+      ...project(scope), hash);
     if (!row) throw new StoreError('unknown_mockup_asset');
     total += Number(row.size);
   }
@@ -150,11 +158,14 @@ export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string,
 export class MirrorAssets {
   readonly #engine: Engine;
   readonly #readProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>;
+  readonly #visible: (db: Sql, scope: Source, hash: string) => Promise<boolean>;
   #running = 0;
 
-  constructor(engine: Engine, readProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>) {
+  constructor(engine: Engine, readProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>,
+    visible: (db: Sql, scope: Source, hash: string) => Promise<boolean>) {
     this.#engine = engine;
     this.#readProject = readProject;
+    this.#visible = visible;
   }
 
   authorize(scope: Source, token: string) {
@@ -219,7 +230,7 @@ export class MirrorAssets {
   read(scope: Source, person: string, hash: string) {
     return this.#engine.transaction(false, async db => {
       await this.#readProject(db, scope, person);
-      if (!digest.test(hash)) throw new StoreError('not_found');
+      if (!digest.test(hash) || !await this.#visible(db, scope, hash)) throw new StoreError('not_found');
       const row = await db.get(`
         SELECT a.bytes, a.mime FROM mirror_assets a WHERE a.org = ? AND a.project = ? AND a.hash = ?
           AND EXISTS (SELECT 1 FROM mirror_asset_refs r
@@ -233,8 +244,7 @@ export class MirrorAssets {
   published(scope: Source, person: string, hash: string) {
     return this.#engine.transaction(false, async db => {
       await this.#readProject(db, scope, person);
-      if (!await db.get('SELECT 1 FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ? AND hash = ?',
-        ...source(scope), hash)) throw new StoreError('not_found');
+      if (!digest.test(hash) || !await this.#visible(db, scope, hash)) throw new StoreError('not_found');
     });
   }
 }

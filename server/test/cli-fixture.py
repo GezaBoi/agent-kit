@@ -24,11 +24,11 @@ def command(repo, env, *args, succeeds=True, payload=None):
     return result.stdout if succeeds else result.stdout + result.stderr
 
 
-def link(repo, env, origin, project, secret, disclosures, person=None):
+def link(repo, env, origin, project, secret, disclosures, person=None, org='org-alpha'):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(repo)
-        args = [str(CLI), 'board', 'server', 'link', origin, '--org', 'org-alpha',
+        args = [str(CLI), 'board', 'server', 'link', origin, '--org', org,
                 '--project', project, '--machine', 'machine-alpha', '--credential-file', '--test-loopback']
         if person:
             args.extend(('--server-person', person))
@@ -166,6 +166,130 @@ def receipt_cutover():
         print(json.dumps(statuses))
 
 
+def erasure_resync():
+    fixture = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix='board-erasure-resync-') as temp:
+        base = Path(temp)
+        repo = repo_at(base, 'repo')
+        env = {**os.environ, 'XDG_STATE_HOME': str(base / 'state'), 'AGENT_KIT_CONFIG_HOME': str(base / 'config'),
+               'PASEO_HOME': str(base / 'paseo'), 'PASEO_AGENT_ID': '', 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0'}
+        command(repo, env, 'add', 'Initial title', '--deliverable', 'work')
+        command(repo, env, 'ask', 'work', 'Contact (sample.person).', '--id', 'historic', '--by', 'fixture-asker')
+        command(repo, env, 'ask', 'work', 'Keep the clean question?', '--id', 'clean', '--by', 'fixture-asker')
+        key = json.loads(command(repo, env, 'list', '--json'))['repository_key']
+        link(repo, env, fixture['origin'], fixture['project'], fixture['token'], (), fixture['person'], fixture['org'])
+        sidecar = base / 'state' / 'agent-kit' / 'board-server' / (key + '.json')
+        binding = json.loads(sidecar.read_text())
+        binding.update(source=fixture['source'], machine='Machine of sample.person.')
+        sidecar.write_text(json.dumps(binding))
+        def push():
+            return json.loads(command(repo, env, 'server', 'internal', 'push', '--json'))
+        assert push()['reason'] is None
+        print('uploaded', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        unchanged = push()
+        assert unchanged['reason'] is None and unchanged['erasure_pending'] is True
+        # A failed local write of the indication must recover from the same
+        # authenticated status read with the saved snapshot fingerprint intact.
+        binding = json.loads(sidecar.read_text())
+        binding.pop('erasure_revision')
+        sidecar.write_text(json.dumps(binding))
+        assert push()['erasure_pending'] is True
+        print('unchanged', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        state = sidecar.parent.parent / 'board' / sidecar.name
+        board = json.loads(state.read_text())
+        board['items']['work']['title'] = 'Changed title'
+        state.write_text(json.dumps(board))
+        assert push()['reason'] is None
+        print('changed', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        board['items']['work']['title'] = 'Changed again'
+        state.write_text(json.dumps(board))
+        assert push()['reason'] is None
+        print('changed again', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        binding = json.loads(sidecar.read_text())
+        binding['machine'] = 'Clean changed machine'
+        sidecar.write_text(json.dumps(binding))
+        result = push()
+        assert result['reason'] is None and result['erasure_pending'] is True
+        print('machine changed', flush=True)
+
+
+def receipt_liveness():
+    fixture = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix='board-receipt-liveness-') as temp:
+        base = Path(temp)
+        repo = repo_at(base, 'repo')
+        env = {**os.environ, 'XDG_STATE_HOME': str(base / 'state'), 'AGENT_KIT_CONFIG_HOME': str(base / 'config'),
+               'PASEO_HOME': str(base / 'paseo'), 'PASEO_AGENT_ID': '', 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0'}
+        command(repo, env, 'add', 'Relay fixture', '--deliverable', 'work')
+        key = json.loads(command(repo, env, 'list', '--json'))['repository_key']
+        link(repo, env, fixture['origin'], fixture['project'], fixture['token'], (), fixture['person'], fixture['org'])
+        sidecar = base / 'state' / 'agent-kit' / 'board-server' / (key + '.json')
+        binding = json.loads(sidecar.read_text())
+        binding['source'] = fixture['source']
+        sidecar.write_text(json.dumps(binding))
+        command(repo, env, 'server', 'push')
+        for question in ('first', 'next'):
+            command(repo, env, 'ask', 'work', 'Proceed with ' + question + '?', '--id', question, '--by', 'fixture-asker',
+                    '--to', fixture['person'], '--requester', fixture['owner'], '--choice', 'Proceed', '--choice', 'Revise')
+        command(repo, env, 'server', 'push')
+        binding = json.loads(sidecar.read_text())
+        generation = hashlib.sha256(json.dumps([binding['generation'], binding['account']],
+                                             separators=(',', ':')).encode()).hexdigest()
+        flags = ('--source', binding['source'], '--generation', generation)
+        cli = ('server', 'internal')
+        print('published', flush=True)
+        sent = []
+        prior = None
+        for sequence in (1, 2, 3):
+            assert sys.stdin.readline().strip() == 'continue'
+            event, = json.loads(command(repo, env, *cli, 'events', *flags, '--json'))['events']
+            assert event['sequence'] == sequence and event['actor'] == fixture['person']
+            where = (*flags, '--reference', event['reference'], '--sequence', str(sequence))
+            item = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
+            frame = {'event': event, 'durable': True, 'daemon': 'fixture', 'revision': item['updated_at'],
+                     'plan': None if sequence == 2 else {
+                         'kind': 'primary', 'agentId': 'fixture-asker', 'workspaceId': 'fixture-workspace',
+                         'title': 'Asker', 'message': 'Proceed with the fixture Decision.',
+                     }}
+            proc = subprocess.Popen([CLI, 'board', *cli, 'delivery-session', *where], env=env, cwd=repo,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                proc.stdin.write(json.dumps(frame) + '\n')
+                proc.stdin.flush()
+                reserved = json.loads(proc.stdout.readline())
+                if sequence == 2:
+                    assert reserved == {'reserved': False}
+                else:
+                    assert reserved['reserved']
+                    outcome = 'not_sent' if sequence == 1 else 'accepted'
+                    if outcome == 'accepted':
+                        sent.append(reserved['messageId'])
+                    proc.stdin.write(json.dumps({'attempt': reserved['attempt'], 'outcome': outcome}) + '\n')
+                    proc.stdin.flush()
+                    assert json.loads(proc.stdout.readline()) == {'terminal': True}
+                proc.stdin.close()
+                assert proc.wait(timeout=15) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+            assert json.loads(command(repo, env, *cli, 'ack', *where, '--json'))['cursor'] == sequence
+            saved = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
+            first = (saved['questions'][0]['answer'], saved['delivery_receipts'][0])
+            if sequence == 1:
+                prior = first
+            else:
+                assert first == prior
+                assert sum('second Work Board Decision was blocked' in row['text'] for row in saved['activity']) == 1
+            print(sequence, flush=True)
+        assert len(sent) == 1
+
+
 def main():
     a, b = json.loads(sys.stdin.readline())
     with tempfile.TemporaryDirectory(prefix='board-mirror-fixture-') as temp:
@@ -278,5 +402,9 @@ def main():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--receipt-cutover']:
         receipt_cutover()
+    elif sys.argv[1:] == ['--erasure-resync']:
+        erasure_resync()
+    elif sys.argv[1:] == ['--receipt-liveness']:
+        receipt_liveness()
     else:
         main()

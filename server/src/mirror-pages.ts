@@ -435,7 +435,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     const deliverable = request.params.deliverable ?? request.body?.deliverable;
     const question = request.params.question ?? request.body?.question;
     const returnTo = deliverable && question ? questionPath({ ...request.params, deliverable, question }) : '/mirrors';
-    const viewer = await form(request, reply, returnTo);
+    const viewer = await form(request, reply);
     if (!viewer) return;
     if (!deliverable || !question) throw new StoreError('invalid_answer');
     const body = request.body;
