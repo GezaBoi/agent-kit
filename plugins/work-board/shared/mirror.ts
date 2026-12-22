@@ -66,6 +66,7 @@ export const mirrorEvents = z.object({
   events: z.array(mirrorEvent).max(50),
   cursor: z.number().int().nonnegative().optional(),
   disconnected: z.boolean().optional(),
+  retryable: z.boolean().optional(),
   server_person: z.string().optional(),
 });
 export type MirrorEvent = z.output<typeof mirrorEvent>;

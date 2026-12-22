@@ -1,4 +1,4 @@
-import { unsafeText } from './board-contact.ts';
+import { hasProseHandle, unsafeText } from './board-contact.ts';
 import { organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Scope } from './database.ts';
@@ -98,5 +98,13 @@ export class MirrorGrants {
       }
       await db.run('UPDATE mirror_grants SET revoked = 1 WHERE org = ? AND id = ?', org, id);
     });
+  }
+
+  async eraseContacts(db: Sql, org: string, handles: ReadonlySet<string>) {
+    for (const row of await db.all('SELECT id, label FROM mirror_grants WHERE org = ?', org)) {
+      if (hasProseHandle(String(row.label), handles)) {
+        await db.run('UPDATE mirror_grants SET label = ? WHERE org = ? AND id = ?', 'Name withheld', org, row.id);
+      }
+    }
   }
 }

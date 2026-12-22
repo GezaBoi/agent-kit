@@ -5,6 +5,7 @@ cd "$root"
 docker info --format '{{.ServerVersion}}' >/dev/null
 suffix=$$
 image="agent-kit-server-smoke:$suffix"
+cloudron_image="agent-kit-server-cloudron-smoke:$suffix"
 network="agent-kit-server-smoke-$suffix"
 volume="$network"
 workspace=$(mktemp -d)
@@ -18,6 +19,7 @@ cleanup() {
     docker volume rm "$volume" >/dev/null 2>&1 || :
     docker network rm "$network" >/dev/null 2>&1 || :
     docker image rm "$image" >/dev/null 2>&1 || :
+    docker image rm "$cloudron_image" >/dev/null 2>&1 || :
     rm -rf "$workspace"
 }
 trap cleanup EXIT
@@ -26,6 +28,9 @@ trap 'exit 143' TERM
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=mock-oidc' \
     -addext 'subjectAltName=DNS:mock-oidc' -keyout "$workspace/key.pem" -out "$workspace/cert.pem" >/dev/null 2>&1
 docker build --quiet -t "$image" -f server/Dockerfile .
+docker build --quiet -t "$cloudron_image" -f server/Dockerfile.cloudron .
+docker run --rm --entrypoint test "$image" -r /app/tools/board-contact.json
+docker run --rm --entrypoint test "$cloudron_image" -r /app/code/tools/board-contact.json
 docker network create "$network" >/dev/null
 docker volume create "$volume" >/dev/null
 if docker run --rm "$image"; then
@@ -47,13 +52,15 @@ until docker exec "$provider" node -e "fetch('https://mock-oidc:8443/keys').then
 done
 
 run() {
+    target=$1
+    shift
     # All requests stay inside the test network. No app, database, or OAuth port is published.
     service=$(docker run --detach --rm --network "$network" --volume "$volume:/app/data" \
         --volume "$workspace/cert.pem:/tls/cert.pem:ro" -e NODE_EXTRA_CA_CERTS=/tls/cert.pem \
         -e AGENT_KIT_PUBLIC_ORIGIN=https://board.example.test \
         -e AGENT_KIT_FIRST_OWNER_PROVIDER=oidc -e AGENT_KIT_FIRST_OWNER_SUBJECT=fixture-owner \
         -e AGENT_KIT_OIDC_ISSUER=https://mock-oidc:8443 -e AGENT_KIT_OIDC_CLIENT_ID=fixture-client \
-        -e AGENT_KIT_OIDC_CLIENT_SECRET=fixture-client-secret "$@" "$image")
+        -e AGENT_KIT_OIDC_CLIENT_SECRET=fixture-client-secret "$@" "$target")
     count=0
     until docker exec "$service" node -e "fetch('http://127.0.0.1:8080/health').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>process.exitCode=1)" >/dev/null 2>&1; do
         count=$((count + 1))
@@ -132,7 +139,7 @@ restart_case() {
     docker stop "$service" >/dev/null
     service=
 }
-restart_case
+restart_case "$image"
 db=$(docker run --detach --rm --network "$network" --network-alias postgres \
     -e POSTGRES_USER=fixture -e POSTGRES_DB=fixture -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18-alpine)
 count=0
@@ -141,4 +148,9 @@ until docker exec "$db" pg_isready -h 127.0.0.1 -U fixture -d fixture >/dev/null
     if [ "$count" -ge 60 ]; then exit 1; fi
     sleep 1
 done
-restart_case -e DATABASE_URL=postgresql://fixture@postgres/fixture
+restart_case "$image" -e DATABASE_URL=postgresql://fixture@postgres/fixture
+run "$cloudron_image" -e CLOUDRON_POSTGRESQL_URL=postgresql://fixture@postgres/fixture \
+    -e CLOUDRON_APP_ORIGIN=https://board.example.test \
+    -e CLOUDRON_OIDC_ISSUER=https://mock-oidc:8443 -e CLOUDRON_OIDC_CLIENT_ID=fixture-client \
+    -e CLOUDRON_OIDC_CLIENT_SECRET=fixture-client-secret
+request export

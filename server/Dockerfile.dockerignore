@@ -1,6 +1,8 @@
 **
 !schemas/
 !schemas/work-board.schema.json
+!tools/
+!tools/board-contact.json
 !server/
 !server/package.json
 !server/package-lock.json

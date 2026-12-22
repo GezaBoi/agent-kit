@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { declaredRecord, isFeedbackPin, normalize, object, unsafeMirrorField } from './contract.ts';
+import { declaredRecord, isFeedbackPin, mirrorFieldHasHandle, normalize, object, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { FeedbackPin } from './board.generated.ts';
 import type { Scope } from './database.ts';
@@ -8,7 +8,7 @@ import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirr
 import type { Engine, Row, Sql } from './sql.ts';
 import { activeProjectPerson, namedDecision, questionPerson, routingVersion } from './mirror-routing.ts';
 import { organizationHandles, publicDisplayName, questionWithheld } from './mirror-contact.ts';
-import { unsafeText } from './board-contact.ts';
+import { hasHandle, hasProseHandle, unsafeText } from './board-contact.ts';
 import { StoreError } from './store-error.ts';
 
 export type AnswerScope = Scope & { source: string };
@@ -549,7 +549,7 @@ export class MirrorEvents {
                  e.text, e.note, NULL AS feedback, e.created_at, 'decision' AS intent, e.status, s.board,
                  e.project || '/' || e.source || '/d:' || CAST(e.sequence AS TEXT) AS row_key
           FROM mirror_answer_events e JOIN mirror_sources s USING (org, project, source)
-          WHERE e.org = ? AND e.requester_person = ? AND s.board IS NOT NULL
+          WHERE e.org = ? AND e.requester_person = ? AND s.board IS NOT NULL AND e.text IS NOT NULL
         ) feedback
         JOIN projects j ON j.org = ? AND j.id = feedback.project
         JOIN persons p ON p.org = j.org AND p.id = ? AND p.deleted = 0 AND p.redirect IS NULL
@@ -754,5 +754,36 @@ export class MirrorEvents {
         status = CASE WHEN ${pending} THEN 'withdrawn' ELSE status END
       WHERE org = ? AND actor IN (SELECT id FROM persons WHERE org = ? AND (id = ? OR redirect = ?))
     `, new Date().toISOString(), org, org, actor, actor);
+  }
+
+  async eraseContacts(db: Sql, org: string, handles: ReadonlySet<string>, hidden: ReadonlySet<string>) {
+    function includesContact(row: Row) {
+      const location = [row.project, row.source, row.deliverable];
+      if (hidden.has(JSON.stringify(location)) || hidden.has(JSON.stringify([...location, row.question])) ||
+          [row.deliverable, row.question].some(value => hasHandle(String(value), handles)) ||
+          [row.text, row.note].some(value => typeof value === 'string' && hasProseHandle(value, handles))) return true;
+      if (typeof row.feedback !== 'string') return false;
+      try {
+        const feedback = JSON.parse(row.feedback);
+        if (!object(feedback)) return hasProseHandle(row.feedback, handles);
+        const { comment, ...rest } = feedback;
+        return mirrorFieldHasHandle({ ...rest, text: comment }, handles, 'FeedbackNote');
+      } catch {
+        return hasProseHandle(row.feedback, handles);
+      }
+    }
+    const inputs = await db.all('SELECT project, source, id, deliverable, question, text, note, feedback FROM mirror_question_inputs WHERE org = ?', org);
+    for (const row of inputs.filter(includesContact)) {
+      await db.run('DELETE FROM mirror_question_inputs WHERE org = ? AND project = ? AND source = ? AND id = ?',
+        org, row.project, row.source, row.id);
+    }
+    const decisions = await db.all('SELECT project, source, sequence, deliverable, question, text, note, feedback FROM mirror_answer_events WHERE org = ?', org);
+    for (const row of decisions.filter(includesContact)) {
+      await db.run(`UPDATE mirror_answer_events SET text = NULL, note = NULL, feedback = NULL,
+        status = CASE WHEN ${pending} THEN 'review_required' ELSE status END, deliverable = ?, question = ?
+        WHERE org = ? AND project = ? AND sequence = ?`,
+      hasHandle(String(row.deliverable), handles) ? 'withheld' : row.deliverable,
+      hasHandle(String(row.question), handles) ? 'withheld' : row.question, org, row.project, row.sequence);
+    }
   }
 }

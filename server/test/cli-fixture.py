@@ -127,6 +127,45 @@ def answer_race(repo, env, binding, repository_key):
     command(repo, env, 'server', 'push')
 
 
+def receipt_cutover():
+    fixture = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix='board-receipt-cutover-') as temp:
+        base = Path(temp)
+        repo = repo_at(base, 'repo')
+        env = {**os.environ, 'XDG_STATE_HOME': str(base / 'state'), 'AGENT_KIT_CONFIG_HOME': str(base / 'config'),
+               'PASEO_HOME': str(base / 'paseo'), 'PASEO_AGENT_ID': '', 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0'}
+        command(repo, env, 'add', 'Migration fixture', '--deliverable', 'work')
+        key = json.loads(command(repo, env, 'list', '--json'))['repository_key']
+        link(repo, env, fixture['origin'], fixture['project'], fixture['token'], (), fixture['person'])
+        sidecar = base / 'state' / 'agent-kit' / 'board-server' / (key + '.json')
+        binding = json.loads(sidecar.read_text())
+        # Exact pre-cutover local link shape, including an acknowledged legacy position.
+        binding.pop('generation')
+        binding.update(source=fixture['source'], revision=1, routing_version=2, answer_cursor=2)
+        sidecar.write_text(json.dumps(binding))
+        command(repo, env, 'server', 'push')
+        binding = json.loads(sidecar.read_text())
+        assert binding['receipt_version'] == 1 and binding['answer_cursor'] == 0
+        generation = hashlib.sha256(json.dumps([binding['generation'], binding['account']], separators=(',', ':')).encode()).hexdigest()
+        flags = ('--source', binding['source'], '--generation', generation, '--json')
+        statuses = []
+        for sequence in (1, 2, 4, 5, 6):
+            batch = json.loads(command(repo, env, 'server', 'internal', 'events', *flags))
+            event, = batch['events']
+            assert event['sequence'] == sequence and event['reconcileOnly'] is True
+            assert event.keys() == {'org', 'project', 'source', 'sequence', 'reference', 'status', 'reconcileOnly'}
+            where = (*flags, '--reference', event['reference'], '--sequence', str(sequence))
+            frame = {'event': event, 'durable': True, 'daemon': 'fixture', 'plan': None, 'revision': None}
+            assert json.loads(command(repo, env, 'server', 'internal', 'delivery-session', *where,
+                                      payload=json.dumps(frame) + '\n')) == {'reserved': False}
+            assert json.loads(command(repo, env, 'server', 'internal', 'ack', *where))['cursor'] == sequence
+            statuses.append([sequence, event['status']])
+        assert json.loads(command(repo, env, 'server', 'internal', 'events', *flags))['events'] == []
+        item = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
+        assert not item['questions'] and not item['delivery_receipts']
+        print(json.dumps(statuses))
+
+
 def main():
     a, b = json.loads(sys.stdin.readline())
     with tempfile.TemporaryDirectory(prefix='board-mirror-fixture-') as temp:
@@ -237,4 +276,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--receipt-cutover']:
+        receipt_cutover()
+    else:
+        main()

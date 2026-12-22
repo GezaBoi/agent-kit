@@ -1,4 +1,5 @@
 import { mirrorProjection, organizationHandles, publicDisplayName } from './mirror-contact.ts';
+import { hasProseHandle } from './board-contact.ts';
 import { decompose } from './board.ts';
 import { isBoard, normalize, object, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
@@ -283,5 +284,42 @@ export class Mirrors {
       await db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
         normalize(board), org, row.project, row.source);
     }
+  }
+
+  async eraseContacts(db: Sql, org: string, handles: ReadonlySet<string>) {
+    const hidden = new Set<string>();
+    const rows = await db.all('SELECT project, source, board, machine FROM mirror_sources WHERE org = ? AND board IS NOT NULL', org);
+    for (const row of rows) {
+      const source = [org, String(row.project), String(row.source)] as const;
+      const original = JSON.parse(String(row.board)) as JsonObject;
+      const { board, withheld } = mirrorProjection(original, handles, true);
+      const machine = hasProseHandle(String(row.machine), handles) ? 'Name withheld' : row.machine;
+      if (!withheld && machine === row.machine) continue;
+      if (object(original.items) && object(board.items)) {
+        for (const [deliverable, previous] of Object.entries(original.items)) {
+          const current = board.items[deliverable];
+          const scope = [String(row.project), String(row.source), deliverable];
+          if (!object(current)) {
+            hidden.add(JSON.stringify(scope));
+            await db.run('DELETE FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ? AND deliverable = ?',
+              ...source, deliverable);
+          } else if (object(previous) && Array.isArray(previous.questions) && Array.isArray(current.questions)) {
+            const ids = new Set(current.questions.filter(object).map(question => question.id));
+            for (const question of previous.questions.filter(object)) {
+              if (ids.has(question.id)) continue;
+              hidden.add(JSON.stringify([...scope, question.id]));
+              await db.run(`DELETE FROM mirror_asset_refs
+                WHERE org = ? AND project = ? AND source = ? AND deliverable = ? AND question = ?`,
+              ...source, deliverable, String(question.id));
+            }
+          }
+        }
+      }
+      if (!isBoard(board)) throw new StoreError('invalid_erasure');
+      await db.run('UPDATE mirror_sources SET board = ?, machine = ? WHERE org = ? AND project = ? AND source = ?',
+        normalize(board), machine, ...source);
+      await collectMirrorAssets(db, { org, project: String(row.project) }, this.#now());
+    }
+    return hidden;
   }
 }

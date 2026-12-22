@@ -679,9 +679,12 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     PATH: [bin, kit, process.env.PATH].join(delimiter),
   };
   const saved = new Map(Object.keys(environment).map((key) => [key, process.env[key]]));
+  const disposers: (() => void)[] = [];
+  const onDispose = (dispose: () => void) => { disposers.push(dispose); };
   Object.assign(process.env, environment);
   t.after(async () => {
     try {
+      for (const dispose of disposers) dispose();
       if (reminderAutostart) {
         const stopped = execFileSync(join(kit, "agent-kit"),
           ["board", "reminders", "--stop-for", environment.PASEO_HOME, "--json"],
@@ -693,8 +696,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
+      await rm(base, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
-    await rm(base, { recursive: true, force: true });
   });
 
   function execute(command: string, cwd: string, ...args: string[]) {
@@ -853,7 +856,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     },
   };
   const cleanup = contribute(stub as unknown as PluginServerContext);
-  t.after(() => {
+  onDispose(() => {
     cleanup?.();
     assert.equal(turnHooks.size, 0);
   });
@@ -883,7 +886,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     async (serverId) => serverId === "fixture");
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, turnMessages };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, turnMessages,
+    onDispose };
 }
 
 test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
@@ -3436,7 +3440,7 @@ test("answer shortcuts submit once and preserve plain Enter", () => {
 });
 
 for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "codex"]]) {
-  test("registered mirror sync pins the displayed Decision for " + providers.join("/"), { timeout: 35_000 }, async t => {
+  test("registered mirror sync pins the displayed Decision for " + providers.join("/"), { timeout: 70_000 }, async t => {
     const f = await fixture(t);
     Object.assign(f.agents.get("reviewer")!, { provider: providers[0] });
     Object.assign(f.agents.get("lead")!, { provider: providers[1] });
@@ -3456,7 +3460,7 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
         return next(specifier, context);
       },
     });
-    t.after(() => { seam.deregister(); delete global[symbol]; });
+    f.onDispose(() => { seam.deregister(); delete global[symbol]; });
     await writeFile(join(f.bin, "paseo"),
       '#!/bin/sh\n[ "$1 $2 $3" = "daemon status --json" ] || exit 99\n' +
       'echo \'{"listen":"127.0.0.1:1","serverId":"fixture"}\'\n', { mode: 0o700 });
@@ -3484,18 +3488,33 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     let interrupted = false;
     let staleAuthorizations = 0;
     let raced = false;
+    let streams = 0;
+    let readyForTransient = false;
+    let settled = false;
+    const transientCursors: number[] = [];
     let wake = () => {};
     const mirror = createServer(async (req, res) => {
       const url = new URL(req.url!, "http://127.0.0.1");
       const respond = (value: unknown) => res.setHeader("Content-Type", "application/json").end(JSON.stringify(value));
       if (url.pathname === "/mirror-events/stream" && req.method === "POST") {
         req.resume();
+        streams++;
         res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": connected\n\n");
+        const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 2_000).unref();
+        res.on("close", () => clearInterval(heartbeat));
         wake = () => { if (!res.destroyed) res.write("data: [0]\n\n"); };
       } else if (url.pathname.endsWith("/events") && req.method === "GET") {
         const after = Number(url.searchParams.get("after"));
         const compatible = url.searchParams.has("receiptVersion");
-        const selected = events.filter(event => Number(event.sequence) > after);
+        if (after === 4 && readyForTransient) {
+          transientCursors.push(after);
+          if (transientCursors.length === 1) {
+            res.writeHead(503).end();
+            return;
+          }
+        }
+        if (after === 4 && !readyForTransient) settled = true;
+        const selected = events.filter(event => Number(event.sequence) > after && (readyForTransient || event.sequence !== 5));
         respond({ events: compatible ? selected.slice(0, 1).map(event => {
           const proof = proofs.get(Number(event.sequence));
           return proof ? { org, project, source, sequence: event.sequence, reference: event.reference,
@@ -3539,9 +3558,9 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
         res.writeHead(404).end();
       }
     });
+    f.onDispose(() => { mirror.close(); mirror.closeAllConnections(); });
     mirror.listen(0, "127.0.0.1");
     await once(mirror, "listening");
-    t.after(() => { mirror.close(); mirror.closeAllConnections(); });
     const address = mirror.address();
     assert.ok(address && typeof address !== "string");
     const origin = `http://127.0.0.1:${address.port}`;
@@ -3554,8 +3573,9 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     };
     await writeFile(join(dir, account + ".secret"), token, { mode: 0o600 });
     await writeFile(bindingPath, JSON.stringify(binding), { mode: 0o600 });
-    for (const [index, id] of ["stale", "clean"].entries()) {
-      f.cli(f.repo, "ask", "work", "Proceed with " + id + "?", "--id", id, "--by", "reviewer",
+    for (const [index, id] of ["stale", "clean", "large", "after-large", "after-outage"].entries()) {
+      const question = id === "large" ? "Large review " + "details ".repeat(10_000) + "Proceed?" : "Proceed with " + id + "?";
+      f.cli(f.repo, "ask", "work", question, "--id", id, "--by", "reviewer",
         "--requester", owner, "--to", owner, "--choice", "Proceed");
       f.cli(f.repo, "with-owner", "work", id);
       const q = form(id, "Displayed context");
@@ -3576,22 +3596,37 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     const ready = bindingPath + ".ready";
     await writeFile(ready, JSON.stringify({ ...binding, checkout: f.repo }), { mode: 0o600 });
     await rename(ready, bindingPath);
-    for (let attempt = 0; attempt < 400; attempt++) {
-      if (completed === 2 && JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === 2) break;
-      wake();
+    for (let attempt = 0; attempt < 600 && !settled; attempt++) {
+      // Reconnect recovery of the deliberately lost acknowledgement can wait for its normal retry.
       await delay(50);
     }
     const state = JSON.parse(await readFile(storedPath, "utf8"));
     const answers = new Map(state.items.work.questions.map((q: { id: string; answer: unknown }) => [q.id, q.answer]));
-    assert.ok(raced && completed === 2, "registered sync reached both authorization checkpoints");
+    assert.ok(raced && completed === 4 && settled, "registered sync advanced past the large Decision");
     assert.equal(answers.get("stale"), null, "must reject a Decision for superseded displayed context");
     assert.equal((answers.get("clean") as { text: string }).text, "Proceed");
-    assert.equal(f.messages.length, 1);
-    assert.deepEqual(f.messages.map(([agent]) => agent), ["reviewer"]);
+    assert.equal((answers.get("large") as { text: string }).text, "Proceed");
+    assert.equal((answers.get("after-large") as { text: string }).text, "Proceed");
+    assert.deepEqual(f.messages.map(([agent]) => agent), ["reviewer", "reviewer", "reviewer"]);
+    assert.match(f.messages[1][1], /Large review .*….*→ Source holder/u);
+    assert.ok(Buffer.byteLength(f.messages[1][1]) < 8_000);
     assert.ok(f.deliveryMessageIds[0]);
     assert.equal(proofs.get(1)?.status, "blocked");
     assert.equal(proofs.get(2)?.status, "delivered");
     assert.ok(interrupted, "server saved the proof before dropping the acknowledgement response");
-    assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 2);
+    assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 4);
+    if (providers[0] === "claude" && providers[1] === "claude") {
+      const activeStreams = streams;
+      readyForTransient = true;
+      wake();
+      for (let attempt = 0; attempt < 450; attempt++) {
+        if (JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === 5) break;
+        await delay(50);
+      }
+      assert.equal(streams, activeStreams, "the SSE connection stayed open without a second wake");
+      assert.ok(transientCursors.length >= 2);
+      assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 5);
+      assert.equal(f.messages.length, 4);
+    }
   });
 }

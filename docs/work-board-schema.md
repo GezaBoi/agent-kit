@@ -24,6 +24,8 @@ Version 2 routed Decision receipts carry the routing version, intent, authority 
 ledger binds each reservation to the configured link, the immutable server event,
 its attempt, and the original answer, recipient and message. The ledger stays
 in local state and is omitted from Board exports and mirror publication.
+An observed result with conflicting receipt facts is also kept in private local
+state. It blocks automatic replay and cannot establish a fresh acknowledgement.
 Older answers and delivery receipts remain readable history.
 
 Use `board ask --context-stdin` to publish optional context with a question or `board question-context DELIVERABLE QUESTION_ID` to replace it as the asking agent. Both read a JSON object with `summary` and optional `optionNotes` and `sources`. An option ID is the exact stored choice text. Each source carries its kind, global reference ID, label and optional source revision. The board assigns the question and context revisions, publication time and publisher, and rejects invalid input or a stored context over 12 KiB of UTF-8 before saving. Local board views omit context bound to an older question revision. Raw exports retain saved context for historical consumers. The server verifies source access when resolving links. Question context carries

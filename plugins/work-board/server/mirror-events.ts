@@ -32,6 +32,7 @@ export function mirrorEventSessions(
       do {
         job.again = false;
         const batch = await cli.mirrorEvents(link);
+        if (batch.retryable) throw new Error("Temporary Work Board answer fetch failure.");
         if (batch.disconnected || !batch.server_person) return;
         for (const event of batch.events) {
           if (!event.proof) await deliver(link, event, batch.server_person, cli);

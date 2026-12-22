@@ -38,8 +38,15 @@ export function hasHandle(value: string, handles: ReadonlySet<string>) {
 
 export function unsafeText(value: string, handles: ReadonlySet<string> = new Set()) {
   if (mirrorSecret.test(value)) return true;
-  let normalized = value.normalize('NFKC');
-  for (const pattern of code) normalized = normalized.replace(pattern, ' ');
+  const normalized = prose(value);
   const characters = tokenCharacters(normalized);
   return contact.some(pattern => pattern.test(characters)) || hasHandle(normalized, handles);
+}
+
+function prose(value: string) {
+  return code.reduce((text, pattern) => text.replace(pattern, ' '), value.normalize('NFKC'));
+}
+
+export function hasProseHandle(value: string, handles: ReadonlySet<string>) {
+  return hasHandle(prose(value), handles);
 }

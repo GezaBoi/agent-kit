@@ -1,4 +1,4 @@
-import { contactKeyName, hasHandle as hasContactToken, unsafeText } from './board-contact.ts';
+import { contactKeyName, hasHandle as hasContactToken, hasProseHandle, unsafeText } from './board-contact.ts';
 
 import { readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
@@ -68,24 +68,29 @@ function field(shape: Shape[], key: string) {
   return { fixed: false, child: map?.additionalProperties as Shape | undefined };
 }
 
-function scan(value: unknown, handles: ReadonlySet<string>, shape: Shape | undefined, inExtension: boolean): boolean {
-  if (typeof value === 'string') return unsafeText(value, handles);
+function scan(value: unknown, handles: ReadonlySet<string>, shape: Shape | undefined, inExtension: boolean,
+  knownOnly = false): boolean {
+  if (typeof value === 'string') return (knownOnly ? hasProseHandle : unsafeText)(value, handles);
   const expanded = shapes(shape);
   if (Array.isArray(value)) {
     const element = expanded.find(candidate => candidate.items)?.items;
-    return value.some(child => scan(child, handles, element, inExtension));
+    return value.some(child => scan(child, handles, element, inExtension, knownOnly));
   }
   if (value === null || typeof value !== 'object') return false;
   return Object.entries(value).some(([key, child]) => {
     const position = field(expanded, key);
-    return nonSecret.test(key) || contactKeyName(key) || (!position.fixed && (hasContactToken(key, handles) || unsafeText(key, handles))) ||
-      (inExtension && extensionSecret.test(key)) ||
-      scan(child, handles, position.child, inExtension || (position.fixed && key === 'ext'));
+    return (!position.fixed && (hasContactToken(key, handles) || (!knownOnly && unsafeText(key, handles)))) ||
+      (!knownOnly && (nonSecret.test(key) || contactKeyName(key) || (inExtension && extensionSecret.test(key)))) ||
+      scan(child, handles, position.child, inExtension || (position.fixed && key === 'ext'), knownOnly);
   });
 }
 
 export function unsafeMirrorField(value: unknown, handles: ReadonlySet<string>, definition = 'StoredBoard'): boolean {
   return scan(value, handles, schema.$defs[definition], false);
+}
+
+export function mirrorFieldHasHandle(value: unknown, handles: ReadonlySet<string>, definition: string): boolean {
+  return scan(value, handles, schema.$defs[definition], false, true);
 }
 
 function declared(value: Json, shape: Shape | undefined, extension: boolean): Json {

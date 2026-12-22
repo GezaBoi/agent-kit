@@ -7,7 +7,7 @@ import sys
 from uuid import uuid4
 
 from .board_contact import has_contact_details
-from . import board_server as server, board_server_answer, board_server_mockup, board_store as store
+from . import board_question_check, board_server as server, board_server_answer, board_server_mockup, board_store as store
 
 _REFERENCE = re.compile(r'[a-f0-9]{32}\Z')
 _EVENT = {
@@ -17,7 +17,7 @@ _EVENT = {
 }
 _COORDINATES = {'org', 'project', 'source', 'sequence', 'reference'}
 _TERMINAL = {'delivered', 'uncertain', 'withdrawn', 'blocked', 'answered_locally', 'review_required'}
-_FRAME_LIMIT = 64 * 1024
+_FRAME_LIMIT = 256 * 1024
 
 
 def _integer(value, minimum=0):
@@ -133,6 +133,17 @@ def _record(board, binding, event):
     return board.get('_relay_receipts', {}).get(_event_key(binding, event))
 
 
+def _observe_conflict(board, binding, event, attempt_id, outcome):
+    observations = board.setdefault('_relay_observations', {})
+    key = _event_key(binding, event)
+    if key not in observations or outcome == 'accepted':
+        observations[key] = {'attempt': attempt_id, 'outcome': outcome}
+
+
+def _has_conflict(board, binding, event):
+    return _event_key(binding, event) in board.get('_relay_observations', {})
+
+
 def _question(board, event):
     item = board['items'].get(event.get('deliverable'))
     question = next((row for row in item.get('questions', ()) if row['id'] == event.get('question')), None) if item else None
@@ -185,6 +196,87 @@ def _original_answer(question, event, original_id):
     return answer if all(answer.get(key) == value for key, value in provenance.items()) else None
 
 
+def _same_decision(left, right):
+    fields = _EVENT - {'sequence', 'reference', 'retryOf'}
+    return _selected(left, fields) == _selected(right, fields)
+
+
+def _receipt_digest(key, record, outcome, reason):
+    return server._fingerprint([key, record.get('attempt'), record.get('original'), outcome, reason])
+
+
+def _matches_claim(record, key, claim):
+    return (claim.get('kind') == 'local' and claim.get('reference') == record.get('reference')
+            and claim.get('binding') == record.get('binding')
+            and claim.get('receipt') == _receipt_digest(key, record, claim.get('outcome'), claim.get('reason')))
+
+
+def _bound_receipt(board, binding, record, status, *, event=None):
+    """Verify the local delivery receipt and every recorded retry back to the original answer."""
+    try:
+        original = record['original']
+        saved = record['event']
+        if event is not None and (saved != _selected(event, _EVENT) or record['binding'] != event['binding']):
+            return None
+        item, question = _question(board, saved)
+        answer = _original_answer(question, saved, original) if question else None
+        if not answer:
+            return None
+        answer_digest = server._fingerprint(answer)
+        first = None
+        recipient = record['attempt']['recipient']
+        if recipient.get('status') != 'pending' or recipient.get('agentId') != question.get('asked_by'):
+            return None
+        generation = record['attempt']['generation']
+        while True:
+            entry = record['event']
+            if (not _same_decision(saved, entry) or record['original'] != original
+                    or answer_digest != record['answer']
+                    or record['binding'] != server._fingerprint(entry)
+                    or any(record.get(field) != entry[field] for field in _COORDINATES | {'deliverable', 'question'})):
+                return None
+            key = _event_key(binding, entry)
+            attempt = record['attempt']
+            mode = attempt.get('mode')
+            if (mode not in ('durable', 'legacy') or not _hex(attempt.get('attempt'), _REFERENCE)
+                    or not _hex(generation) or attempt.get('generation') != generation
+                    or attempt.get('messageId') != (key if mode == 'durable' else None)
+                    or not isinstance(attempt.get('daemon'), str) or not attempt['daemon']
+                    or attempt.get('recipient') != recipient):
+                return None
+            matches = [row for row in item.get('delivery_receipts', ()) if row.get('id') == key]
+            if len(matches) != 1:
+                return None
+            receipt = matches[0]
+            expected = {
+                'id': key, 'kind': 'answer', 'question_id': entry['question'],
+                'recipients': [{**recipient, 'status': status}], 'receipt_version': 1,
+                'routing_version': entry['routingVersion'], 'intent': entry['intent'],
+                'authority_person': entry['authorityPerson'], 'authority_kind': entry['authorityKind'],
+                'source_person': entry['sourcePerson'], 'consent_revision': entry['consentRevision'],
+                'question_version': entry['questionVersion'], 'displayed_version': entry['displayVersion'],
+            }
+            if entry['retryOf'] is not None:
+                expected['retry_of'] = receipt.get('retry_of')
+            if _encode(receipt) != _encode(expected):
+                return None
+            if first is None:
+                first = receipt
+            if entry['retryOf'] is None:
+                return first if key == original else None
+            previous = receipt['retry_of']
+            parent = board['_relay_receipts'].get(previous)
+            if (not parent or not _integer(entry['retryOf'], 1) or entry['retryOf'] >= entry['sequence']
+                    or parent['sequence'] != entry['retryOf'] or _event_key(binding, parent['event']) != previous):
+                return None
+            claim = parent.get('claim', {})
+            if claim.get('outcome') != 'unconfirmed' or not _matches_claim(parent, previous, claim):
+                return None
+            record, status = parent, 'unconfirmed'
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class Admission:
     def __init__(self, binding, event, request):
         self.binding = binding
@@ -194,8 +286,9 @@ class Admission:
         self.attempt = None
 
     def verify(self, board, item, question):
+        check = board_question_check.project(item, {**question, 'answer': None}, store.now())
         if (question.get('resolution') or item.get('status') == 'done' or item.get('superseded')
-                or question.get('outside_wait') or (question.get('agent_check') or {}).get('state') == 'checking'
+                or question.get('outside_wait') or (check or {}).get('state') == 'checking'
                 or 'approval_subject' in question
                 or store.unanswered_question_workflow(board, item['deliverable'], question)):
             raise ValueError('question is unavailable for mirrored delivery')
@@ -229,23 +322,26 @@ def _terminal(board, binding, event, outcome, reason=None):
     if not record:
         record = _ledger(board)[key] = {**_selected(event, _COORDINATES), 'binding': event['binding']}
     if record.get('claim'):
-        return
+        return False
     if attempt := record.get('attempt'):
-        item = board['items'].get(record['deliverable'])
-        receipt = _receipt(item, key)
-        if receipt and receipt['recipients'] == [attempt['recipient']]:
-            receipt['recipients'][0]['status'] = outcome
+        receipt = _bound_receipt(board, binding, record, 'pending',
+                                 event=event if event.get('reconcileOnly') is not True else None)
+        if not receipt:
+            _observe_conflict(board, binding, event, attempt.get('attempt'), outcome)
+            return False
+        receipt['recipients'][0]['status'] = outcome
     claim = {'kind': 'local', 'reference': event['reference'], 'binding': record['binding'], 'outcome': outcome,
-             'receipt': server._fingerprint([key, record.get('attempt'), record.get('original'), outcome, reason])}
+             'receipt': _receipt_digest(key, record, outcome, reason)}
     if reason is not None:
         claim['reason'] = reason
     record['claim'] = claim
+    return True
 
 
 def _reserve(directory, board_path, admission, board, authorized):
     event, binding, key = admission.event, admission.binding, admission.key
     existing = _record(board, binding, event)
-    if existing and existing.get('claim'):
+    if _has_conflict(board, binding, event) or (existing and existing.get('claim')):
         return None
     attempt = (existing or {}).get('attempt')
     if event.get('reconcileOnly') is True or not authorized:
@@ -255,21 +351,12 @@ def _reserve(directory, board_path, admission, board, authorized):
     item, question = _question(board, event)
     if attempt:
         try:
-            if not question or existing['event'] != _selected(event, _EVENT):
+            if not question or not _bound_receipt(board, binding, existing, 'pending', event=event):
                 raise ValueError('original Decision is unavailable')
             admission.verify(board, item, question)
-            original = _original_answer(question, event, existing['original'])
-            saved, first = _receipt(item, key), _receipt(item, existing['original'])
-            recipient = attempt['recipient']
-            if (not original or server._fingerprint(original) != existing['answer'] or not saved or not first
-                    or saved.get('question_id') != question['id'] or first.get('question_id') != question['id']
-                    or saved['recipients'] != [recipient] or recipient['agentId'] != question.get('asked_by')
-                    or len(first['recipients']) != 1
-                    or any(first['recipients'][0].get(field) != recipient[field]
-                           for field in ('agentId', 'workspaceId', 'message'))):
-                raise ValueError('original recipient or answer changed')
             if (attempt['mode'] != 'durable' or not admission.request['durable']
-                    or admission.request['daemon'] != attempt['daemon'] or not attempt.get('messageId')):
+                    or admission.request['daemon'] != attempt['daemon']
+                    or attempt['generation'] != server._generation(binding)):
                 raise ValueError('original attempt cannot be replayed')
         except (ValueError, OSError):
             _terminal(board, binding, event, 'unconfirmed')
@@ -280,7 +367,7 @@ def _reserve(directory, board_path, admission, board, authorized):
                                   event['source'], event['sequence']])
     if (any((directory / (old_id + suffix)).exists() for suffix in ('.attempt', '.durable-attempt'))
             or _receipt(item, old_id)):
-        _terminal(board, binding, event, 'unconfirmed')
+        _observe_conflict(board, binding, event, None, 'unconfirmed')
         return None
     if not question or question.get('resolution') or item.get('status') == 'done':
         _terminal(board, binding, event, 'not_sent', 'local_closed')
@@ -288,14 +375,14 @@ def _reserve(directory, board_path, admission, board, authorized):
     if event['retryOf'] is not None:
         try:
             return _retry(admission, board, item, question)
-        except (OSError, ValueError):
+        except (KeyError, OSError, TypeError, ValueError):
             _terminal(board, binding, event, 'not_sent', 'policy')
             return None
     if question.get('answer'):
         answer = question['answer']
         if answer.get('source', {}).get('channel') == 'work-board-server':
             # An old, unbound recording cannot establish whether a send ran.
-            _terminal(board, binding, event, 'unconfirmed')
+            _observe_conflict(board, binding, event, None, 'unconfirmed')
         else:
             _terminal(board, binding, event, 'not_sent', 'local_answer')
         return None
@@ -310,27 +397,21 @@ def _retry(admission, board, item, question):
     prior = next((row for row in board.get('_relay_receipts', {}).values()
                   if all(row.get(field) == event[field] for field in ('source', 'org', 'project'))
                   and row['sequence'] == event['retryOf']), None)
-    if not prior or prior.get('claim', {}).get('outcome') != 'unconfirmed' or not prior.get('attempt'):
+    if (not prior or prior.get('claim', {}).get('outcome') != 'unconfirmed' or not prior.get('attempt')
+            or prior['attempt'].get('generation') != server._generation(admission.binding)
+            or _has_conflict(board, admission.binding, prior['event'])):
         raise ValueError('retry has no bound uncertain attempt')
     old = prior['event']
-    fields = _EVENT - {'sequence', 'reference', 'retryOf'}
-    if _selected(old, fields) != _selected(event, fields):
+    if not _same_decision(old, event) or not _matches_claim(prior, _event_key(admission.binding, old), prior['claim']):
         raise ValueError('retry changes the original Decision')
     admission.verify(board, item, question)
     original_id = prior['original']
     answer = _original_answer(question, event, original_id)
-    first = _receipt(item, original_id)
-    previous = _receipt(item, _event_key(admission.binding, old))
+    previous = _bound_receipt(board, admission.binding, prior, 'unconfirmed')
     recipient = prior['attempt']['recipient']
-    expected = {**recipient, 'status': 'unconfirmed'}
-    if (not answer or server._fingerprint(answer) != prior['answer'] or not previous or not first
-            or previous.get('question_id') != question['id'] or first.get('question_id') != question['id']
-            or previous['recipients'] != [expected] or len(first['recipients']) != 1
-            or recipient['agentId'] != question.get('asked_by')
-            or any(first['recipients'][0].get(field) != recipient[field]
-                   for field in ('agentId', 'workspaceId', 'message'))):
+    if not answer or not previous:
         raise ValueError('retry changes the original recipient or message')
-    receipt = {**first, 'id': admission.key, 'retry_of': previous['id'], 'recipients': [recipient.copy()]}
+    receipt = {**previous, 'id': admission.key, 'retry_of': previous['id'], 'recipients': [recipient.copy()]}
     item['delivery_receipts'].append(receipt)
     admission.record(board, receipt, answer, original_id)
     return _reservation(admission.attempt)
@@ -425,7 +506,12 @@ def _session(args, board_directory, root, common, key, directory, lease):
                     with store.transaction(board_directory, repo, root, common, preserve_repository=True) as board:
                         saved = _record(board, binding, event)
                         if saved and saved.get('attempt'):
-                            reserved = _reservation(saved['attempt'])
+                            if (saved['attempt'] == admission.attempt
+                                    and _bound_receipt(board, binding, saved, 'pending', event=event)):
+                                reserved = _reservation(admission.attempt)
+                            else:
+                                _observe_conflict(board, binding, event, saved['attempt'].get('attempt'), 'unconfirmed')
+                                reserved = None
                         else:
                             item, question = _question(board, event)
                             reason = ('local_closed' if not question or question.get('resolution') or item.get('status') == 'done'
@@ -458,10 +544,13 @@ def _session(args, board_directory, root, common, key, directory, lease):
                 store.transaction(board_directory, repo, root, common, preserve_repository=True) as board:
             record = _record(board, binding, event)
             if (not record or record != attempt_snapshot or record.get('claim')
-                    or record.get('attempt', {}).get('attempt') != result['attempt']):
-                raise ValueError('delivery attempt changed before terminal write')
-            _terminal(board, binding, event, outcome, 'recipient' if outcome == 'not_sent' else None)
-        _emit({'terminal': True})
+                    or record.get('attempt', {}).get('attempt') != result['attempt']
+                    or _has_conflict(board, binding, event)):
+                _observe_conflict(board, binding, event, result['attempt'], outcome)
+                terminal = False
+            else:
+                terminal = _terminal(board, binding, event, outcome, 'recipient' if outcome == 'not_sent' else None)
+        _emit({'terminal': terminal})
 
 
 def acknowledge(args, state, path, binding, cursor):
@@ -477,18 +566,26 @@ def acknowledge(args, state, path, binding, cursor):
     board = store.read_board(state.parent / 'board', path.stem) or {}
     local = _record(board, binding, event)
     claim = (local or {}).get('claim')
-    if claim and (event.get('binding', local['binding']) != local['binding']
-                  or claim.get('receipt') != server._fingerprint([
-                      _event_key(binding, event), local.get('attempt'), local.get('original'),
-                      claim.get('outcome'), claim.get('reason'),
-                  ])
-                  or (claim.get('outcome') == 'accepted' and not local.get('attempt'))):
-        raise ValueError('terminal receipt does not match the stored event or attempt')
     proof = event.get('proof')
+    if proof:
+        # A committed server proof is recovered in order even when the local receipt was lost later.
+        if ((claim and proof['claim'] != claim) or (local and proof['claim']['kind'] == 'local'
+                                                     and local['binding'] != proof['claim']['binding'])):
+            raise ValueError('server proof does not match the terminal receipt')
+        claim = proof['claim']
+    elif _has_conflict(board, binding, event):
+        raise ValueError('local relay receipt conflicts with the observed delivery')
+    elif claim and (any(local.get(field) != event[field] for field in _COORDINATES)
+                  or event.get('binding', local['binding']) != local['binding']
+                  or not _matches_claim(local, _event_key(binding, event), claim)
+                  or (local.get('attempt') and not _bound_receipt(board, binding, local, claim['outcome'],
+                      event=event if event.get('reconcileOnly') is not True else None))
+                or (claim.get('outcome') in ('accepted', 'unconfirmed') and not local.get('attempt'))):
+        raise ValueError('terminal receipt does not match the stored event or attempt')
     if not claim:
         if local or event.get('reconcileOnly') is not True:
             raise ValueError('answer acknowledgement requires a terminal receipt')
-        claim = proof['claim'] if proof else {'kind': 'server', 'reference': event['reference'], 'status': event['status']}
+        claim = {'kind': 'server', 'reference': event['reference'], 'status': event['status']}
     if not proof:
         status, content = server._response(state, binding, 'PUT', f"{server._event_target(binding)}/{args.sequence}",
                                            {'receiptVersion': 1, 'claim': claim})

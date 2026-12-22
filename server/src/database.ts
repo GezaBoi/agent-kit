@@ -324,6 +324,13 @@ export class BoardStore {
       const person = await this.#canonical(db, org, id);
       if (!person) throw new StoreError('not_found');
       if (person.deleted) return;
+      const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ? AND person = ?',
+        org, person.id)).map(row => String(row.handle)));
+      if (handles.size) {
+        const hidden = await this.mirrors.eraseContacts(db, org, handles);
+        await this.mirrorEvents.eraseContacts(db, org, handles, hidden);
+        await this.mirrorGrants.eraseContacts(db, org, handles);
+      }
       await db.run('UPDATE projects SET owner = NULL WHERE org = ? AND owner = ?', org, person.id);
       await db.run('DELETE FROM project_members WHERE org = ? AND person = ?', org, person.id);
       await db.run('DELETE FROM org_members WHERE org = ? AND person = ?', org, person.id);

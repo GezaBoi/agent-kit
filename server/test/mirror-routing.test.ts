@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +13,7 @@ import { object } from '../src/contract.ts';
 import { BoardStore } from '../src/database.ts';
 import { questionDisplayVersion, questionRevision, questionVersion } from '../src/mirror-events.ts';
 import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration,
-  mirrorMigration } from '../src/migrations.ts';
+  mirrorMigration, mirrorRoutingMigration } from '../src/migrations.ts';
 import type { Provider } from '../src/providers.ts';
 import { openEngine } from '../src/sql.ts';
 import { fixture } from './fixture.ts';
@@ -35,6 +37,83 @@ test('only current published context contributes to the displayed question revis
 });
 
 for (const backend of backends) {
+  test(backend + ': populated v7 source replays safe terminal proofs from a previous nonzero CLI cursor',
+    { timeout: 45_000 }, async t => {
+      const directory = await mkdtemp(join(tmpdir(), 'mirror-receipt-cutover-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const config = await testDatabase(t, backend, join(directory, 'store.sqlite'));
+      const scope = { org: 'org-alpha', project: 'fixture-project', source: randomUUID() };
+      const person = 'fixture-owner';
+      const peer = randomUUID();
+      const token = 'akm_' + randomBytes(32).toString('base64url');
+      const legacy = openEngine(config);
+      try {
+        await legacy.transaction(true, async db => {
+          await db.script('CREATE TABLE migrations (version INTEGER PRIMARY KEY);');
+          const migrations = [initialMigration, authMigration, enrollmentMigration, mirrorMigration,
+            mirrorAnswersMigration, mirrorAssetsMigration, mirrorRoutingMigration];
+          for (const [index, migration] of migrations.entries()) {
+            await db.script(migration);
+            await db.run('INSERT INTO migrations VALUES (?)', index + 1);
+          }
+          await db.run('INSERT INTO orgs VALUES (?)', scope.org);
+          await db.run('INSERT INTO persons (org, id, name) VALUES (?, ?, ?)', scope.org, person, 'Fixture owner');
+          await db.run("INSERT INTO org_members VALUES (?, ?, 'owner')", scope.org, person);
+          await db.run('INSERT INTO projects VALUES (?, ?, ?)', scope.org, scope.project, person);
+          await db.run("INSERT INTO mirror_grants (org, id, issuer, label, digest) VALUES (?, 'grant', ?, 'Fixture', ?)",
+            scope.org, person, createHash('sha256').update(token).digest('hex'));
+          await db.run("INSERT INTO mirror_grant_projects VALUES (?, 'grant', ?, 1)", scope.org, scope.project);
+          for (const source of [scope.source, peer]) {
+            await db.run(`INSERT INTO mirror_sources (org, project, source, grant_id, revision, machine, last_pushed,
+              board, routing_version, source_person) VALUES (?, ?, ?, 'grant', 1, 'Fixture', '2000-01-01', ?, 2, ?)`,
+            scope.org, scope.project, source, JSON.stringify(fixture('kit')), person);
+          }
+          for (const [sequence, status] of [[1, 'delivered'], [2, 'uncertain'], [3, 'delivered'], [4, 'withdrawn'],
+            [5, 'pending'], [6, 'answered_locally']] as const) {
+            await db.run(`INSERT INTO mirror_answer_events (org, project, sequence, source, deliverable, question,
+              question_version, actor, text, other, created_at, status, updated_at, routing_version, displayed_version)
+              VALUES (?, ?, ?, ?, 'work', ?, 'legacy', ?, 'Historic Decision body', 0, '2000-01-01', ?, '2000-01-01', 2, 'legacy')`,
+            scope.org, scope.project, sequence, sequence === 3 ? peer : scope.source, 'historic-' + sequence, person, status);
+          }
+        });
+      } finally {
+        await legacy.close();
+      }
+      const store = await BoardStore.open(config);
+      t.after(() => store.close());
+      const provider = { name: 'oidc', instance: 'fixture' } as Provider;
+      const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, {
+        scope, origin: new URL('https://board.example.test'), firstProvider: 'oidc', firstSubject: 'fixture', trustProxy: [],
+      }, [provider]) });
+      t.after(() => app.close());
+      const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+      const events = `/orgs/${scope.org}/projects/${scope.project}/mirrors/${scope.source}/events`;
+      const headers = { authorization: 'Bearer ' + token };
+      const incompatible = await app.inject({ url: events + '?after=2&routingVersion=2', headers });
+      assert.equal(incompatible.json().error, 'answer_delivery_disabled');
+      const driver = spawn('python3', [new URL('./cli-fixture.py', import.meta.url).pathname, '--receipt-cutover'],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+      t.after(() => { if (driver.exitCode === null) driver.kill(); });
+      let output = '', failure = '';
+      driver.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+      driver.stderr.setEncoding('utf8').on('data', chunk => { failure = (failure + chunk).slice(-2000); });
+      driver.stdin.end(JSON.stringify({ ...scope, token, person, origin }) + '\n');
+      assert.equal((await once(driver, 'close'))[0], 0, failure);
+      const expected = [[1, 'delivered'], [2, 'review_required'], [4, 'withdrawn'], [5, 'review_required'], [6, 'answered_locally']];
+      assert.deepEqual(JSON.parse(output), expected);
+      const read = async (after: number) => (await app.inject({ url: events + `?after=${after}&routingVersion=2&receiptVersion=1`, headers })).json().events;
+      let cursor = 0;
+      for (const [sequence, status] of expected) {
+        const [row] = await read(cursor);
+        assert.equal(row.sequence, sequence);
+        assert.equal(row.status, status);
+        assert.deepEqual(row.proof.claim, { kind: 'server', status, reference: row.reference });
+        assert.doesNotMatch(JSON.stringify(row), /Historic Decision body|historic-/);
+        cursor = Number(sequence);
+      }
+      assert.deepEqual(await read(cursor), []);
+    });
+
   test(backend + ': pre-routing responses with pending delivery require human review', async t => {
     const directory = await mkdtemp(join(tmpdir(), 'mirror-routing-'));
     t.after(() => rm(directory, { recursive: true, force: true }));

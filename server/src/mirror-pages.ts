@@ -275,7 +275,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     }).join('');
     const older = inbox.before ? `<p><a href="/mirrors/feedback?before=${encodeURIComponent(inbox.before)}">Older feedback</a></p>` : '';
     return page(reply, 'My feedback', `${back}<h1>My feedback</h1>${entries ? `<ul>${entries}</ul>` :
-      '<p>No feedback yet.</p>'}${inbox.withheld ? '<p>Some feedback was withheld.</p>' : ''}${older}`);
+      inbox.withheld ? '' : '<p>No feedback yet.</p>'}${inbox.withheld ? '<p>Some feedback was withheld.</p>' : ''}${older}`);
   });
 
   const cards = '/mirrors/:project/:source/questions/:deliverable/:question';

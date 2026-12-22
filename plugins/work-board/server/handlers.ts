@@ -146,13 +146,20 @@ function displayName(value: string) {
   return /^[\p{L}\p{M}\p{N} _.-]+$/u.test(value) ? value : quote(value);
 }
 
-function messages(item: BoardItem, action: Action, actorName: string, ownerTitle?: string) {
+function relayQuestionExcerpt(text: string) {
+  if (text.length <= 2_048) return text;
+  const prefix = [...text.slice(0, 4_098)];
+  return prefix.length > 2_048 ? prefix.slice(0, 2_048).join("") + "…" : text;
+}
+
+function messages(item: BoardItem, action: Action, actorName: string, ownerTitle?: string, relay = false) {
   const actor = displayName(actorName);
   if (action.kind === "answer") {
     const { id, text } = openQuestion(item, action.questionId);
+    const displayed = relay ? relayQuestionExcerpt(text) : text;
     const board = "agent-kit board";
     return {
-      primary: `Board answer — ${item.deliverable}: ${quote(text)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}.`
+      primary: `Board answer — ${item.deliverable}: ${quote(displayed)} → ${actor}: ${action.other ? "Other: " : ""}${quote(action.text)}.`
         + (action.note ? ` Explanation: ${quote(action.note)}.` : "") + " Resume from here.\n"
         + `Reply on the board with ${board} ask ${item.deliverable} "..." --follow-up ${id} for a question back. `
         + "Pass the new question ID up for triage if it needs the owner. "
@@ -590,7 +597,7 @@ export async function receiveMirrorAnswer(link: MirrorLink, event: MirrorEvent, 
           const prepared = await prepare(daemon.paseo, cli, action);
           const { handle: _handle, ...recipient } = prepared.routes[0];
           const actor = event.authorityKind === "project_owner" ? "Project owner" : "Source holder";
-          plan = { ...recipient, message: messages(prepared.item, action, actor).primary };
+          plan = { ...recipient, message: messages(prepared.item, action, actor, undefined, true).primary };
           revision = item.updated_at;
         } catch {
           // The CLI will classify the current Board state and refuse an unverified recipient.

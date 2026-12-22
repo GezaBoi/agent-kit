@@ -63,7 +63,7 @@ async function setup(t: TestContext, backend: typeof backends[number]) {
   const push = await app.inject({ method: 'PUT', url: api, headers: bearer,
     payload: { board, machine: 'Fixture machine', revision: 0, routingVersion: 2, receiptVersion: 1, sourcePerson: viewer.id } });
   assert.equal(push.statusCode, 200);
-  const register = (handle: string) => store.addAccount(scope.org, viewer.id, viewer.id,
+  const register = (handle: string, person = viewer.id) => store.addAccount(scope.org, viewer.id, person,
     { type: 'fixture', instance: 'fixture-provider', handle, verified: false });
   const seedBoard = () => engine.transaction(true, db =>
     db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
@@ -211,5 +211,68 @@ for (const backend of backends) {
     assert.equal(pending.json().events[0].status, 'review_required');
     assert.doesNotMatch(pending.body, /sample\.person|deliverable-beta/);
     assert.deepEqual(authorize.json(), { authorized: false });
+  });
+
+  test(backend + ': unrelated account erasure cannot expose historical mirror, inbox or retry content', async t => {
+    const f = await setup(t, backend);
+    const source = { ...scope, source: f.source };
+    const contact = await f.store.createPerson(scope.org, f.viewer.id, 'Unrelated contact');
+    const suffix = '/events?receiptVersion=1&routingVersion=2&after=';
+    const events = (after: number) => f.app.inject({ url: f.api + suffix + after, headers: f.bearer });
+    const authorize = (sequence: number) => f.app.inject({ method: 'POST', url: f.api + '/events/' + sequence + '/authorize',
+      headers: f.bearer, payload: { receiptVersion: 1 } });
+    const ack = (sequence: number, claim: unknown) => f.app.inject({ method: 'PUT', url: f.api + '/events/' + sequence,
+      headers: f.bearer, payload: { receiptVersion: 1, claim } });
+    const hazardous = 'Contact (' + name + ').';
+    await f.store.mirrorEvents.submit(source, f.viewer.id, 'deliverable-beta', 'q-1', hazardous, null, true,
+      { comment: hazardous }, questionDisplayVersion(f.question));
+    const initial = (await events(0)).json().events[0];
+    assert.equal(initial.text, hazardous);
+    assert.equal((await ack(1, { kind: 'local', reference: initial.reference, binding: initial.binding,
+      receipt: 'a'.repeat(64), outcome: 'unconfirmed' })).statusCode, 200);
+    await f.store.mirrorEvents.resend(source, f.viewer.id, 1);
+    await f.store.mirrorEvents.submit(source, f.viewer.id, 'deliverable-beta', 'q-2', 'Keep the clean reply', null, true,
+      undefined, questionDisplayVersion(f.clean));
+    f.question.text = hazardous;
+    await f.seedBoard();
+    await f.engine.transaction(true, async db => {
+      await db.run('UPDATE mirror_sources SET machine = ? WHERE org = ? AND source = ?', hazardous, scope.org, f.source);
+      await db.run('UPDATE mirror_grants SET label = ? WHERE org = ? AND id = ?', hazardous, scope.org, f.grant.id);
+    });
+    await f.register(name, contact);
+    async function visible() {
+      const responses = await Promise.all([
+        f.app.inject({ url: f.api, headers: f.bearer }),
+        f.app.inject({ url: f.html, headers: f.cookie }),
+        f.app.inject({ url: '/mirrors', headers: f.cookie }),
+        f.app.inject({ url: '/mirrors/feedback', headers: f.cookie }),
+      ]);
+      for (const response of responses) {
+        assert.equal(response.statusCode, 200);
+        assert.doesNotMatch(response.body, /sample\.person/);
+      }
+      assert.match(responses[0].body, /Keep the clean question/);
+      assert.match(responses[3].body, /Keep the clean reply/);
+      const inbox = await f.store.mirrorEvents.inbox(scope.org, f.viewer.id);
+      assert.doesNotMatch(JSON.stringify(inbox), /sample\.person/);
+      assert.ok(inbox.entries.some(entry => entry.text === 'Keep the clean reply'));
+      const [retry] = (await events(1)).json().events;
+      assert.deepEqual(Object.keys(retry).sort(), ['org', 'project', 'reconcileOnly', 'reference', 'sequence', 'source', 'status']);
+      assert.equal(retry.status, 'review_required');
+      assert.deepEqual((await authorize(2)).json(), { authorized: false });
+      return retry;
+    }
+    const before = await visible();
+    await f.store.deletePerson(scope.org, f.viewer.id, contact);
+    assert.deepEqual(await f.store.listAccounts(scope.org, f.viewer.id, contact), []);
+    const after = await visible();
+    assert.deepEqual(after, before);
+    await assert.rejects(f.store.mirrorEvents.resend(source, f.viewer.id, 1), /question_closed|unsafe_board/);
+    assert.notEqual((await ack(3, { kind: 'server', reference: after.reference, status: 'review_required' })).statusCode, 200);
+    assert.equal((await ack(2, { kind: 'server', reference: after.reference, status: 'review_required' })).statusCode, 200);
+    const [neighbor] = (await events(2)).json().events;
+    assert.equal(neighbor.sequence, 3);
+    assert.equal(neighbor.text, 'Keep the clean reply');
+    assert.equal((await authorize(3)).json().authorized, true);
   });
 }

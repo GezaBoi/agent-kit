@@ -3,6 +3,7 @@
 - Pin Work Board server Decisions to the displayed question and its attachments, and record a bound receipt before advancing the source cursor.
 - Preserve uncertain deliveries through interrupts and daemon changes. Review and resubmit outstanding Decisions from older relay versions.
 - Withhold contact-bearing Work Board records and drafts from mirrors and requester inboxes.
+- Keep withheld history private through account erasure, and recover ordered Decisions after temporary fetch failures.
 - Require local approval for reserved actions, and send integration gate completion after candidate cleanup.
 
 # 0.9.26

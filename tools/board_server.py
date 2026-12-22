@@ -618,6 +618,8 @@ def _event_target(binding):
 def _read_event(directory, binding, cursor):
     status, content = _response(directory, binding, 'GET',
                                 f'{_event_target(binding)}?after={cursor}&routingVersion=2&receiptVersion=1')
+    if status in (408, 425, 429) or 500 <= status < 600:
+        raise MirrorRequestError('temporary answer delivery failure', 'offline')
     if status != 200 or len(content) > _LIMIT:
         raise ValueError('compatible answer delivery is unavailable')
     result = json.loads(content)
@@ -635,6 +637,9 @@ def _event_action(args, directory, path, binding):
             events = _read_event(directory, binding, cursor)
             for event in events:
                 board_relay.validate_offer(binding, event, cursor)
+        except MirrorRequestError as error:
+            print(json.dumps({'events': [], 'disconnected': True, 'retryable': error.reason == 'offline'}))
+            return
         except (ValueError, RecursionError):
             print('{"events":[],"disconnected":true}')
             return

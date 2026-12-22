@@ -167,6 +167,7 @@ const checkoutResult = z.object({
 const maxQueued = 32;
 const queueTimeout = { read: 10_000, write: 5_000 };
 const stdinLimit = 64 * 1024;
+const relayFrameLimit = 256 * 1024;
 
 function busy() {
   return new Error(boardBusyMessage);
@@ -428,19 +429,19 @@ export class BoardCli {
     const failure = "Could not write the bound Work Board delivery receipt.";
     async function readFrame<Schema extends z.ZodType>(schema: Schema) {
       const frame = await frames.next();
-      if (frame.done || Buffer.byteLength(frame.value) > stdinLimit) throw new Error(failure);
+      if (frame.done || Buffer.byteLength(frame.value) + 1 > relayFrameLimit) throw new Error(failure);
       return schema.parse(JSON.parse(frame.value));
     }
     try {
       const payload = JSON.stringify({ ...request, event }) + "\n";
-      if (Buffer.byteLength(payload) > stdinLimit) throw new Error(failure);
+      if (Buffer.byteLength(payload) > relayFrameLimit) throw new Error(failure);
       child.stdin.write(payload);
       const reservation = await readFrame(reserve);
       if (reservation.reserved) {
         const outcome = await send(reservation.recipient, reservation.messageId ?? undefined);
         child.stdin.end(JSON.stringify({ attempt: reservation.attempt, outcome }) + "\n");
         const result = await readFrame(z.object({ terminal: z.boolean() }));
-        if (!result.terminal) throw new Error("Work Board will recheck authority before replaying this message.");
+        if (!result.terminal) throw new Error("The Work Board delivery has no verified terminal receipt.");
       } else child.stdin.end();
       if (await exit !== 0) throw new Error(failure);
     } finally {

@@ -12,6 +12,10 @@ The fixture project is `org-alpha/project-beta`. Send a JSON object with `fixtur
 
 Run `npm test`, `npm run typecheck` and `npm run drift` in this directory. `npm run test:gate` runs the SQLite and PostgreSQL proof matrix and the SQLite-to-PostgreSQL transfer. It uses a disposable PostgreSQL container unless a dedicated fixture URL is supplied. Run the tests through the kit scheduler in a kit workspace.
 
+From the repository root, `agent-kit heavy container -- sh server/scripts/container-smoke.sh`
+builds the Docker and Cloudron packages, checks the tokenizer asset in both final
+images, and starts them with fixture services on a private container network.
+
 For a packaged server, follow the [self-hosting guide](self-hosting.md) or the [Cloudron guide](cloudron.md).
 
 The server is available from a Git checkout. GitHub source archives, kit release snapshots and synced projects omit `server/`.
@@ -88,7 +92,9 @@ and revision-matched published context.
 
 Paseo 0.21.6 and later can deduplicate an interrupted send using its saved durable
 message ID and identical payload. Each replay requires matching current
-authority, evidence and daemon capability. An interrupted legacy send, a daemon
+authority, evidence, link generation, receipt lineage and daemon capability.
+Long question text is excerpted in the agent message. The saved question and its
+evidence binding still use the full text. An interrupted legacy send, a daemon
 downgrade or a withdrawn grant leaves the attempt uncertain. **Send again** is a
 new authorized event with the same original answer and recipient. An uncertain
 earlier attempt may have reached the agent.
@@ -97,6 +103,9 @@ The server acknowledges the next event for each source and verifies its binding
 or ordered tombstone. Identical acknowledgement retries return the saved proof.
 The CLI checks that proof before advancing its local cursor. The proof carries
 event coordinates and a receipt binding without answer or message text.
+A conflicting local receipt keeps the observed send outcome in private state and
+prevents replay. A previously committed server proof can still be recovered in
+order. A temporary fetch failure retries from the same cursor on the open stream.
 
 Mirror views, answer forms and the requester inbox withhold historic records
 or rejected drafts containing contact details. Contact accounts are stored in the
@@ -104,6 +113,9 @@ person registry. Work Board routing uses person IDs and displays validated names
 after access checks. The CLI and server use the same contact token grammar for
 new content, and the server also checks registered handles before projecting
 records and authorizing delivery.
+Person erasure removes matching historic mirror and inbox content while the
+registry still has the account handles. Ordered Decision proofs and the safe
+coordinates of withdrawn or review-required events remain available.
 
 ## Share mock-ups and collect feedback
 
