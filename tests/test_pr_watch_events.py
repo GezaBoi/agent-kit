@@ -115,6 +115,36 @@ class EventWatchTests(unittest.TestCase):
                 return data
         self.fail(f'Watch did not finish: {data["state"]}')
 
+    @contextmanager
+    def watch_registrations(self, env):
+        launch = watch.launch_watch
+
+        def join(process):
+            try:
+                status = process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                raise
+            self.assertEqual(status, 0)
+
+        with contextlib.ExitStack() as children:
+            def track(*args, **kwargs):
+                process = launch(*args, **kwargs)
+                children.callback(join, process)
+                return process
+
+            def register(*args):
+                # Run the registration entry point here so this test owns the child process.
+                stdout = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', [str(TOOL), *args]), \
+                        patch.object(watch, 'launch_watch', side_effect=track), contextlib.redirect_stdout(stdout):
+                    self.assertEqual(watch.main(), 0)
+                return stdout.getvalue()
+
+            yield register
+
     def test_agent_defaults_and_read_only_recovery_in_all_provider_modes(self):
         for mode, provider, connector in [
             ('Claude-only', 'claude', False), ('Codex-only', 'codex', True), ('mixed', 'paseo', True),
@@ -123,26 +153,26 @@ class EventWatchTests(unittest.TestCase):
                 caller = 'agent-' + provider
                 env = self.setup_fixture(directory, caller, provider, connector)
                 args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s', '--no-post')
-                result = self.cli(env, *args)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                command = next(line for line in result.stdout.splitlines()
-                               if line.startswith('Recovery: agent-kit pr-watch --recover '))
-                identifier = command.split()[-1]
-                self.finished(env, identifier)
-                saved = Path(env['SEND_LOG']).read_text().splitlines()
-                sends = [json.loads(line) for line in saved]
-                self.assertTrue(all(target == identity == caller and flags == ['--no-wait', '--behavior', 'queue']
-                                    for target, _, identity, flags in sends))
-                self.assertEqual(len(sends), 3)
-                again = self.cli(env, *args)
-                self.assertIn(identifier, again.stdout)
-                snapshot = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--snapshot', '--head', HEAD)
-                self.assertEqual(snapshot.returncode, 0, snapshot.stderr)
-                data = json.loads(snapshot.stdout)
-                self.assertEqual(data['head'], HEAD)
-                self.assertEqual(data['threads'], {'right': True})
-                self.assertEqual(set(data['reviews']), {'42'})
-                self.assertEqual(data['codex'], 'clean' if connector else None)
+                with self.watch_registrations(env) as register:
+                    result = register(*args)
+                    command = next(line for line in result.splitlines()
+                                   if line.startswith('Recovery: agent-kit pr-watch --recover '))
+                    identifier = command.split()[-1]
+                    self.finished(env, identifier)
+                    saved = Path(env['SEND_LOG']).read_text().splitlines()
+                    sends = [json.loads(line) for line in saved]
+                    self.assertTrue(all(target == identity == caller and flags == ['--no-wait', '--behavior', 'queue']
+                                        for target, _, identity, flags in sends))
+                    self.assertEqual(len(sends), 3)
+                    again = register(*args)
+                    self.assertIn(identifier, again)
+                    snapshot = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--snapshot', '--head', HEAD)
+                    self.assertEqual(snapshot.returncode, 0, snapshot.stderr)
+                    data = json.loads(snapshot.stdout)
+                    self.assertEqual(data['head'], HEAD)
+                    self.assertEqual(data['threads'], {'right': True})
+                    self.assertEqual(set(data['reviews']), {'42'})
+                    self.assertEqual(data['codex'], 'clean' if connector else None)
                 self.assertEqual(Path(env['SEND_LOG']).read_text().splitlines(), saved)
 
     def test_foreground_override_returns_a_report(self):

@@ -1400,6 +1400,15 @@ test("Queue puts linked owner decisions first and separates questions being chec
   f.cli(f.repo, "ask", "work", "Do we still need this?", "--id", "q-check", "--by", "reviewer");
   f.cli(f.repo, "with-owner", "work", "q-check");
   f.cli(f.repo, "waiting", "work", "--reason", "Decide rollout timing", "--question", "q-rollout");
+  // The detached check must finish the fixture's offline Paseo lookup.
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const { item } = await f.rpc(boardShowRpc, f.target);
+    if (["q-rate", "q-check"].every((id) =>
+      item.questions.find((question) => question.id === id)?.agent_check?.state === "no_agent")) break;
+    assert.ok(Date.now() < deadline, "Expected both conflicting questions to reach no_agent");
+    await delay(25);
+  }
   const { repositories, workspaces } = await f.rpc(boardListRpc, { scope: { kind: "global" } });
   const repo = repositories.find(({ repository_key }) => repository_key === f.target.repositoryKey)!;
   const [item] = repo.items;
