@@ -8,12 +8,14 @@ import { resolveScope, verifiedWorkspaceCheckout } from "./scope";
 
 type Timeline = ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>["timeline"];
 type TimelinePage = Awaited<ReturnType<Timeline["refetch"]>>;
+type Cursor = NonNullable<TimelinePage["startCursor"]>;
 type History = {
   epoch?: string;
   seen: Set<string>;
-  before?: NonNullable<TimelinePage["startCursor"]>;
+  before?: Cursor;
+  through?: Cursor;
 };
-const olderPagesPerTurn = 2;
+const extraPagesPerTurn = 2;
 const rememberedChats = 64;
 
 async function walkthroughSelection(timeline: Timeline, turnId: string) {
@@ -34,54 +36,90 @@ function verifiedPage(page: TimelinePage) {
   return page;
 }
 
-function rememberRows(page: TimelinePage, seen: Set<string>, automatic: boolean) {
+function rememberRows(page: TimelinePage, seen: Set<string>) {
   for (const { item } of page.entries) {
     if (item.type !== "plugin" || item.pluginId !== "work-board") continue;
     seen.add(item.id);
-    if (automatic && item.id.startsWith("walkthrough/") && item.kind === questionTimelineKind && item.version === questionTimelineVersion) {
+    if (item.id.startsWith("walkthrough/") && item.kind === questionTimelineKind && item.version === questionTimelineVersion) {
       const ref = questionTimelineRef.safeParse(item.data);
       if (ref.success) seen.add(questionPlacementId(ref.data));
     }
   }
 }
 
-export async function publishQuestions(timeline: Timeline, rows: ReturnType<typeof timelineQuestions>, history?: History) {
+const pageOptions = { projection: "projected", limit: 100 } as const;
+
+function hasInterveningRows(tail: TimelinePage, through: Cursor | undefined) {
+  return Boolean(tail.startCursor && through && tail.startCursor.seq > through.seq + 1);
+}
+
+async function reconcileHistory(timeline: Timeline, tail: TimelinePage, history: History, rows: ReturnType<typeof timelineQuestions>) {
+  // An old chat can have gaps both before the first tail and between recent tails.
+  // Keep the cursors so ordinary turns share the work and preserve first placement.
+  for (let pages = 0; pages < extraPagesPerTurn && rows.some(({ id }) => !history.seen.has(id)); pages++) {
+    const forward = hasInterveningRows(tail, history.through);
+    const cursor = forward ? history.through : history.before;
+    if (!cursor) break;
+    const page = verifiedPage(await timeline.refetch({ ...pageOptions, direction: forward ? "after" : "before", cursor }));
+    const next = forward ? page.endCursor : page.startCursor;
+    if (page.epoch !== cursor.epoch || (forward ? !next || next.seq <= cursor.seq : next && next.seq >= cursor.seq)) {
+      history.epoch = undefined;
+      throw new Error("Work Board timeline history changed during reconciliation.");
+    }
+    rememberRows(page, history.seen);
+    if (forward) history.through = next ?? undefined;
+    else history.before = page.hasOlder ? next ?? undefined : undefined;
+  }
+  if (hasInterveningRows(tail, history.through)) return false;
+  if (tail.endCursor && (!history.through || tail.endCursor.seq > history.through.seq)) history.through = tail.endCursor;
+  return !history.before;
+}
+
+export async function publishQuestions(timeline: Timeline, rows: ReturnType<typeof timelineQuestions>,
+  history: History = { seen: new Set<string>() }, placement: "automatic" | "walkthrough" = "automatic") {
   if (!rows.length || typeof timeline?.append !== "function") return;
-  const options = { projection: "projected", limit: 100 } as const;
-  const tail = verifiedPage(await timeline.refetch({ ...options, direction: "tail" }));
-  const seen = history?.seen ?? new Set<string>();
-  if (history && history.epoch !== tail.epoch) {
+  const tail = verifiedPage(await timeline.refetch({ ...pageOptions, direction: "tail" }));
+  if (history.epoch !== tail.epoch) {
     history.epoch = tail.epoch;
     history.before = tail.hasOlder ? tail.startCursor ?? undefined : undefined;
-    seen.clear();
+    history.through = tail.endCursor ?? undefined;
+    history.seen.clear();
   }
-  rememberRows(tail, seen, Boolean(history));
-  if (history) {
-    // Keep an automatic card at its first placement. Resume the initial scan on
-    // a later turn if this chat has more older pages than the per-turn budget.
-    for (let pages = 0; history.before && pages < olderPagesPerTurn && rows.some(({ id }) => !seen.has(id)); pages++) {
-      const cursor = history.before;
-      const page = verifiedPage(await timeline.refetch({ ...options, direction: "before", cursor }));
-      if (page.epoch !== cursor.epoch || (page.startCursor && page.startCursor.seq >= cursor.seq)) {
-        history.epoch = undefined;
-        throw new Error("Work Board timeline history changed during reconciliation.");
-      }
-      rememberRows(page, seen, true);
-      history.before = page.hasOlder ? page.startCursor ?? undefined : undefined;
-    }
-    if (history.before) return;
-  }
+  rememberRows(tail, history.seen);
+  if (placement === "automatic" && !await reconcileHistory(timeline, tail, history, rows)) return;
   // An explicit card belongs to this turn. Paseo also uses its stable ID to
   // replace a replay of the same row, even when it has left the recent page.
   for (const row of rows) {
-    if (seen.has(row.id)) continue;
-    await timeline.append({ type: "plugin", kind: questionTimelineKind, version: questionTimelineVersion, ...row });
-    seen.add(row.id);
+    if (history.seen.has(row.id)) continue;
+    const appended = await timeline.append({ type: "plugin", kind: questionTimelineKind, version: questionTimelineVersion, ...row });
+    if (appended.epoch !== history.epoch) {
+      history.epoch = undefined;
+      return;
+    }
+    history.seen.add(row.id);
+    if (placement === "walkthrough") history.seen.add(questionPlacementId(row.data));
   }
 }
 
 export function registerQuestionTimeline(server: PluginServerContext) {
   const histories = new Map<string, History>();
+  const publications = new Map<string, Promise<void>>();
+  function publish(agentId: string, timeline: Timeline, rows: ReturnType<typeof timelineQuestions>, placement: "automatic" | "walkthrough") {
+    if (!rows.length) return;
+    const pending = publications.get(agentId) ?? Promise.resolve();
+    const write = pending.catch(() => {}).then(async () => {
+      const history = histories.get(agentId) ?? { seen: new Set<string>() };
+      histories.delete(agentId);
+      histories.set(agentId, history);
+      if (histories.size > rememberedChats) histories.delete(histories.keys().next().value!);
+      await publishQuestions(timeline, rows, history, placement);
+    }).finally(() => {
+      if (publications.get(agentId) === write) publications.delete(agentId);
+    });
+    publications.set(agentId, write);
+    return write;
+  }
+
   return server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     if (!agent.workspaceId || agent.background) return;
     try {
@@ -101,19 +139,13 @@ export function registerQuestionTimeline(server: PluginServerContext) {
           && isOrchestratorRole(verified.agent.labels.role)) {
           const selection = await walkthroughSelection(handle.timeline, turnId);
           if (selection !== undefined) {
-            if (selection) await publishQuestions(handle.timeline,
-              walkthroughQuestion(board.items, board.repository_key, selection.deliverable, selection.questionId, turnId));
+            if (selection) await publish(agent.id, handle.timeline,
+              walkthroughQuestion(board.items, board.repository_key, selection.deliverable, selection.questionId, turnId), "walkthrough");
             return;
           }
         }
       }
-      const rows = timelineQuestions(board.items, board.repository_key, agent.id);
-      if (!rows.length) return;
-      const history = histories.get(agent.id) ?? { seen: new Set<string>() };
-      histories.delete(agent.id);
-      histories.set(agent.id, history);
-      if (histories.size > rememberedChats) histories.delete(histories.keys().next().value!);
-      await publishQuestions(handle.timeline, rows, history);
+      await publish(agent.id, handle.timeline, timelineQuestions(board.items, board.repository_key, agent.id), "automatic");
     } catch (error) {
       console.warn("Could not reconcile Work Board timeline questions.", error);
     }

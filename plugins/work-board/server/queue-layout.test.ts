@@ -177,7 +177,7 @@ test("answering in Queue or an older timeline card updates every copy from the s
     const root = TimelineQuestionContent({
       host: { id: "host" }, agentId: "orchestrator", orchestrator: true, workspaceId: "workspace", online: true,
       item: { id, data: ref }, board: current.getCurrentResult(),
-    } as Parameters<typeof TimelineQuestionContent>[0]);
+    } as unknown as Parameters<typeof TimelineQuestionContent>[0]);
     return root!.props.children.props.children[0].props;
   }
   const copies = ["automatic/work", "walkthrough/first", "walkthrough/second"];
