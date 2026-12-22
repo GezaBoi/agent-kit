@@ -19,7 +19,7 @@ from . import board_lint, board_outside, board_question_check, board_reminder_wo
 from . import board_dependencies, board_export, board_goal_review, board_question_context, board_server, board_server_answer, board_workers
 from . import board_store as store
 from .agent_liveness import paseo_json
-from . import design_enrollment, reserved_actions
+from . import design_enrollment, notifications, reserved_actions
 from .cli import ArgumentParser
 
 KINDS = ('acceptance', 'slice', 'finding')
@@ -604,7 +604,12 @@ def ask_from_cli(item, args, stamp, by):
 def question_context(item, args, stamp, by):
     question = find(item['questions'], args.question_id, 'question')
     if not by or agent_id(store.text(question.get('asked_by'))) != by:
-        raise ValueError('only the asking agent can publish this question context')
+        if not args.context_orchestrator:
+            raise ValueError('context requires the asking agent or a verified local project Orchestrator with --if-updated-at')
+        projected = store.project_item(item, args.project_repository, datetime.fromisoformat(stamp), args.viewer)
+        if (item['status'] == 'done' or question.get('intent') == 'input'
+                or not any(row['id'] == question['id'] for row in store.active_owner_questions(projected))):
+            raise ValueError('an Orchestrator can publish context only for an active owner question')
     board_question_context.publish(question, args.context_input, stamp, args.actor_identity)
     return 'Published context on '+question['id'], {'question': question}
 
@@ -1341,6 +1346,7 @@ def parser():
     context = mutation('question-context', question_context)
     context.description = 'Publish updated question context from JSON on standard input.'
     context.add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
+    context.add_argument('--if-updated-at', help='require the current item revision for Orchestrator publication')
     for verb in ('seen', 'with-owner'):
         mutation(verb, triage_question).add_argument('question_id', type=question_reference, metavar='QUESTION_ID')
     discussion = mutation('discuss', discuss)
@@ -1853,6 +1859,10 @@ def deliverable_moved(before, item, note, by, verb):
 
 def guard_workflow_question(data, item, args):
     target = args.question_id if args.verb in ('resolve', 'withdraw') else getattr(args, 'supersedes', None)
+    if args.verb == 'question-context' and args.context_orchestrator:
+        question = find(item['questions'], args.question_id, 'question')
+        if agent_id(store.text(question.get('asked_by'))) != args.actor_identity['id']:
+            target = args.question_id
     if args.verb == 'waiting' and args.waiting_on:
         target = args.question
     if args.verb == 'outside-answer':
@@ -1879,6 +1889,18 @@ def question_routing(args, directory, repository_key):
     recipient, authority = board_server.decision_route(directory, repository_key, args.to)
     return {**routing, 'decision_recipient_identity': {'kind': 'person', 'id': recipient},
             'decision_authority': authority}
+
+
+def is_local_context_orchestrator(identity, repo):
+    if not identity or identity['kind'] != 'agent' or os.environ.get('PASEO_HOST'):
+        return False
+    identifier = identity['id']
+    record = board_reminders.inspect_local(identifier)
+    if not record or notifications.archived(record) or record.get('background'):
+        return False
+    labels = board_reminders.local_agent_labels(identifier) or {}
+    return (store.text(labels.get('role')).casefold() in board_reminders.ORCHESTRATORS
+            and board_reminders.in_repository(record.get('cwd'), repo))
 
 
 def mutate(args, directory, root, common, repo):
@@ -1909,6 +1931,8 @@ def mutate(args, directory, root, common, repo):
     date = getattr(args, 'not_before', None)
     args.schedule = store.not_before_fields(date, root, common) if date is not None else {}
     by, owner, role, label = actor_context(args)
+    if args.verb == 'question-context':
+        args.context_orchestrator = bool(args.if_updated_at and is_local_context_orchestrator(args.actor_identity, repo))
     deliverable = args.deliverable or label
     if not deliverable:
         raise ValueError('provide a deliverable slug or run from an agent with a deliverable label')
