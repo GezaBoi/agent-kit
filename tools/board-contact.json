@@ -10,5 +10,29 @@
     "(?<![A-Za-z0-9_-])(?:\\+[0-9](?:[ ().-]*[0-9]){6,14}|(?:\\([0-9]{3}\\)|[0-9]{3})[ .-]?[0-9]{3}[ .-]?[0-9]{4})(?![A-Za-z0-9_-])"
   ],
   "contactKey": "^(?:accounts?|linked[_-]?accounts?|contact[_-]?handles?|handles?|email|phone)$",
-  "joiners": ".-"
+  "credential": "akm_[A-Za-z0-9_-]{43}",
+  "grammar": {
+    "wordCategories": "LMN",
+    "wordCharacters": "_",
+    "edgeCategories": "PS",
+    "joiners": ".-",
+    "wordRun": "w+(?:jw+)*",
+    "isolatedEdges": "(?<![wpj])[pj]+(?![wpj])",
+    "edge": "[pj]",
+    "boundaryWidth": 2,
+    "leftJoin": "(?:w|wj)$",
+    "rightJoin": "^(?:w|jw)"
+  },
+  "modes": {
+    "contact": {"form": "NFKC", "code": true, "boundary": "pattern"},
+    "key": {"form": "NFKC", "boundary": "key"},
+    "legacyKey": {"form": "NFC", "equivalents": {"ſ": "s"}, "boundary": "key"},
+    "known": {"form": "NFKC", "fold": true, "boundary": "token"},
+    "knownProse": {"form": "NFKC", "fold": true, "code": true, "boundary": "token"},
+    "importLegacy": {"form": "NFC", "fold": true, "boundary": "substring"},
+    "legacyLabel": {"form": "NFC", "fold": true, "boundary": "exact"},
+    "erasedLegacy": {"form": "NFC", "fold": true, "original": true, "boundary": "token"},
+    "erasedModern": {"form": "NFKC", "fold": true, "boundary": "token"}
+  },
+  "erasureBudget": {"perValue": 4096, "operations": 65536, "bytes": 8388608, "valueBytes": 131072}
 }

@@ -122,6 +122,79 @@ const coordinateFields = new Set(['question_id', 'source_person', 'authority_per
   'question_version', 'displayed_version', 'questionRevision', 'message_ref', 'attachment_hash', 'retry_of']);
 const identityTypes = new Set(['PersonIdentity', 'AgentIdentity', 'ProjectRef', 'DeliveryReceipt']);
 const definitionName = (shape?: Shape) => shape?.$ref?.split('/').at(-1) ?? '';
+const cleanupText = new Set(['answered_by', 'approved_by', 'body', 'by', 'comment', 'completed_by', 'description',
+  'flagged_by', 'for', 'goal', 'headline', 'label', 'message', 'name', 'next', 'note', 'owner', 'person',
+  'project_owner', 'raw', 'reason', 'recorded_by', 'review', 'summary', 'text', 'title']);
+const cleanupLists = new Set(['choices', 'owner_aliases']);
+const actorLabels = new Set(['answered_by', 'approved_by', 'by', 'completed_by', 'flagged_by', 'for', 'owner',
+  'person', 'project_owner', 'recorded_by']);
+const uuid = /^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$(?![\s\S])/u;
+const routeId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$(?![\s\S])/u;
+
+function actorId(value: string, parent: JsonObject, key: string): boolean {
+  if (!actorLabels.has(key)) return false;
+  if (uuid.test(value)) return true;
+  let display = false;
+  for (const reference of [parent[key + '_identity'], parent.recipient_identity,
+    parent.recorded_by, parent.answered_by, parent.lease]) {
+    let ref = reference;
+    while (object(ref)) {
+      if ((ref.kind === 'agent' || ref.kind === 'person') && ref.id === value) return true;
+      if (ref.holder === value) return true;
+      if (ref.name === value || ref.raw === value) display = true;
+      ref = ref.on_behalf_of;
+    }
+  }
+  return routeId.test(value) && !display;
+}
+
+export function cleanupField(board: JsonObject, path: number[], order: WeakMap<JsonObject, string[]>):
+  'display' | 'coordinate' | 'unsupported' {
+  let node: Json = board;
+  let shape: Shape | undefined = { $ref: '#/$defs/StoredBoard' };
+  let fieldName: string | undefined;
+  let extension = false;
+  for (const [offset, index] of path.entries()) {
+    const expanded = shapes(shape);
+    if (Array.isArray(node)) {
+      const child: Json = node[index];
+      if (offset === path.length - 1) return typeof child === 'string' &&
+        (extension || (fieldName !== undefined && cleanupLists.has(fieldName))) ? 'display' : 'unsupported';
+      node = child;
+      shape = expanded.find(member => member.items)?.items;
+    } else if (object(node)) {
+      let keys = order.get(node);
+      if (!keys) {
+        keys = Object.keys(node).sort();
+        order.set(node, keys);
+      }
+      const key: string = keys[index];
+      const child: Json = node[key];
+      if (offset === 0) {
+        if (!['items', 'goals', 'repository', 'ext'].includes(key) ||
+            (path.length <= 2 && (key === 'items' || key === 'goals'))) return 'unsupported';
+        extension = key === 'ext';
+      }
+      if (!extension && ['origin', 'project_ref'].includes(key)) return 'coordinate';
+      if (offset === path.length - 1) {
+        if (typeof child !== 'string') return 'unsupported';
+        if (extension) return 'display';
+        if (['id', 'asked_by', 'agent', 'agentId', 'workspaceId', 'cwd', 'worktree'].includes(key) ||
+            actorId(child, node, key)) return 'coordinate';
+        const declared = field(expanded, key).fixed;
+        // Historical receipts carry a readable message alongside the declared recipient fields.
+        const receiptMessage = key === 'message' && definitionName(shape) === 'DeliveryRecipient';
+        return (declared || receiptMessage) && cleanupText.has(key) ? 'display' : 'unsupported';
+      }
+      node = child;
+      shape = field(expanded, key).child;
+      fieldName = key;
+    } else {
+      return 'unsupported';
+    }
+  }
+  return 'unsupported';
+}
 
 export function projectErased(value: Json, policy: ErasureText, definition = 'StoredBoard', preserveIncomplete = false,
   positionMatched?: (path: number[]) => void) {
@@ -184,24 +257,13 @@ export function projectErased(value: Json, policy: ErasureText, definition = 'St
   return { value: projected, matches, incomplete: unfinished > 0, removedKey };
 }
 
-export function foldLabel(value: string): string {
-  return value.normalize('NFC').toLowerCase();
-}
-
 // Imported historical sources keep their existing registry contract. Mirror
 // routes use the token-aware, schema-position-aware projection above.
-const registryAccountField = /^(?:accounts?|linked[_-]?accounts?|contact[_-]?handles?|handles?|email|phone)$/iu;
-
-export function hasHandle(value: string, handles: ReadonlySet<string>): boolean {
-  const folded = foldLabel(value);
-  return [...handles].some(handle => folded.includes(foldLabel(handle)));
-}
-
 export function unsafeField(value: unknown, handles: ReadonlySet<string>, inExtension = false): boolean {
-  if (typeof value === 'string') return hasHandle(value, handles);
+  if (typeof value === 'string') return hasContactToken(value, handles, 'importLegacy');
   if (Array.isArray(value)) return value.some(child => unsafeField(child, handles, inExtension));
   if (value === null || typeof value !== 'object') return false;
   return Object.entries(value).some(([key, child]) =>
-    nonSecret.test(key) || registryAccountField.test(key) || hasHandle(key, handles) ||
+    nonSecret.test(key) || contactKeyName(key, 'legacyKey') || hasContactToken(key, handles, 'importLegacy') ||
     (inExtension && extensionSecret.test(key)) || unsafeField(child, handles, inExtension || key === 'ext'));
 }

@@ -1,4 +1,4 @@
-import { unsafeText } from './board-contact.ts';
+import { containsMirrorSecret, unsafeText } from './board-contact.ts';
 import { organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { erasureText } from './erasure-text.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -8,7 +8,6 @@ import type { Engine, Sql } from './sql.ts';
 
 const slug = /^[a-z0-9][a-z0-9_-]{0,99}$/;
 const secretPattern = /^akm_[A-Za-z0-9_-]{43}$/;
-export const containsMirrorSecret = /akm_[A-Za-z0-9_-]{43}/;
 const digest = (secret: string) => createHash('sha256').update(secret).digest('hex');
 
 export async function requireMirrorOwner(db: Sql, org: string, person: string) {
@@ -69,7 +68,7 @@ export class MirrorGrants {
   }
 
   issue(org: string, owner: string, label: unknown, projects: unknown, receiveAnswers = false) {
-    if (typeof label !== 'string' || !label.trim() || label.trim().length > 100 || /[\p{Cc}]/u.test(label) || containsMirrorSecret.test(label) ||
+    if (typeof label !== 'string' || !label.trim() || label.trim().length > 100 || /[\p{Cc}]/u.test(label) || containsMirrorSecret(label) ||
         !Array.isArray(projects) || !projects.length || projects.length > 100 ||
         projects.some(project => typeof project !== 'string' || !slug.test(project))) {
       throw new StoreError('invalid_grant');

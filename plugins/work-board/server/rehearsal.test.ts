@@ -3,13 +3,14 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
 import type { PluginAgentCommandContext, PluginClientContext, PluginOpenScreenInput, PluginScreenProps, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -3491,6 +3492,7 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     let streams = 0;
     let readyForTransient = false;
     let readyForDistinct = false;
+    let readyAfterCleanup = false;
     let firstProofReads = 0;
     let refusedRecipient = false;
     let settled = false;
@@ -3499,7 +3501,17 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     const mirror = createServer(async (req, res) => {
       const url = new URL(req.url!, "http://127.0.0.1");
       const respond = (value: unknown) => res.setHeader("Content-Type", "application/json").end(JSON.stringify(value));
-      if (url.pathname === "/mirror-events/stream" && req.method === "POST") {
+      if (url.pathname.endsWith("/erasure-status") && req.method === "GET") {
+        respond({ erasureRevision: 1 });
+      } else if (url.pathname.endsWith("/erasure-check") && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const raw = Buffer.concat(chunks).toString();
+        const request = JSON.parse(raw);
+        const position = Object.keys(request.board).sort().indexOf("ext");
+        respond({ org, project, source, version: 1, nonce: request.nonce, generation: request.generation,
+          contentRevision: digest(raw), erasureRevision: 1, machine: false, positions: [[position, 0, 0]] });
+      } else if (url.pathname === "/mirror-events/stream" && req.method === "POST") {
         req.resume();
         streams++;
         res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": connected\n\n");
@@ -3519,7 +3531,8 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
         }
         if (after === 4 && !readyForTransient) settled = true;
         const selected = events.filter(event => Number(event.sequence) > after &&
-          (readyForTransient || event.sequence !== 5) && (readyForDistinct || Number(event.sequence) < 6));
+          (readyForTransient || event.sequence !== 5) && (readyForDistinct || Number(event.sequence) < 6) &&
+          (readyAfterCleanup || Number(event.sequence) < 7));
         respond({ events: compatible ? selected.slice(0, 1).map(event => {
           const proof = proofs.get(Number(event.sequence));
           return proof ? { org, project, source, sequence: event.sequence, reference: event.reference,
@@ -3618,7 +3631,8 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     }
     const state = JSON.parse(await readFile(storedPath, "utf8"));
     const answers = new Map(state.items.work.questions.map((q: { id: string; answer: unknown }) => [q.id, q.answer]));
-    assert.ok(raced && completed === 4 && settled, "registered sync advanced past the large Decision");
+    assert.ok(raced && completed === 4 && settled, "registered sync advanced past the large Decision " +
+      JSON.stringify({ raced, completed, settled, streams, cursor: JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor }));
     assert.equal(answers.get("stale"), null, "must reject a Decision for superseded displayed context");
     assert.equal((answers.get("clean") as { text: string }).text, "Proceed");
     assert.equal((answers.get("large") as { text: string }).text, "Proceed");
@@ -3646,6 +3660,27 @@ for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "c
     }
     const sentBeforeDistinct = f.messages.length;
     readyForDistinct = true;
+    wake();
+    for (let attempt = 0; attempt < 450; attempt++) {
+      if (JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === 6) break;
+      await delay(50);
+    }
+    assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 6);
+    const beforeCleanup = JSON.parse(await readFile(storedPath, "utf8"));
+    const contacts = JSON.parse(await readFile(join(kit, "schemas", "fixtures", "work-board-contact.json"), "utf8"));
+    const enriched = { ...beforeCleanup, ext: { "x-fixture": { text: contacts.entryPoints.extensionLabel } } };
+    const cleanupPath = storedPath + ".cleanup";
+    await writeFile(cleanupPath, JSON.stringify(enriched), { mode: 0o600 });
+    await rename(cleanupPath, storedPath);
+    const cleanup = await promisify(execFile)(join(kit, "agent-kit"), ["board", "server", "cleanup", "--json"], {
+      cwd: f.repo, encoding: "utf8", timeout: 15_000, env: { ...process.env, PASEO_AGENT_ID: "" },
+    });
+    assert.deepEqual(JSON.parse(cleanup.stdout), { redacted: 1, pending: false });
+    const cleaned = JSON.parse(await readFile(storedPath, "utf8"));
+    assert.equal(cleaned.ext["x-fixture"].text, "deleted person");
+    assert.equal(JSON.stringify(cleaned._relay_receipts), JSON.stringify(beforeCleanup._relay_receipts));
+    assert.deepEqual(cleaned.items.work.delivery_receipts, beforeCleanup.items.work.delivery_receipts);
+    readyAfterCleanup = true;
     wake();
     for (let attempt = 0; attempt < 450; attempt++) {
       if (JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === 8) break;

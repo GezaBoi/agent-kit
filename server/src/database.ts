@@ -12,7 +12,8 @@ import { AuthStore } from './auth-store.ts';
 import { openEngine } from './sql.ts';
 import type { DatabaseConfig, Engine, Sql } from './sql.ts';
 import { BoardConflict, compose, decompose, mergeShapes } from './board.ts';
-import { foldLabel, isBoard, normalize, object, projectErased, unsafeField } from './contract.ts';
+import { isBoard, normalize, object, projectErased, unsafeField } from './contract.ts';
+import { normalizeContact } from './board-contact.ts';
 import { erasureText, labelDigest } from './erasure-text.ts';
 import type { ErasureText } from './erasure-text.ts';
 import type { JsonObject } from './contract.ts';
@@ -244,10 +245,10 @@ export class BoardStore {
       UNION SELECT person, handle FROM accounts WHERE org = ? AND verified = 1
       UNION SELECT person, NULL FROM erased_labels WHERE org = ? AND digest = ?
     `, org, org, org, org, this.#labelDigest(org, label));
-    const folded = foldLabel(label);
+    const folded = normalizeContact(label, 'legacyLabel');
     const canonical = new Map<string, Person>();
     for (const row of rows) {
-      if (row.label !== null && foldLabel(String(row.label)) !== folded) continue;
+      if (row.label !== null && normalizeContact(String(row.label), 'legacyLabel') !== folded) continue;
       const person = await this.#canonical(db, org, String(row.id));
       if (person) canonical.set(person.id, person);
     }

@@ -1,10 +1,12 @@
 """Owner-invoked Work Board erasure cleanup."""
 
 from contextlib import ExitStack
+from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,12 +15,16 @@ from . import board_export, board_relay as relay, board_server as server, board_
 _MEDIA = 'application/vnd.agent-kit.erasure-check+json'
 _REDACTED = 'deleted person'
 _TEXT_FIELDS = {
-    'agent', 'answered_by', 'approved_by', 'asked_by', 'body', 'by', 'comment', 'completed_by', 'description',
-    'for', 'goal', 'headline', 'label', 'message', 'name', 'next', 'note', 'owner', 'person',
+    'answered_by', 'approved_by', 'body', 'by', 'comment', 'completed_by', 'description',
+    'flagged_by', 'for', 'goal', 'headline', 'label', 'message', 'name', 'next', 'note', 'owner', 'person',
     'project_owner', 'raw', 'reason', 'recorded_by', 'review', 'summary', 'text', 'title',
 }
 _TEXT_LISTS = {'choices', 'owner_aliases'}
 _ROOTS = {'items', 'goals', 'repository', 'ext'}
+_ACTOR_LABELS = {'answered_by', 'approved_by', 'by', 'completed_by', 'flagged_by', 'for', 'owner',
+                 'person', 'project_owner', 'recorded_by'}
+_UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I | re.ASCII)
+_QUESTION_PROOF_FIELDS = {'answer', 'choice_details', 'choices', 'context', 'headline', 'preview', 'text'}
 
 
 def _export_input(board, binding):
@@ -80,39 +86,100 @@ def _field(board, position, order):
     return tuple(path), parent, key, value
 
 
+@cache
+def _definitions():
+    schema = Path(__file__).resolve().parents[1] / 'schemas' / 'work-board.schema.json'
+    return json.loads(schema.read_text(encoding='utf-8'))['$defs']
+
+
+def _shapes(shape):
+    if not shape:
+        return
+    if '$ref' in shape:
+        yield from _shapes(_definitions()[shape['$ref'].split('/')[-1]])
+        return
+    yield shape
+    for form in ('anyOf', 'oneOf', 'allOf'):
+        for member in shape.get(form, ()):
+            yield from _shapes(member)
+
+
+def _actor_id(value, parent, key):
+    if key not in _ACTOR_LABELS:
+        return False
+    if _UUID.fullmatch(value):
+        return True
+    display = False
+    for ref in (parent.get(key + '_identity'), parent.get('recipient_identity'), parent.get('recorded_by'),
+                parent.get('answered_by'), parent.get('lease')):
+        while isinstance(ref, dict):
+            if (ref.get('kind') in ('agent', 'person') and ref.get('id') == value) or ref.get('holder') == value:
+                return True
+            if ref.get('name') == value or ref.get('raw') == value:
+                display = True
+            ref = ref.get('on_behalf_of')
+    return bool(store.AGENT_ID.fullmatch(value)) and not display
+
+
+def _display_field(path, parent, value):
+    if path[0] == 'ext':
+        return True
+    if (path[0] in ('items', 'goals') and len(path) < 3) or {'origin', 'project_ref'}.intersection(path):
+        return False
+    shape = {'$ref': '#/$defs/StoredBoard'}
+    for offset, key in enumerate(path):
+        shapes = tuple(_shapes(shape))
+        if type(key) is int:
+            if offset == len(path) - 1:
+                return path[offset - 1] in _TEXT_LISTS
+            shape = next((entry['items'] for entry in shapes if 'items' in entry), None)
+            continue
+        props = next((entry['properties'] for entry in shapes if key in entry.get('properties', {})), None)
+        if offset == len(path) - 1:
+            message = key == 'message' and (shape or {}).get('$ref') == '#/$defs/DeliveryRecipient'
+            return key in _TEXT_FIELDS and (props is not None or message) and not _actor_id(value, parent, key)
+        shape = (props[key] if props is not None else next(
+            (entry['additionalProperties'] for entry in shapes if isinstance(entry.get('additionalProperties'), dict)),
+            None))
+    return False
+
+
 def _fields(board, positions):
     edits = []
-    affected = set()
     seen = set()
     order = {}
     for position in positions:
-        path, _, _, value = _field(board, position, order)
+        path, parent, _, value = _field(board, position, order)
         if path in seen or not isinstance(value, str) or path[0] not in _ROOTS:
             raise ValueError('unsupported Work Board cleanup position')
         seen.add(path)
-        in_extension = path[0] == 'ext'
-        if (not in_extension and (path[-1] not in _TEXT_FIELDS
-                and not (type(path[-1]) is int and path[-2] in _TEXT_LISTS))):
+        if not _display_field(path, parent, value):
             raise ValueError('unsupported Work Board cleanup field')
-        # A map entry is a stable record, never a replaceable value.
-        if path[0] in ('items', 'goals') and len(path) < 3:
-            raise ValueError('unsupported Work Board cleanup record')
         if value == _REDACTED:
             continue
         edits.append((path, value))
+    return edits
+
+
+def _relay_scope(board, edits):
+    leases, questions, receipts = set(), set(), set()
+    for path, _ in edits:
         if path[0] == 'items':
             deliverable = path[1]
             item = board['items'][deliverable]
             question = None
             if len(path) > 3 and path[2] == 'questions' and type(path[3]) is int:
                 question = item['questions'][path[3]]['id']
+                if len(path) > 4 and path[4] in _QUESTION_PROOF_FIELDS:
+                    questions.add((deliverable, question))
             elif len(path) > 3 and path[2] == 'delivery_receipts' and type(path[3]) is int:
-                question = item['delivery_receipts'][path[3]].get('question_id')
-            affected.add((deliverable, question))
+                receipt = item['delivery_receipts'][path[3]]
+                question = receipt.get('question_id')
+                receipts.add(receipt['id'])
+            leases.add((deliverable, question))
         else:
-            # A repository or goal label can be part of a relay message.
-            affected.update((deliverable, None) for deliverable in board['items'])
-    return edits, affected
+            leases.update((deliverable, None) for deliverable in board['items'])
+    return leases, questions, receipts
 
 
 def _affects(affected, deliverable, question):
@@ -134,13 +201,16 @@ def _recover_fences(board, binding, affected):
     return bool(remaining)
 
 
-def _records(board, binding, affected):
+def _records(board, binding, affected, direct_receipts=()):
     records = {}
     unresolved = False
     ledger = board.get('_relay_receipts', {})
+    lineage = {ledger[key].get('original') or key for key in direct_receipts if key in ledger}
     for key, record in ledger.items():
         event = record.get('event') or record
-        if record.get('redacted') or not _affects(affected, event.get('deliverable'), event.get('question')):
+        applies = (_affects(affected, event.get('deliverable'), event.get('question'))
+                   or (record.get('original') or key) in lineage)
+        if record.get('redacted') or not applies:
             continue
         if (not relay._hex(record.get('reference'), relay._REFERENCE) or not relay._integer(record.get('sequence'), 1)
                 or any(record.get(field) != binding[field] for field in ('source', 'org', 'project'))
@@ -200,15 +270,10 @@ def _redact(board, edits, proofs):
         parent[key] = _REDACTED
     for key, proof in proofs.items():
         record = board['_relay_receipts'][key]
-        event = record.get('event') or record
-        item = board['items'].get(event.get('deliverable'))
-        receipt = relay._receipt(item, key)
-        for recipient in (receipt or {}).get('recipients', ()):
-            for field in ('title', 'message'):
-                if field in recipient:
-                    recipient[field] = _REDACTED
         board['_relay_receipts'][key] = {
-            **relay._selected(record, relay._COORDINATES), 'binding': record.get('binding'),
+            **relay._selected(record, relay._COORDINATES),
+            **{name: record[name] for name in ('deliverable', 'question', 'original') if name in record},
+            'binding': record.get('binding'),
             'redacted': True, 'proof': proof,
         }
 
@@ -230,11 +295,20 @@ def run(board_directory, root, common, key):
     expected_binding = _expected(binding)
     expected_export = _expected(snapshot)
     plan = _request(state, binding, snapshot)
-    edits, affected = _fields(snapshot['board'], plan['positions'])
-    unresolved_fence = _recover_fences(original, binding, affected)
-    records, unresolved = _records(original, binding, affected)
+    edits = _fields(snapshot['board'], plan['positions'])
+    lease_scope, affected, receipt_ids = _relay_scope(original, edits)
+    recovered = set()
+    unresolved_fence = _recover_fences(original, binding, recovered)
+    records, unresolved = _records(original, binding, affected, receipt_ids)
+    earlier_records, earlier_unresolved = _records(original, binding, recovered)
+    lease_records, _ = _records(original, binding, lease_scope)
+    required = {**earlier_records, **records}
+    for record in records.values():
+        event = record.get('event') or record
+        if event.get('deliverable'):
+            affected.add((event['deliverable'], event.get('question')))
     with ExitStack() as leases:
-        for reference in sorted({record['reference'] for record in records.values()}):
+        for reference in sorted({record['reference'] for record in (lease_records | required).values()}):
             leases.enter_context(server._lock(state, relay.sender_lease(key, binding['source'], reference)))
         with relay._binding(board_directory, root, common, key) as (_, _, current):
             if (_expected(current) != expected_binding or _expected(store.read_board(board_directory, key)) != expected_board
@@ -246,10 +320,10 @@ def run(board_directory, root, common, key):
             fences = {relay.cleanup_coordinate(deliverable, question) for deliverable, question in affected}
             current['erasure_fence'] = sorted(set(current.get('erasure_fence', ())) | fences)
             server._save(path, current)
-            if unresolved or unresolved_fence:
+            if unresolved or earlier_unresolved or unresolved_fence:
                 return {'redacted': 0, 'pending': True}
             proofs = {}
-            for record_key, record in sorted(records.items(), key=lambda entry: entry[1]['sequence']):
+            for record_key, record in sorted(required.items(), key=lambda entry: entry[1]['sequence']):
                 proof = _proof(state, path, current, original, record_key, record)
                 if proof is None:
                     return {'redacted': 0, 'pending': True}
@@ -260,7 +334,7 @@ def run(board_directory, root, common, key):
                                    preserve_repository=True, migrate_records=False) as board:
                 if _expected(board) != expected_board or _expected(_export_input(board, current)) != expected_export:
                     raise ValueError('Work Board changed during cleanup; run the command again')
-                _redact(board, edits, proofs)
+                _redact(board, edits, {key: proofs[key] for key in records})
                 cleaned = board_export.snapshot(board)
             if plan['machine']:
                 current['machine'] = 'Name withheld'

@@ -462,7 +462,7 @@ raise SystemExit(4)
         self.board('add', 'Work')
         path = self.state_file()
         before = path.read_bytes()
-        cases = json.loads((ROOT / 'schemas' / 'fixtures' / 'work-board-contact.json').read_text())
+        cases = json.loads((ROOT / 'schemas' / 'fixtures' / 'work-board-contact.json').read_text())['contact']
         for text, unsafe in cases:
             if unsafe:
                 result = self.run_cmd(CLI, 'board', 'ask', 'work', 'Review the response?', '--context-stdin',

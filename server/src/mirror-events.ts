@@ -4,11 +4,11 @@ import type { Json, JsonObject } from './contract.ts';
 import type { FeedbackPin } from './board.generated.ts';
 import type { Scope } from './database.ts';
 import { readMirrorBundle } from './mirror-bundle.ts';
-import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
+import { authorizeGrant, requireMirrorOwner } from './mirror-grants.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { activeProjectPerson, namedDecision, questionPerson, routingVersion } from './mirror-routing.ts';
 import { organizationHandles, publicDisplayName, questionWithheld } from './mirror-contact.ts';
-import { unsafeText } from './board-contact.ts';
+import { containsMirrorSecret, unsafeText } from './board-contact.ts';
 import { erasureText } from './erasure-text.ts';
 import type { ErasureText } from './erasure-text.ts';
 import { StoreError } from './store-error.ts';
@@ -77,7 +77,7 @@ async function feedbackPayload(db: Sql, scope: AnswerScope, deliverable: string,
   feedback: { comment?: unknown; pins?: unknown }) {
   const comment = typeof feedback.comment === 'string' ? feedback.comment.trim() : '';
   const pins = feedback.pins ?? [];
-  if (!comment || [...comment].length > 4000 || comment.includes('\0') || containsMirrorSecret.test(comment) ||
+  if (!comment || [...comment].length > 4000 || comment.includes('\0') || containsMirrorSecret(comment) ||
       !Array.isArray(pins) || pins.length > 10 || !pins.every(isFeedbackPin)) throw new StoreError('invalid_mockup_feedback');
   if (!pins.length) return { comment, pins };
   const rows = await db.all(`
@@ -211,7 +211,7 @@ function cleanAnswer(text: unknown, note: unknown, other: unknown, question: Jso
   const choice = typeof text === 'string' ? text.trim() : '';
   const reason = typeof note === 'string' ? note.trim() : '';
   if (!choice || choice.length > 4000 || reason.length > 4000 || choice.includes('\0') || reason.includes('\0') ||
-      containsMirrorSecret.test(choice) || containsMirrorSecret.test(reason)) {
+      containsMirrorSecret(choice) || containsMirrorSecret(reason)) {
     throw new StoreError('invalid_answer');
   }
   const choices = Array.isArray(question.choices) ? question.choices : [];

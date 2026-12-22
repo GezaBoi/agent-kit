@@ -131,6 +131,9 @@ current local export and redact matching fields, run
 The command preserves record IDs and receipt outcomes. Cleanup waits if an
 affected Decision still needs its delivery outcome reconciled. Run the command
 again after reconciliation. Each run checks a fresh export with the server.
+Actor routing IDs and unrelated receipt histories remain intact. Contact
+checks use the same text rules in the CLI and server. The server keeps erased
+label fingerprints private and supports older fingerprints.
 
 ## Share mock-ups and collect feedback
 

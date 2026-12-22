@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,8 @@ import type { Provider } from '../src/providers.ts';
 import { openEngine } from '../src/sql.ts';
 import { fixture } from './fixture.ts';
 import { backends, openTestStore, testDatabase } from './storage.ts';
+
+const contactExamples = JSON.parse(readFileSync(new URL('../../schemas/fixtures/work-board-contact.json', import.meta.url), 'utf8'));
 
 test('only current published context contributes to the displayed question revision', () => {
   const question = {
@@ -64,7 +67,8 @@ for (const backend of backends) {
       driver.stderr.setEncoding('utf8').on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-2000); });
       t.after(() => { if (driver.exitCode === null) driver.kill(); });
       const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
-      driver.stdin.write(JSON.stringify({ ...scope, token: grant.token, person: holder, owner: viewer.id, origin }) + '\n');
+      const cleanupLabel = String(contactExamples.entryPoints.extensionLabel);
+      driver.stdin.write(JSON.stringify({ ...scope, token: grant.token, person: holder, owner: viewer.id, origin, cleanupLabel }) + '\n');
       const published = await lines.next();
       if (published.done) assert.fail('CLI did not publish the fixture: ' + JSON.stringify(await closed) + ' ' + diagnostics);
       assert.equal(published.value, 'published');
@@ -80,7 +84,13 @@ for (const backend of backends) {
         assert.equal((await store.mirrorEvents.submit(scope, holder, 'work', question, text, null, false,
           undefined, card.version)).sequence, sequence);
         driver.stdin.write('continue\n');
-        assert.equal((await lines.next()).value, String(sequence));
+        if (sequence === 1) {
+          assert.equal((await lines.next()).value, 'ready for erasure');
+          const erased = await store.createPerson(scope.org, viewer.id, cleanupLabel);
+          await store.deletePerson(scope.org, viewer.id, erased);
+          driver.stdin.write('continue\n');
+        }
+        assert.equal((await lines.next()).value, String(sequence), diagnostics);
         const [row] = await read(sequence - 1);
         assert.ok(row && 'proof' in row);
         assert.equal(row.status, expectedStatus);

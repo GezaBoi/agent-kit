@@ -244,6 +244,119 @@ def erasure_resync():
         print('owner cleaned', flush=True)
 
 
+def owner_projection():
+    fixture = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix='board-owner-projection-') as temp:
+        base = Path(temp)
+        repo = repo_at(base, 'repo')
+        env = {**os.environ, 'XDG_STATE_HOME': str(base / 'state'), 'AGENT_KIT_CONFIG_HOME': str(base / 'config'),
+               'PASEO_HOME': str(base / 'paseo'), 'PASEO_AGENT_ID': '', 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0'}
+        label = fixture['label']
+        command(repo, env, 'add', 'Initial title', '--deliverable', 'work')
+        key = json.loads(command(repo, env, 'list', '--json'))['repository_key']
+        link(repo, env, fixture['origin'], fixture['project'], fixture['token'], (), fixture['person'], fixture['org'])
+        sidecar = base / 'state' / 'agent-kit' / 'board-server' / (key + '.json')
+        binding = json.loads(sidecar.read_text())
+        binding['source'] = fixture['source']
+        sidecar.write_text(json.dumps(binding))
+        command(repo, env, 'server', 'push')
+        command(repo, env, 'ask', 'work', 'Ask (' + label + ') before proceeding?',
+                '--id', 'historic', '--by', 'fixture-asker')
+        command(repo, env, 'ask', 'work', 'Keep Fixture Juno. and prefix-fixture-asker?',
+                '--id', 'clean', '--by', 'clean-asker', '--choice', 'Proceed',
+                '--to', fixture['person'], '--requester', fixture['person'])
+        state = base / 'state' / 'agent-kit' / 'board' / (key + '.json')
+        board = json.loads(state.read_text())
+        question = board['items']['work']['questions'][0]
+        question['asker_identity'] = {'kind': 'agent', 'id': 'fixture-asker', 'name': label,
+                                      'on_behalf_of': {'kind': 'person', 'id': fixture['person']}}
+        board['items']['work']['checklist'].extend([
+            {'id': 'structural', 'kind': 'finding', 'text': 'Leave the audit intact', 'status': 'done', 'assignee': None,
+             'completed_by': 'fixture-asker', 'flagged_by': 'fixture-asker',
+             'completed_by_identity': {'kind': 'agent', 'id': 'fixture-asker',
+                                       'on_behalf_of': {'kind': 'person', 'id': fixture['person']}}},
+            {'id': 'display', 'kind': 'finding', 'text': 'Redact the historical display', 'status': 'done', 'assignee': None,
+             'completed_by': label, 'completed_by_identity': {'kind': 'owner', 'name': label}},
+        ])
+        state.write_text(json.dumps(board))
+        command(repo, env, 'server', 'push')
+        print('published', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        board['items']['work']['title'] = 'Changed title'
+        state.write_text(json.dumps(board))
+        command(repo, env, 'server', 'push')
+        print('re-uploaded', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        result = json.loads(command(repo, env, 'server', 'cleanup', '--json'))
+        assert result['pending'] is False
+        after = json.loads(state.read_text())
+        edited, clean = after['items']['work']['questions']
+        assert edited['text'] == 'deleted person'
+        assert edited['asked_by'] == question['asked_by'], 'owner cleanup changed the stored asker route'
+        assert edited['asker_identity'] == {**question['asker_identity'], 'name': 'deleted person'}
+        assert clean == board['items']['work']['questions'][1]
+        assert after['items']['work']['checklist'][0] == board['items']['work']['checklist'][0]
+        assert after['items']['work']['checklist'][1]['completed_by'] == 'deleted person'
+
+        def actor_coordinates(value, path=()):
+            if isinstance(value, dict):
+                for field, child in value.items():
+                    if (field == 'id' and value.get('kind') in ('agent', 'person')
+                            or field in ('asked_by', 'flagged_by')
+                            or field == 'completed_by' and path[-1] == 0):
+                        yield path + (field,), child
+                    if field != 'ext':
+                        yield from actor_coordinates(child, path + (field,))
+            elif isinstance(value, list):
+                for index, child in enumerate(value):
+                    yield from actor_coordinates(child, path + (index,))
+        assert list(actor_coordinates(board)) == list(actor_coordinates(after))
+        print('owner cleaned', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        binding = json.loads(sidecar.read_text())
+        where, reserved = mirror_session(repo, env, binding, 1, 'accepted', 'clean-asker')
+        assert reserved['reserved']
+        assert json.loads(command(repo, env, 'server', 'internal', 'ack', *where, '--json'))['cursor'] == 1
+        print('clean routed', flush=True)
+
+
+def mirror_session(repo, env, binding, sequence, outcome, asker='fixture-asker'):
+    generation = hashlib.sha256(json.dumps([binding['generation'], binding['account']],
+                                         separators=(',', ':')).encode()).hexdigest()
+    flags = ('--source', binding['source'], '--generation', generation)
+    cli = ('server', 'internal')
+    event, = json.loads(command(repo, env, *cli, 'events', *flags, '--json'))['events']
+    assert event['sequence'] == sequence and event['actor'] == binding['server_person']
+    where = (*flags, '--reference', event['reference'], '--sequence', str(sequence))
+    item = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
+    frame = {'event': event, 'durable': True, 'daemon': 'fixture', 'revision': item['updated_at'],
+             'plan': None if outcome is None else {
+                 'kind': 'primary', 'agentId': asker, 'workspaceId': 'fixture-workspace',
+                 'title': 'Asker', 'message': 'Proceed with the fixture Decision.',
+             }}
+    proc = subprocess.Popen([CLI, 'board', *cli, 'delivery-session', *where], env=env, cwd=repo,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        proc.stdin.write(json.dumps(frame) + '\n')
+        proc.stdin.flush()
+        reserved = json.loads(proc.stdout.readline())
+        if outcome is None:
+            assert reserved == {'reserved': False}
+        else:
+            assert reserved['reserved']
+            proc.stdin.write(json.dumps({'attempt': reserved['attempt'], 'outcome': outcome}) + '\n')
+            proc.stdin.flush()
+            assert json.loads(proc.stdout.readline()) == {'terminal': True}
+        proc.stdin.close()
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+    return where, reserved
+
+
 def receipt_liveness():
     fixture = json.loads(sys.stdin.readline())
     with tempfile.TemporaryDirectory(prefix='board-receipt-liveness-') as temp:
@@ -264,52 +377,38 @@ def receipt_liveness():
                     '--to', fixture['person'], '--requester', fixture['owner'], '--choice', 'Proceed', '--choice', 'Revise')
         command(repo, env, 'server', 'push')
         binding = json.loads(sidecar.read_text())
-        generation = hashlib.sha256(json.dumps([binding['generation'], binding['account']],
-                                             separators=(',', ':')).encode()).hexdigest()
-        flags = ('--source', binding['source'], '--generation', generation)
         cli = ('server', 'internal')
         print('published', flush=True)
         sent = []
         prior = None
         for sequence in (1, 2, 3):
             assert sys.stdin.readline().strip() == 'continue'
-            event, = json.loads(command(repo, env, *cli, 'events', *flags, '--json'))['events']
-            assert event['sequence'] == sequence and event['actor'] == fixture['person']
-            where = (*flags, '--reference', event['reference'], '--sequence', str(sequence))
-            item = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
-            frame = {'event': event, 'durable': True, 'daemon': 'fixture', 'revision': item['updated_at'],
-                     'plan': None if sequence == 2 else {
-                         'kind': 'primary', 'agentId': 'fixture-asker', 'workspaceId': 'fixture-workspace',
-                         'title': 'Asker', 'message': 'Proceed with the fixture Decision.',
-                     }}
-            proc = subprocess.Popen([CLI, 'board', *cli, 'delivery-session', *where], env=env, cwd=repo,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            try:
-                proc.stdin.write(json.dumps(frame) + '\n')
-                proc.stdin.flush()
-                reserved = json.loads(proc.stdout.readline())
-                if sequence == 2:
-                    assert reserved == {'reserved': False}
-                else:
-                    assert reserved['reserved']
-                    outcome = 'not_sent' if sequence == 1 else 'accepted'
-                    if outcome == 'accepted':
-                        sent.append(reserved['messageId'])
-                    proc.stdin.write(json.dumps({'attempt': reserved['attempt'], 'outcome': outcome}) + '\n')
-                    proc.stdin.flush()
-                    assert json.loads(proc.stdout.readline()) == {'terminal': True}
-                proc.stdin.close()
-                assert proc.wait(timeout=15) == 0
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                proc.stdout.close()
+            outcome = {1: 'not_sent', 2: None, 3: 'accepted'}[sequence]
+            where, reserved = mirror_session(repo, env, binding, sequence, outcome)
+            if outcome == 'accepted':
+                sent.append(reserved['messageId'])
             assert json.loads(command(repo, env, *cli, 'ack', *where, '--json'))['cursor'] == sequence
+            if sequence == 2:
+                # Restart acknowledgement from the persisted block and cursor.
+                assert json.loads(command(repo, env, *cli, 'ack', *where, '--json'))['cursor'] == sequence
             saved = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
             first = (saved['questions'][0]['answer'], saved['delivery_receipts'][0])
             if sequence == 1:
                 prior = first
+                if fixture.get('cleanupLabel'):
+                    state = sidecar.parent.parent / 'board' / sidecar.name
+                    board = json.loads(state.read_text())
+                    ledger = board['_relay_receipts']
+                    board['ext'] = {'x-fixture': {'description': fixture['cleanupLabel']}}
+                    state.write_text(json.dumps(board))
+                    print('ready for erasure', flush=True)
+                    assert sys.stdin.readline().strip() == 'continue'
+                    cleaned = json.loads(command(repo, env, 'server', 'cleanup', '--json'))
+                    assert cleaned == {'redacted': 1, 'pending': False}
+                    result = json.loads(state.read_text())
+                    assert result['ext']['x-fixture']['description'] == 'deleted person'
+                    assert result['_relay_receipts'] == ledger, 'owner cleanup changed unrelated proof lineage'
+                    assert result['items']['work']['delivery_receipts'] == board['items']['work']['delivery_receipts']
             else:
                 assert first == prior
                 assert sum('second Work Board Decision was blocked' in row['text'] for row in saved['activity']) == 1
@@ -431,6 +530,8 @@ if __name__ == '__main__':
         receipt_cutover()
     elif sys.argv[1:] == ['--erasure-resync']:
         erasure_resync()
+    elif sys.argv[1:] == ['--owner-projection']:
+        owner_projection()
     elif sys.argv[1:] == ['--receipt-liveness']:
         receipt_liveness()
     else:

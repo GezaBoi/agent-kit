@@ -185,7 +185,7 @@ class RelayTests(unittest.TestCase):
         self.revision = self.board('show', 'work')['item']['updated_at']
 
     @contextmanager
-    def session(self, durable, *, plan=True, exit_code=0):
+    def session(self, durable, *, plan=True, exit_code=0, message='Proceed with this Decision.'):
         generation = digest([self.binding['generation'], self.binding['account']])
         proc = subprocess.Popen([CLI, 'board', 'server', 'internal', 'delivery-session',
                                  '--source', SOURCE, '--generation', generation,
@@ -196,7 +196,7 @@ class RelayTests(unittest.TestCase):
             self.frame(proc, {
                 'event': self.offered, 'durable': durable, 'daemon': 'fixture-daemon', 'revision': self.revision,
                 'plan': {'kind': 'primary', 'agentId': 'fixture-asker', 'workspaceId': 'fixture-workspace',
-                         'title': 'Asker', 'message': 'Proceed with this Decision.'} if plan else None,
+                         'title': 'Asker', 'message': message} if plan else None,
             })
             yield proc
             proc.stdin.close()
@@ -513,6 +513,50 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 2)
         self.assertEqual(self.saved()[1], reduced)
 
+    def test_owner_cleanup_limits_payload_edits_and_reduction_to_the_affected_receipt(self):
+        names = ('first', 'sibling', 'affected')
+        for sequence, question in enumerate(names, 1):
+            affected = question == 'affected'
+            self.proof = None
+            self.offer(question_id=question, sequence=sequence,
+                       prompt='Proceed with sample.person?' if affected else 'Proceed with ' + question + '?')
+            message = 'Proceed with sample.person.' if affected else 'A clean Decision for ' + question
+            with self.session(True, message=message) as proc:
+                reserve = self.frame(proc)
+                self.assertTrue(reserve['reserved'])
+                self.frame(proc, {'attempt': reserve['attempt'],
+                                  'outcome': 'not_sent' if sequence == 1 else 'accepted'})
+                self.assertEqual(self.frame(proc), {'terminal': True})
+            self.assertEqual(self.ack().returncode, 0)
+            self.history[sequence] = {**{field: self.proof[field] for field in
+                                      ('org', 'project', 'source', 'reference', 'sequence', 'status')},
+                                      'proof': self.proof, 'reconcileOnly': True}
+        before = json.loads(self.state.read_text())
+        before['ext'] = {'x-test': {'text': 'Unrelated sample.person in the extension'}}
+        before['items']['work']['activity'].append(
+            {'at': '2026-01-02T03:04:05Z', 'agent': None, 'text': 'Unrelated sample.person activity'})
+        self.state.write_text(json.dumps(before))
+        cleanup = self.cleanup()
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+        self.assertFalse(json.loads(cleanup.stdout)['pending'])
+        after = json.loads(self.state.read_text())
+        self.assertEqual(after['ext']['x-test']['text'], 'deleted person')
+        self.assertEqual(after['items']['work']['activity'][-1]['text'], 'deleted person')
+        first, sibling, affected = before['items']['work']['delivery_receipts']
+        new_first, new_sibling, new_affected = after['items']['work']['delivery_receipts']
+        for old, new in ((first, new_first), (sibling, new_sibling)):
+            self.assertEqual(json.dumps(new), json.dumps(old))
+            self.assertEqual(json.dumps(after['_relay_receipts'][old['id']]),
+                             json.dumps(before['_relay_receipts'][old['id']]))
+        self.assertEqual(new_affected, {**affected, 'recipients': [
+            {**affected['recipients'][0], 'message': 'deleted person'},
+        ]})
+        reduced = after['_relay_receipts'][affected['id']]
+        self.assertEqual(reduced['proof'], self.history[3]['proof'])
+        self.assertNotIn('attempt', reduced)
+        self.assertNotIn('event', reduced)
+        self.assertNotIn('sample.person', self.state.read_text())
+
     def test_owner_cleanup_rejects_stale_binding_board_evidence_and_positions(self):
         self.offer(prompt='Proceed with sample.person?')
         self.board('link', 'work', '--design', 'fixture')
@@ -523,10 +567,14 @@ class RelayTests(unittest.TestCase):
         image.write_bytes(b'First mock-up')
         self.binding.update(mockups='static', mockups_confirmed=True)
         self.save_link()
+        board = json.loads(self.state.read_text())
+        question = board['items']['work']['questions'][0]
+        question['asker_identity']['on_behalf_of'] = {'kind': 'person', 'id': PERSON}
+        self.state.write_text(json.dumps(board))
         original_board = self.state.read_text()
         original_link = self.binding_path.read_text()
-        for scenario in ('nonce', 'contentRevision', 'generation', 'scope', 'revision', 'position', 'identity', 'duplicate',
-                         'edit', 'relink', 'machine', 'evidence'):
+        for scenario in ('nonce', 'contentRevision', 'generation', 'scope', 'revision', 'position', 'identity', 'routing',
+                         'typed-agent', 'delegated', 'duplicate', 'edit', 'relink', 'machine', 'evidence'):
             with self.subTest(scenario=scenario):
                 def change(plan):
                     if scenario in ('nonce', 'contentRevision', 'generation'):
@@ -537,12 +585,21 @@ class RelayTests(unittest.TestCase):
                         plan['erasureRevision'] += 1
                     elif scenario == 'position':
                         plan['positions'].append([999])
-                    elif scenario == 'identity':
+                    elif scenario in ('identity', 'routing', 'typed-agent', 'delegated'):
                         board = json.loads(original_board)
                         item = board['items']['work']
-                        plan['positions'].append([sorted(board).index('items'), 0,
-                                                  sorted(item).index('questions'), 0,
-                                                  sorted(item['questions'][0]).index('id')])
+                        question = item['questions'][0]
+                        path = [sorted(board).index('items'), 0, sorted(item).index('questions'), 0]
+                        if scenario in ('typed-agent', 'delegated'):
+                            path.append(sorted(question).index('asker_identity'))
+                            ref = question['asker_identity']
+                            if scenario == 'delegated':
+                                path.append(sorted(ref).index('on_behalf_of'))
+                                ref = ref['on_behalf_of']
+                            path.append(sorted(ref).index('id'))
+                        else:
+                            path.append(sorted(question).index('id' if scenario == 'identity' else 'asked_by'))
+                        plan['positions'].append(path)
                     elif scenario == 'duplicate':
                         plan['positions'].append(plan['positions'][0])
                     elif scenario == 'edit':
@@ -563,6 +620,8 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stdout)
                 self.assertNotIn('sample.person', result.stderr)
                 self.assertIn('sample.person', self.state.read_text())
+                if scenario not in ('edit', 'relink', 'machine', 'evidence'):
+                    self.assertEqual(self.state.read_text(), original_board)
                 self.state.write_text(original_board)
                 self.binding_path.write_text(original_link)
                 image.write_bytes(b'First mock-up')

@@ -183,7 +183,7 @@ def _outside_entries(value):
 
     def add(identity, label, field):
         display = label if isinstance(label, str) else ''
-        if has_contact_details(display) or re.search(r'akm_[A-Za-z0-9_-]{43}', display):
+        if has_contact_details(display):
             display = ''
         disclosures.setdefault(_fingerprint([identity, display]), set()).add((display, field))
 

@@ -1,12 +1,13 @@
 import { mirrorProjection, organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { BoardConflict, decompose } from './board.ts';
-import { isBoard, normalize, object, projectErased, unsafeMirrorField } from './contract.ts';
+import { cleanupField, isBoard, normalize, object, projectErased, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { collectMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
 import { erasureText } from './erasure-text.ts';
 import type { ErasureText } from './erasure-text.ts';
-import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
+import { authorizeGrant, requireMirrorOwner } from './mirror-grants.ts';
+import { containsMirrorSecret } from './board-contact.ts';
 import { activeProjectPerson, personId, routingVersion } from './mirror-routing.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { StoreError } from './store-error.ts';
@@ -199,7 +200,7 @@ export class Mirrors {
       if (!isBoard(input.board)) throw new StoreError('invalid_board');
       const handles = await organizationHandles(db, scope.org);
       if (unsafeMirrorField(input.board, handles) || unsafeMirrorField(machine, handles) ||
-          containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
+          containsMirrorSecret(machine) || containsMirrorSecret(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
       }
       const original = input.board;
@@ -308,18 +309,22 @@ export class Mirrors {
         }
       }
       checkDepth(board);
-      if (!isBoard(board) || containsMirrorSecret.test(JSON.stringify(input))) throw new StoreError('invalid_cleanup_request');
+      if (!isBoard(board) || containsMirrorSecret(JSON.stringify(input))) throw new StoreError('invalid_cleanup_request');
       const text = await erasureText(db, scope.org);
       const machineMatch = text.match(machine);
       const positions = new Map<string, number[]>();
+      const order = new WeakMap<JsonObject, string[]>();
+      let unsupported = false;
       const collect = (path: number[]) => {
-        if (positions.size <= 4096) positions.set(JSON.stringify(path), path);
+        const field = cleanupField(board, path, order);
+        if (field === 'unsupported') unsupported = true;
+        if (positions.size <= 4096 && field === 'display') positions.set(JSON.stringify(path), path);
       };
       const projection = projectErased(board, text, 'StoredBoard', true, collect);
       const typed = await this.#mask(db, scope.org, board, text);
       changedLabels(board, typed, collect);
       if (projection.incomplete || machineMatch === 'incomplete') throw new StoreError('erasure_check_incomplete');
-      if (projection.removedKey || positions.size > 4096 ||
+      if (unsupported || projection.removedKey || positions.size > 4096 ||
           !validCleanup(board, positions.values())) throw new StoreError('unsupported_cleanup_plan');
       return { version, nonce, generation, ...scope, contentRevision, erasureRevision: text.revision,
         positions: [...positions.values()], machine: machineMatch === 'match' };
