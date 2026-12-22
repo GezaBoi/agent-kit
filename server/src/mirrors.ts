@@ -1,6 +1,6 @@
 import { mirrorProjection, organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { decompose } from './board.ts';
-import { isBoard, normalize, object, unsafeField } from './contract.ts';
+import { isBoard, normalize, object, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { collectMirrorAssets, eraseMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
@@ -136,7 +136,7 @@ export class Mirrors {
       checkDepth(input.board);
       if (!isBoard(input.board)) throw new StoreError('invalid_board');
       const handles = await organizationHandles(db, scope.org);
-      if (unsafeField(input.board, handles) || unsafeField(machine, handles) ||
+      if (unsafeMirrorField(input.board, handles) || unsafeMirrorField(machine, handles) ||
           containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
       }

@@ -1,5 +1,5 @@
-import { contactKeyName, hasHandle, unsafeText } from './board-contact.ts';
-export { hasHandle } from './board-contact.ts';
+import { contactKeyName, hasHandle as hasContactToken, unsafeText } from './board-contact.ts';
+
 import { readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FeedbackPin, StoredBoard } from './board.generated.ts';
@@ -78,13 +78,13 @@ function scan(value: unknown, handles: ReadonlySet<string>, shape: Shape | undef
   if (value === null || typeof value !== 'object') return false;
   return Object.entries(value).some(([key, child]) => {
     const position = field(expanded, key);
-    return nonSecret.test(key) || contactKeyName(key) || (!position.fixed && (hasHandle(key, handles) || unsafeText(key, handles))) ||
+    return nonSecret.test(key) || contactKeyName(key) || (!position.fixed && (hasContactToken(key, handles) || unsafeText(key, handles))) ||
       (inExtension && extensionSecret.test(key)) ||
       scan(child, handles, position.child, inExtension || (position.fixed && key === 'ext'));
   });
 }
 
-export function unsafeField(value: unknown, handles: ReadonlySet<string>, definition = 'StoredBoard'): boolean {
+export function unsafeMirrorField(value: unknown, handles: ReadonlySet<string>, definition = 'StoredBoard'): boolean {
   return scan(value, handles, schema.$defs[definition], false);
 }
 
@@ -108,4 +108,22 @@ export function declaredRecord(value: JsonObject, definition: string): JsonObjec
 
 export function foldLabel(value: string): string {
   return value.normalize('NFC').toLowerCase();
+}
+
+// Imported historical sources keep their existing registry contract. Mirror
+// routes use the token-aware, schema-position-aware projection above.
+const registryAccountField = /^(?:accounts?|linked[_-]?accounts?|contact[_-]?handles?|handles?|email|phone)$/iu;
+
+export function hasHandle(value: string, handles: ReadonlySet<string>): boolean {
+  const folded = foldLabel(value);
+  return [...handles].some(handle => folded.includes(foldLabel(handle)));
+}
+
+export function unsafeField(value: unknown, handles: ReadonlySet<string>, inExtension = false): boolean {
+  if (typeof value === 'string') return hasHandle(value, handles);
+  if (Array.isArray(value)) return value.some(child => unsafeField(child, handles, inExtension));
+  if (value === null || typeof value !== 'object') return false;
+  return Object.entries(value).some(([key, child]) =>
+    nonSecret.test(key) || registryAccountField.test(key) || hasHandle(key, handles) ||
+    (inExtension && extensionSecret.test(key)) || unsafeField(child, handles, inExtension || key === 'ext'));
 }

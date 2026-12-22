@@ -1,5 +1,5 @@
 import { unsafeText } from './board-contact.ts';
-import { declaredRecord, object, unsafeField } from './contract.ts';
+import { declaredRecord, object, unsafeMirrorField } from './contract.ts';
 import type { JsonObject } from './contract.ts';
 import type { Sql } from './sql.ts';
 
@@ -12,7 +12,7 @@ export function publicDisplayName(name: string, handles: ReadonlySet<string>) {
 }
 
 export function questionWithheld(question: JsonObject, handles: ReadonlySet<string>) {
-  return unsafeField(question, handles, 'StoredQuestion');
+  return unsafeMirrorField(question, handles, 'StoredQuestion');
 }
 
 export function mirrorProjection(board: JsonObject, handles: ReadonlySet<string>) {
@@ -24,7 +24,7 @@ export function mirrorProjection(board: JsonObject, handles: ReadonlySet<string>
     result[field] = Object.fromEntries(Object.entries(entries).flatMap(([key, value]) => {
       if (!object(value)) { withheld = true; return []; }
       const { questions, ...rest } = value;
-      if (unsafeText(key, handles) || unsafeField(rest, handles, definition)) {
+      if (unsafeText(key, handles) || unsafeMirrorField(rest, handles, definition)) {
         withheld = true;
         return [];
       }
@@ -40,7 +40,7 @@ export function mirrorProjection(board: JsonObject, handles: ReadonlySet<string>
   }
   for (const [field, value] of Object.entries(board)) {
     if (field === 'items' || field === 'goals') continue;
-    if (unsafeField({ [field]: value }, handles)) {
+    if (unsafeMirrorField({ [field]: value }, handles)) {
       delete result[field];
       withheld = true;
     }

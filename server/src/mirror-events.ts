@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { declaredRecord, isFeedbackPin, normalize, object, unsafeField } from './contract.ts';
+import { declaredRecord, isFeedbackPin, normalize, object, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { FeedbackPin } from './board.generated.ts';
 import type { Scope } from './database.ts';
@@ -24,7 +24,7 @@ function safeText(values: readonly unknown[], handles: ReadonlySet<string>) {
 }
 
 function safePins(pins: unknown, handles: ReadonlySet<string>): pins is FeedbackPin[] {
-  return Array.isArray(pins) && pins.every(pin => isFeedbackPin(pin) && !unsafeField(pin, handles, 'FeedbackPin'));
+  return Array.isArray(pins) && pins.every(pin => isFeedbackPin(pin) && !unsafeMirrorField(pin, handles, 'FeedbackPin'));
 }
 
 function scopeArgs({ org, project, source }: AnswerScope) {
@@ -109,7 +109,7 @@ async function routedQuestion(db: Sql, scope: AnswerScope, deliverable: string, 
   const item = object(board.items) ? board.items[deliverable] : undefined;
   const handles = await organizationHandles(db, scope.org);
   const itemFields = object(item) ? { ...item, questions: [] } : item;
-  const withheld = questionWithheld(question, handles) || unsafeField(itemFields, handles, 'StoredItem');
+  const withheld = questionWithheld(question, handles) || unsafeMirrorField(itemFields, handles, 'StoredItem');
   const wait = object(item) ? item.owner_wait : undefined;
   const linkedReview = object(wait) && wait.question_id === id && !!wait.design_url && !!wait.design_workspace;
   const assets = await db.all(`
