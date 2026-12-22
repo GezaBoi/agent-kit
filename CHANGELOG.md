@@ -1,3 +1,7 @@
+# Unreleased
+
+- Show a fresh inline card when `/o` presents a Work Board question again. All copies show the recorded answer.
+
 # 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.

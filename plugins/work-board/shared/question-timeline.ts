@@ -17,10 +17,14 @@ export function isQueueOnlyQuestion(deliverable: string, questionId: string) {
   return deliverable === "design-enrollment" && questionId === "q-design";
 }
 
+export function questionPlacementId({ repositoryKey, deliverable, questionId }: z.infer<typeof questionTimelineRef>) {
+  return [repositoryKey, deliverable, questionId].join("/");
+}
+
 function timelineQuestion(repositoryKey: string, deliverable: string, questionId: string) {
+  const data = { repositoryKey, deliverable, questionId };
   return {
-    id: [repositoryKey, deliverable, questionId].join("/"),
-    data: { repositoryKey, deliverable, questionId },
+    id: questionPlacementId(data), data,
   };
 }
 
@@ -31,9 +35,9 @@ export function timelineQuestions(items: readonly BoardItem[], repository: strin
       .map(({ id }) => timelineQuestion(repository, item.deliverable, id)));
 }
 
-export function walkthroughQuestion(items: readonly BoardItem[], repository: string, deliverable: string, questionId: string) {
+export function walkthroughQuestion(items: readonly BoardItem[], repository: string, deliverable: string, questionId: string, turnId: string) {
   if (isQueueOnlyQuestion(deliverable, questionId)) return [];
   const item = items.find((row) => row.repository_key === repository && row.deliverable === deliverable && row.status !== "done");
   return item && ownerQuestions(item).some(({ id }) => id === questionId)
-    ? [timelineQuestion(repository, deliverable, questionId)] : [];
+    ? [{ ...timelineQuestion(repository, deliverable, questionId), id: `walkthrough/${turnId}` }] : [];
 }
