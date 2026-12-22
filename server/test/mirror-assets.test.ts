@@ -102,16 +102,22 @@ for (const backend of backends) {
     assert.deepEqual(await store.mirrorAssets.lookup(scoped, grant.token, [digest]), {});
     await store.mirrorAssets.stage(scoped, grant.token, digest, input, 'image/png');
     assert.equal((await push(2, attachments)).json().revision, 3);
+    const retired = await store.createPerson(scope.org, viewer.id, 'Previous asker label');
+    const survivor = await store.createPerson(scope.org, viewer.id, 'Current asker label');
+    question.asked_by_identity = { kind: 'person', id: retired, name: 'Previous asker label' };
     const clean = { ...question, id: 'q-2', global_id: 'clean-question', text: 'Keep this example?', answer: null };
     item.questions.push(clean);
     const shared = [...attachments, { ...attachments[0], question: 'q-2' }];
     assert.equal((await push(3, shared)).json().revision, 4);
+    await store.mergePerson(scope.org, viewer.id, retired, survivor);
+    const references = () => engine.transaction(false, db => db.all(
+      'SELECT question FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ? ORDER BY question',
+      scope.org, scope.project, source));
+    assert.deepEqual((await references()).map(row => row.question), ['q-1', 'q-2']);
     await store.deletePerson(scope.org, viewer.id, outsider);
     assert.equal((await app.inject({ url: asset, headers: member })).statusCode, 200);
     assert.equal((await app.inject({ url: asset })).statusCode, 404);
-    const refs = await engine.transaction(false, db => db.all(
-      'SELECT question FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?', scope.org, scope.project, source));
-    assert.deepEqual(refs.map(row => row.question), ['q-2']);
+    assert.deepEqual((await references()).map(row => row.question), ['q-2']);
 
     // An independently authorized erasure of the existing shared asset has
     // project-wide effect. The historical question alone did not authorize it.

@@ -71,7 +71,7 @@ async function setup(t: TestContext, backend: typeof backends[number]) {
   const seedBoard = () => engine.transaction(true, db =>
     db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
       JSON.stringify(board), scope.org, scope.project, source));
-  return { app, store, engine, source, api, html, bearer, cookie, viewer, grant, question, clean, register, seedBoard };
+  return { config, app, store, engine, source, api, html, bearer, cookie, viewer, grant, question, clean, register, seedBoard };
 }
 
 async function tempDatabase(t: TestContext) {
@@ -226,6 +226,46 @@ for (const backend of backends) {
     const separateMirror = await f.store.mirrors.read(source, { token: grant.token });
     assert.equal(separateMirror.machine, label);
     assert.match(JSON.stringify(separateMirror.board), /Fixture shared label/);
+  });
+
+  test(backend + ': upgrade guards legacy fullwidth fingerprints and sweeps unsafe source keys and placements', async t => {
+    const f = await setup(t, backend);
+    const fullwidth = 'ｓａｍｐｌｅ．ｐｅｒｓｏｎ';
+    const retired = await f.store.createPerson(scope.org, f.viewer.id, 'Retired fixture');
+    const board = fixture('kit');
+    const items = board.items as Record<string, typeof board>;
+    items['deliverable-beta'].activity = [{ at: '2026-01-02T03:04:05Z', agent: null, text: 'Contact (' + fullwidth + ').' }];
+    items['legacy-source'] = { ...items['deliverable-beta'], deliverable: 'legacy-source', global_id: 'retired-record',
+      title: 'Contact (' + fullwidth + ').', owner_wait: null, questions: [] };
+    await f.store.importBoard(scope, f.viewer.id, 'clean-source', board);
+    await f.store.importBoard(scope, f.viewer.id, 'legacy-source', board);
+    await f.engine.transaction(true, async db => {
+      const key = String((await db.get('SELECT key FROM erasure_key'))?.key);
+      for (const label of [fullwidth, 'legacy-source']) {
+        const digest = createHmac('sha256', key).update(JSON.stringify([scope.org, label.normalize('NFC').toLowerCase()])).digest('hex');
+        await db.run('INSERT INTO erased_labels VALUES (?, ?, ?)', scope.org, digest, retired);
+      }
+      await db.run('UPDATE persons SET deleted = 1, name = NULL WHERE org = ? AND id = ?', scope.org, retired);
+      await db.run('DELETE FROM migrations WHERE version = 9');
+      await db.script('DROP TABLE erasure_sweep');
+    });
+    const inspect = (store: BoardStore) => store.exportBoard(scope, f.viewer.id, 'clean-source');
+    assert.doesNotMatch(await inspect(f.store), /ｓａｍｐｌｅ|legacy-source|retired-record/);
+    await assert.rejects(f.store.exportBoard(scope, f.viewer.id, 'legacy-source'), /not_found/);
+    const upgraded = await BoardStore.open(f.config);
+    try {
+      assert.equal(await inspect(upgraded), await inspect(f.store));
+      assert.match(await inspect(upgraded), /Ready to review/);
+      const sources = await f.engine.transaction(false, db => db.all('SELECT source, shape FROM board_sources WHERE org = ?', scope.org));
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0].source, 'clean-source');
+      assert.doesNotMatch(String(sources[0].shape), /legacy-source|retired-record/);
+      const records = await f.engine.transaction(false, db => db.all('SELECT key, payload FROM board_records WHERE org = ?', scope.org));
+      assert.doesNotMatch(JSON.stringify(records), /legacy-source|retired-record|ｓａｍｐｌｅ/);
+      assert.ok(records.some(row => String(row.key).includes('question-id')));
+    } finally {
+      await upgraded.close();
+    }
   });
 
   test(backend + ': historic mirror JSON and HTML withhold contact-bearing questions', async t => {

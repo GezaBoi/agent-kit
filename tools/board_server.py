@@ -751,6 +751,11 @@ def run(args, board_directory):
                     raise ValueError('this Work Board is already linked')
                 _link(args, directory, path, common.parent if common.name == '.git' else root, board_export.read(board_directory, key))
             elif action == 'status':
+                if binding:
+                    prior_erasure = binding.get('erasure_revision')
+                    _check_erasure(directory, binding)
+                    if prior_erasure != binding.get('erasure_revision'):
+                        _save(path, binding)
                 if args.json:
                     board = board_export.read(board_directory, key) if binding and binding.get('pending_disclosure') else None
                     print(json.dumps(_status(binding, board)))

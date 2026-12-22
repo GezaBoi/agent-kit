@@ -24,6 +24,7 @@ export type MirrorInput = {
 };
 type BoardPolicy = (db: Sql, org: string, board: JsonObject, text: ErasureText, repair?: boolean) => Promise<{
   board: JsonObject;
+  canonical: JsonObject;
   incomplete: boolean;
   withheld: boolean;
 }>;
@@ -176,7 +177,7 @@ export class Mirrors {
       if (projection.incomplete || machineMatch === 'incomplete') throw new StoreError('erasure_check_incomplete');
       if (!isBoard(board)) throw new StoreError('invalid_erasure');
       if (machineMatch === 'match') machine = 'Name withheld';
-      const withheld = projection.withheld ? withheldQuestions(original, board) : new Set<string>();
+      const withheld = projection.withheld ? withheldQuestions(projection.canonical, board) : new Set<string>();
       const records = decompose(board, scope.source).records.size;
       if (records > mirrorRecordLimit) throw new StoreError('mirror_record_limit');
 
@@ -255,7 +256,7 @@ export class Mirrors {
       const erased = await this.#registryPolicy(db, scope.org, original, text);
       if (!isBoard(erased.board)) throw new StoreError('not_found');
       const { board, withheld } = mirrorProjection(erased.board, handles);
-      const hidden = erased.withheld || erased.incomplete ? withheldQuestions(original, erased.board) : new Set<string>();
+      const hidden = erased.withheld || erased.incomplete ? withheldQuestions(erased.canonical, erased.board) : new Set<string>();
       const machine = safeMachine(publicDisplayName(String(row.machine), handles), text);
       const { records, placements } = decompose(board, scope.source);
       const disagreements = new Map<string, Set<string>>();
@@ -339,13 +340,14 @@ export class Mirrors {
       const original = JSON.parse(String(row.board)) as JsonObject;
       const text = await erasureText(db, org);
       const machineMatch = text.match(String(row.machine));
-      const { board } = await this.#registryPolicy(db, org, original, text, true);
+      const projection = await this.#registryPolicy(db, org, original, text, true);
+      const { board } = projection;
       const machine = machineMatch === 'match' ? 'Name withheld' : row.machine;
       if (!isBoard(board)) {
         // Keep the source inaccessible on reads while an invalid envelope awaits repair.
         continue;
       }
-      const withheld = withheldQuestions(original, board);
+      const withheld = projection.withheld ? withheldQuestions(projection.canonical, board) : new Set<string>();
       for (const key of withheld) {
         const [deliverable, question] = JSON.parse(key) as [string, string];
         hidden.add(JSON.stringify([String(row.project), String(row.source), deliverable, question]));
@@ -368,7 +370,7 @@ export class Mirrors {
     const original = JSON.parse(String(row.board)) as JsonObject;
     const erased = await this.#registryPolicy(db, scope.org, original, text);
     if (!isBoard(erased.board)) return false;
-    const withheld = withheldQuestions(original, erased.board);
+    const withheld = erased.withheld || erased.incomplete ? withheldQuestions(erased.canonical, erased.board) : new Set<string>();
     const handles = await organizationHandles(db, scope.org);
     const { board } = mirrorProjection(erased.board, handles);
     const references = await db.all(`SELECT deliverable, question FROM mirror_asset_refs

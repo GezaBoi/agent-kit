@@ -194,7 +194,7 @@ def erasure_resync():
         binding = json.loads(sidecar.read_text())
         binding.pop('erasure_revision')
         sidecar.write_text(json.dumps(binding))
-        assert push()['erasure_pending'] is True
+        assert json.loads(command(repo, env, 'server', 'status', '--json'))['erasure_pending'] is True
         print('unchanged', flush=True)
         assert sys.stdin.readline().strip() == 'continue'
         state = sidecar.parent.parent / 'board' / sidecar.name

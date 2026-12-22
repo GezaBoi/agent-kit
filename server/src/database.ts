@@ -410,7 +410,7 @@ export class BoardStore {
     const canonical = canonicalizeRedirects(board, redirects) as JsonObject;
     const masked = await this.#mask(db, org, canonical, text);
     const projection = projectErased(masked, text, 'StoredBoard', repair);
-    return { board: projection.value as JsonObject, incomplete: projection.incomplete,
+    return { board: projection.value as JsonObject, canonical, incomplete: projection.incomplete,
       withheld: projection.matches > 0 || normalize(masked) !== normalize(canonical) };
   }
 
