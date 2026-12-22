@@ -52,11 +52,11 @@ for (const backend of backends) {
     assert.ok(object(item) && Array.isArray(item.questions) && object(item.questions[0]));
     const question = item.questions[0];
     question.requester_identity = { kind: 'person', id: viewer.id };
-    const version = questionDisplayVersion(question, [hash]);
-    const attachments = [{ deliverable: 'deliverable-beta', question: 'q-1', hash }];
+    const version = questionDisplayVersion(question, [hash + ':' + digest + ':' + 'a'.repeat(64)]);
+    const attachments = [{ deliverable: 'deliverable-beta', question: 'q-1', hash, input_hash: digest, manifest_hash: 'a'.repeat(64) }];
     const push = (revision: number, refs: unknown, token = headers.authorization) => app.inject({
       method: 'PUT', url: upload, headers: { authorization: token },
-      payload: { board, machine: 'machine-alpha', revision, attachments: refs, routingVersion: 2, sourcePerson: viewer.id },
+      payload: { board, machine: 'machine-alpha', revision, attachments: refs, routingVersion: 2, receiptVersion: 1, sourcePerson: viewer.id },
     });
     assert.equal((await push(0, [{ ...attachments[0], question: 'missing' }])).statusCode, 400);
     assert.equal((await push(0, attachments, 'Bearer ' + peer.token)).statusCode, 400);
@@ -82,7 +82,7 @@ for (const backend of backends) {
     assert.equal(feedback.statusCode, 303);
     const [entry] = (await store.mirrorEvents.inbox(scope.org, viewer.id)).entries;
     assert.deepEqual(entry.feedback, comment);
-    assert.deepEqual(await store.mirrorEvents.read(scoped, grant.token, 0, 2), []);
+    assert.deepEqual(await store.mirrorEvents.read(scoped, grant.token, 0, 2, 1), []);
     assert.equal((await push(1, [])).json().revision, 2);
     await assert.rejects(store.mirrorEvents.submit(scoped, viewer.id, 'deliverable-beta', 'q-1', undefined, undefined,
       false, { comment: 'Old tab without a pin' }, version), /question_changed/);

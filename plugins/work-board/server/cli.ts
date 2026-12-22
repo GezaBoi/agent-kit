@@ -392,22 +392,62 @@ export class BoardCli {
   }
 
   mirrorEvents(link: MirrorLink) {
-    return this.run(link.checkout, ["server", "internal", "events", "--source", link.source],
-      mirrorEvents, "Could not read Work Board answer events.");
+    return this.run(link.checkout, ["server", "internal", "events", "--source", link.source,
+      "--generation", link.generation], mirrorEvents, "Could not read Work Board answer events.");
   }
 
-  authorizeMirrorDecision(link: MirrorLink, sequence: number, recorded?: { id: string; deliverable: string }) {
-    return this.run(link.checkout, ["server", "internal", "authorize", "--source", link.source,
-      "--sequence", String(sequence), ...(recorded ? ["--event", recorded.id, "--deliverable", recorded.deliverable] : [])], z.object({
-      authorized: z.boolean(), consentRevision: z.number().int().nonnegative().optional(),
-    }), "Could not verify Work Board Decision authority.");
-  }
-
-  acknowledgeMirrorEvent(link: MirrorLink, sequence: number, outcome?: string) {
-    const status = outcome ? ["--outcome", outcome] : [];
+  acknowledgeMirrorEvent(link: MirrorLink, event: MirrorEvent) {
     return this.run(link.checkout, ["server", "internal", "ack", "--source", link.source,
-      "--sequence", String(sequence), ...status],
+      "--generation", link.generation, "--reference", event.reference, "--sequence", String(event.sequence)],
     z.object({ cursor: z.number().int().nonnegative() }), "Could not acknowledge the Work Board answer.");
+  }
+
+  async deliverMirrorEvent(link: MirrorLink, event: MirrorEvent,
+    request: { durable: boolean; daemon: string; plan: Plan[number] | null; revision: string | null },
+    send: (recipient: { agentId: string; workspaceId: string; message: string }, id?: string) =>
+      Promise<"accepted" | "unconfirmed" | "not_sent">,
+  ) {
+    const child = spawn(this.executable, ["board", "server", "internal", "delivery-session", "--source", link.source,
+      "--generation", link.generation, "--reference", event.reference, "--sequence", String(event.sequence)], {
+      cwd: link.checkout,
+      env: { ...process.env, PATH: this.path, PYTHONDONTWRITEBYTECODE: "1" },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const lines = createInterface({ input: child.stdout });
+    const frames = lines[Symbol.asyncIterator]();
+    const exit = new Promise<number | null>(resolve => {
+      child.once("close", resolve);
+      child.once("error", () => { lines.close(); resolve(null); });
+    });
+    child.stdin.on("error", () => lines.close());
+    const reserve = z.discriminatedUnion("reserved", [
+      z.object({ reserved: z.literal(false) }),
+      z.object({ reserved: z.literal(true), attempt: z.string(), messageId: z.string().nullable(),
+        recipient: z.object({ agentId: z.string(), workspaceId: z.string(), message: z.string() }) }),
+    ]);
+    const failure = "Could not write the bound Work Board delivery receipt.";
+    async function readFrame<Schema extends z.ZodType>(schema: Schema) {
+      const frame = await frames.next();
+      if (frame.done || Buffer.byteLength(frame.value) > stdinLimit) throw new Error(failure);
+      return schema.parse(JSON.parse(frame.value));
+    }
+    try {
+      const payload = JSON.stringify({ ...request, event }) + "\n";
+      if (Buffer.byteLength(payload) > stdinLimit) throw new Error(failure);
+      child.stdin.write(payload);
+      const reservation = await readFrame(reserve);
+      if (reservation.reserved) {
+        const outcome = await send(reservation.recipient, reservation.messageId ?? undefined);
+        child.stdin.end(JSON.stringify({ attempt: reservation.attempt, outcome }) + "\n");
+        const result = await readFrame(z.object({ terminal: z.boolean() }));
+        if (!result.terminal) throw new Error("Work Board will recheck authority before replaying this message.");
+      } else child.stdin.end();
+      if (await exit !== 0) throw new Error(failure);
+    } finally {
+      child.stdin.destroy();
+      lines.close();
+      await exit;
+    }
   }
 
   mirrorTransport(origin: string, links: readonly MirrorLink[], onReady: () => void, wake: (keys: string[]) => void) {
@@ -434,28 +474,6 @@ export class BoardCli {
         child.once("error", () => { lines.close(); resolve(); });
       }),
     };
-  }
-
-  reserveMirrorAttempt(link: MirrorLink, event: string, durable: boolean) {
-    return this.run(link.checkout, ["server", "internal", "reserve", "--source", link.source, "--event", event,
-      ...(durable ? ["--durable"] : [])],
-      z.object({ reserved: z.boolean() }), "Could not reserve the Work Board answer delivery.");
-  }
-
-  recordMirrorResend(link: MirrorLink, deliverable: string, event: string, previous: string) {
-    return this.run(link.checkout, ["server", "internal", "resend", "--source", link.source,
-      "--deliverable", deliverable, "--event", event, "--previous", previous], z.object({ recorded: z.literal(true) }),
-    "Could not record the explicit Work Board answer resend.");
-  }
-
-  mirrorReceipt(link: MirrorLink, deliverable: string, event: string) {
-    return this.run(link.checkout, ["server", "internal", "receipt", "--source", link.source,
-      "--deliverable", deliverable, "--event", event], z.object({
-      receipt: z.object({ id: slug, recipients: z.array(z.object({
-        agentId: z.string(), workspaceId: z.string(), message: z.string(),
-        status: z.enum(["pending", "accepted", "unconfirmed", "not_sent"]),
-      })) }).nullable(),
-    }), "Could not read the Work Board answer delivery receipt.");
   }
 
   versions() {

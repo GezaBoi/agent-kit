@@ -359,7 +359,7 @@ raise SystemExit(4)
         self.assertIn('server person ID', self.rejected(
             'ask', 'work', 'Invalid ID?', '--intent', 'input', '--requester', 'person-requester\n'))
 
-    def test_server_answer_records_provenance_and_preserves_a_winning_local_answer(self):
+    def test_unbound_server_answer_is_refused_and_preserves_a_winning_local_answer(self):
         source = '11111111-1111-4111-8111-111111111111'
         actor = 'person-alpha'
         for deliverable in ('remote', 'local'):
@@ -396,23 +396,18 @@ raise SystemExit(4)
             return command, payload
 
         command, payload = submission('remote', 'b' * 64)
-        accepted = self.board(*command, input=payload)
-        answer = accepted['question']['answer']
-        self.assertEqual(answer['answered_by'], {'kind': 'person', 'id': actor})
-        self.assertEqual(answer['recorded_by'], {'kind': 'agent', 'id': source})
-        self.assertEqual(answer['source'], {'channel': 'work-board-server', 'message_ref': 'b' * 64})
-        replay = self.board(*command, input=payload)
-        self.assertEqual(replay['receipt_id'], accepted['receipt_id'])
-        self.assertEqual(len(replay['item']['delivery_receipts']), 1)
+        previous = path.read_bytes()
+        self.assertIn('fresh authorization', self.rejected(*command, input=payload))
+        self.assertEqual(path.read_bytes(), previous)
 
         command, payload = submission('local', 'c' * 64)
         local = self.board('answer', 'local', 'decision', '--text', 'No')['question']['answer']
-        self.assertIn('deliverable changed', self.rejected(*command, input=payload))
+        self.assertIn('fresh authorization', self.rejected(*command, input=payload))
         retained = self.board('show', 'local')['item']['questions'][0]['answer']
         self.assertEqual(retained, local)
         self.assertNotIn('source', retained)
 
-    def test_server_mockup_feedback_is_idempotent_and_preserves_a_local_answer(self):
+    def test_unbound_server_mockup_feedback_and_attempt_operations_are_refused(self):
         source = '11111111-1111-4111-8111-111111111111'
         actor = 'person-alpha'
         hash_on_server = 'b' * 64
@@ -455,43 +450,61 @@ raise SystemExit(4)
         }
         command = ('answer', 'work', 'decision', '--payload-stdin', '--repository-key', path.stem,
                    '--if-updated-at', stored['updated_at'])
-        applied = self.board(*command, input=json.dumps(payload))
-        self.assertIsNone(applied['question']['answer'])
-        note, = applied['question']['feedback_notes']
-        self.assertEqual(note['pins'], pins)
-        self.assertEqual(note['source'], {'channel': 'work-board-server', 'message_ref': event})
-        replay = self.board(*command, input=json.dumps(payload))
-        self.assertEqual(replay['receipt_id'], applied['receipt_id'])
-        self.assertEqual(len(replay['item']['delivery_receipts']), 1)
-        self.assertEqual(replay['item']['questions'][0]['feedback_notes'], [note])
-        reserve = ('server', 'internal', 'reserve', '--source', source, '--event', event)
-        self.assertTrue(self.board(*reserve)['reserved'])
-        self.assertFalse(self.board(*reserve, '--durable')['reserved'])
-        self.board('delivery', 'work', event, 'project-orchestrator', 'unconfirmed', '--repository-key', path.stem)
-        retry = 'd' * 64
-        resend = ('server', 'internal', 'resend', '--source', source, '--deliverable', 'work',
-                  '--event', retry, '--previous', event)
-        self.assertTrue(self.board(*resend)['recorded'])
-        self.assertTrue(self.board(*resend)['recorded'])
-        reserve_retry = ('server', 'internal', 'reserve', '--source', source, '--event', retry)
-        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
-        self.assertTrue(self.board(*reserve_retry, '--durable')['reserved'])
-        self.assertFalse(self.board(*reserve_retry)['reserved'])
-        receipts = self.board('show', 'work')['item']['delivery_receipts']
-        self.assertEqual([receipt['id'] for receipt in receipts], [event, retry])
-        self.assertEqual(receipts[1]['retry_of'], event)
-        self.board('delivery', 'work', retry, 'project-orchestrator', 'not_sent', '--repository-key', path.stem)
-        local = self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']
-        revision = self.board('show', 'work')['item']['updated_at']
-        next_command = (*command[:-1], revision)
-        payload['text'] = 'Yes'
-        payload['remote']['event'] = 'e' * 64
-        self.assertEqual(self.board(*next_command, input=json.dumps(payload))['question']['answer'], local)
-        raster.unlink()
-        payload['remote']['event'] = 'f' * 64
-        withdrawal = self.run_cmd(CLI, 'board', *next_command, '--json', input=json.dumps(payload), ok=False)
-        self.assertEqual(withdrawal.returncode, 3)
-        self.assertIn('mock-up', withdrawal.stderr)
+        before = path.read_bytes()
+        self.assertIn('fresh authorization', self.rejected(*command, input=json.dumps(payload)))
+        self.rejected('server', 'internal', 'reserve', '--source', source, '--event', event)
+        self.rejected('server', 'internal', 'resend', '--source', source, '--deliverable', 'work',
+                      '--event', 'd' * 64, '--previous', event)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.board('answer', 'work', 'decision', '--text', 'No')['question']['answer']['text'], 'No')
+
+    def test_context_publication_withholds_contact_details(self):
+        self.board('add', 'Work')
+        path = self.state_file()
+        before = path.read_bytes()
+        cases = json.loads((ROOT / 'schemas' / 'fixtures' / 'work-board-contact.json').read_text())
+        for text, unsafe in cases:
+            if unsafe:
+                result = self.run_cmd(CLI, 'board', 'ask', 'work', 'Review the response?', '--context-stdin',
+                                      '--json', input=json.dumps({'summary': text}), ok=False)
+                with self.subTest(text=text):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('remove contact details', result.stderr)
+                    self.assertNotIn(text, result.stderr + result.stdout)
+                    self.assertEqual(path.read_bytes(), before)
+        for text, unsafe in cases:
+            if not unsafe:
+                question = self.board('ask', 'work', 'Review the response?', '--context-stdin',
+                                      input=json.dumps({'summary': text}))['question']
+                self.assertEqual(question['context']['summary'], text)
+
+    def test_replacement_context_withholds_contact_details(self):
+        self.board('add', 'Work')
+        question = self.board('ask', 'work', 'Review the response?', '--context-stdin',
+                              input=json.dumps({'summary': 'First revision'}))['question']
+        path = self.state_file()
+        before = path.read_bytes()
+        text = 'Reach our fixture partner at @sample.person.'
+        command = ('question-context', 'work', question['id'])
+        result = self.run_cmd(CLI, 'board', *command, '--json', input=json.dumps({'summary': text}), ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('remove contact details', result.stderr)
+        self.assertNotIn(text, result.stderr + result.stdout)
+        self.assertEqual(path.read_bytes(), before)
+        changed = self.board(*command, input=json.dumps({'summary': 'Second revision'}))['question']
+        self.assertEqual(changed['context']['summary'], 'Second revision')
+
+    def test_legacy_choice_diagnostic_withholds_contact_details(self):
+        self.board('add', 'Work')
+        question = self.board('ask', 'work', 'Review the response?', '--choice', 'Keep', '--with-owner')['question']
+        path = self.state_file()
+        saved = json.loads(path.read_text())
+        recorded = saved['items']['work']['questions'][0]
+        recorded['choices'].append('partner@example.test')
+        path.write_text(json.dumps(saved))
+        error = self.rejected('answer', 'work', question['id'], '--text', 'Invalid')
+        self.assertNotIn('partner@example.test', error)
+        self.assertEqual(self.board('answer', 'work', question['id'], '--text', 'Keep')['question']['answer']['text'], 'Keep')
 
     def set_legacy_outside_person(self, deliverable, name=None):
         path = self.state_file()

@@ -130,7 +130,8 @@ def launch(checkout, project, notify, notify_fallback, *, binding=None, run_id=N
                 # The child keeps the checkout lock until every step has returned.
                 command = [sys.executable, str(Path(__file__).resolve().parents[1]/'sync.py'),
                            'gate', '_worker', str(directory), str(lock)]
-                worker = subprocess.Popen(command, cwd=checkout, stdin=subprocess.DEVNULL,
+                # Integration removes the checkout before sending its completion notification.
+                worker = subprocess.Popen(command, cwd=directory if binding else checkout, stdin=subprocess.DEVNULL,
                                           stdout=log, stderr=subprocess.STDOUT,
                                           start_new_session=True, pass_fds=(lock,))
         except OSError as exc:

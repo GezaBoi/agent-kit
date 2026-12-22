@@ -63,7 +63,7 @@ for (const backend of backends) {
         await assert.rejects(secondStore.mirrors.read(b, { token: first.grant.token }), /invalid_token/);
         const competingSnapshot = { board: fixture(), machine: 'machine-beta', revision: 1 };
         await assert.rejects(secondStore.mirrors.push(b, second.grant.token, competingSnapshot), /forbidden/);
-        await secondStore.mirrors.push(b, second.grant.token, { ...competingSnapshot, routingVersion: 2 });
+        await secondStore.mirrors.push(b, second.grant.token, { ...competingSnapshot, routingVersion: 2, receiptVersion: 1 });
         driver.stdin.write('conflict\n');
         assert.equal((await lines.next()).value, 'ok', failure);
 

@@ -1,0 +1,14 @@
+[
+  ["(Contact @sample.person), please.", true],
+  ["Send to @sample.person.", true],
+  ["Reach partner@example.test.", true],
+  ["Use 例子＠測試.台灣 if needed.", true],
+  ["Contact ＋１ (２０２) ５５５-０１４２.", true],
+  ["Dial +44 7700 900123.", true],
+  ["Use mailto:partner.", true],
+  ["Use @AGENTS.md.extra.", true],
+  ["Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3.", false],
+  ["The generated adapter change includes\n+@AGENTS.md\n", false],
+  ["@AGENTS.md", false],
+  ["Leave the draft unchanged.", false]
+]

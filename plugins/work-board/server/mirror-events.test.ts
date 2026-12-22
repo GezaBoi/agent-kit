@@ -1,47 +1,13 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { mirrorEvent, type MirrorEvent, type MirrorLink } from "../shared/mirror";
+import type { MirrorEvent, MirrorLink } from "../shared/mirror";
 import type { BoardCli } from "./cli";
 import { mirrorEventSessions } from "./mirror-events";
-import { messageIdentity } from "./answer-delivery";
-import { receiveMirrorAnswer } from "./handlers";
 
-test("feedback events validate comment length in Unicode code points", () => {
-  const event = (comment: string) => ({ sequence: 1, status: "pending", feedback: { comment, pins: [] } });
-  assert.equal(mirrorEvent.safeParse(event("😀".repeat(4000))).success, true);
-  assert.equal(mirrorEvent.safeParse(event("😀".repeat(4001))).success, false);
-});
-
-test("replays an accepted receipt after interrupted acknowledgement and consent withdrawal", async () => {
-  const link: MirrorLink = { key: "a".repeat(64), checkout: "/fixture", file: "alpha.json", source: "alpha",
-    origin: "https://board.example.test", receives: true };
-  const id = messageIdentity(link.origin, link.key, link.source, 1);
-  let recorded = true;
-  const cli: Pick<BoardCli, "mirrorReceipt" | "authorizeMirrorDecision" | "reserveMirrorAttempt"> = {
-    async mirrorReceipt(_link, deliverable, eventId) {
-      assert.equal(deliverable, "work");
-      assert.equal(eventId, id);
-      return { receipt: recorded ? { id, recipients: [{
-        agentId: "asker", workspaceId: "workspace", message: "Proceed", status: "accepted",
-      }] } : null };
-    },
-    async authorizeMirrorDecision() { assert.fail("Receipt replay must not authorize a new send"); },
-    async reserveMirrorAttempt() { assert.fail("Receipt replay must not reserve a second send"); },
-  };
-  const event = { sequence: 1, status: "pending", deliverable: "work", question: "q-1",
-    routingVersion: 2, intent: "decision", sourcePerson: "holder", actor: "owner", authorityPerson: "owner",
-    consentRevision: 1, authorityKind: "project_owner", questionVersion: "b".repeat(64), text: "Proceed" } as const;
-  assert.equal(await receiveMirrorAnswer(link, event, "holder", cli as BoardCli), "delivered");
-  const withdrawn = mirrorEvent.parse({ sequence: 1, status: "pending", deliverable: "work", reconcileOnly: true });
-  assert.equal(await receiveMirrorAnswer(link, withdrawn, "holder", cli as BoardCli), "delivered");
-  recorded = false;
-  assert.equal(await receiveMirrorAnswer(link, withdrawn, "holder", cli as BoardCli), "blocked");
-});
-
-test("answer streams multiplex by origin and resume feedback from the acknowledged cursor", async t => {
+test("answer streams multiplex by origin and resume from the acknowledged cursor", async t => {
   const link = (label: string, origin: string, receives = true): MirrorLink => ({
-    key: label.repeat(64), checkout: "/fixture/" + label, file: label + ".json", source: label, origin, receives,
+    key: label.repeat(64), checkout: "/fixture/" + label, file: label + ".json", source: label, origin, receives, org: "fixture", project: "fixture", generation: label.repeat(64),
   });
   const origin = "https://board.example.test";
   const alpha = link("a", origin);
@@ -55,14 +21,14 @@ test("answer streams multiplex by origin and resume feedback from the acknowledg
   const cursors = new Map<string, number>();
   const reads: [string, number][] = [];
   const deliveries: [string, number, string][] = [];
-  const acknowledgements: [string, number, string | undefined][] = [];
-  const pending: MirrorEvent[] = [{ sequence: 1, status: "pending" }, { sequence: 2, status: "withdrawn" }];
-  const feedback: MirrorEvent = { sequence: 3, status: "pending", feedback: {
-    comment: "Increase the spacing",
-    pins: [{ kind: "html", attachment_hash: "1".repeat(64), x: 0.25, y: 0.75, screen: "main",
-      viewport_width: 390, viewport_height: 540 }],
-  } };
-  const receivedFeedback: Array<MirrorEvent["feedback"]> = [];
+  const acknowledgements: [string, number][] = [];
+  const coords = { org: alpha.org, project: alpha.project, source: alpha.source };
+  const pending: MirrorEvent[] = [
+    { ...coords, reference: "a".repeat(32), sequence: 1, status: "pending" },
+    { ...coords, reference: "b".repeat(32), sequence: 2, status: "withdrawn", reconcileOnly: true },
+  ];
+  const later: MirrorEvent = { ...coords, reference: "c".repeat(32), sequence: 3, status: "delivered",
+    reconcileOnly: true, proof: { status: "delivered" } };
   let releaseDelivery = () => {};
   const delivery = new Promise<void>(resolve => { releaseDelivery = resolve; });
   t.after(() => releaseDelivery());
@@ -76,19 +42,17 @@ test("answer streams multiplex by origin and resume feedback from the acknowledg
     async mirrorEvents(binding) {
       const cursor = cursors.get(binding.key) ?? 0;
       reads.push([binding.source, cursor]);
-      return { events: binding === alpha ? pending.filter(event => event.sequence > cursor) : [], server_person: binding.source };
+      return { events: binding === alpha ? pending.filter(event => event.sequence > cursor).slice(0, 1) : [], server_person: binding.source };
     },
-    async acknowledgeMirrorEvent(binding, sequence, outcome) {
-      acknowledgements.push([binding.source, sequence, outcome]);
+    async acknowledgeMirrorEvent(binding, { sequence }) {
+      acknowledgements.push([binding.source, sequence]);
       cursors.set(binding.key, sequence);
       return { cursor: sequence };
     },
   };
   const worker = mirrorEventSessions(async () => cli as BoardCli, async (binding, event, actor) => {
     deliveries.push([binding.source, event.sequence, actor]);
-    if (event.feedback) receivedFeedback.push(event.feedback);
     await delivery;
-    return "delivered";
   });
   t.after(worker.close);
 
@@ -109,21 +73,20 @@ test("answer streams multiplex by origin and resume feedback from the acknowledg
   assert.deepEqual(acknowledgements, []);
   releaseDelivery();
   await until(() => acknowledgements.length === 2);
-  assert.deepEqual(acknowledgements, [["a", 1, "delivered"], ["a", 2, undefined]]);
+  assert.deepEqual(acknowledgements, [["a", 1], ["a", 2]]);
 
   first.disconnect();
   await until(() => streams.get(origin) !== first);
   const resumed = streams.get(origin)!;
   const priorReads = reads.length;
-  pending.push(feedback);
+  pending.push(later);
   resumed.ready();
   await until(() => reads.length >= priorReads + 2);
   assert.deepEqual(reads.slice(priorReads, priorReads + 2), [["a", 2], ["b", 0]]);
   await until(() => acknowledgements.length === 3);
-  assert.deepEqual(acknowledgements[2], ["a", 3, "delivered"]);
+  assert.deepEqual(acknowledgements[2], ["a", 3]);
   const afterFeedback = reads.length;
   resumed.wake([alpha.key]);
   await until(() => reads.length > afterFeedback);
-  assert.deepEqual(deliveries, [["a", 1, "a"], ["a", 3, "a"]]);
-  assert.deepEqual(receivedFeedback, [feedback.feedback]);
+  assert.deepEqual(deliveries, [["a", 1, "a"], ["a", 2, "a"]]);
 });

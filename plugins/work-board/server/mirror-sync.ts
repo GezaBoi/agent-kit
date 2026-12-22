@@ -116,7 +116,7 @@ export function startMirrorSync(
       for (const link of state.links) {
         const previous = projects.get(link.key);
         if (previous && previous.link.checkout === link.checkout && previous.link.origin === link.origin &&
-          previous.link.source === link.source) continue;
+          previous.link.source === link.source && previous.link.generation === link.generation) continue;
         if (previous) clearTimeout(previous.timer);
         const project = { link, running: false, changed: false, retry: 0 };
         projects.set(link.key, project);

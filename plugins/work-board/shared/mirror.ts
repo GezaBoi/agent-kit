@@ -28,12 +28,19 @@ export const mirrorApproveRpc = defineRpc({
 export const mirrorBindings = z.object({
   boards: z.string(), bindings: z.string(),
   links: z.array(z.object({ key: repositoryKey, checkout: z.string(), file: z.string(), origin: z.string(),
-    source: z.string(), receives: z.boolean() })),
+    source: z.string(), org: z.string(), project: z.string(), generation: fingerprint, receives: z.boolean() })),
 });
 export type MirrorLink = z.output<typeof mirrorBindings>["links"][number];
 
 export const mirrorEvent = z.object({
   sequence: z.number().int().positive(),
+  org: z.string(),
+  project: z.string(),
+  source: z.string(),
+  reference: z.string().regex(/^[a-f0-9]{32}$/u),
+  binding: fingerprint.optional(),
+  displayVersion: fingerprint.optional(),
+  proof: z.unknown().optional(),
   status: z.string(),
   reconcileOnly: z.literal(true).optional(),
   deliverable: z.string().optional(),
@@ -49,7 +56,7 @@ export const mirrorEvent = z.object({
   text: z.string().max(4000).nullable().optional(),
   note: z.string().max(4000).nullable().optional(),
   other: z.boolean().optional(),
-  retryOf: z.number().int().positive().optional(),
+  retryOf: z.number().int().positive().nullable().optional(),
   feedback: z.object({
     comment: z.string().refine(value => [...value].length >= 1 && [...value].length <= 4000),
     pins: z.array(feedbackPinSchema).max(10),

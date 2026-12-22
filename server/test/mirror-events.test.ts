@@ -29,9 +29,9 @@ for (const backend of backends) {
       const items = board.items as Record<string, { questions: JsonObject[] }>;
       const question = items['deliverable-beta'].questions[0];
       question.answer = null;
-      await store.mirrors.push(source, writer.token, { board, machine: 'fixture', revision: 0, routingVersion: 2, sourcePerson: owner });
-      await assert.rejects(store.mirrorEvents.read(source, reader.token, 0, 2), /invalid_token/);
-      await assert.rejects(store.mirrorEvents.read(source, other.token, 0, 2), /forbidden/);
+      await store.mirrors.push(source, writer.token, { board, machine: 'fixture', revision: 0, routingVersion: 2, receiptVersion: 1, sourcePerson: owner });
+      await assert.rejects(store.mirrorEvents.read(source, reader.token, 0, 2, 1), /invalid_token/);
+      await assert.rejects(store.mirrorEvents.read(source, other.token, 0, 2, 1), /forbidden/);
       const origin = 'https://board.example.test';
       const app = await createApp({ store, fixtures: false, auth: createAuth(store.auth, {
         scope, origin: new URL(origin), firstProvider: actor.provider, firstSubject: actor.subject, trustProxy: [],
@@ -42,7 +42,7 @@ for (const backend of backends) {
       t.after(() => stop.abort());
       const opened = await fetch(address + '/mirror-events/stream', {
         method: 'POST', headers: { 'content-type': 'application/json', 'last-event-id': '0' },
-        body: JSON.stringify({ subscriptions: [{ ...source, after: 0, token: writer.token, routingVersion: 2 }] }),
+        body: JSON.stringify({ subscriptions: [{ ...source, after: 0, token: writer.token, routingVersion: 2, receiptVersion: 1 }] }),
         signal: stop.signal,
       });
       assert.equal(opened.status, 200);
@@ -53,20 +53,44 @@ for (const backend of backends) {
       assert.equal((await submit()).sequence, 1);
       assert.match(Buffer.from((await stream.read()).value!).toString(), /event: wake/);
       await assert.rejects(submit(), /answer_pending/);
-      const events = await store.mirrorEvents.read(source, writer.token, 0, 2);
+      const events = await store.mirrorEvents.read(source, writer.token, 0, 2, 1);
       assert.deepEqual(events.map(event => event.sequence), [1]);
       assert.equal(events[0].status, 'pending');
-      assert.deepEqual(await store.mirrorEvents.read(source, writer.token, 1, 2), []);
-      await store.mirrorEvents.acknowledge(source, writer.token, 1, 'uncertain', 2);
-      await store.mirrorEvents.acknowledge(source, writer.token, 1, 'uncertain', 2);
+      await assert.rejects(store.mirrorEvents.read(source, writer.token, 1, 2, 1), /invalid_cursor/);
+      const path = `/orgs/${source.org}/projects/${source.project}/mirrors/${source.source}/events`;
+      const headers = { authorization: 'Bearer ' + writer.token };
+      const offer = (await app.inject({ url: path + '?after=0&routingVersion=2&receiptVersion=1', headers })).json().events[0];
+      const put = (sequence: number, claim: unknown) =>
+        app.inject({ method: 'PUT', url: path + '/' + sequence, headers, payload: { receiptVersion: 1, claim } });
+      assert.equal((await app.inject({ method: 'PUT', url: path + '/1', headers,
+        payload: { status: 'delivered', routingVersion: 2 } })).statusCode, 400);
+      const claim = { kind: 'local', reference: offer.reference, binding: offer.binding, receipt: 'b'.repeat(64),
+        outcome: 'unconfirmed' };
+      assert.equal((await put(1, { ...claim, binding: 'e'.repeat(64) })).statusCode, 400);
+      const first = await put(1, claim);
+      assert.equal(first.statusCode, 200);
+      assert.equal(first.json().status, 'uncertain');
+      assert.deepEqual((await put(1, claim)).json(), first.json());
+      assert.equal((await put(1, { ...claim, outcome: 'accepted' })).statusCode, 400);
+      const peer = { ...source, source: randomUUID() };
+      await store.mirrors.push(peer, writer.token, { board, machine: 'Peer fixture', revision: 0,
+        routingVersion: 2, receiptVersion: 1, sourcePerson: owner });
+      const unrelated = await store.mirrorEvents.submit(peer, owner, 'deliverable-beta', 'q-1', 'A peer response',
+        '', true, undefined, questionDisplayVersion(question));
+      assert.equal(unrelated.sequence, 2);
       await store.mirrorEvents.resend(source, owner, 1);
       await store.mirrorEvents.resend(source, owner, 1);
-      const resumed = await store.mirrorEvents.read(source, writer.token, 1, 2);
+      const resumed = await store.mirrorEvents.read(source, writer.token, 1, 2, 1);
       assert.equal(resumed.length, 1);
       assert.equal('retryOf' in resumed[0] && resumed[0].retryOf, 1);
-      await store.mirrorEvents.acknowledge(source, writer.token, 2, 'delivered', 2);
-      assert.deepEqual(await store.mirrorEvents.read(source, writer.token, 0, 2),
-        [{ sequence: 1, status: 'uncertain' }, { sequence: 2, status: 'delivered' }]);
+      const last = resumed[0];
+      assert.ok('binding' in last);
+      assert.equal(last.sequence, 3);
+      const delivered = await put(3, { ...claim, reference: last.reference, binding: last.binding, outcome: 'accepted' });
+      assert.equal(delivered.json().status, 'delivered');
+      assert.equal((await store.mirrorEvents.read(source, writer.token, 0, 2, 1))[0].status, 'uncertain');
+      assert.equal((await store.mirrorEvents.read(source, writer.token, 1, 2, 1))[0].status, 'delivered');
+      assert.equal((await app.inject({ url: path + '?after=0&routingVersion=2', headers })).statusCode, 400);
 
       const revoked = await app.inject({
         method: 'DELETE', url: '/mirror-grants/' + writer.id, headers: {
@@ -75,6 +99,6 @@ for (const backend of backends) {
       });
       assert.equal(revoked.statusCode, 204);
       while (!(await stream.read()).done) { /* A previously queued frame may arrive before the close. */ }
-      await assert.rejects(store.mirrorEvents.read(source, writer.token, 0, 2), /invalid_token/);
+      await assert.rejects(store.mirrorEvents.read(source, writer.token, 0, 2, 1), /invalid_token/);
     });
 }

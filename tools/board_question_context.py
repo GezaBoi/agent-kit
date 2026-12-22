@@ -2,6 +2,7 @@
 import json
 
 from .board_server_answer import version
+from .board_contact import reject_contact_details
 
 
 MAX_BYTES = 12 * 1024
@@ -42,6 +43,7 @@ def validate(value, choices):
         plain_text(row['label'], 'source label', maximum=120)
         if 'revision' in row:
             plain_text(row['revision'], 'source revision')
+    reject_contact_details(value)
     if options:
         order = {choice: index for index, choice in enumerate(choices)}
         value = {**value, 'optionNotes': sorted(options, key=lambda row: order[row['optionId']])}

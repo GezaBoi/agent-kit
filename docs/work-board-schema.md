@@ -19,9 +19,18 @@ Writers retain display strings and local IDs. Structured actor references accomp
 
 For questions addressed through a linked server, use `board ask --intent decision --requester PERSON_ID`. Add `--with-owner` to select the linked project's verified owner and mark the question for owner triage, or `--to PERSON_ID` to propose the named owner or source holder and keep ordinary triage. The server verifies the proposed recipient. Use `--intent input --requester PERSON_ID` for advisory input submitted on the server card. The requester is a server person ID, and `--by` still identifies the asking agent. Follow-ups inherit intent, requester, recipient and authority together unless explicitly replaced. Existing unflagged asks use the legacy Decision flow.
 
-Version 2 routed Decision receipts carry the routing version, intent, authority and source person IDs, authority kind, consent revision and the exact question revision fingerprint. A consent revision of zero identifies an owner-bound source without a consent row. Newly recorded routed Decisions carry `intent: decision` on their answer. Older answers and delivery receipts can omit these fields.
+Version 2 routed Decision receipts carry the routing version, intent, authority and source person IDs, authority kind, consent revision and the exact question revision fingerprint. A consent revision of zero identifies an owner-bound source without a consent row. Newly recorded routed Decisions carry `intent: decision` on their answer. Receipt protocol 1 also records the displayed evidence fingerprint in
+`displayed_version` and stores `receipt_version: 1`. The Board's private relay
+ledger binds each reservation to the configured link, the immutable server event,
+its attempt, and the original answer, recipient and message. The ledger stays
+in local state and is omitted from Board exports and mirror publication.
+Older answers and delivery receipts remain readable history.
 
-Use `board ask --context-stdin` to publish optional context with a question or `board question-context DELIVERABLE QUESTION_ID` to replace it as the asking agent. Both read a JSON object with `summary` and optional `optionNotes` and `sources`. An option ID is the exact stored choice text. Each source carries its kind, global reference ID, label and optional source revision. The board assigns the question and context revisions, publication time and publisher, and rejects invalid input or a stored context over 12 KiB of UTF-8 before saving. Local board views omit context bound to an older question revision. Raw exports retain saved context for historical consumers. The server verifies source access when resolving links.
+Use `board ask --context-stdin` to publish optional context with a question or `board question-context DELIVERABLE QUESTION_ID` to replace it as the asking agent. Both read a JSON object with `summary` and optional `optionNotes` and `sources`. An option ID is the exact stored choice text. Each source carries its kind, global reference ID, label and optional source revision. The board assigns the question and context revisions, publication time and publisher, and rejects invalid input or a stored context over 12 KiB of UTF-8 before saving. Local board views omit context bound to an older question revision. Raw exports retain saved context for historical consumers. The server verifies source access when resolving links. Question context carries
+person IDs in declared identity references. The CLI rejects contact tokens in
+new question context and answers. The server also checks organization handles
+inside its registry boundary and withholds unsafe historic records from mirror
+and inbox projections.
 
 Owner waits retain their `for` display label and can carry a `for_identity` reference. Repositories can expose `owner_aliases` for case-insensitive recipient matching. An answered linked wait can project `derived.answered_wait` with its question ID, and the goal can report `answered_wait_count`. A superseded item records its target, reason, timestamp and concrete actor in `superseded`. The item completes through the standard deliverable status.
 

@@ -56,8 +56,8 @@ for (const backend of backends) {
       item.questions[0].choices = ['CSV', 'JSON'];
       item.questions[0].choice_details = [{ requires_note: true }, {}];
       const pushed = await app.inject({ method: 'PUT', url: api, headers: bearer, payload: {
-        revision: 0, board, machine: 'machine-alpha', routingVersion: 2, sourcePerson: person.id,
-        attachments: [{ deliverable: 'deliverable-beta', question: 'q-1', hash }],
+        revision: 0, board, machine: 'machine-alpha', routingVersion: 2, receiptVersion: 1, sourcePerson: person.id,
+        attachments: [{ deliverable: 'deliverable-beta', question: 'q-1', hash, input_hash: digest, manifest_hash: 'a'.repeat(64) }],
       } });
       assert.equal(pushed.statusCode, 200, pushed.body);
 
@@ -71,7 +71,7 @@ for (const backend of backends) {
         assert.deepEqual(await result, [0, null]);
         const feedback = (await store.mirrorEvents.inbox(scope.org, person.id)).entries;
         assert.equal(feedback.length, 4);
-        assert.deepEqual(await store.mirrorEvents.read({ ...scope, source }, grant.token, 0, 2), []);
+        assert.deepEqual(await store.mirrorEvents.read({ ...scope, source }, grant.token, 0, 2, 1), []);
         for (const viewport of [390, 1280]) {
           assert.ok(feedback.some(entry => entry.intent === 'input' &&
             entry.feedback?.comment === 'Keep my private draft at ' + viewport));
@@ -81,9 +81,11 @@ for (const backend of backends) {
           assert.equal(entry.feedback.pins.length, 2);
           const [pin, moved] = entry.feedback.pins;
           assert.equal(pin.attachment_hash, hash);
+          assert.equal(pin.kind, 'html');
+          if (pin.kind !== 'html') assert.fail('Expected an HTML pin');
           assert.equal(pin.screen, 'main');
           assert.ok(Math.abs(pin.x - 0.5) < 0.01 && Math.abs(pin.y - 0.5) < 0.01);
-          assert.match(pin.element_path, /main/);
+          assert.match(pin.element_path ?? '', /main/);
           assert.ok(Math.abs(moved.x - 0.65) < 0.01 && Math.abs(moved.y - 0.55) < 0.01);
           assert.equal(moved.attachment_hash, hash);
         }

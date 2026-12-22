@@ -1138,7 +1138,9 @@ recipient. Paseo's SDK refresh and enqueue are separate calls, so a recipient
 can still be archived between them. `Accepted by Paseo` means the SDK accepted
 the send. Pending or uncertain outcomes, including a skipped send after the
 action was saved, appear as `Delivery unconfirmed`. Check the recipient chat
-before following up. The plugin never automatically replays a delivery.
+before following up. Server Decisions follow the linked mirror receipt protocol.
+A capable daemon can resume a reserved durable send with the same message ID
+after the CLI rechecks current authority and evidence. See [Work Board mirrors](server/README.md#link-a-local-work-board).
 
 ### Owner walk-through (`/o`)
 

@@ -1,3 +1,10 @@
+# Unreleased
+
+- Pin Work Board server Decisions to the displayed question and its attachments, and record a bound receipt before advancing the source cursor.
+- Preserve uncertain deliveries through interrupts and daemon changes. Review and resubmit outstanding Decisions from older relay versions.
+- Withhold contact-bearing Work Board records and drafts from mirrors and requester inboxes.
+- Require local approval for reserved actions, and send integration gate completion after candidate cleanup.
+
 # 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.

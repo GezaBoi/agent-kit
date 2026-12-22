@@ -3,9 +3,12 @@ import argparse
 from datetime import datetime, timedelta
 import re
 
+from .board_contact import has_contact_details, reject_contact_details
+
 
 def valid_person_name(value):
     return (0 < len(value) <= 256 and not any(c in value for c in '@\0\n\r')
+            and not has_contact_details(value)
             and not re.search(r'[a-z][a-z0-9+.-]*://|\b(?:mailto|tel|sip):', value, re.I)
             and not re.fullmatch(r'[+\d ().-]+', value))
 
@@ -54,6 +57,7 @@ def start(row, person, seconds, reason, stamp, repository_key):
         raise ValueError('questions addressed through the server cannot have an outside wait')
     if not valid_person_name(person):
         raise ValueError('outside person requires a display name without contact details')
+    reject_contact_details(reason)
     previous = active(row)
     same_person = previous and previous['person'].casefold() == person.casefold()
     legacy = same_person and (previous.get('legacy_person') or not previous.get('person_id'))
@@ -74,6 +78,7 @@ def start(row, person, seconds, reason, stamp, repository_key):
 def answer(row, wait, text, by, stamp, identity, repository_key):
     from .board_store import outside_person_id
 
+    reject_contact_details(text, by)
     person = person_label(wait)
     entry = {'person': person, 'text': text, 'by': by, 'at': stamp, 'recorded_by': identity}
     if valid_person_name(wait['person']):

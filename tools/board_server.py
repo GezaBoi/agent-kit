@@ -17,6 +17,7 @@ from uuid import uuid4
 import warnings
 
 from . import board_export, board_server_mockup, board_server_secret
+from .board_contact import has_contact_details, reject_contact_details
 from .board_store import ensure_private, git, identity, repository_key
 
 _LIMIT = 2 * 1024 * 1024
@@ -57,9 +58,11 @@ def add_parser(verbs):
     mockups.add_argument('mode', choices=('auto', 'static', 'interactive', 'off'))
     internal = actions.add_parser('internal', allow_abbrev=False, help=argparse.SUPPRESS)
     internal.add_argument('operation', choices=('scan', 'push', 'approve', 'events', 'ack', 'stream',
-                                                'authorize', 'reserve', 'receipt', 'resend'))
+                                                'authorize', 'reserve', 'receipt', 'resend', 'delivery-session'))
     internal.add_argument('--disclosure')
     internal.add_argument('--source')
+    internal.add_argument('--generation')
+    internal.add_argument('--reference')
     internal.add_argument('--sequence', type=int)
     internal.add_argument('--event')
     internal.add_argument('--previous')
@@ -177,7 +180,7 @@ def _outside_entries(value):
 
     def add(identity, label, field):
         display = label if isinstance(label, str) else ''
-        if re.search(r'akm_[A-Za-z0-9_-]{43}', display):
+        if has_contact_details(display) or re.search(r'akm_[A-Za-z0-9_-]{43}', display):
             display = ''
         disclosures.setdefault(_fingerprint([identity, display]), set()).add((display, field))
 
@@ -341,6 +344,7 @@ def _request(directory, binding, method, body):
 def _link(args, directory, path, root, board):
     origin = _origin(args.url, args.test_loopback)
     _check_destination(args.org, args.project, args.machine)
+    reject_contact_details(args.machine)
     if args.server_person and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', args.server_person):
         raise ValueError('invalid server person ID')
     entries = _outside_entries(board)
@@ -367,7 +371,7 @@ def _link(args, directory, path, root, board):
     if not _TOKEN.fullmatch(token):
         raise ValueError('invalid server token')
     storage = 'keychain' if sys.platform == 'darwin' and not args.credential_file else 'file'
-    binding = {'origin': origin, 'org': args.org, 'project': args.project, 'source': str(uuid4()),
+    binding = {'origin': origin, 'org': args.org, 'project': args.project, 'source': str(uuid4()), 'generation': uuid4().hex,
                'machine': args.machine.strip(), 'revision': 0, 'outside_confirmed': list(entries), 'storage': storage,
                'mockups': args.mockups,
                'checkout': str(root), 'server_person': args.server_person,
@@ -464,7 +468,7 @@ def _upload_mockups(directory, binding, assets, refs):
         if not isinstance(found[digest], str) or not _ACCOUNT.fullmatch(found[digest]):
             raise ValueError('server returned an invalid mock-up receipt')
     return [
-        {'deliverable': ref['deliverable'], 'question': ref['question'], 'hash': found[ref['input_hash']]}
+        {**ref, 'hash': found[ref['input_hash']]}
         for ref in refs
     ]
 
@@ -489,6 +493,14 @@ def _status(binding, board=None):
 
 
 def _push(directory, path, binding, board, *, automatic=False, approved=None):
+    if has_contact_details([board, binding['machine']]):
+        from .board_store import iso, now
+        binding.setdefault('pending_since', iso(now()))
+        binding['pending_reason'] = 'refused'
+        _save(path, binding)
+        if automatic:
+            return
+        raise ValueError('remove contact details from Work Board content')
     objects, references = _mockups(binding, board)
     try:
         if _mockup_mode(directory, binding, objects):
@@ -508,7 +520,7 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
     if approved and approved != disclosure:
         raise ValueError('server disclosure changed. Review the current board before approving.')
     if (automatic and not approved and snapshot == binding.get('last_snapshot')
-            and 'routing_version' in binding):
+            and binding.get('receipt_version') == 1):
         if binding.get('pending_since'):
             for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
                 binding.pop(field, None)
@@ -539,7 +551,7 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
         attachments = _upload_mockups(directory, binding, objects, references)
         result = _request(directory, binding, 'PUT', {
             'board': board, 'machine': binding['machine'], 'revision': binding['revision'],
-            'attachments': attachments, 'routingVersion': 2, 'sourcePerson': binding.get('server_person'),
+            'attachments': attachments, 'routingVersion': 2, 'receiptVersion': 1, 'sourcePerson': binding.get('server_person'),
         })
     except ValueError as exc:
         binding['pending_reason'] = getattr(exc, 'reason', 'refused')
@@ -547,7 +559,10 @@ def _push(directory, path, binding, board, *, automatic=False, approved=None):
         if not automatic:
             raise
         return
-    binding.update(revision=result['revision'], last_pushed=result['lastPushed'], last_snapshot=snapshot,
+    if binding.get('receipt_version') != 1 and result.get('receiptVersion') == 1:
+        binding.update(answer_cursor=0, generation=binding.get('generation') or uuid4().hex)
+    binding.update(receipt_version=1 if result.get('receiptVersion') == 1 else 0,
+                   revision=result['revision'], last_pushed=result['lastPushed'], last_snapshot=snapshot,
                    outside_confirmed=list(entries), routing_version=2 if result.get('routingVersion') == 2 else 1,
                    mockup_refs=[{**ref, 'hash': asset['hash']} for ref, asset in zip(references, attachments)])
     for field in ('pending_since', 'pending_reason', 'pending_disclosure'):
@@ -575,122 +590,59 @@ def _scan(board_directory):
                 if path.stem == key:
                     links.append({'key': key, 'checkout': str(root), 'file': key + '.json',
                                   'origin': binding['origin'], 'source': binding['source'],
+                                  'org': binding['org'], 'project': binding['project'],
+                                  'generation': _generation(binding),
                                   'receives': bool(binding.get('server_person') and binding['revision']
-                                                   and binding.get('routing_version') == 2)})
+                                                   and binding.get('routing_version') == 2 and binding.get('receipt_version') == 1)})
             except (OSError, ValueError):
                 continue
     print(json.dumps({'boards': str(board_directory), 'bindings': str(directory), 'links': links}))
 
 
 
-def _event_action(args, directory, path, binding):
+def _generation(binding):
+    return _fingerprint([binding.get('generation'), binding['account']])
+
+
+def _check_event_link(args, binding):
     if (not binding or not binding.get('server_person') or not binding['revision']
-            or binding['source'] != args.source):
-        raise ValueError('answer link changed or is disabled')
-    if args.operation == 'resend':
-        from .board_server_answer import FeedbackWithdrawn, authorize_feedback, original_receipt_id
-        from .board_store import context, transaction
-        if not all(isinstance(value, str) and _ACCOUNT.fullmatch(value) for value in (args.event, args.previous)):
-            raise ValueError('invalid resend receipt')
-        root, common, repo = context(Path.cwd())
-        with transaction(directory.parent / 'board', repo, root, common, preserve_repository=True) as board:
-            item = board['items'].get(args.deliverable) or {}
-            receipts = item.get('delivery_receipts', [])
-            if not any(row['id'] == args.event for row in receipts):
-                original = next((row for row in receipts if row['id'] == args.previous and row['kind'] == 'answer'), None)
-                if not original or not original.get('question_id'):
-                    raise ValueError('missing original answer delivery receipt')
-                if not any(recipient['status'] == 'unconfirmed' for recipient in original['recipients']):
-                    raise FeedbackWithdrawn('the original delivery is no longer uncertain')
-                question = next((row for row in item['questions'] if row['id'] == original['question_id']), None)
-                if not question or question.get('resolution'):
-                    raise FeedbackWithdrawn('question is no longer available to send')
-                event = original_receipt_id(original, receipts)
-                note = next((note for note in question.get('feedback_notes', ())
-                             if note.get('source', {}).get('message_ref') == event), None)
-                if note:
-                    authorize_feedback(binding, board, args.deliverable, question['id'], note.get('pins', []))
-                elif not question.get('answer'):
-                    raise FeedbackWithdrawn('answer is no longer available to send')
-                receipts.append({
-                    **original, 'id': args.event, 'retry_of': args.previous, 'recipients': [
-                        {**recipient, 'status': 'pending'} for recipient in original['recipients']
-                    ],
-                })
-        print('{"recorded":true}')
-        return
-    if args.operation == 'receipt':
-        if not isinstance(args.event, str) or not _ACCOUNT.fullmatch(args.event):
-            raise ValueError('invalid delivery receipt ID')
-        board = board_export.read(directory.parent / 'board', path.stem)
-        item = board['items'].get(args.deliverable) or {}
-        receipt = next((row for row in item.get('delivery_receipts', []) if row['id'] == args.event), None)
-        print(json.dumps({'receipt': receipt}))
-        return
-    if args.operation == 'reserve':
-        if not isinstance(args.event, str) or not _ACCOUNT.fullmatch(args.event):
-            raise ValueError('invalid delivery attempt ID')
-        legacy = directory / (args.event + '.attempt')
-        identified = directory / (args.event + '.durable-attempt')
-        if legacy.exists():
-            print('{"reserved":false}')
-            return
-        if identified.exists():
-            print(json.dumps({'reserved': args.durable}))
-            return
-        path = identified if args.durable else legacy
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            print('{"reserved":false}')
-        else:
-            os.close(fd)
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            print('{"reserved":true}')
-        return
-    if binding.get('routing_version') != 2:
-        raise ValueError('answer link changed or is disabled')
+            or binding['source'] != args.source or binding.get('receipt_version') != 1
+            or args.generation != _generation(binding)):
+        raise ValueError('answer link changed or requires a compatible peer')
+
+
+def _event_target(binding):
+    return _mirror_path(binding) + '/events'
+
+
+def _read_event(directory, binding, cursor):
+    status, content = _response(directory, binding, 'GET',
+                                f'{_event_target(binding)}?after={cursor}&routingVersion=2&receiptVersion=1')
+    if status != 200 or len(content) > _LIMIT:
+        raise ValueError('compatible answer delivery is unavailable')
+    result = json.loads(content)
+    if not isinstance(result, dict) or not isinstance(result.get('events'), list) or len(result['events']) > 1:
+        raise ValueError('invalid server answer event')
+    return result['events']
+
+
+def _event_action(args, directory, path, binding):
+    from . import board_relay
+    _check_event_link(args, binding)
     cursor = binding.get('answer_cursor', 0)
-    target = _mirror_path(binding) + '/events'
     if args.operation == 'events':
-        status, content = _response(directory, binding, 'GET', f'{target}?after={cursor}&routingVersion=2')
-        if status != 200 or len(content) > _LIMIT:
-            print(json.dumps({'events': [], 'disconnected': True}))
+        try:
+            events = _read_event(directory, binding, cursor)
+            for event in events:
+                board_relay.validate_offer(binding, event, cursor)
+        except (ValueError, RecursionError):
+            print('{"events":[],"disconnected":true}')
             return
-        result = json.loads(content)
-        print(json.dumps({**result, 'server_person': binding['server_person'], 'cursor': cursor}))
+        print(json.dumps({'events': events, 'server_person': binding['server_person'], 'cursor': cursor}))
         return
-    if type(args.sequence) is not int or args.sequence <= cursor:
-        raise ValueError('answer event cursor must advance')
-    if args.operation == 'authorize':
-        if args.event is not None:
-            from .board_server_answer import version
-            board = board_export.read(directory.parent / 'board', path.stem)
-            item = (board or {}).get('items', {}).get(args.deliverable, {})
-            receipt = next((row for row in item.get('delivery_receipts', ()) if row['id'] == args.event), None)
-            question = next((row for row in item.get('questions', ())
-                             if receipt and row['id'] == receipt.get('question_id')), None)
-            if (not receipt or receipt.get('routing_version') != 2 or not question or question.get('resolution')
-                    or version(question, routed=True) != receipt.get('question_version')):
-                print('{"authorized":false}')
-                return
-        status, content = _response(directory, binding, 'POST', f'{target}/{args.sequence}/authorize', {})
-        if status != 200 or len(content) > _LIMIT:
-            raise ValueError('answer authorization could not be checked')
-        print(json.dumps(json.loads(content)))
-        return
-    if args.outcome:
-        status, _ = _response(directory, binding, 'PUT', f'{target}/{args.sequence}',
-                              {'status': args.outcome, 'routingVersion': 2})
-        if status != 204:
-            raise ValueError('answer acknowledgement was refused')
-    binding['answer_cursor'] = args.sequence
-    _save(path, binding)
-    print(json.dumps({'cursor': args.sequence}))
+    if args.operation != 'ack' or args.outcome is not None or args.sequence is None:
+        raise ValueError('answer delivery requires the bound receipt protocol')
+    board_relay.acknowledge(args, directory, path, binding, cursor)
 
 
 def _event_stream(args, board_directory):
@@ -706,11 +658,11 @@ def _event_stream(args, board_directory):
             raise ValueError('invalid mirror repository key')
         binding = _load(directory / (key + '.json'))
         if (not binding or binding['origin'] != args.origin or not binding.get('server_person')
-                or binding.get('routing_version') != 2
+                or binding.get('receipt_version') != 1
                 or not binding['revision']):
             raise ValueError('mirror stream subscription changed')
         after = binding.get('answer_cursor', 0)
-        status, _ = _response(directory, binding, 'GET', f'{_mirror_path(binding)}/events?after={after}&routingVersion=2')
+        status, _ = _response(directory, binding, 'GET', f'{_mirror_path(binding)}/events?after={after}&routingVersion=2&receiptVersion=1')
         if status in (400, 401, 403, 404, 410):
             continue
         if status != 200:
@@ -718,7 +670,7 @@ def _event_stream(args, board_directory):
         keys.append(key)
         subscriptions.append({**{field: binding[field] for field in ('org', 'project', 'source')},
                               'after': binding.get('answer_cursor', 0), 'token': _token(directory, binding),
-                              'routingVersion': 2})
+                              'routingVersion': 2, 'receiptVersion': 1})
     if not subscriptions:
         raise ValueError('no authorized answer stream subscriptions')
     connection = _connection(binding)
@@ -746,6 +698,8 @@ def _event_stream(args, board_directory):
 
 def run(args, board_directory):
     action = args.server_action
+    if action == 'internal' and args.operation in ('authorize', 'reserve', 'receipt', 'resend'):
+        raise ValueError('answer delivery requires the bound receipt protocol')
     if action == 'internal' and args.operation in ('scan', 'stream'):
         if args.operation == 'scan':
             _scan(board_directory)
@@ -755,6 +709,10 @@ def run(args, board_directory):
     root, common = identity(Path.cwd())
     key = repository_key(common)
     try:
+        if action == 'internal' and args.operation in ('delivery-session', 'ack'):
+            from . import board_relay
+            board_relay.with_lease(args, board_directory, root, common, key)
+            return
         with _binding_state(board_directory, root, common, key, create=action == 'link') as directory:
             path = directory / (key + '.json') if directory else None
             binding = _load(path) if path else None
@@ -774,7 +732,7 @@ def run(args, board_directory):
                     if binding.get('pending_since'):
                         print(f"Copy out of date since {binding['pending_since']} ({binding['pending_reason']}).")
             elif action == 'internal':
-                if args.operation in ('events', 'ack', 'authorize', 'reserve', 'receipt', 'resend'):
+                if args.operation == 'events':
                     if not path:
                         raise ValueError('this Work Board is not linked')
                     _event_action(args, directory, path, binding)

@@ -202,3 +202,15 @@ export const mirrorRoutingMigration = `
   );
   CREATE INDEX mirror_input_inbox ON mirror_question_inputs (org, requester_person, created_at, id);
 `;
+
+export const mirrorReceiptMigration = `
+  ALTER TABLE mirror_sources ADD COLUMN receipt_version INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE mirror_sources ADD COLUMN answer_ack BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE mirror_asset_refs ADD COLUMN input_hashes TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN reference TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN event_binding TEXT;
+  ALTER TABLE mirror_answer_events ADD COLUMN terminal_proof TEXT;
+  CREATE UNIQUE INDEX mirror_answer_reference ON mirror_answer_events (reference);
+  UPDATE mirror_answer_events SET status = 'review_required', text = NULL, note = NULL, feedback = NULL
+  WHERE status IN ('pending', 'uncertain');
+`;

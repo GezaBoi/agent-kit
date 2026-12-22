@@ -1,3 +1,7 @@
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -3430,3 +3434,164 @@ test("answer shortcuts submit once and preserve plain Enter", () => {
     assert.equal(prevented, prevents, name);
   }
 });
+
+for (const providers of [["claude", "claude"], ["codex", "codex"], ["claude", "codex"]]) {
+  test("registered mirror sync pins the displayed Decision for " + providers.join("/"), { timeout: 35_000 }, async t => {
+    const f = await fixture(t);
+    Object.assign(f.agents.get("reviewer")!, { provider: providers[0] });
+    Object.assign(f.agents.get("lead")!, { provider: providers[1] });
+    const symbol = Symbol.for("work-board-rehearsal-daemon");
+    const global = globalThis as Record<symbol, unknown>;
+    global[symbol] = f.paseo;
+    const seam = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === "@getpaseo/client" || specifier === "@getpaseo/client/node") {
+          const code = [
+            'export const createPaseoApi = () => globalThis[Symbol.for("work-board-rehearsal-daemon")];',
+            'export const createHostClient = () => ({ connect: async () => {}, close: async () => {},',
+            'getLastServerInfoMessage: () => ({ serverId: "fixture", version: "0.22.0" }) });',
+          ].join("\n");
+          return { url: "data:text/javascript," + encodeURIComponent(code), shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+    });
+    t.after(() => { seam.deregister(); delete global[symbol]; });
+    await writeFile(join(f.bin, "paseo"),
+      '#!/bin/sh\n[ "$1 $2 $3" = "daemon status --json" ] || exit 99\n' +
+      'echo \'{"listen":"127.0.0.1:1","serverId":"fixture"}\'\n', { mode: 0o700 });
+    const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+    const canonical = (value: unknown) => JSON.stringify(value, (_key, child) =>
+      child && typeof child === "object" && !Array.isArray(child)
+        ? Object.fromEntries(Object.keys(child).sort().map(key => [key, child[key]])) : child);
+    const source = "11111111-1111-4111-8111-111111111111";
+    const org = "fixture-org", project = "fixture-project", owner = "fixture-owner";
+    const key = f.target.repositoryKey;
+    const dir = join(process.env.XDG_STATE_HOME!, "agent-kit", "board-server");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const bindingPath = join(dir, key + ".json");
+    const storedPath = join(dir, "../board", key + ".json");
+    const form = (id: string, summary: string) => {
+      const result = execFileSync(join(kit, "agent-kit"), ["board", "question-context", "work", id, "--json"], {
+        cwd: f.repo, input: JSON.stringify({ summary }), encoding: "utf8", timeout: 5000,
+        env: { ...process.env, PASEO_AGENT_ID: "reviewer" },
+      });
+      return boardQuestion.parse(JSON.parse(result).question);
+    };
+    const events: Record<string, unknown>[] = [];
+    const proofs = new Map<number, Record<string, unknown>>();
+    let completed = 0;
+    let interrupted = false;
+    let staleAuthorizations = 0;
+    let raced = false;
+    let wake = () => {};
+    const mirror = createServer(async (req, res) => {
+      const url = new URL(req.url!, "http://127.0.0.1");
+      const respond = (value: unknown) => res.setHeader("Content-Type", "application/json").end(JSON.stringify(value));
+      if (url.pathname === "/mirror-events/stream" && req.method === "POST") {
+        req.resume();
+        res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": connected\n\n");
+        wake = () => { if (!res.destroyed) res.write("data: [0]\n\n"); };
+      } else if (url.pathname.endsWith("/events") && req.method === "GET") {
+        const after = Number(url.searchParams.get("after"));
+        const compatible = url.searchParams.has("receiptVersion");
+        const selected = events.filter(event => Number(event.sequence) > after);
+        respond({ events: compatible ? selected.slice(0, 1).map(event => {
+          const proof = proofs.get(Number(event.sequence));
+          return proof ? { org, project, source, sequence: event.sequence, reference: event.reference,
+            status: proof.status, reconcileOnly: true, proof } : event;
+        }) : selected.map(({ retryOf, ...event }) => retryOf == null ? event : { ...event, retryOf }) });
+      } else if (url.pathname.endsWith("/authorize") && req.method === "POST") {
+        const sequence = Number(url.pathname.split("/").at(-2));
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const request = JSON.parse(Buffer.concat(chunks).toString());
+        const compatible = request.receiptVersion === 1;
+        const { status: _status, binding, ...event } = events.find(row => row.sequence === sequence)!;
+        if (sequence === 1 && ++staleAuthorizations === (compatible ? 1 : 2)) {
+          // The server has already computed the authorization from the displayed version.
+          // Commit new local context before making that authorization visible to the sender.
+          form("stale", "Republished after the authorization decision");
+          raced = true;
+        }
+        if (compatible) respond({ authorized: true, event, binding });
+        else respond({ authorized: true, consentRevision: 0 });
+      } else if (/\/events\/\d+$/.test(url.pathname) && req.method === "PUT") {
+        const sequence = Number(url.pathname.split("/").at(-1));
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const request = JSON.parse(Buffer.concat(chunks).toString());
+        completed = sequence;
+        if (request.receiptVersion === 1) {
+          const event = events.find(row => row.sequence === sequence)!;
+          const status = request.claim.outcome === "accepted" ? "delivered" : "blocked";
+          const proof = { org, project, source, sequence, reference: event.reference, status, claim: request.claim };
+          proofs.set(sequence, proof);
+          if (sequence === 2 && !interrupted) {
+            interrupted = true;
+            res.destroy();
+          } else respond(proof);
+        } else res.writeHead(204).end();
+      } else if (req.method === "PUT" && url.pathname.endsWith(source)) {
+        req.resume();
+        respond({ revision: 2, lastPushed: "2026-01-01T00:00:00Z", routingVersion: 2, receiptVersion: 1 });
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    mirror.listen(0, "127.0.0.1");
+    await once(mirror, "listening");
+    t.after(() => { mirror.close(); mirror.closeAllConnections(); });
+    const address = mirror.address();
+    assert.ok(address && typeof address !== "string");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const token = "akm_" + randomBytes(32).toString("base64url");
+    const account = digest(JSON.stringify([origin, org]) + "\0" + token);
+    const binding = {
+      origin, org, project, source, account, machine: "fixture", server_person: owner, revision: 1,
+      storage: "file", mockups: "off", routing_version: 2, receipt_version: 1,
+      generation: "a".repeat(32), test_loopback: true,
+    };
+    await writeFile(join(dir, account + ".secret"), token, { mode: 0o600 });
+    await writeFile(bindingPath, JSON.stringify(binding), { mode: 0o600 });
+    for (const [index, id] of ["stale", "clean"].entries()) {
+      f.cli(f.repo, "ask", "work", "Proceed with " + id + "?", "--id", id, "--by", "reviewer",
+        "--requester", owner, "--to", owner, "--choice", "Proceed");
+      f.cli(f.repo, "with-owner", "work", id);
+      const q = form(id, "Displayed context");
+      const questionVersion = digest(JSON.stringify([
+        q.id, q.global_id, q.asked_by, q.asked_at, q.text, q.choices, q.free_text_allowed, [],
+        "decision", owner, owner, "source_holder",
+      ]));
+      const displayVersion = digest(canonical([questionVersion, null, null, null, [], false, q.context]));
+      const event = {
+        org, project, source, sequence: index + 1, reference: String(index + 1).repeat(32),
+        deliverable: "work", question: id, questionVersion, displayVersion,
+        actor: owner, authorityPerson: owner, authorityKind: "source_holder", sourcePerson: owner,
+        consentRevision: 0, text: "Proceed", note: null, other: false, routingVersion: 2,
+        intent: "decision", retryOf: null,
+      };
+      events.push({ ...event, status: "pending", binding: digest(canonical(event)) });
+    }
+    const ready = bindingPath + ".ready";
+    await writeFile(ready, JSON.stringify({ ...binding, checkout: f.repo }), { mode: 0o600 });
+    await rename(ready, bindingPath);
+    for (let attempt = 0; attempt < 400; attempt++) {
+      if (completed === 2 && JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor === 2) break;
+      wake();
+      await delay(50);
+    }
+    const state = JSON.parse(await readFile(storedPath, "utf8"));
+    const answers = new Map(state.items.work.questions.map((q: { id: string; answer: unknown }) => [q.id, q.answer]));
+    assert.ok(raced && completed === 2, "registered sync reached both authorization checkpoints");
+    assert.equal(answers.get("stale"), null, "must reject a Decision for superseded displayed context");
+    assert.equal((answers.get("clean") as { text: string }).text, "Proceed");
+    assert.equal(f.messages.length, 1);
+    assert.deepEqual(f.messages.map(([agent]) => agent), ["reviewer"]);
+    assert.ok(f.deliveryMessageIds[0]);
+    assert.equal(proofs.get(1)?.status, "blocked");
+    assert.equal(proofs.get(2)?.status, "delivered");
+    assert.ok(interrupted, "server saved the proof before dropping the acknowledgement response");
+    assert.equal(JSON.parse(await readFile(bindingPath, "utf8")).answer_cursor, 2);
+  });
+}

@@ -1,4 +1,4 @@
-import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration, mirrorMigration, mirrorRoutingMigration } from './migrations.ts';
+import { authMigration, enrollmentMigration, initialMigration, mirrorAnswersMigration, mirrorAssetsMigration, mirrorMigration, mirrorReceiptMigration, mirrorRoutingMigration } from './migrations.ts';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { boardHasHandle } from './hygiene.ts';
 import { MirrorEvents } from './mirror-events.ts';
@@ -93,6 +93,15 @@ export class BoardStore {
         if (!await db.get('SELECT version FROM migrations WHERE version = 7')) {
           await db.script(mirrorRoutingMigration);
           await db.run('INSERT INTO migrations VALUES (7)');
+        }
+        if (!await db.get('SELECT version FROM migrations WHERE version = 8')) {
+          await db.script(mirrorReceiptMigration);
+          const events = await db.all('SELECT org, project, sequence FROM mirror_answer_events');
+          for (const event of events) {
+            await db.run('UPDATE mirror_answer_events SET reference = ? WHERE org = ? AND project = ? AND sequence = ?',
+              randomBytes(16).toString('hex'), event.org, event.project, event.sequence);
+          }
+          await db.run('INSERT INTO migrations VALUES (8)');
         }
         await db.run('INSERT INTO erasure_key VALUES (1, ?) ON CONFLICT DO NOTHING', randomBytes(32).toString('hex'));
         return String((await db.get('SELECT key FROM erasure_key'))?.key);

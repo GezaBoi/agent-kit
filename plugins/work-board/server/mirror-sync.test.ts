@@ -14,7 +14,7 @@ test("the mirror worker watches atomic board writes, coalesces updates, and retr
   t.after(() => rm(root, { recursive: true, force: true }));
   const key = "a".repeat(64);
   const link = { key, checkout: root, file: key + ".json", origin: "https://board.example.test",
-    source: "11111111-1111-4111-8111-111111111111", receives: false };
+    source: "11111111-1111-4111-8111-111111111111", org: "fixture", project: "fixture", generation: "a".repeat(64), receives: false };
   let pushes = 0;
   let offline = false;
   const stop = startMirrorSync(async () => ({ boards, bindings, links: [link] }), async () => {

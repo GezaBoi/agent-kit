@@ -67,22 +67,43 @@ server inbox. Input and comments go to the requester through that inbox.
 The project owner can provide Input in this version. Local answers can win
 a race with a pending server Decision. In a combined reply the requester
 still receives the separate feedback. Withdrawing consent stops new sends.
-The plugin can still report delivery it already recorded. Delivery works
+The plugin can still report a delivery accepted before withdrawal. Delivery works
 with Claude, Codex, or both.
 
-Upgrade the server and Work Board plugin together. The server keeps
-acknowledged legacy responses as history and marks outstanding pending or
-uncertain legacy deliveries **Review and resubmit**. Review those responses
-before submitting a new Decision or Input. The new plugin waits for a
-compatible server before accepting server Decisions.
+Upgrade the server, CLI and Work Board plugin together, then publish the linked
+Board again. Receipt protocol 1 is negotiated separately from Decision routing
+version 2. A peer with an older receipt protocol waits for compatible software.
+The server keeps historical outcomes and presents outstanding unbound responses
+as **Review and resubmit** in source order.
 
-Paseo 0.21.6 and later use durable message IDs to deduplicate retried answer
-delivery. The Work Board plugin uses the host's Paseo client at runtime, so
-plugin reloads require no plugin-local npm install. On older daemons, an
-interrupted send can leave delivery uncertain.
-The uncertain outcome persists across daemon upgrades.
-The owner can explicitly choose **Send again**, which records a new delivery
-attempt. An uncertain attempt may have already reached the agent.
+The CLI checks fresh server authority for the exact offered Decision before it
+reserves a send. It compares the saved question and displayed context, preview
+and attachments with what the author reviewed. The CLI holds a per-event lease
+from reservation through the daemon reply and terminal receipt. It releases
+the link and Board locks before it dispatches the message. The event binding
+uses UTF-8 compact JSON with sorted object keys. The displayed evidence includes
+the question revision, headline, choice requirements, preview, sorted published
+attachment references and input and manifest fingerprints, linked review flag,
+and revision-matched published context.
+
+Paseo 0.21.6 and later can deduplicate an interrupted send using its saved durable
+message ID and identical payload. Each replay requires matching current
+authority, evidence and daemon capability. An interrupted legacy send, a daemon
+downgrade or a withdrawn grant leaves the attempt uncertain. **Send again** is a
+new authorized event with the same original answer and recipient. An uncertain
+earlier attempt may have reached the agent.
+
+The server acknowledges the next event for each source and verifies its binding
+or ordered tombstone. Identical acknowledgement retries return the saved proof.
+The CLI checks that proof before advancing its local cursor. The proof carries
+event coordinates and a receipt binding without answer or message text.
+
+Mirror views, answer forms and the requester inbox withhold historic records
+or rejected drafts containing contact details. Contact accounts are stored in the
+person registry. Work Board routing uses person IDs and displays validated names
+after access checks. The CLI and server use the same contact token grammar for
+new content, and the server also checks registered handles before projecting
+records and authorizing delivery.
 
 ## Share mock-ups and collect feedback
 

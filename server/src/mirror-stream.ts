@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { receiptVersion } from './mirror-events.ts';
 import type { AnswerScope, AnswerSubscription, MirrorEvents } from './mirror-events.ts';
 import { StoreError } from './store-error.ts';
 
@@ -23,7 +24,7 @@ function parseSubscriptions(value: unknown): AnswerSubscription[] {
         typeof subscription.org !== 'string' || !slug.test(subscription.org) ||
         typeof subscription.project !== 'string' || !slug.test(subscription.project) ||
         typeof subscription.source !== 'string' || !uuid.test(subscription.source) ||
-        subscription.routingVersion !== 2 ||
+        subscription.routingVersion !== 2 || subscription.receiptVersion !== receiptVersion ||
         typeof subscription.token !== 'string' || !token.test(subscription.token)) {
       throw new StoreError('invalid_subscription');
     }
@@ -34,25 +35,24 @@ function parseSubscriptions(value: unknown): AnswerSubscription[] {
 
 export function registerMirrorStream(app: FastifyInstance, store: MirrorEvents) {
   let active = 0;
-  app.get<{ Params: AnswerScope; Querystring: { after?: string; routingVersion?: string } }>(
+  app.get<{ Params: AnswerScope; Querystring: { after?: string; routingVersion?: string; receiptVersion?: string } }>(
     '/orgs/:org/projects/:project/mirrors/:source/events', async request => {
       const credential = request.headers.authorization?.match(/^Bearer (akm_[A-Za-z0-9_-]{43})$/)?.[1] ?? '';
       return { events: await store.read(request.params, credential, sequence(request.query.after ?? '0'),
-        Number(request.query.routingVersion)) };
+        Number(request.query.routingVersion), Number(request.query.receiptVersion)) };
     });
 
-  app.put<{ Params: AnswerScope & { sequence: string }; Body: { status?: unknown; routingVersion?: unknown } }>(
-    '/orgs/:org/projects/:project/mirrors/:source/events/:sequence', async (request, reply) => {
+  app.put<{ Params: AnswerScope & { sequence: string }; Body: { claim?: unknown; receiptVersion?: unknown } }>(
+    '/orgs/:org/projects/:project/mirrors/:source/events/:sequence', async request => {
       const credential = request.headers.authorization?.match(/^Bearer (akm_[A-Za-z0-9_-]{43})$/)?.[1] ?? '';
-      await store.acknowledge(request.params, credential, sequence(request.params.sequence), String(request.body?.status),
-        request.body?.routingVersion);
-      return reply.code(204).send();
+      return store.acknowledge(request.params, credential, sequence(request.params.sequence), request.body?.claim,
+        request.body?.receiptVersion);
     });
 
-  app.post<{ Params: AnswerScope & { sequence: string } }>(
+  app.post<{ Params: AnswerScope & { sequence: string }; Body: { receiptVersion?: unknown } }>(
     '/orgs/:org/projects/:project/mirrors/:source/events/:sequence/authorize', async request => {
       const credential = request.headers.authorization?.match(/^Bearer (akm_[A-Za-z0-9_-]{43})$/)?.[1] ?? '';
-      return store.authorizeDelivery(request.params, credential, sequence(request.params.sequence));
+      return store.authorizeDelivery(request.params, credential, sequence(request.params.sequence), request.body?.receiptVersion);
     });
 
   app.post<{ Body: { subscriptions?: unknown } }>('/mirror-events/stream',

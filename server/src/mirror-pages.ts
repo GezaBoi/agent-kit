@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { signInPage, type Auth, type SignedIn } from './auth.ts';
-import { isFeedbackPin, object } from './contract.ts';
+import { object } from './contract.ts';
 import type { JsonObject } from './contract.ts';
 import type { BoardStore } from './database.ts';
 import { answerScript, pinRaster } from './mirror-card-client.ts';
@@ -246,6 +246,7 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     }</ul></section>` : '';
     return page(reply, request.params.project, `${back}<h1>${escape(request.params.project)}</h1>
       <p>Read-only mirror from ${escape(machine)}. Last pushed ${fmt.format(new Date(lastPushed))} UTC.</p>
+      ${mirror.withheld ? '<p>Some Work Board records were withheld.</p>' : ''}
       ${mirror.stale ? `<p><strong>${staleText(mirror.ageDays)}.</strong></p>` : ''}
       ${conflictDetails.length ? `<section><h2>Conflicts</h2><ul>${conflictDetails.map(({ kind, title, sources }) =>
         `<li>${escape(kind)} &quot;${escape(title)}&quot;: ${escape(sourceList.format(sources))} differ.</li>`).join('')}</ul></section>` : ''}
@@ -261,9 +262,8 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     if (!viewer) return;
     const inbox = await store.mirrorEvents.inbox(viewer.org, viewer.id, request.query.before);
     const entries = inbox.entries.map(entry => {
-      const feedback = object(entry.feedback) ? entry.feedback : null;
-      const pins = Array.isArray(feedback?.pins) ?
-        feedback.pins.flatMap(pin => isFeedbackPin(pin) ? [pin] : []) : [];
+      const feedback = entry.feedback;
+      const pins = feedback?.pins ?? [];
       const status = entry.intent === 'input' ? 'Available to requester' :
         decisionStatus[String(entry.status)] ?? 'Delivery blocked';
       return `<li><strong>${escape(entry.question)}</strong><p>${escape(entry.project)} · ${status}</p>
@@ -275,14 +275,24 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
     }).join('');
     const older = inbox.before ? `<p><a href="/mirrors/feedback?before=${encodeURIComponent(inbox.before)}">Older feedback</a></p>` : '';
     return page(reply, 'My feedback', `${back}<h1>My feedback</h1>${entries ? `<ul>${entries}</ul>` :
-      '<p>No feedback yet.</p>'}${older}`);
+      '<p>No feedback yet.</p>'}${inbox.withheld ? '<p>Some feedback was withheld.</p>' : ''}${older}`);
   });
 
   const cards = '/mirrors/:project/:source/questions/:deliverable/:question';
   async function renderQuestion(reply: FastifyReply, viewer: SignedIn, params: QuestionRoute,
     draft: Form = {}, error?: string) {
     const { deliverable, question: id } = params;
-    const card = await store.mirrorEvents.questionCard({ org: viewer.org, ...params }, viewer.id, deliverable, id);
+    let card;
+    try {
+      card = await store.mirrorEvents.questionCard({ org: viewer.org, ...params }, viewer.id, deliverable, id, draft);
+    } catch (failure) {
+      if (!(failure instanceof StoreError) || failure.code !== 'unsafe_board') throw failure;
+      return page(reply.code(409), 'Question withheld', `${back}<h1>Question withheld</h1>`);
+    }
+    if (!card.draftAllowed) {
+      draft = {};
+      error = 'unsafe_board';
+    }
     const { question, consent } = card;
     const href = questionPath(params);
     const mirror = '/mirrors/' + encodeURIComponent(params.project) + '/' + encodeURIComponent(params.source);
@@ -355,6 +365,8 @@ export function registerMirrorPages(app: FastifyInstance, store: BoardStore, aut
       ${!comment && draft.comment ? `<p>${escape(draft.comment)}</p>` : ''}
     </section>` : '';
     const errors: Record<string, string> = {
+      local_approval_required: 'Answer this request through its local approval workflow.',
+      unsafe_board: 'Contact details were withheld. Remove them before submitting.',
       invalid_answer: 'Choose an answer or write one using Other.',
       answer_note_required: 'Add a reason for the selected choice.',
       invalid_mockup_feedback: 'Enter feedback and check that any pins are on the current mock-up.',

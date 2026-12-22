@@ -70,9 +70,9 @@ export function registerMirrorRoutes(app: FastifyInstance, store: BoardStore, au
   });
 
   app.get<{ Params: Source }>(route, async request => {
-    const { source, machine, revision, lastPushed, stale, board, conflicts } =
+    const { source, machine, revision, lastPushed, stale, board, conflicts, withheld } =
       await store.mirrors.read(request.params, { token: bearer(request) });
-    return { source, machine, revision, lastPushed, stale, board, conflicts };
+    return { source, machine, revision, lastPushed, stale, board, conflicts, withheld };
   });
 
   app.put<{ Params: Source; Body: MirrorInput }>(route, { bodyLimit: mirrorBodyLimit }, async request => {

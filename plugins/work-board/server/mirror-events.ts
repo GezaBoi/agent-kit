@@ -2,7 +2,6 @@ import type { BoardCli } from "./cli";
 import type { MirrorEvent, MirrorLink } from "../shared/mirror";
 
 type Transport = ReturnType<BoardCli["mirrorTransport"]>;
-type Outcome = "delivered" | "answered_locally" | "withdrawn" | "blocked" | "uncertain";
 type Session = {
   links: MirrorLink[];
   signature: string;
@@ -15,13 +14,13 @@ type Session = {
 
 export function mirrorEventSessions(
   client: () => Promise<BoardCli>,
-  deliver: (link: MirrorLink, event: MirrorEvent, actor: string, cli: BoardCli) => Promise<Outcome>,
+  deliver: (link: MirrorLink, event: MirrorEvent, actor: string, cli: BoardCli) => Promise<void>,
 ) {
   const sessions = new Map<string, Session>();
   const pending = new Map<string, { again: boolean }>();
 
   async function drain(cli: BoardCli, link: MirrorLink) {
-    const key = link.key + "/" + link.source;
+    const key = link.key + "/" + link.generation;
     const current = pending.get(key);
     if (current) {
       current.again = true;
@@ -35,10 +34,10 @@ export function mirrorEventSessions(
         const batch = await cli.mirrorEvents(link);
         if (batch.disconnected || !batch.server_person) return;
         for (const event of batch.events) {
-          const outcome = event.status === "pending" ? await deliver(link, event, batch.server_person, cli) : undefined;
-          await cli.acknowledgeMirrorEvent(link, event.sequence, outcome);
+          if (!event.proof) await deliver(link, event, batch.server_person, cli);
+          await cli.acknowledgeMirrorEvent(link, event);
         }
-        if (batch.events.length === 50) job.again = true;
+        if (batch.events.length !== 0) job.again = true;
       } while (job.again);
     } finally {
       pending.delete(key);
@@ -106,7 +105,7 @@ export function mirrorEventSessions(
       }
       for (const [origin, links] of origins) {
         links.sort((left, right) => left.key.localeCompare(right.key));
-        const signature = JSON.stringify(links.map(({ key, checkout, source }) => [key, checkout, source]));
+        const signature = JSON.stringify(links.map(({ key, checkout, source, generation }) => [key, checkout, source, generation]));
         const current = sessions.get(origin);
         if (current?.signature === signature) continue;
         if (current) stop(current);

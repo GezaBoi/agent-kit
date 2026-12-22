@@ -9,7 +9,7 @@ import type { Engine, Sql } from './sql.ts';
 import { StoreError } from './store-error.ts';
 
 type Source = Scope & { source: string };
-type Reference = { deliverable: string; question: string; hash: string };
+type Reference = { deliverable: string; question: string; hash: string; inputs: Set<string> };
 const digest = /^[a-f0-9]{64}$/;
 const sourceId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const stageAge = 24 * 60 * 60 * 1000;
@@ -70,7 +70,7 @@ export async function eraseMirrorAssets(db: Sql, scope: Scope, hashes: string[],
 }
 
 export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string, board: JsonObject,
-  input: unknown, now: number, masked: ReadonlySet<string>) {
+  input: unknown, now: number, masked: ReadonlySet<string>, receiptProtocol = false) {
   if (input === undefined) input = [];
   if (!Array.isArray(input) || input.length > 500) throw new StoreError('invalid_mockup_manifest');
   const questions = new Map<string, Set<string>>();
@@ -87,21 +87,36 @@ export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string,
     ...project(scope))).map(row => String(row.hash)));
   for (const candidate of input) {
     if (!candidate || typeof candidate !== 'object') throw new StoreError('invalid_mockup_manifest');
-    const { deliverable, question, hash } = candidate as Record<string, unknown>;
+    const { deliverable, question, hash, input_hash, manifest_hash } = candidate as Record<string, unknown>;
     if (typeof deliverable !== 'string' || typeof question !== 'string' || typeof hash !== 'string' ||
         !digest.test(hash) || !questions.get(deliverable)?.has(question)) throw new StoreError('invalid_mockup_manifest');
     if (masked.has(deliverable) || erased.has(hash)) continue;
+    if (receiptProtocol) {
+      if (typeof input_hash !== 'string' || !digest.test(input_hash) ||
+          typeof manifest_hash !== 'string' || !digest.test(manifest_hash) ||
+          !await db.get('SELECT 1 FROM mirror_asset_inputs WHERE org = ? AND project = ? AND input_hash = ? AND hash = ?',
+            ...project(scope), input_hash, hash)) throw new StoreError('invalid_mockup_manifest');
+    }
     const questionKey = JSON.stringify([deliverable, question]);
     const rowKey = JSON.stringify([deliverable, question, hash]);
-    if (rows.has(rowKey)) continue;
+    const previous = rows.get(rowKey);
+    const input = receiptProtocol ? String(input_hash) + ':' + String(manifest_hash) : null;
+    if (previous) {
+      if (input) previous.inputs.add(input);
+      continue;
+    }
     const count = (counts.get(questionKey) ?? 0) + 1;
     if (count > 8) throw new StoreError('mockup_count_limit');
     counts.set(questionKey, count);
-    rows.set(rowKey, { deliverable, question, hash });
+    rows.set(rowKey, { deliverable, question, hash, inputs: new Set(input ? [input] : []) });
   }
-  const existing = await db.all('SELECT deliverable, question, hash FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?',
+  const existing = await db.all('SELECT deliverable, question, hash, input_hashes FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?',
     ...source(scope));
-  if (existing.length === rows.size && existing.every(row => rows.has(JSON.stringify([row.deliverable, row.question, row.hash])))) {
+  const serializedInputs = (row: Reference) => row.inputs.size ? JSON.stringify([...row.inputs].sort()) : null;
+  if (existing.length === rows.size && existing.every(row => {
+    const next = rows.get(JSON.stringify([row.deliverable, row.question, row.hash]));
+    return next && row.input_hashes === serializedInputs(next);
+  })) {
     return false;
   }
   const distinct = new Set([...rows.values()].map(({ hash }) => hash));
@@ -121,8 +136,8 @@ export async function replaceMirrorAssets(db: Sql, scope: Source, grant: string,
   if (total > snapshotLimit) throw new StoreError('mockup_size_limit');
   await db.run('DELETE FROM mirror_asset_refs WHERE org = ? AND project = ? AND source = ?', ...source(scope));
   for (const row of rows.values()) {
-    await db.run('INSERT INTO mirror_asset_refs VALUES (?, ?, ?, ?, ?, ?)',
-      ...source(scope), row.deliverable, row.question, row.hash);
+    await db.run('INSERT INTO mirror_asset_refs (org, project, source, deliverable, question, hash, input_hashes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ...source(scope), row.deliverable, row.question, row.hash, serializedInputs(row));
   }
   for (const hash of distinct) {
     await db.run('DELETE FROM mirror_asset_staging WHERE org = ? AND project = ? AND hash = ? AND source = ? AND grant_id = ?',

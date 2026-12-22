@@ -1,5 +1,6 @@
 """Interactive fixture driver for the public agent-kit board server CLI."""
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,8 @@ def command(repo, env, *args, succeeds=True, payload=None):
                             input=payload)
     if (result.returncode == 0) != succeeds:
         # Keep command failures free of fixture credentials.
-        raise AssertionError(f'Unexpected exit from board {args[0]} {args[1]}')
+        raise AssertionError(f'Unexpected exit from board {args[0]} {args[1]} ' +
+                             ('(accepted a pending-receipt cursor advance)' if args[:3] == ('server', 'internal', 'ack') else ''))
     return result.stdout if succeeds else result.stdout + result.stderr
 
 
@@ -84,36 +86,44 @@ def register_outside_person(repo, env, question):
 
 
 def answer_race(repo, env, binding, repository_key):
-    events = json.loads(command(repo, env, 'server', 'internal', 'events', '--source', binding['source'], '--json'))
-    event, = events['events']
+    source = binding['source']
+    legacy = ('server', 'internal')
+    generation = hashlib.sha256(json.dumps([binding.get('generation'), binding['account']],
+                                             separators=(',', ':')).encode()).hexdigest()
+    base = (*legacy, 'events', '--source', source, '--json')
+    options = ('--generation', generation) if binding.get('receipt_version') else ()
+    event, = json.loads(command(repo, env, *base, *options))['events']
     assert event['intent'] == 'decision' and event['question'] == 'race'
     assert 'feedback' not in event
-    authorize = ('server', 'internal', 'authorize', '--source', binding['source'],
-                 '--sequence', str(event['sequence']))
-    assert json.loads(command(repo, env, *authorize, '--json')) == {
-        'authorized': True, 'consentRevision': event['consentRevision'],
-    }
-    assert json.loads(command(repo, env, *authorize, '--deliverable', 'work', '--event', 'a' * 64, '--json')) == {
-        'authorized': False,
-    }
-    revision = json.loads(command(repo, env, 'show', 'work', '--json'))['item']['updated_at']
-    command(repo, env, 'answer', 'work', 'race', '--text', 'Local choice', '--by', 'Fixture owner')
-    payload = json.dumps({
-        'text': event['text'], 'by': 'Fixture owner',
-        'remote': {'event': 'a' * 64, 'source': binding['source'], 'actor': event['actor'],
-                   'version': event['questionVersion'], 'source_person': event['sourcePerson'],
-                   'authority': event['authorityKind'], 'consent_revision': event['consentRevision']},
-        'delivery_plan': [{'kind': 'primary', 'agentId': 'fixture-agent', 'workspaceId': 'fixture',
-                           'title': 'Asker', 'message': event['text']}],
+    sequence = str(event['sequence'])
+    # Seed the shape saved by old clients. A pending receipt must never authorize cursor advance.
+    state = Path(env['XDG_STATE_HOME']) / 'agent-kit' / 'board' / (repository_key + '.json')
+    saved = json.loads(state.read_text())
+    old = hashlib.sha256(json.dumps(['work-board-answer', binding['origin'], repository_key, source, event['sequence']],
+                                     separators=(',', ':')).encode()).hexdigest()
+    item = saved['items']['work']
+    item.setdefault('delivery_receipts', []).append({
+        'id': old, 'kind': 'answer', 'question_id': 'race',
+        'recipients': [{'kind': 'primary', 'agentId': 'fixture-agent', 'workspaceId': 'fixture',
+                        'title': 'Asker', 'message': 'Pending fixture delivery', 'status': 'pending'}],
     })
-    assert 'deliverable changed' in command(repo, env, 'answer', 'work', 'race', '--payload-stdin',
-                                           '--repository-key', repository_key, '--if-updated-at', revision,
-                                           succeeds=False, payload=payload)
-    item = json.loads(command(repo, env, 'show', 'work', '--json'))['item']
-    assert next(row for row in item['questions'] if row['id'] == 'race')['answer']['text'] == 'Local choice'
-    assert not any(row['id'] == 'a' * 64 for row in item['delivery_receipts'])
-    command(repo, env, 'server', 'internal', 'ack', '--source', binding['source'],
-            '--sequence', str(event['sequence']), '--outcome', 'answered_locally', '--json')
+    state.write_text(json.dumps(saved))
+    blind = (*legacy, 'ack', '--source', source, '--sequence', sequence, '--json')
+    refused = command(repo, env, *blind, succeeds=False)
+    assert 'invalid relay event reference' in refused, 'old cursor advance requires a terminal receipt'
+    if not options:
+        raise AssertionError('expected bound relay support after rejecting the old operation')
+    bound = ('--source', source, *options, '--reference', event['reference'], '--sequence', sequence)
+    assert 'terminal receipt' in command(repo, env, *legacy, 'ack', *bound, '--json', succeeds=False)
+    # Clear the fixture-only old receipt, then record a real local answer and reconcile via the bound session.
+    item['delivery_receipts'].pop()
+    state.write_text(json.dumps(saved))
+    command(repo, env, 'answer', 'work', 'race', '--text', 'Local choice', '--by', 'Fixture owner')
+    frame = {'event': event, 'durable': True, 'daemon': 'fixture', 'plan': None, 'revision': None}
+    assert json.loads(command(repo, env, *legacy, 'delivery-session', *bound, payload=json.dumps(frame) + '\n')) == {
+        'reserved': False,
+    }
+    assert json.loads(command(repo, env, *legacy, 'ack', *bound, '--json'))['cursor'] == event['sequence']
     command(repo, env, 'server', 'push')
 
 

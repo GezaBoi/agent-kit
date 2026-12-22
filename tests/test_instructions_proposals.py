@@ -464,6 +464,8 @@ esac
                                   ('CLAUDE.md', None, f'{BEGIN}\n@AGENTS.md\n{END}\n'),
                                   ('handbook/start.md', None, 'Start here\n'), source='migration')
         self.next()
+        question, = self.board('list')['items'][0]['questions']
+        self.assertIn('\n+@AGENTS.md\n', question['text'])
         self.reply(identifier)
         self.proposal('proposal-apply', identifier)
         self.assertTrue((self.root/'handbook/start.md').is_file())
@@ -525,6 +527,43 @@ esac
         self.assertFalse(sheet.exists())
         self.assertEqual(target.read_text(), '# Build\n\n[Setup](../../setup.md#setup).\n')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+
+    def test_historical_relay_cannot_apply_or_resume_a_tracked_file_removal(self):
+        self.assert_historical_relay_cannot_remove_tracked_file(journaled=False)
+
+    def test_historical_relay_cannot_resume_a_tracked_file_removal(self):
+        self.assert_historical_relay_cannot_remove_tracked_file(journaled=True)
+
+    def assert_historical_relay_cannot_remove_tracked_file(self, *, journaled):
+        identifier = self.approved_relocation()
+        source = self.root/'docs/topics/build.md'
+        target = self.root/'docs/rules/build.md'
+        index = self.git('ls-files', '--stage')
+        local = self.board_file().read_bytes()
+
+        def historical_answer(data):
+            question, = data['items']['review']['questions']
+            question['answer'].update(
+                answered_by={'kind': 'person', 'id': 'fixture-owner'},
+                recorded_by={'kind': 'agent', 'id': 'fixture-relay'},
+                source={'channel': 'work-board-server', 'message_ref': 'a' * 64},
+            )
+            if journaled:
+                self.journal_application(data, identifier)
+
+        self.change_state(historical_answer)
+        before = self.board_file().read_bytes()
+        error = self.proposal('proposal-apply', identifier, ok=False)
+        self.assertIn('owner answer' if journaled else 'configured owner', error)
+        self.assertEqual(self.board_file().read_bytes(), before)
+        self.assertEqual(source.read_text(), '# Build\n')
+        self.assertFalse(target.exists())
+        self.assertEqual(self.git('ls-files', '--stage'), index)
+
+        self.board_file().write_bytes(local)
+        self.proposal('proposal-apply', identifier)
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_text(), '# Build\n')
 
     def test_relocation_preserves_index_changes_made_after_approval(self):
         source = self.root/'docs/topics/build.md'

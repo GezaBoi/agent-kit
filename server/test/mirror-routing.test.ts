@@ -117,7 +117,7 @@ for (const backend of backends) {
       decision_authority: 'source_holder' };
     const raceDecision = { ...decision, id: 'q-4', global_id: 'race-id' };
     item.questions = [decision, input, ownDecision, raceDecision];
-    const snapshot = { board, machine: 'fixture', routingVersion: 2, sourcePerson: member };
+    const snapshot = { board, machine: 'fixture', routingVersion: 2, receiptVersion: 1, sourcePerson: member };
     const published = await store.mirrors.push(scope, grant.token, { ...snapshot, revision: 0 });
     await assert.rejects(store.mirrors.push(scope, grant.token,
       { ...snapshot, revision: published.revision, sourcePerson: other }), /forbidden/);
@@ -128,7 +128,7 @@ for (const backend of backends) {
         comment ? { comment } : undefined, questionDisplayVersion(decision));
     const consent = (person: string, action: string) =>
       store.mirrorEvents.consent(scope, person, 'deliverable-beta', decision.id, questionDisplayVersion(decision), action);
-    const read = () => store.mirrorEvents.read(scope, grant.token, 0, 2);
+    const read = () => store.mirrorEvents.read(scope, grant.token, 0, 2, 1);
 
     await assert.rejects(submitDecision(owner), /forbidden/);
     await assert.rejects(consent(other, 'approve'), /forbidden/);
@@ -212,8 +212,9 @@ for (const backend of backends) {
     assert.equal(events[0].sourcePerson, member);
     assert.equal(events[0].text, 'Use the focused change');
     assert.equal('feedback' in events[0], false);
-    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1),
-      { authorized: true, consentRevision: 1 });
+    const authorization = await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1, 1);
+    assert.ok(authorization.authorized && authorization.event);
+    assert.equal(authorization.event.consentRevision, 1);
 
     const inputResult = await store.mirrorEvents.submit(scope, owner, 'deliverable-beta', input.id,
       'Consider this option', null, true, { comment: 'Try a compact layout' }, questionDisplayVersion(input));
@@ -229,14 +230,19 @@ for (const backend of backends) {
     }
 
     await consent(member, 'withdraw');
-    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
+    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1, 1), { authorized: false });
     await consent(member, 'approve');
-    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1), { authorized: false });
-    assert.deepEqual(await read(), [{ sequence: 1, status: 'pending', deliverable: 'deliverable-beta', reconcileOnly: true }]);
+    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 1, 1), { authorized: false });
+    const [withdrawn] = await read();
+    assert.equal(withdrawn.status, 'withdrawn');
+    assert.ok('reconcileOnly' in withdrawn && withdrawn.reconcileOnly);
     // Paseo accepted the send before withdrawal, but the first acknowledgement was interrupted.
-    await store.mirrorEvents.acknowledge(scope, grant.token, 1, 'delivered', 2);
-    await store.mirrorEvents.acknowledge(scope, grant.token, 1, 'delivered', 2);
-    assert.deepEqual(await read(), [{ sequence: 1, status: 'delivered' }]);
+    const claim = { kind: 'local', reference: authorization.event.reference, binding: authorization.binding,
+      receipt: 'a'.repeat(64), outcome: 'accepted' };
+    const accepted = await store.mirrorEvents.acknowledge(scope, grant.token, 1, claim, 1);
+    assert.equal(accepted.status, 'delivered');
+    assert.deepEqual(await store.mirrorEvents.acknowledge(scope, grant.token, 1, claim, 1), accepted);
+    assert.equal((await read())[0].status, 'delivered');
     await store.mirrorEvents.consent(scope, member, 'deliverable-beta', ownDecision.id,
       questionDisplayVersion(ownDecision), 'approve');
     const self = await store.mirrorEvents.submit(scope, member, 'deliverable-beta', ownDecision.id,
@@ -248,7 +254,14 @@ for (const backend of backends) {
       'Use the server decision', null, true, { comment: 'Keep the illustration' }, questionDisplayVersion(raceDecision));
     assert.equal(race.sequence, 3);
     assert.ok(race.inputId);
-    await store.mirrorEvents.acknowledge(scope, grant.token, 3, 'answered_locally', 2);
+    const [earlier] = await store.mirrorEvents.read(scope, grant.token, 1, 2, 1);
+    const earlierClaim = { kind: 'local', reference: earlier.reference, binding: 'binding' in earlier && earlier.binding,
+      receipt: 'b'.repeat(64), outcome: 'not_sent', reason: 'policy' };
+    await assert.rejects(store.mirrorEvents.acknowledge(scope, grant.token, 3, earlierClaim, 1), /not_found/);
+    await store.mirrorEvents.acknowledge(scope, grant.token, 2, earlierClaim, 1);
+    const [last] = await store.mirrorEvents.read(scope, grant.token, 2, 2, 1);
+    await store.mirrorEvents.acknowledge(scope, grant.token, 3, { ...earlierClaim, reference: last.reference,
+      binding: 'binding' in last && last.binding, reason: 'local_answer' }, 1);
     item.questions = [decision, input, ownDecision, { ...raceDecision, answer: original.answer }];
     await store.mirrors.push(scope, grant.token, { ...snapshot, revision });
     const reopened = await app.inject({ url: cardPath.replace(/q-1$/u, 'q-4'), headers: authorHeaders });
@@ -261,6 +274,6 @@ for (const backend of backends) {
       .some(entry => entry.intent === 'input' && entry.feedback?.comment === 'Keep the illustration'));
     await store.setProjectMember(scope, owner, member, false);
     assert.deepEqual((await store.mirrorEvents.inbox(scope.org, member)).entries, []);
-    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 2), { authorized: false });
+    assert.deepEqual(await store.mirrorEvents.authorizeDelivery(scope, grant.token, 2, 1), { authorized: false });
   });
 }

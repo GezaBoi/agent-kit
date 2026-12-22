@@ -1,3 +1,4 @@
+import { mirrorProjection, organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { decompose } from './board.ts';
 import { isBoard, normalize, object, unsafeField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
@@ -17,7 +18,7 @@ type MirrorScope = Scope & { source: string };
 export type MirrorViewer = { token: string } | { person: string };
 export type MirrorInput = {
   revision?: unknown; machine?: unknown; board?: unknown; attachments?: unknown;
-  routingVersion?: unknown; sourcePerson?: unknown;
+  routingVersion?: unknown; receiptVersion?: unknown; sourcePerson?: unknown;
 };
 type BoardPolicy = (db: Sql, org: string, board: JsonObject) => Promise<{
   board: JsonObject;
@@ -117,6 +118,11 @@ export class Mirrors {
       if (old && old.board === null) throw new StoreError('mirror_retired');
       checkRevision(input.revision, Number(old?.revision ?? 0));
       const version = input.routingVersion ?? 1;
+      const receipts = input.receiptVersion ?? 0;
+      if ((receipts !== 0 && receipts !== 1) || (receipts === 1 && version !== routingVersion)) {
+        throw new StoreError('invalid_routing');
+      }
+      if (old?.receipt_version === 1 && receipts !== 1) throw new StoreError('forbidden');
       const person = personId(input.sourcePerson) ?? null;
       if ((version !== 1 && version !== routingVersion) || (version === 1 && input.sourcePerson != null) ||
           (input.sourcePerson != null && !person)) throw new StoreError('invalid_routing');
@@ -129,8 +135,7 @@ export class Mirrors {
 
       checkDepth(input.board);
       if (!isBoard(input.board)) throw new StoreError('invalid_board');
-      const handles = new Set((await db.all('SELECT handle FROM accounts WHERE org = ?', scope.org))
-        .map(row => String(row.handle)));
+      const handles = await organizationHandles(db, scope.org);
       if (unsafeField(input.board, handles) || unsafeField(machine, handles) ||
           containsMirrorSecret.test(machine) || containsMirrorSecret.test(JSON.stringify(input.board))) {
         throw new StoreError('unsafe_board');
@@ -145,25 +150,28 @@ export class Mirrors {
       const lastPushed = new Date(now).toISOString();
       const scopeKeys = keys(scope);
       const identical = old && old.board === payload && old.machine === machine &&
-        old.routing_version === version && old.source_person === person;
-      if (identical && !await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables)) {
+        old.routing_version === version && old.source_person === person && old.receipt_version === receipts;
+      if (identical && !await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables, receipts === 1)) {
         await db.run('UPDATE mirror_sources SET last_pushed = ? WHERE org = ? AND project = ? AND source = ?',
           lastPushed, ...scopeKeys);
-        return { revision: Number(old.revision), lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}) };
+        return { revision: Number(old.revision), lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}),
+          ...(receipts === 1 ? { receiptVersion: 1 } : {}) };
       }
       const revision = Number(old?.revision ?? 0) + 1;
       await db.run(`
         INSERT INTO mirror_sources (org, project, source, grant_id, revision, machine, last_pushed, board,
-          routing_version, source_person)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          routing_version, source_person, receipt_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (org, project, source) DO UPDATE SET revision = excluded.revision,
           machine = excluded.machine, last_pushed = excluded.last_pushed, board = excluded.board,
-          routing_version = excluded.routing_version, source_person = excluded.source_person
-      `, ...scopeKeys, grant, revision, machine, lastPushed, payload, version, person);
-      if (!identical) await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables);
+          routing_version = excluded.routing_version, source_person = excluded.source_person,
+          receipt_version = excluded.receipt_version
+      `, ...scopeKeys, grant, revision, machine, lastPushed, payload, version, person, receipts);
+      if (!identical) await replaceMirrorAssets(db, scope, grant, board, input.attachments, now, maskedDeliverables, receipts === 1);
       await db.run('INSERT INTO mirror_history VALUES (?, ?, ?, ?, ?, ?, ?)',
         ...scopeKeys, revision, 'pushed', records, lastPushed);
-      return { revision, lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}) };
+      return { revision, lastPushed, records, ...(version === routingVersion ? { routingVersion } : {}),
+          ...(receipts === 1 ? { receiptVersion: 1 } : {}) };
     });
   }
 
@@ -180,8 +188,9 @@ export class Mirrors {
           AND (assignment.person IS NOT NULL OR m.role = 'owner')
         ORDER BY s.project, s.machine, s.source
       `, person, org);
+      const handles = await organizationHandles(db, org);
       return rows.map(row => ({
-        ...metadata(row, this.#now()), project: String(row.project),
+        ...metadata(row, this.#now()), machine: publicDisplayName(String(row.machine), handles), project: String(row.project),
         canRead: row.assignment !== null, canRemove: row.role === 'owner',
       }));
     });
@@ -193,7 +202,9 @@ export class Mirrors {
       else await this.#checkProject(db, scope, viewer.person);
       const row = await sourceRow(db, scope);
       if (!row || row.board === null) throw new StoreError('not_found');
-      const board = JSON.parse(String(row.board)) as JsonObject;
+      const handles = await organizationHandles(db, scope.org);
+      const { board, withheld } = mirrorProjection(JSON.parse(String(row.board)), handles);
+      const machine = publicDisplayName(String(row.machine), handles);
       const { records, placements } = decompose(board, scope.source);
       const disagreements = new Map<string, Set<string>>();
       function compare(key: string, payload: string, source: string) {
@@ -209,23 +220,28 @@ export class Mirrors {
         SELECT source, machine, board FROM mirror_sources WHERE org = ? AND project = ? AND source <> ? AND board IS NOT NULL
       `, ...keys(scope));
       for (const peer of peers) {
-        const contributions = decompose(JSON.parse(String(peer.board)), String(peer.source)).records;
-        for (const { key, payload } of contributions.values()) compare(key, payload, String(peer.machine));
+        const projection = mirrorProjection(JSON.parse(String(peer.board)), handles);
+        const contributions = decompose(projection.board, String(peer.source)).records;
+        for (const { key, payload } of contributions.values()) compare(key, payload, publicDisplayName(String(peer.machine), handles));
       }
       const conflicts = [...disagreements.keys()].map(key => (JSON.parse(key) as [string, string])[1]).sort();
       const conflictDetails = placements.flatMap(({ path, key }) => {
         const sources = disagreements.get(key);
-        return sources ? [{ ...recordLabel(board, path), sources: [String(row.machine), ...[...sources].sort()] }] : [];
+        return sources ? [{ ...recordLabel(board, path), sources: [machine, ...[...sources].sort()] }] : [];
       });
       const attachments = 'person' in viewer ? (await db.all(`
         SELECT r.deliverable, r.question, r.hash, a.mime FROM mirror_asset_refs r
         JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
         WHERE r.org = ? AND r.project = ? AND r.source = ? ORDER BY r.deliverable, r.question, r.hash
-      `, ...keys(scope))).map(asset => ({
+      `, ...keys(scope))).filter(asset => {
+        const item = object(board.items) ? board.items[String(asset.deliverable)] : undefined;
+        return object(item) && Array.isArray(item.questions) &&
+          item.questions.some(question => object(question) && question.id === asset.question);
+      }).map(asset => ({
         deliverable: String(asset.deliverable), question: String(asset.question), hash: String(asset.hash),
         bundle: asset.mime === 'application/vnd.agent-kit.mockup+json',
       })) : [];
-      return { ...metadata(row, this.#now()), board, conflicts, conflictDetails, attachments };
+      return { ...metadata(row, this.#now()), machine, board, withheld, conflicts, conflictDetails, attachments };
     });
   }
 

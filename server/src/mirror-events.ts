@@ -1,33 +1,46 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { isFeedbackPin, object } from './contract.ts';
+import { declaredRecord, isFeedbackPin, normalize, object, unsafeField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
+import type { FeedbackPin } from './board.generated.ts';
 import type { Scope } from './database.ts';
 import { readMirrorBundle } from './mirror-bundle.ts';
 import { authorizeGrant, containsMirrorSecret, requireMirrorOwner } from './mirror-grants.ts';
 import type { Engine, Row, Sql } from './sql.ts';
 import { activeProjectPerson, namedDecision, questionPerson, routingVersion } from './mirror-routing.ts';
+import { organizationHandles, publicDisplayName, questionWithheld } from './mirror-contact.ts';
+import { unsafeText } from './board-contact.ts';
 import { StoreError } from './store-error.ts';
 
 export type AnswerScope = Scope & { source: string };
 export type AnswerSubscription = AnswerScope & { token: string; after: number };
-const eventLimit = 50;
 const pending = "status = 'pending'";
-const validStatus = new Set(['delivered', 'answered_locally', 'withdrawn', 'blocked', 'uncertain']);
+const digest = /^[a-f0-9]{64}$/u;
+const referencePattern = /^[a-f0-9]{32}$/u;
+const notSentReasons = new Set(['local_answer', 'local_closed', 'policy', 'recipient']);
+export const receiptVersion = 1;
+
+function safeText(values: readonly unknown[], handles: ReadonlySet<string>) {
+  return values.every(value => typeof value !== 'string' || !unsafeText(value, handles));
+}
+
+function safePins(pins: unknown, handles: ReadonlySet<string>): pins is FeedbackPin[] {
+  return Array.isArray(pins) && pins.every(pin => isFeedbackPin(pin) && !unsafeField(pin, handles, 'FeedbackPin'));
+}
 
 function scopeArgs({ org, project, source }: AnswerScope) {
   return [org, project, source] as const;
 }
 
-async function sourceRow(db: Sql, scope: AnswerScope) {
-  const row = await db.get('SELECT grant_id, board, machine, routing_version, source_person FROM mirror_sources WHERE org = ? AND project = ? AND source = ?',
+async function sourceRow(db: Sql, scope: AnswerScope, retired = false) {
+  const row = await db.get('SELECT grant_id, board, machine, routing_version, source_person, receipt_version, answer_ack FROM mirror_sources WHERE org = ? AND project = ? AND source = ?',
     ...scopeArgs(scope));
-  if (!row || row.board === null) throw new StoreError('not_found');
+  if (!row || (!retired && row.board === null)) throw new StoreError('not_found');
   return row;
 }
 
 async function authorize(db: Sql, scope: AnswerScope, token: string) {
   const grant = await authorizeGrant(db, scope, token, true);
-  if ((await sourceRow(db, scope)).grant_id !== grant) throw new StoreError('forbidden');
+  if ((await sourceRow(db, scope, true)).grant_id !== grant) throw new StoreError('forbidden');
 }
 
 function storedQuestion(board: JsonObject, deliverable: string, id: string, includeResolved = false) {
@@ -38,6 +51,7 @@ function storedQuestion(board: JsonObject, deliverable: string, id: string, incl
 }
 
 function decisionBlock(question: JsonObject) {
+  if (question.approval_subject) return 'local_approval_required';
   if (question.answer) return 'answered_locally';
   if (question.resolution) return 'question_closed';
   if (question.outside_wait) return 'answer_waiting_outside';
@@ -56,7 +70,7 @@ async function feedbackPayload(db: Sql, scope: AnswerScope, deliverable: string,
       !Array.isArray(pins) || pins.length > 10 || !pins.every(isFeedbackPin)) throw new StoreError('invalid_mockup_feedback');
   if (!pins.length) return { comment, pins };
   const rows = await db.all(`
-    SELECT r.hash, a.mime FROM mirror_asset_refs r
+    SELECT r.hash, a.mime, r.input_hashes FROM mirror_asset_refs r
     JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
     WHERE r.org = ? AND r.project = ? AND r.source = ? AND r.deliverable = ? AND r.question = ?
   `, ...scopeArgs(scope), deliverable, question);
@@ -93,16 +107,21 @@ async function routedQuestion(db: Sql, scope: AnswerScope, deliverable: string, 
   const question = storedQuestion(board, deliverable, id, includeResolved);
   if (!question) throw new StoreError('question_closed');
   const item = object(board.items) ? board.items[deliverable] : undefined;
+  const handles = await organizationHandles(db, scope.org);
+  const itemFields = object(item) ? { ...item, questions: [] } : item;
+  const withheld = questionWithheld(question, handles) || unsafeField(itemFields, handles, 'StoredItem');
   const wait = object(item) ? item.owner_wait : undefined;
   const linkedReview = object(wait) && wait.question_id === id && !!wait.design_url && !!wait.design_workspace;
   const assets = await db.all(`
-    SELECT r.hash, a.mime FROM mirror_asset_refs r
+    SELECT r.hash, a.mime, r.input_hashes FROM mirror_asset_refs r
     JOIN mirror_assets a ON a.org = r.org AND a.project = r.project AND a.hash = r.hash
     WHERE r.org = ? AND r.project = ? AND r.source = ? AND r.deliverable = ? AND r.question = ?
     ORDER BY r.hash
   `, ...scopeArgs(scope), deliverable, id);
-  return { source, question, assets, linkedReview,
-    version: questionDisplayVersion(question, assets.map(asset => String(asset.hash)), linkedReview) };
+  return { source, question, assets, linkedReview, handles, withheld,
+    version: questionDisplayVersion(question, assets.flatMap(asset =>
+      asset.input_hashes ? (JSON.parse(String(asset.input_hashes)) as string[])
+        .map(input => String(asset.hash) + ':' + input) : [String(asset.hash)]).sort(), linkedReview) };
 }
 
 function currentConsent(db: Sql, scope: AnswerScope, deliverable: string, id: string, version: string) {
@@ -160,7 +179,7 @@ function currentQuestionContext(question: JsonObject) {
 }
 
 export function questionDisplayVersion(question: JsonObject, hashes: string[] = [], linkedReview = false) {
-  return createHash('sha256').update(JSON.stringify([
+  return createHash('sha256').update(normalize([
     questionVersion(question), question.headline ?? null, question.choice_details ?? null,
     question.preview ?? null, hashes, linkedReview, currentQuestionContext(question) ?? null,
   ])).digest('hex');
@@ -191,16 +210,35 @@ function cleanAnswer(text: unknown, note: unknown, other: unknown, question: Jso
   return { choice, reason, writeIn };
 }
 
-function event(row: Row) {
+function coordinates(scope: AnswerScope, row: Row) {
+  return { org: scope.org, project: scope.project, source: scope.source,
+    sequence: Number(row.sequence), reference: String(row.reference) };
+}
+
+function event(scope: AnswerScope, row: Row) {
   return {
-    sequence: Number(row.sequence), deliverable: String(row.deliverable), question: String(row.question),
-    questionVersion: String(row.question_version), actor: String(row.actor), text: row.text, note: row.note,
-    other: row.other === 1, createdAt: String(row.created_at), status: String(row.status),
-    routingVersion: routingVersion, intent: 'decision',
-    authorityPerson: row.authority_person, authorityKind: row.authority_kind,
-    sourcePerson: row.source_person, consentRevision: Number(row.consent_revision),
-    retryOf: row.retry_of === null ? undefined : Number(row.retry_of),
+    ...coordinates(scope, row), deliverable: String(row.deliverable), question: String(row.question),
+    questionVersion: String(row.question_version), displayVersion: String(row.displayed_version),
+    actor: String(row.actor), text: String(row.text), note: row.note === null ? null : String(row.note),
+    other: row.other === 1, routingVersion, intent: 'decision',
+    authorityPerson: String(row.authority_person), authorityKind: String(row.authority_kind),
+    sourcePerson: String(row.source_person), consentRevision: Number(row.consent_revision),
+    retryOf: row.retry_of == null ? null : Number(row.retry_of),
   };
+}
+
+function eventBinding(scope: AnswerScope, row: Row) {
+  return createHash('sha256').update(normalize(event(scope, row))).digest('hex');
+}
+
+async function bindEvent(db: Sql, scope: AnswerScope, sequence: number) {
+  const row = await db.get(`
+    SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence = ?
+  `, ...scopeArgs(scope), sequence);
+  if (!row) throw new StoreError('not_found');
+  await db.run(`
+    UPDATE mirror_answer_events SET event_binding = ? WHERE org = ? AND project = ? AND source = ? AND sequence = ?
+  `, eventBinding(scope, row), ...scopeArgs(scope), sequence);
 }
 
 export class MirrorEvents {
@@ -236,9 +274,9 @@ export class MirrorEvents {
     });
   }
 
-  questionCard(scope: AnswerScope, actor: string, deliverable: string, id: string) {
+  questionCard(scope: AnswerScope, actor: string, deliverable: string, id: string, draft?: Record<string, string | undefined>) {
     return this.#engine.transaction(false, async db => {
-      const { source, question, assets, linkedReview, version } = await routedQuestion(db, scope, deliverable, id, true);
+      const { source, question, assets, linkedReview, version, handles, withheld } = await routedQuestion(db, scope, deliverable, id, true);
       const viewer = await activeProjectPerson(db, scope, actor);
       if (!viewer) throw new StoreError('forbidden');
       const route = await namedDecision(db, scope, question, source.source_person).catch(error => {
@@ -248,18 +286,20 @@ export class MirrorEvents {
       if (viewer.owner !== actor && actor !== route?.holder && actor !== route?.person) {
         throw new StoreError('forbidden');
       }
+      if (withheld) throw new StoreError('unsafe_board');
       const approval = await approvedDecision(db, scope, source, question, deliverable, id, version).catch(error => {
         if (!(error instanceof StoreError)) throw error;
         return null;
       });
-      const consent = route?.needsConsent && route.holder === actor && !question.resolution ? {
-        name: route.name, approved: !!approval, machine: String(source.machine),
+      const consent = route?.needsConsent && route.holder === actor && !question.resolution && !question.approval_subject ? {
+        name: publicDisplayName(route.name, handles), approved: !!approval,
+        machine: publicDisplayName(String(source.machine), handles),
       } : null;
       const requesterId = questionPerson(question.requester_identity);
       const requester = requesterId ? await activeProjectPerson(db, scope, requesterId) : undefined;
       const canGiveInput = viewer.owner === actor && !!requester && !question.resolution;
       const decision = await db.get(`
-        SELECT sequence, status FROM mirror_answer_events
+        SELECT sequence, status, text, note FROM mirror_answer_events
         WHERE org = ? AND project = ? AND source = ? AND deliverable = ? AND question = ?
           AND actor = ? AND routing_version = ?
         ORDER BY sequence DESC LIMIT 1
@@ -270,9 +310,27 @@ export class MirrorEvents {
         ORDER BY created_at DESC, id DESC LIMIT 1
       `, ...scopeArgs(scope), deliverable, id, actor);
       const blocked = decisionBlock(question);
-      return { question, context: currentQuestionContext(question), version, consent, canGiveInput, blocked,
-        linkedReview, requesterName: requester?.name, decision, input,
-        canDecide: approval?.person === actor && !blocked &&
+      const decisionStatus = decision && {
+        sequence: decision.sequence,
+        status: safeText([decision.text, decision.note], handles) ? decision.status : 'review_required',
+      };
+      const publicQuestion = declaredRecord(question, 'StoredQuestion');
+      const draftFields = Object.entries(draft ?? {}).filter(([key]) =>
+        ['selection', 'choice', 'note', 'other', 'comment', 'asset', 'x', 'y'].includes(key))
+        .map(([key, value]) => key === 'selection' ? value?.replace(/^choice:/u, '') : value);
+      let draftAllowed = safeText(draftFields, handles);
+      for (const key of ['feedback_pins', 'html_pin']) {
+        const serialized = draft?.[key];
+        if (!serialized) continue;
+        try {
+          const value = JSON.parse(serialized);
+          draftAllowed &&= safePins(key === 'html_pin' ? [value] : value, handles);
+        } catch { draftAllowed = false; }
+      }
+      return { question: publicQuestion, context: currentQuestionContext(publicQuestion), version, consent, canGiveInput, blocked,
+        linkedReview, requesterName: requester ? publicDisplayName(String(requester.name), handles) : undefined,
+        decision: decisionStatus, input, draftAllowed,
+        canDecide: source.receipt_version === receiptVersion && approval?.person === actor && !blocked &&
           !['pending', 'uncertain', 'delivered'].includes(String(decision?.status)), assets };
     });
   }
@@ -280,10 +338,12 @@ export class MirrorEvents {
   async consent(scope: AnswerScope, actor: string, deliverable: string, id: string,
     expectedVersion: unknown, action: unknown) {
     await this.#engine.transaction(true, async db => {
-      const { source, question, version } = await routedQuestion(db, scope, deliverable, id);
+      const { source, question, version, withheld } = await routedQuestion(db, scope, deliverable, id);
       if (expectedVersion !== version) throw new StoreError('question_closed');
       const recipient = await namedDecision(db, scope, question, source.source_person);
       if (actor !== recipient.holder || !recipient.needsConsent) throw new StoreError('forbidden');
+      if (withheld) throw new StoreError('unsafe_board');
+      if (question.approval_subject) throw new StoreError('local_approval_required');
       const at = new Date().toISOString();
       if (action === 'withdraw') {
         await db.run(`
@@ -311,7 +371,9 @@ export class MirrorEvents {
     text: unknown, note: unknown, other: unknown, feedback?: { comment?: unknown; pins?: unknown },
     expectedVersion?: unknown) {
     const result = await this.#engine.transaction(true, async db => {
-      const { source, question, linkedReview, version } = await routedQuestion(db, scope, deliverable, id);
+      if (!await activeProjectPerson(db, scope, actor)) throw new StoreError('forbidden');
+      const { source, question, linkedReview, version, handles, withheld } = await routedQuestion(db, scope, deliverable, id);
+      if (withheld) throw new StoreError('unsafe_board');
       if (version !== expectedVersion) throw new StoreError('question_changed');
       const answer = typeof text === 'string' && text.trim() ? cleanAnswer(text, note, other, question, linkedReview) : null;
       if (!answer && !feedback) throw new StoreError('invalid_answer');
@@ -324,7 +386,12 @@ export class MirrorEvents {
       let sequence: number | undefined;
       let inputId: string | undefined;
 
+      if (!safeText([answer?.choice, answer?.reason, feedback?.comment], handles) ||
+          (feedback?.pins !== undefined && !safePins(feedback.pins, handles))) {
+        throw new StoreError('invalid_answer');
+      }
       if (direction) {
+        if (source.receipt_version !== receiptVersion) throw new StoreError('answer_delivery_disabled');
         const blocked = decisionBlock(question);
         if (blocked) throw new StoreError(blocked);
         const route = await approvedDecision(db, scope, source, question, deliverable, id, version);
@@ -338,11 +405,12 @@ export class MirrorEvents {
         await db.run(`
           INSERT INTO mirror_answer_events (org, project, sequence, source, deliverable, question, question_version,
             actor, text, note, other, created_at, status, updated_at, routing_version, requester_person,
-            authority_person, authority_kind, source_person, consent_revision, displayed_version)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+            authority_person, authority_kind, source_person, consent_revision, displayed_version, reference)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, scope.org, scope.project, sequence, scope.source, deliverable, id, questionVersion(question), actor,
         direction.choice, direction.reason || null, Number(direction.writeIn), at, at, routingVersion,
-        validRequester, route.person, route.authority, route.holder, route.revision, version);
+        validRequester, route.person, route.authority, route.holder, route.revision, version, randomUUID().replaceAll('-', ''));
+        await bindEvent(db, scope, sequence);
       }
       if (advisory || feedback) {
         // Until scoped member evidence is available, only the project owner submits Input.
@@ -369,7 +437,7 @@ export class MirrorEvents {
     await this.#engine.transaction(true, async db => {
       const row = await db.get(`
         SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence = ?
-          AND routing_version = ? AND status = 'uncertain' AND actor = ?
+          AND routing_version = ? AND status = 'uncertain' AND actor = ? AND terminal_proof IS NOT NULL
       `, ...scopeArgs(scope), previous, routingVersion, actor);
       if (!row) throw new StoreError('answer_not_retryable');
       await this.#authorizeEvent(db, scope, row);
@@ -378,24 +446,30 @@ export class MirrorEvents {
           AND deliverable = ? AND question = ? AND sequence > ?
       `, ...scopeArgs(scope), row.deliverable, row.question, previous)) return;
       const at = new Date().toISOString();
+      const sequence = await nextSequence(db, scope);
       await db.run(`
         INSERT INTO mirror_answer_events (org, project, sequence, source, deliverable, question, question_version,
           actor, text, note, other, created_at, status, updated_at, retry_of, routing_version, requester_person,
-          authority_person, authority_kind, source_person, consent_revision, displayed_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, scope.org, scope.project, await nextSequence(db, scope), scope.source, row.deliverable, row.question,
+          authority_person, authority_kind, source_person, consent_revision, displayed_version, reference)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, scope.org, scope.project, sequence, scope.source, row.deliverable, row.question,
       row.question_version, actor, row.text, row.note, row.other, at, at, previous, routingVersion,
-      row.requester_person, row.authority_person, row.authority_kind, row.source_person, row.consent_revision, row.displayed_version);
+      row.requester_person, row.authority_person, row.authority_kind, row.source_person, row.consent_revision,
+        row.displayed_version, randomUUID().replaceAll('-', ''));
+      await bindEvent(db, scope, sequence);
     });
     this.wake();
   }
 
   async #authorizeEvent(db: Sql, scope: AnswerScope, row: Row) {
+
     const deliverable = String(row.deliverable);
     const id = String(row.question);
-    const { source, question, version } = await routedQuestion(db, scope, deliverable, id);
+    const { source, question, version, handles, withheld } = await routedQuestion(db, scope, deliverable, id);
+    if (withheld || !safeText([row.text, row.note], handles) ||
+        !row.event_binding || eventBinding(scope, row) !== row.event_binding) throw new StoreError('unsafe_board');
     if (version !== row.displayed_version || questionVersion(question) !== row.question_version ||
-        row.routing_version !== routingVersion) {
+        row.routing_version !== routingVersion || source.receipt_version !== receiptVersion) {
       throw new StoreError('question_closed');
     }
     const blocked = decisionBlock(question);
@@ -407,16 +481,19 @@ export class MirrorEvents {
     }
   }
 
-  authorizeDelivery(scope: AnswerScope, token: string, sequence: number) {
+  authorizeDelivery(scope: AnswerScope, token: string, sequence: number, version?: unknown) {
     return this.#engine.transaction(false, async db => {
       await authorize(db, scope, token);
+      if (version !== receiptVersion) throw new StoreError('answer_delivery_disabled');
+      const source = await sourceRow(db, scope, true);
       const row = await db.get(`
-        SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence = ?
-      `, ...scopeArgs(scope), sequence);
-      if (!row || row.status !== 'pending') return { authorized: false };
+        SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence > ?
+        ORDER BY sequence LIMIT 1
+      `, ...scopeArgs(scope), source.answer_ack);
+      if (!row || Number(row.sequence) !== sequence || row.status !== 'pending') return { authorized: false };
       try {
         await this.#authorizeEvent(db, scope, row);
-        return { authorized: true, consentRevision: Number(row.consent_revision) };
+        return { authorized: true, event: event(scope, row), binding: row.event_binding };
       } catch (error) {
         if (error instanceof StoreError) return { authorized: false };
         throw error;
@@ -424,34 +501,32 @@ export class MirrorEvents {
     });
   }
 
-  read(scope: AnswerScope, token: string, after: number, version: unknown) {
+  read(scope: AnswerScope, token: string, after: number, version: unknown, receipts?: unknown) {
     return this.#engine.transaction(false, async db => {
       await authorize(db, scope, token);
-      if (version !== routingVersion || (await sourceRow(db, scope)).routing_version !== routingVersion) {
+      const source = await sourceRow(db, scope, true);
+      if (version !== routingVersion || receipts !== receiptVersion || source.receipt_version !== receiptVersion) {
         throw new StoreError('answer_delivery_disabled');
       }
-      const rows = await db.all(`
+      if (after > Number(source.answer_ack)) throw new StoreError('invalid_cursor');
+      const row = await db.get(`
         SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence > ?
-        ORDER BY sequence LIMIT ?
-      `, ...scopeArgs(scope), after, eventLimit);
-      const batch = [];
-      for (const row of rows) {
-        const sequence = Number(row.sequence);
-        if (row.status !== 'pending') {
-          batch.push({ sequence, status: row.status });
-          continue;
-        }
-        try {
-          await this.#authorizeEvent(db, scope, row);
-          batch.push(event(row));
-        } catch (error) {
-          if (!(error instanceof StoreError)) throw error;
-          // A send may already have succeeded on the machine. Give it only the
-          // coordinates needed to report its saved outcome.
-          batch.push({ sequence, status: 'pending', deliverable: String(row.deliverable), reconcileOnly: true });
-        }
+        ORDER BY sequence LIMIT 1
+      `, ...scopeArgs(scope), after);
+      if (!row) return [];
+      const coordinatesOnly = coordinates(scope, row);
+      if (row.terminal_proof) {
+        return [{ ...coordinatesOnly, status: row.status, reconcileOnly: true, proof: JSON.parse(String(row.terminal_proof)) }];
       }
-      return batch;
+      if (row.status !== 'pending') return [{ ...coordinatesOnly, status: row.status, reconcileOnly: true }];
+      try {
+        await this.#authorizeEvent(db, scope, row);
+        return [{ ...event(scope, row), status: 'pending', binding: row.event_binding }];
+      } catch (error) {
+        if (!(error instanceof StoreError)) throw error;
+        const status = error.code === 'unsafe_board' ? 'review_required' : 'withdrawn';
+        return [{ ...coordinatesOnly, status, reconcileOnly: true }];
+      }
     });
   }
 
@@ -484,13 +559,32 @@ export class MirrorEvents {
         )) AND (feedback.created_at < ? OR (feedback.created_at = ? AND feedback.row_key < ?))
         ORDER BY feedback.created_at DESC, feedback.row_key DESC LIMIT 50
       `, org, requester, org, requester, org, requester, cursor[0], cursor[0], cursor[1]);
+      const handles = await organizationHandles(db, org);
       const visible = [];
+      let withheld = 0;
       for (const row of rows) {
         const scope = { org, project: String(row.project) };
         const board = JSON.parse(String(row.board)) as JsonObject;
         const question = storedQuestion(board, String(row.deliverable), String(row.question), true);
         const author = typeof row.actor === 'string' ? await activeProjectPerson(db, scope, row.actor) : undefined;
-        const feedback = typeof row.feedback === 'string' ? JSON.parse(row.feedback) : null;
+        let feedback: { comment: string; pins: FeedbackPin[] } | null = null;
+        try {
+          if (typeof row.feedback === 'string') {
+            const value = JSON.parse(row.feedback);
+            if (!object(value) || Object.keys(value).some(key => key !== 'comment' && key !== 'pins') ||
+                typeof value.comment !== 'string' || !safePins(value.pins, handles)) throw new Error('invalid feedback');
+            feedback = { comment: value.comment,
+              pins: value.pins.map(pin => declaredRecord(pin as unknown as JsonObject, 'FeedbackPin') as unknown as FeedbackPin) };
+          }
+        } catch {
+          withheld++;
+          continue;
+        }
+        if ((question && questionWithheld(question, handles)) ||
+            !safeText([row.text, row.note, feedback?.comment, row.question, row.project], handles)) {
+          withheld++;
+          continue;
+        }
         if (feedback?.pins?.length) {
           const assets = await db.all(`
             SELECT hash FROM mirror_asset_refs
@@ -501,13 +595,13 @@ export class MirrorEvents {
         }
         visible.push({
           id: String(row.id), intent: String(row.intent), status: row.status, project: scope.project,
-          question: String(question?.headline ?? question?.text ?? row.question), author: author?.name ?? null,
+          question: String(question?.headline ?? question?.text ?? row.question), author: author ? publicDisplayName(String(author.name), handles) : null,
           text: row.text, note: row.note, feedback,
           at: String(row.created_at),
         });
       }
       const last = rows.length === 50 ? rows.at(-1) : null;
-      return { entries: visible,
+      return { entries: visible, withheld,
         before: last ? Buffer.from(String(last.created_at) + '|' + String(last.row_key)).toString('base64url') : null };
     });
   }
@@ -522,7 +616,7 @@ export class MirrorEvents {
       `, scope.org, scope.project, row.grant_id);
       const statuses = await db.all(`
         WITH history AS (
-          SELECT sequence, deliverable, question, status, actor, entry_kind = 'answer' AS has_answer,
+          SELECT sequence, deliverable, question, status, actor, text, note, entry_kind = 'answer' AS has_answer,
             (entry_kind = 'feedback' OR feedback IS NOT NULL) AS has_feedback,
             row_number() OVER (
               PARTITION BY deliverable, question, entry_kind, feedback IS NOT NULL ORDER BY sequence DESC
@@ -530,30 +624,81 @@ export class MirrorEvents {
           FROM mirror_answer_events
           WHERE org = ? AND project = ? AND source = ?
         )
-        SELECT sequence, deliverable, question, status, actor, has_answer, has_feedback
+        SELECT sequence, deliverable, question, status, actor, text, note, has_answer, has_feedback
         FROM history WHERE position = 1 OR status IN ('pending', 'uncertain', 'review_required')
         ORDER BY sequence DESC
       `, ...scopeArgs(scope));
-      return { enabled: !!enabled, statuses };
+      const handles = await organizationHandles(db, scope.org);
+      return { enabled: !!enabled && row.receipt_version === receiptVersion,
+        statuses: statuses.filter(status => safeText([status.deliverable, status.question], handles))
+          .map(row => ({
+            sequence: row.sequence, deliverable: row.deliverable, question: row.question, actor: row.actor,
+            has_answer: row.has_answer, has_feedback: row.has_feedback,
+            status: safeText([row.text, row.note], handles) ? row.status : 'review_required',
+          })) };
     });
   }
 
-  async acknowledge(scope: AnswerScope, token: string, sequence: number, status: string, version: unknown) {
-    if (version !== routingVersion || !validStatus.has(status)) throw new StoreError('invalid_answer_status');
-    await this.#engine.transaction(true, async db => {
+  async acknowledge(scope: AnswerScope, token: string, sequence: number, input: unknown, version: unknown) {
+    if (version !== receiptVersion || !object(input as Json)) {
+      throw new StoreError('invalid_answer_status');
+    }
+    const claim = input as JsonObject;
+    if (typeof claim.reference !== 'string' || !referencePattern.test(claim.reference)) {
+      throw new StoreError('invalid_answer_status');
+    }
+    return this.#engine.transaction(true, async db => {
       await authorize(db, scope, token);
+      const source = await sourceRow(db, scope, true);
+      if (source.receipt_version !== receiptVersion) throw new StoreError('answer_delivery_disabled');
       const row = await db.get(`
-        SELECT status FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence = ? AND routing_version = 2
+        SELECT * FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence = ?
       `, ...scopeArgs(scope), sequence);
-      if (!row) throw new StoreError('not_found');
-      if (row.status !== 'pending') {
-        if (row.status === status || row.status === 'withdrawn') return;
+      if (!row || row.reference !== claim.reference) throw new StoreError('not_found');
+      if (row.terminal_proof) {
+        const proof = JSON.parse(String(row.terminal_proof));
+        if (normalize(claim) === normalize(proof.claim)) return proof;
         throw new StoreError('answer_status_conflict');
       }
+      const next = await db.get(`
+        SELECT sequence FROM mirror_answer_events WHERE org = ? AND project = ? AND source = ? AND sequence > ?
+        ORDER BY sequence LIMIT 1
+      `, ...scopeArgs(scope), source.answer_ack);
+      if (!next || Number(next.sequence) !== sequence) throw new StoreError('invalid_cursor');
+
+      let status = String(row.status);
+      if (claim.kind === 'server') {
+        if (status === 'pending') {
+          try {
+            await this.#authorizeEvent(db, scope, row);
+          } catch (error) {
+            if (!(error instanceof StoreError)) throw error;
+            status = error.code === 'unsafe_board' ? 'review_required' : 'withdrawn';
+          }
+        }
+        if (Object.keys(claim).length !== 3 || status === 'pending' || claim.status !== status) {
+          throw new StoreError('invalid_answer_status');
+        }
+      } else {
+        const { binding, receipt, outcome, reason } = claim;
+        if (Object.keys(claim).length !== (reason === undefined ? 5 : 6) ||
+            claim.kind !== 'local' || !row.event_binding || binding !== row.event_binding ||
+            typeof receipt !== 'string' || !digest.test(receipt) ||
+            !['pending', 'withdrawn', 'review_required'].includes(status)) throw new StoreError('invalid_answer_status');
+        if (outcome === 'accepted' && reason === undefined) status = 'delivered';
+        else if (outcome === 'unconfirmed' && reason === undefined) status = 'uncertain';
+        else if (outcome === 'not_sent' && typeof reason === 'string' && notSentReasons.has(reason)) {
+          status = reason === 'local_answer' ? 'answered_locally' : 'blocked';
+        } else throw new StoreError('invalid_answer_status');
+      }
+      const proof = { ...coordinates(scope, row), status, claim };
       await db.run(`
-        UPDATE mirror_answer_events SET status = ?, updated_at = ?
+        UPDATE mirror_answer_events SET status = ?, updated_at = ?, terminal_proof = ?
         WHERE org = ? AND project = ? AND source = ? AND sequence = ?
-      `, status, new Date().toISOString(), ...scopeArgs(scope), sequence);
+      `, status, new Date().toISOString(), normalize(proof), ...scopeArgs(scope), sequence);
+      await db.run('UPDATE mirror_sources SET answer_ack = ? WHERE org = ? AND project = ? AND source = ?',
+        sequence, ...scopeArgs(scope));
+      return proof;
     });
   }
 
@@ -563,7 +708,7 @@ export class MirrorEvents {
       for (const [index, subscription] of subscriptions.entries()) {
         const { token, after } = subscription;
         await authorize(db, subscription, token);
-        if ((await sourceRow(db, subscription)).routing_version !== routingVersion) {
+        if ((await sourceRow(db, subscription, true)).receipt_version !== receiptVersion) {
           throw new StoreError('answer_delivery_disabled');
         }
         const row = await db.get(`

@@ -15,6 +15,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .board_contact import has_contact_details, reject_contact_details
 from . import board_lint, board_outside, board_question_check, board_reminder_worker, board_reminders, board_stale, board_waits, preview
 from . import board_dependencies, board_export, board_goal_review, board_question_context, board_server, board_server_answer, board_workers
 from . import board_store as store
@@ -559,6 +560,7 @@ def ask(item, args, stamp, by, *, with_owner=False):
         question['choice_details'] = [details.get(index, {}) for index in range(1, len(args.choice)+1)]
     if getattr(args, 'context_stdin', False):
         board_question_context.publish(question, args.context_input, stamp, {'kind': 'agent', 'id': agent_id(by)})
+    reject_contact_details(question)
     extras = {'question': question}
     preview_port = getattr(args, 'preview_port', None)
     helper_port = getattr(args, 'preview_helper_port', None)
@@ -646,6 +648,7 @@ def question_answer(item, question, args, stamp, by):
         raise ValueError('submit the routed Decision on the linked Work Board server card')
     require_question_available(item, question, stamp)
     choices = question['choices']
+    reject_contact_details(args.text, getattr(args, 'note', None), by)
     # Older plugin clients omitted the Other marker for a permitted custom answer.
     other = args.other or (getattr(args, 'payload_stdin', False) and question['free_text_allowed']
                            and bool(choices) and args.text not in choices)
@@ -659,6 +662,8 @@ def question_answer(item, question, args, stamp, by):
                 or not design_enrollment.has_primary_recipient(args.delivery_plan, question.get('asked_by'))):
             raise ValueError('Confirm design enrollment through Work Board as the project owner')
     if not other and (choices or not question['free_text_allowed']) and args.text not in choices:
+        if has_contact_details(choices):
+            raise ValueError('answer must use a recorded choice. Contact details were withheld.')
         raise ValueError('answer must be one of the recorded choices: '+', '.join(map(repr, choices)))
     if other and any(args.text.casefold() == label.casefold() and choice_requires_note(item, question, index)
                      for index, label in enumerate(choices)):
@@ -978,9 +983,10 @@ def delivery_plan(rows):
     return [{**row, 'status': 'pending'} for row in rows]
 
 
-def load_plugin_payload(args):
+def load_plugin_payload(args, payload=None):
     try:
-        payload = read_payload()
+        if payload is None:
+            payload = read_payload()
         if not isinstance(payload, dict):
             raise ValueError
         if args.verb == 'goal' and args.goal == 'review-action':
@@ -1042,7 +1048,9 @@ def record_delivery(item, args):
                    for note in question.get('feedback_notes', ())))
         for question in item['questions']
     )
-    if args.outcome == 'not_sent' and receipt['kind'] != 'discuss' and not remote_answer:
+    if remote_answer or receipt.get('routing_version') == 2:
+        raise ValueError('server answer delivery requires a bound relay session')
+    if args.outcome == 'not_sent' and receipt['kind'] != 'discuss':
         raise ValueError('not_sent is only supported for discussion delivery')
     recipient = next((row for row in receipt['recipients'] if row['agentId'] == args.agent_id), None)
     if recipient is None:
@@ -1881,7 +1889,9 @@ def question_routing(args, directory, repository_key):
             'decision_authority': authority}
 
 
-def mutate(args, directory, root, common, repo):
+def mutate(args, directory, root, common, repo, *, relay=None):
+    if getattr(args, 'remote_answer', None) and relay is None:
+        raise ValueError('server answers require fresh authorization in a bound relay session')
     expected = getattr(args, 'repository_key', None)
     if expected is not None and expected != repo['repository_key']:
         raise ValueError('repository key does not match the current worktree')
@@ -1937,18 +1947,11 @@ def mutate(args, directory, root, common, repo):
             item = locate(items, deliverable)
             remote = getattr(args, 'remote_answer', None)
             if remote:
-                binding = board_server_answer.authorize(remote, directory, repo['repository_key'])
                 if by != args.project_owner or args.also:
                     raise ValueError('server answer requires the configured local project owner')
-                previous = next((receipt for receipt in item.get('delivery_receipts', ())
-                                 if receipt['id'] == remote['event'] and receipt['kind'] == 'answer'), None)
-                if previous:
-                    return {'item': store.project_item(item, repo, store.now(), args.viewer),
-                            'receipt_id': previous['id']}
                 question = find(item['questions'], args.question_id, 'question')
                 board_server_answer.verify_decision(remote, question, plan)
-                if feedback := getattr(args, 'remote_feedback', None):
-                    board_server_answer.authorize_feedback(binding, data, deliverable, question['id'], feedback['pins'])
+                relay.verify(data, item, question)
                 if (store.unanswered_question_workflow(data, deliverable, question)
                         or (deliverable == design_enrollment.ITEM_ID
                             and args.question_id == design_enrollment.QUESTION_ID)):
@@ -2045,12 +2048,15 @@ def mutate(args, directory, root, common, repo):
                 if remote and 'source_person' in remote:
                     receipt.update(routing_version=2, intent='decision', authority_person=remote['actor'],
                                    authority_kind=remote['authority'], source_person=remote['source_person'],
-                                   consent_revision=remote['consent_revision'], question_version=remote['version'])
+                                   consent_revision=remote['consent_revision'], question_version=remote['version'],
+                                   displayed_version=relay.event['displayVersion'], receipt_version=1)
                 if args.verb == 'answer' and 'approval_subject' in extras['question'] and not getattr(args, 'remote_feedback', None):
                     receipt['approval_binding'] = reserved_actions.answer_binding(extras['question'])
                 if args.verb == 'discuss' and wait_since is not None:
                     receipt['wait_since'] = wait_since
                 item.setdefault('delivery_receipts', []).append(receipt)
+                if remote:
+                    relay.record(data, receipt, extras['question']['answer'])
                 extras['receipt_id'] = receipt['id']
         if note is not None:
             store.refresh_design(item, repo)
