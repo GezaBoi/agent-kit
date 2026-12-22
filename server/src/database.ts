@@ -60,6 +60,7 @@ export class BoardStore {
     this.mirrors = new Mirrors(engine,
       (db, scope, person) => this.#project(db, scope, person),
       (db, org, board, text, repair) => this.#mirrorRegistryPolicy(db, org, board, text, repair),
+      (db, org, board, text) => this.#mask(db, org, board, text),
       (db, scope) => this.mirrorEvents.withdraw(db, scope));
     this.mirrorAssets = new MirrorAssets(engine, (db, scope, person) => this.#project(db, scope, person),
       (db, scope, hash) => this.mirrors.visibleEvidence(db, scope, hash));

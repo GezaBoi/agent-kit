@@ -412,6 +412,9 @@ def _reserve(directory, board_path, admission, board, authorized, prior_proof):
         if attempt and not conflict:
             _terminal(board, binding, event, 'unconfirmed')
         return None
+    fence = binding.get('erasure_fence', ())
+    if any(cleanup_coordinate(event['deliverable'], question) in fence for question in (None, event['question'])):
+        return None
     item, question = _question(board, event)
     if attempt:
         if conflict:
@@ -548,13 +551,21 @@ def _binding(directory, root, common, key):
         yield link_directory, path, server._load(path)
 
 
+def cleanup_coordinate(deliverable, question):
+    return server._fingerprint([deliverable, question])
+
+
+def sender_lease(key, source, reference):
+    return server._fingerprint([key, source, reference]) + '.sender'
+
+
 def with_lease(args, board_directory, root, common, key):
     if (not isinstance(args.source, str) or not server._SOURCE.fullmatch(args.source)
             or not _hex(args.reference, _REFERENCE) or not _integer(args.sequence, 1)):
         raise ValueError('invalid relay event reference')
     directory = board_directory.parent / 'board-server'
     store.ensure_private(directory.lstat(), 0o700, server.stat.S_ISDIR)
-    lease = server._fingerprint([key, args.source, args.reference]) + '.sender'
+    lease = sender_lease(key, args.source, args.reference)
     if args.operation == 'ack':
         with server._lock(directory, lease), _binding(board_directory, root, common, key) as (state, path, binding):
             server._event_action(args, state, path, binding)
@@ -679,14 +690,15 @@ def finalize_status(state, path, binding, cursor):
             record['status_reported'] = True
 
 
-def acknowledge(args, state, path, binding, cursor):
+def acknowledge(args, state, path, binding, cursor, *, emit=True):
     if args.sequence <= cursor:
         finalize_status(state, path, binding, cursor)
         board = store.read_board(state.parent / 'board', path.stem) or {}
         record = _record(board, binding, {'reference': args.reference}) or {}
         if _ready_status(record, binding, cursor) and record['sequence'] == args.sequence:
-            _emit({'cursor': cursor})
-            return
+            if emit:
+                _emit({'cursor': cursor})
+            return record['committed_proof']
         raise ValueError('answer link cursor already advanced')
     events = server._read_event(state, binding, cursor)
     if not events:
@@ -739,4 +751,6 @@ def acknowledge(args, state, path, binding, cursor):
     server._save(path, binding)
     if local and local.get('blocked_item'):
         finalize_status(state, path, binding, args.sequence)
-    _emit({'cursor': args.sequence})
+    if emit:
+        _emit({'cursor': args.sequence})
+    return proof

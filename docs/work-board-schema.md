@@ -33,6 +33,16 @@ earlier answer has a matching committed non-delivery proof. The earlier
 receipt remains intact. The ordered proof maps to `blocked` and the local
 Board records one activity entry after the cursor advances.
 
+Server sync stores a private erasure indication in the local link state.
+`board server status --json` exposes it as `erasure_pending`. The owner can run
+`board server cleanup --json` to check the exact current export with the linked
+server. The response from the command includes a `redacted` field count and a
+`pending` boolean. A pending result can mean that an affected relay needs
+reconciliation before local redaction. The server plan binds opaque field
+positions to the request, link, machine and declared evidence. Local redaction
+preserves record IDs, historical actor references where valid, receipt status
+and proof coordinates. Unsupported or stale plans leave local history intact.
+
 Use `board ask --context-stdin` to publish optional context with a question or `board question-context DELIVERABLE QUESTION_ID` to replace it as the asking agent. Both read a JSON object with `summary` and optional `optionNotes` and `sources`. An option ID is the exact stored choice text. Each source carries its kind, global reference ID, label and optional source revision. The board assigns the question and context revisions, publication time and publisher, and rejects invalid input or a stored context over 12 KiB of UTF-8 before saving. Local board views omit context bound to an older question revision. Raw exports retain saved context for historical consumers. The server verifies source access when resolving links. Question context carries
 person IDs in declared identity references. The CLI rejects contact tokens in
 new question context and answers. The server also checks organization handles

@@ -215,6 +215,33 @@ def erasure_resync():
         result = push()
         assert result['reason'] is None and result['erasure_pending'] is True
         print('machine changed', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        before = json.loads(state.read_text())
+        assert 'sample.person' in json.dumps(before)
+        binding = json.loads(sidecar.read_text())
+        binding['machine'] = 'Local machine (sample.person).'
+        sidecar.write_text(json.dumps(binding))
+        clean_text = before['items']['work']['questions'][1]['text']
+        before['items']['work']['questions'][1]['text'] = ' '.join(f'clean{i}' for i in range(110))
+        state.write_text(json.dumps(before))
+        exact_board, exact_link = state.read_bytes(), sidecar.read_bytes()
+        failure = command(repo, env, 'server', 'cleanup', '--json', succeeds=False)
+        assert 'cleanup check' in failure and 'sample.person' not in failure
+        assert state.read_bytes() == exact_board and sidecar.read_bytes() == exact_link
+        before['items']['work']['questions'][1]['text'] = clean_text
+        state.write_text(json.dumps(before))
+        result = json.loads(command(repo, env, 'server', 'cleanup', '--json'))
+        assert result == {'redacted': 3, 'pending': False}, result
+        after = json.loads(state.read_text())
+        assert 'sample.person' not in json.dumps(after)
+        for field in ('id', 'global_id', 'asked_by', 'asked_at'):
+            assert after['items']['work']['questions'][0][field] == before['items']['work']['questions'][0][field]
+        assert after['items']['work']['questions'][1] == before['items']['work']['questions'][1]
+        assert json.loads(sidecar.read_text())['machine'] == 'Name withheld'
+        assert json.loads(command(repo, env, 'server', 'status', '--json'))['erasure_pending'] is False
+        assert json.loads(command(repo, env, 'server', 'cleanup', '--json'))['redacted'] == 0
+        assert json.loads(state.read_text()) == after
+        print('owner cleaned', flush=True)
 
 
 def receipt_liveness():

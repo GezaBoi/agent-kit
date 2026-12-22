@@ -1,6 +1,6 @@
 import { mirrorProjection, organizationHandles, publicDisplayName } from './mirror-contact.ts';
 import { BoardConflict, decompose } from './board.ts';
-import { isBoard, normalize, object, unsafeMirrorField } from './contract.ts';
+import { isBoard, normalize, object, projectErased, unsafeMirrorField } from './contract.ts';
 import type { Json, JsonObject } from './contract.ts';
 import type { Scope } from './database.ts';
 import { collectMirrorAssets, replaceMirrorAssets } from './mirror-assets.ts';
@@ -112,10 +112,47 @@ function checkDepth(input: unknown) {
   }
 }
 
+function changedLabels(original: Json, masked: Json | undefined, emit: (path: number[]) => void, path: number[] = []) {
+  if (typeof original === 'string') {
+    if (original !== masked) emit(path);
+  } else if (Array.isArray(original) && Array.isArray(masked)) {
+    original.forEach((value, index) => changedLabels(value, masked[index], emit, [...path, index]));
+  } else if (object(original) && object(masked)) {
+    Object.keys(original).sort().forEach((key, index) => changedLabels(original[key], masked[key], emit, [...path, index]));
+  }
+}
+
+function validCleanup(board: JsonObject, positions: Iterable<number[]>) {
+  const candidate = structuredClone(board);
+  const keys = new WeakMap<JsonObject, string[]>();
+  for (const position of positions) {
+    let node: Json = candidate;
+    for (const [offset, index] of position.entries()) {
+      if (Array.isArray(node)) {
+        if (offset === position.length - 1) node[index] = 'deleted person';
+        else node = node[index];
+      } else if (object(node)) {
+        let ordered = keys.get(node);
+        if (!ordered) {
+          ordered = Object.keys(node).sort();
+          keys.set(node, ordered);
+        }
+        const key: string = ordered[index];
+        if (offset === position.length - 1) node[key] = 'deleted person';
+        else node = node[key];
+      } else {
+        return false;
+      }
+    }
+  }
+  return isBoard(candidate);
+}
+
 export class Mirrors {
   readonly #engine: Engine;
   readonly #checkProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>;
   readonly #registryPolicy: BoardPolicy;
+  readonly #mask: (db: Sql, org: string, board: JsonObject, text: ErasureText) => Promise<JsonObject>;
   readonly #withdraw: (db: Sql, scope: MirrorScope) => Promise<void>;
   readonly #now: () => number;
 
@@ -123,12 +160,14 @@ export class Mirrors {
     engine: Engine,
     checkProject: (db: Sql, scope: Scope, person: string) => Promise<unknown>,
     registryPolicy: BoardPolicy,
+    mask: (db: Sql, org: string, board: JsonObject, text: ErasureText) => Promise<JsonObject>,
     withdraw: (db: Sql, scope: MirrorScope) => Promise<void>,
     now = () => Date.now(),
   ) {
     this.#engine = engine;
     this.#checkProject = checkProject;
     this.#registryPolicy = registryPolicy;
+    this.#mask = mask;
     this.#withdraw = withdraw;
     this.#now = now;
   }
@@ -241,6 +280,49 @@ export class Mirrors {
       if (source.grant_id !== grant) throw new StoreError('forbidden');
       const count = await db.get('SELECT count(*) AS revision FROM erased_labels WHERE org = ?', scope.org);
       return { erasureRevision: Number(count?.revision ?? 0) };
+    });
+  }
+
+  cleanupPlan(scope: MirrorScope, token: string, input: JsonObject, contentRevision: string) {
+    return this.#engine.transaction(false, async db => {
+      const grant = await authorizeGrant(db, scope, token);
+      const source = await sourceRow(db, scope);
+      if (!source || source.board === null) throw new StoreError('not_found');
+      if (source.grant_id !== grant) throw new StoreError('forbidden');
+      const { version, nonce, generation, machine, board, evidence } = input;
+      checkRevision(input.revision, Number(source.revision));
+      const hex = (value: Json | undefined, length: number) => typeof value === 'string' &&
+        value.length === length && /^[a-f0-9]+$/u.test(value);
+      if (Object.keys(input).length !== 7 || version !== 1 || !hex(nonce, 32) ||
+          !hex(generation, 64) || typeof machine !== 'string' ||
+          !machine || machine.length > 100 || !object(evidence) || Object.keys(evidence).length !== 2 ||
+          !Array.isArray(evidence.current) || !Array.isArray(evidence.published) ||
+          evidence.current.length > 500 || evidence.published.length > 500) throw new StoreError('invalid_cleanup_request');
+      for (const [entries, published] of [[evidence.current, false], [evidence.published, true]] as const) {
+        for (const ref of entries) {
+          if (!object(ref) || typeof ref.deliverable !== 'string' || typeof ref.question !== 'string' ||
+              !hex(ref.input_hash, 64) || !hex(ref.manifest_hash, 64) ||
+              (published && !hex(ref.hash, 64)) || Object.keys(ref).length !== (published ? 5 : 4)) {
+            throw new StoreError('invalid_cleanup_request');
+          }
+        }
+      }
+      checkDepth(board);
+      if (!isBoard(board) || containsMirrorSecret.test(JSON.stringify(input))) throw new StoreError('invalid_cleanup_request');
+      const text = await erasureText(db, scope.org);
+      const machineMatch = text.match(machine);
+      const positions = new Map<string, number[]>();
+      const collect = (path: number[]) => {
+        if (positions.size <= 4096) positions.set(JSON.stringify(path), path);
+      };
+      const projection = projectErased(board, text, 'StoredBoard', true, collect);
+      const typed = await this.#mask(db, scope.org, board, text);
+      changedLabels(board, typed, collect);
+      if (projection.incomplete || machineMatch === 'incomplete') throw new StoreError('erasure_check_incomplete');
+      if (projection.removedKey || positions.size > 4096 ||
+          !validCleanup(board, positions.values())) throw new StoreError('unsupported_cleanup_plan');
+      return { version, nonce, generation, ...scope, contentRevision, erasureRevision: text.revision,
+        positions: [...positions.values()], machine: machineMatch === 'match' };
     });
   }
 

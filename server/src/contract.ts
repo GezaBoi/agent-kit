@@ -123,7 +123,8 @@ const coordinateFields = new Set(['question_id', 'source_person', 'authority_per
 const identityTypes = new Set(['PersonIdentity', 'AgentIdentity', 'ProjectRef', 'DeliveryReceipt']);
 const definitionName = (shape?: Shape) => shape?.$ref?.split('/').at(-1) ?? '';
 
-export function projectErased(value: Json, policy: ErasureText, definition = 'StoredBoard', preserveIncomplete = false) {
+export function projectErased(value: Json, policy: ErasureText, definition = 'StoredBoard', preserveIncomplete = false,
+  positionMatched?: (path: number[]) => void) {
   let matches = 0;
   let unfinished = 0;
   let removedKey = false;
@@ -135,7 +136,7 @@ export function projectErased(value: Json, policy: ErasureText, definition = 'St
     if (result === 'incomplete') unfinished++;
     return result;
   }
-  function visit(value: Json, shape?: Shape, position?: string, parent?: Shape): Json {
+  function visit(value: Json, shape?: Shape, position?: string, parent?: Shape, path: number[] = []): Json {
     const expanded = shapes(shape);
     if (typeof value === 'string') {
       const questionKey = position === 'id' && definitionName(parent) === 'StoredQuestion';
@@ -146,19 +147,23 @@ export function projectErased(value: Json, policy: ErasureText, definition = 'St
         return value;
       }
       const result = check(value);
+      if (result === 'match') positionMatched?.(path);
       return result === 'match' || (result === 'incomplete' && !preserveIncomplete) ? 'deleted person' : value;
     }
     if (Array.isArray(value)) {
       const element = expanded.find(member => member.items)?.items;
-      return value.flatMap(child => {
+      return value.flatMap((child, index) => {
         const before = matches + (preserveIncomplete ? 0 : unfinished);
-        const projected = visit(child, element);
+        const projected = visit(child, element, undefined, undefined, positionMatched ? [...path, index] : path);
         const detachable = ['StoredQuestion', 'Activity'].includes(definitionName(element));
         return detachable && matches + (preserveIncomplete ? 0 : unfinished) !== before ? [] : [projected];
       });
     }
     if (!object(value)) return value;
-    return Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
+    const keys = Object.keys(value);
+    if (positionMatched) keys.sort();
+    return Object.fromEntries(keys.flatMap((key, index) => {
+      const child = value[key];
       const fieldPosition = field(expanded, key);
       if (!fieldPosition.fixed) {
         const result = check(key);
@@ -167,7 +172,8 @@ export function projectErased(value: Json, policy: ErasureText, definition = 'St
           return [];
         }
       }
-      return [[key, visit(child, fieldPosition.child, fieldPosition.fixed ? key : undefined, shape)]];
+      return [[key, visit(child, fieldPosition.child, fieldPosition.fixed ? key : undefined, shape,
+        positionMatched ? [...path, index] : path)]];
     }));
   }
   function objectIdentity(shape?: Shape) {

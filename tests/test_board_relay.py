@@ -47,6 +47,7 @@ class RelayTests(unittest.TestCase):
         self.fail_history = False
         self.drop_ack = False
         self.after_authorization = lambda: None
+        self.after_cleanup_plan = lambda plan: None
         owner = self
 
         class Endpoint(BaseHTTPRequestHandler):
@@ -61,6 +62,9 @@ class RelayTests(unittest.TestCase):
                 self.wfile.write(data)
 
             def do_GET(self):
+                if self.path.endswith('/erasure-status'):
+                    self.response({'erasureRevision': 1})
+                    return
                 after = int(parse_qs(urlsplit(self.path).query)['after'][0])
                 prior = next((row for sequence, row in sorted(owner.history.items()) if after < sequence), None)
                 if prior:
@@ -92,6 +96,29 @@ class RelayTests(unittest.TestCase):
                 self.response(owner.proof)
 
             def do_POST(self):
+                if self.path.endswith('/erasure-check'):
+                    data = self.rfile.read(int(self.headers['content-length']))
+                    request = json.loads(data)
+                    positions = []
+
+                    def collect(value, path):
+                        if isinstance(value, dict):
+                            for index, key in enumerate(sorted(value)):
+                                collect(value[key], [*path, index])
+                        elif isinstance(value, list):
+                            for index, child in enumerate(value):
+                                collect(child, [*path, index])
+                        elif isinstance(value, str) and 'sample.person' in value:
+                            positions.append(path)
+
+                    collect(request['board'], [])
+                    plan = {key: request[key] for key in ('version', 'nonce', 'generation')}
+                    plan.update({key: owner.binding[key] for key in ('org', 'project', 'source')})
+                    plan.update(contentRevision=hashlib.sha256(data).hexdigest(), erasureRevision=1,
+                                positions=positions, machine=False)
+                    owner.after_cleanup_plan(plan)
+                    self.response(plan)
+                    return
                 assert self.path.endswith('/authorize')
                 self.rfile.read(int(self.headers['content-length']))
                 event = {key: value for key, value in owner.offered.items() if key not in ('status', 'binding')}
@@ -139,17 +166,17 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def offer(self, *, assets=()):
-        question = self.board('ask', 'work', 'Proceed with the fixture?', '--by', 'fixture-asker', '--id', 'decision',
+    def offer(self, *, assets=(), prompt='Proceed with the fixture?', question_id='decision', sequence=1):
+        question = self.board('ask', 'work', prompt, '--by', 'fixture-asker', '--id', question_id,
                               '--to', PERSON, '--requester', PERSON, '--choice', 'Proceed')['question']
-        self.board('with-owner', 'work', 'decision')
+        self.board('with-owner', 'work', question_id)
         parts = [question.get(key) for key in ('id', 'global_id', 'asked_by', 'asked_at', 'text', 'choices', 'free_text_allowed')]
         parts.extend([[], 'decision', PERSON, PERSON, 'source_holder'])
         version = digest(parts)
         display = digest([version, None, None, None, sorted(assets), False, None])
         event = {
-            'org': 'fixture-org', 'project': 'fixture-project', 'source': SOURCE, 'sequence': 1,
-            'reference': '1' * 32, 'deliverable': 'work', 'question': 'decision', 'questionVersion': version,
+            'org': 'fixture-org', 'project': 'fixture-project', 'source': SOURCE, 'sequence': sequence,
+            'reference': format(sequence, 'x') * 32, 'deliverable': 'work', 'question': question_id, 'questionVersion': version,
             'displayVersion': display, 'actor': PERSON, 'text': 'Proceed', 'note': None, 'other': False,
             'routingVersion': 2, 'intent': 'decision', 'authorityPerson': PERSON, 'authorityKind': 'source_holder',
             'sourcePerson': PERSON, 'consentRevision': 0, 'retryOf': None,
@@ -195,6 +222,10 @@ class RelayTests(unittest.TestCase):
     def saved(self):
         state = json.loads(self.state.read_text())
         return state['items']['work'], next(iter(state['_relay_receipts'].values()))
+
+    def cleanup(self, *, actor=''):
+        return subprocess.run([CLI, 'board', 'server', 'cleanup', '--json'], cwd=self.repo,
+                              env={**self.env, 'PASEO_AGENT_ID': actor}, capture_output=True, text=True, timeout=15)
 
     @contextmanager
     def change_state(self):
@@ -430,6 +461,127 @@ class RelayTests(unittest.TestCase):
             self.assertIn('conflicts', self.ack().stderr)
         self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 1)
         self.assertIsNone(self.proof)
+
+    def test_owner_cleanup_defers_ambiguous_relay_and_recovers_committed_proof(self):
+        self.offer(prompt='Proceed with sample.person?')
+        with self.session(True) as proc:
+            self.assertTrue(self.frame(proc)['reserved'])
+        first_item, first_record = self.saved()
+        self.assertIn('sample.person', first_item['questions'][0]['text'])
+        self.assertEqual(self.cleanup(actor='fixture-agent').returncode, 2)
+        response = self.cleanup()
+        self.assertEqual(response.returncode, 0, response.stderr)
+        self.assertEqual(json.loads(response.stdout), {'redacted': 0, 'pending': True})
+        self.assertEqual(self.saved(), (first_item, first_record))
+        with self.session(True) as proc:
+            self.assertEqual(self.frame(proc), {'reserved': False})
+        self.assertEqual(json.loads(self.binding_path.read_text()).get('answer_cursor', 0), 0)
+
+        # A server tombstone retires the actionable offer. The real relay
+        # records uncertainty without attempting delivery again.
+        original_offer = self.offered
+        self.offered = {key: original_offer[key] for key in ('org', 'project', 'source', 'sequence', 'reference')}
+        self.offered.update(reconcileOnly=True, status='review_required')
+        with self.session(True, plan=False) as proc:
+            self.assertEqual(self.frame(proc), {'reserved': False})
+        self.drop_ack = True
+        self.assertEqual(self.cleanup().returncode, 2)
+        self.assertEqual(self.proof['status'], 'uncertain')
+        self.assertIn('sample.person', self.saved()[0]['questions'][0]['text'])
+        result = self.cleanup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(json.loads(result.stdout)['redacted'], 0)
+        item, reduced = self.saved()
+        self.assertNotIn('sample.person', self.state.read_text())
+        self.assertEqual(item['questions'][0]['id'], first_item['questions'][0]['id'])
+        self.assertEqual(item['questions'][0]['answer'], first_item['questions'][0]['answer'])
+        self.assertEqual(item['delivery_receipts'][0]['recipients'][0]['status'], 'unconfirmed')
+        self.assertEqual(reduced['proof'], self.proof)
+        self.assertNotIn('event', reduced)
+        self.assertNotIn('attempt', reduced)
+        self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 1)
+        self.assertEqual(json.loads(self.cleanup().stdout), {'redacted': 0, 'pending': False})
+        self.history[1] = {**self.offered, 'status': 'uncertain', 'proof': self.proof}
+        self.proof = None
+        self.offer(question_id='next-decision', sequence=2)
+        with self.session(True) as proc:
+            reservation = self.frame(proc)
+            self.assertTrue(reservation['reserved'])
+            self.frame(proc, {'attempt': reservation['attempt'], 'outcome': 'accepted'})
+            self.assertEqual(self.frame(proc), {'terminal': True})
+        self.assertEqual(self.ack().returncode, 0)
+        self.assertEqual(json.loads(self.binding_path.read_text())['answer_cursor'], 2)
+        self.assertEqual(self.saved()[1], reduced)
+
+    def test_owner_cleanup_rejects_stale_binding_board_evidence_and_positions(self):
+        self.offer(prompt='Proceed with sample.person?')
+        self.board('link', 'work', '--design', 'fixture')
+        design = self.repo / 'design' / 'fixture'
+        design.mkdir(parents=True)
+        (design / 'design.json').write_text('{"mockups":{"decision":["image.png"]}}')
+        image = design / 'image.png'
+        image.write_bytes(b'First mock-up')
+        self.binding.update(mockups='static', mockups_confirmed=True)
+        self.save_link()
+        original_board = self.state.read_text()
+        original_link = self.binding_path.read_text()
+        for scenario in ('nonce', 'contentRevision', 'generation', 'scope', 'revision', 'position', 'identity', 'duplicate',
+                         'edit', 'relink', 'machine', 'evidence'):
+            with self.subTest(scenario=scenario):
+                def change(plan):
+                    if scenario in ('nonce', 'contentRevision', 'generation'):
+                        plan[scenario] = '0' * len(plan[scenario])
+                    elif scenario == 'scope':
+                        plan['project'] = 'another-project'
+                    elif scenario == 'revision':
+                        plan['erasureRevision'] += 1
+                    elif scenario == 'position':
+                        plan['positions'].append([999])
+                    elif scenario == 'identity':
+                        board = json.loads(original_board)
+                        item = board['items']['work']
+                        plan['positions'].append([sorted(board).index('items'), 0,
+                                                  sorted(item).index('questions'), 0,
+                                                  sorted(item['questions'][0]).index('id')])
+                    elif scenario == 'duplicate':
+                        plan['positions'].append(plan['positions'][0])
+                    elif scenario == 'edit':
+                        board = json.loads(original_board)
+                        board['items']['work']['title'] = 'Concurrent change'
+                        self.state.write_text(json.dumps(board))
+                    elif scenario in ('relink', 'machine'):
+                        binding = json.loads(original_link)
+                        if scenario == 'relink':
+                            binding['generation'] = 'b' * 32
+                        else:
+                            binding['machine'] = 'Changed machine'
+                        self.binding_path.write_text(json.dumps(binding))
+                    else:
+                        image.write_bytes(b'Changed mock-up')
+                self.after_cleanup_plan = change
+                result = self.cleanup()
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertNotIn('sample.person', result.stderr)
+                self.assertIn('sample.person', self.state.read_text())
+                self.state.write_text(original_board)
+                self.binding_path.write_text(original_link)
+                image.write_bytes(b'First mock-up')
+
+    def test_owner_cleanup_preserves_legacy_disk_format(self):
+        self.offer(prompt='Proceed with sample.person?')
+        board = json.loads(self.state.read_text())
+        board['version'] = 1
+        board.pop('goals')
+        board['items']['work'].pop('_goal_id', None)
+        self.state.write_text(json.dumps(board))
+        result = self.cleanup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(json.loads(result.stdout)['redacted'], 0)
+        after = json.loads(self.state.read_text())
+        self.assertEqual(after['version'], 1)
+        self.assertNotIn('goals', after)
+        self.assertEqual(after['repository'], board['repository'])
+        self.assertNotIn('sample.person', self.state.read_text())
 
     def test_changed_or_removed_receipt_cannot_claim_acceptance_or_replay(self):
         changes = {

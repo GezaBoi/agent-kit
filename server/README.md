@@ -125,7 +125,12 @@ while a separate clean question can keep its own reference to the same asset.
 Ordered Decision proofs and the safe coordinates of withdrawn or review-required
 events remain available. Linked Work Boards check for erasure on unchanged
 syncs as well as uploads. `agent-kit board server status` reports pending local
-history cleanup.
+history cleanup. Automatic sync leaves local history intact. To check the
+current local export and redact matching fields, run
+`agent-kit board server cleanup` from the linked repository as its owner.
+The command preserves record IDs and receipt outcomes. Cleanup waits if an
+affected Decision still needs its delivery outcome reconciled. Run the command
+again after reconciliation. Each run checks a fresh export with the server.
 
 ## Share mock-ups and collect feedback
 

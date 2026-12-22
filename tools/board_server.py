@@ -54,6 +54,9 @@ def add_parser(verbs):
     link.add_argument('--test-loopback', action='store_true', help=argparse.SUPPRESS)
     status = actions.add_parser('status', help='show the local binding', allow_abbrev=False)
     status.add_argument('--json', action='store_true')
+    cleanup = actions.add_parser('cleanup', help='check and redact erased fields from local Work Board history',
+                                 allow_abbrev=False)
+    cleanup.add_argument('--json', action='store_true')
     mockups = actions.add_parser('mockups', help='change the linked project’s mock-up policy', allow_abbrev=False)
     mockups.add_argument('mode', choices=('auto', 'static', 'interactive', 'off'))
     internal = actions.add_parser('internal', allow_abbrev=False, help=argparse.SUPPRESS)
@@ -490,7 +493,17 @@ def _status(binding, board=None):
             'disclosure_includes_mockups': reviewed and bool(assets),
             'disclosure_includes_people': reviewed and bool(outside),
             'disclosure_interactive': reviewed and bool(assets) and board_server_mockup.mode_for(binding) == 'interactive',
-            'erasure_pending': binding.get('erasure_revision', 0) > 0}
+            'erasure_pending': _erasure_pending(binding, board)}
+
+
+def _erasure_pending(binding, board):
+    revision = binding.get('erasure_revision', 0)
+    if binding.get('erasure_fence') or revision > binding.get('erasure_cleaned_revision', 0):
+        return True
+    if revision and board is not None:
+        _, refs = _mockups(binding, board)
+        return binding.get('erasure_cleaned_snapshot') != _fingerprint([board, binding['machine'], refs])
+    return False
 
 
 def _remember_erasure(binding, result):
@@ -499,13 +512,22 @@ def _remember_erasure(binding, result):
         binding['erasure_revision'] = max(revision, binding.get('erasure_revision', 0))
 
 
+def _erasure_revision(directory, binding):
+    status, content = _response(directory, binding, 'GET', _mirror_path(binding) + '/erasure-status')
+    if status != 200 or len(content) > 128:
+        raise ValueError('server erasure status is unavailable')
+    result = json.loads(content)
+    revision = result.get('erasureRevision') if isinstance(result, dict) else None
+    if type(revision) is not int or not 0 <= revision <= 2**53 - 1:
+        raise ValueError('server erasure status is unavailable')
+    return revision
+
+
 def _check_erasure(directory, binding):
     if not binding['revision']:
         return
     try:
-        status, content = _response(directory, binding, 'GET', _mirror_path(binding) + '/erasure-status')
-        if status == 200 and len(content) <= 128:
-            _remember_erasure(binding, json.loads(content))
+        _remember_erasure(binding, {'erasureRevision': _erasure_revision(directory, binding)})
     except (ValueError, RecursionError):
         # Older servers and temporarily unavailable peers leave the last indication intact.
         return
@@ -739,6 +761,16 @@ def run(args, board_directory):
     root, common = identity(Path.cwd())
     key = repository_key(common)
     try:
+        if action == 'cleanup':
+            from . import board_server_cleanup
+            result = board_server_cleanup.run(board_directory, root, common, key)
+            if args.json:
+                print(json.dumps(result))
+            elif result['pending']:
+                print('Work Board cleanup is pending relay review.')
+            else:
+                print(f"Work Board cleanup redacted {result['redacted']} fields.")
+            return
         if action == 'internal' and args.operation in ('delivery-session', 'ack'):
             from . import board_relay
             board_relay.with_lease(args, board_directory, root, common, key)
@@ -757,7 +789,8 @@ def run(args, board_directory):
                     if prior_erasure != binding.get('erasure_revision'):
                         _save(path, binding)
                 if args.json:
-                    board = board_export.read(board_directory, key) if binding and binding.get('pending_disclosure') else None
+                    board = board_export.read(board_directory, key) if binding and (
+                        binding.get('pending_disclosure') or binding.get('erasure_cleaned_revision')) else None
                     print(json.dumps(_status(binding, board)))
                 elif not binding:
                     print('Work Board is not linked.')
@@ -766,7 +799,8 @@ def run(args, board_directory):
                     print('Last pushed ' + binding['last_pushed'] if 'last_pushed' in binding else 'No push recorded.')
                     if binding.get('pending_since'):
                         print(f"Copy out of date since {binding['pending_since']} ({binding['pending_reason']}).")
-                    if binding.get('erasure_revision', 0) > 0:
+                    board = board_export.read(board_directory, key) if binding.get('erasure_cleaned_revision') else None
+                    if _erasure_pending(binding, board):
                         print('Server erasure recorded. Local history cleanup is pending.')
             elif action == 'internal':
                 if args.operation == 'events':

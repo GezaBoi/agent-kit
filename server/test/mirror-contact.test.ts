@@ -128,10 +128,12 @@ for (const backend of backends) {
     driver.stdin.write('continue\n');
     assert.equal((await lines.next()).value, 'changed again');
     await read(3, 'Changed again');
-    driver.stdin.end('continue\n');
+    driver.stdin.write('continue\n');
     assert.equal((await lines.next()).value, 'machine changed');
     await read(4, 'Changed again');
     assert.equal((await f.app.inject({ url: api, headers: f.bearer })).json().machine, 'Clean changed machine');
+    driver.stdin.end('continue\n');
+    assert.equal((await lines.next()).value, 'owner cleaned');
     assert.equal((await closed)[0], 0);
   });
 

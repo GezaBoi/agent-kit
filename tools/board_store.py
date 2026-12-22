@@ -358,7 +358,7 @@ def validate_extension(value, *, root=False):
 
 
 def validate_extensions(data):
-    records = [data, *data['items'].values(), *data['goals'].values()]
+    records = [data, *data['items'].values(), *data.get('goals', {}).values()]
     for item in data['items'].values():
         records.extend(item.get('questions', ()))
     for row in records:
@@ -406,7 +406,7 @@ def migrate(data):
 
 
 @contextmanager
-def transaction(directory, repository, root, common, *, preserve_repository=False):
+def transaction(directory, repository, root, common, *, preserve_repository=False, migrate_records=True):
     if directory.is_relative_to(common):
         raise ValueError('board state must be outside Git repositories')
     worktrees = git(root, 'worktree', 'list', '--porcelain', '-z')
@@ -429,8 +429,10 @@ def transaction(directory, repository, root, common, *, preserve_repository=Fals
         ensure_private(os.fstat(guard.fileno()), 0o600, stat.S_ISREG)
         fcntl.flock(guard, fcntl.LOCK_EX)
         before = read_board(directory, key)
-        data = migrate(deepcopy(before)) if before is not None else {
+        data = deepcopy(before) if before is not None else {
             'version': 2, 'items': {}, 'goals': {}, 'repository': repository}
+        if before is not None and migrate_records:
+            data = migrate(data)
         if not preserve_repository:
             update_repository(data['repository'], repository)
         validate_extensions(data)

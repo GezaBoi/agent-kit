@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { createHash } from 'node:crypto';
 import type { Auth } from './auth.ts';
 import type { BoardStore, Scope } from './database.ts';
 import { mirrorBodyLimit } from './mirrors.ts';
@@ -7,6 +8,7 @@ import { encodedBundleLimit } from './mirror-bundle.ts';
 import type { MirrorInput } from './mirrors.ts';
 import { registerMirrorStream } from './mirror-stream.ts';
 import { StoreError } from './store-error.ts';
+import { object } from './contract.ts';
 
 type Source = Scope & { source: string };
 
@@ -22,6 +24,19 @@ export function registerMirrorRoutes(app: FastifyInstance, store: BoardStore, au
   app.get<{ Params: Source }>(route + '/erasure-status', { config: { rateLimit: false } }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     return store.mirrors.erasureStatus(request.params, bearer(request));
+  });
+  app.register(async checks => {
+    const media = 'application/vnd.agent-kit.erasure-check+json';
+    checks.addContentTypeParser(media, { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
+    checks.post<{ Params: Source; Body: Buffer }>(route + '/erasure-check', { bodyLimit: mirrorBodyLimit }, (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      if (!Buffer.isBuffer(request.body)) throw new StoreError('invalid_cleanup_request');
+      let input;
+      try { input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(request.body)); }
+      catch { throw new StoreError('invalid_cleanup_request'); }
+      if (!object(input)) throw new StoreError('invalid_cleanup_request');
+      return store.mirrors.cleanupPlan(request.params, bearer(request), input, createHash('sha256').update(request.body).digest('hex'));
+    });
   });
   app.get<{ Params: Source }>(route + '/mockup-mode', async request => {
     await store.mirrorAssets.authorize(request.params, bearer(request));
