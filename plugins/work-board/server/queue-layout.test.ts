@@ -160,6 +160,47 @@ test("a persisted guided setup consent row stays hidden in chat", async () => {
   assert.equal(TimelineQuestionContent(props), null);
 });
 
+test("answering in Queue or an older timeline card updates every copy from the shared Board cache", async (t) => {
+  const { TimelineQuestionContent } = await import("../client/timeline-question");
+  const { boardListOptions, updateBoardItem } = await import("../client/data");
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  const scopes = { queue: { kind: "global" }, older: { kind: "workspace", workspaceId: "workspace" } } as const;
+  const question = { ...fixtureQuestion(), state: "with_owner" as const };
+  const item = { ...fixtureItem(question), owner: "asker", status: "in_progress" as const, updated_at: "2026-01-01T00:00:00Z" };
+  const data = { repositories: [{ repository_key: item.repository_key, items: [item] }] } as BoardList;
+  const options = boardListOptions("host", async () => data, scopes.older, item.deliverable);
+  const queueOptions = boardListOptions("host", async () => data, scopes.queue, undefined, { queue: true });
+  const ref = { repositoryKey: item.repository_key, deliverable: item.deliverable, questionId: question.id };
+  const current = new QueryObserver(cache, options);
+  function render(id: string) {
+    const root = TimelineQuestionContent({
+      host: { id: "host" }, agentId: "orchestrator", orchestrator: true, workspaceId: "workspace", online: true,
+      item: { id, data: ref }, board: current.getCurrentResult(),
+    } as unknown as Parameters<typeof TimelineQuestionContent>[0]);
+    return root!.props.children.props.children[0].props;
+  }
+  const copies = ["automatic/work", "walkthrough/first", "walkthrough/second"];
+
+  for (const source of ["older", "queue"] as const) {
+    cache.setQueryData(options.queryKey, data);
+    cache.setQueryData(queueOptions.queryKey, data);
+    current.updateResult();
+    assert.ok(copies.every((id) => render(id).canAnswer));
+    const sourceKey = source === "older" ? options.queryKey : queueOptions.queryKey;
+    const sourceItem = cache.getQueryData<BoardList>(sourceKey)!.repositories[0].items[0];
+    updateBoardItem(cache, "host", { ...sourceItem, updated_at: "2026-01-01T00:01:00Z", questions: [{
+      ...question, state: "answered", answer: { text: "Approve", by: "owner", at: "2026-01-01T00:01:00Z" },
+    }] });
+    current.updateResult();
+    for (const id of copies) {
+      const card = render(id);
+      assert.equal(card.canAnswer, false, `${source} → ${id}`);
+      assert.equal(card.question.answer?.text, "Approve");
+    }
+  }
+});
+
 test("selection sends nothing until a valid draft is explicitly sent in its focused form", async () => {
   const { answerControls, emptyAnswerDraft, selectAnswerChoice } = await import("../client/answer-draft");
   const { answerFormKey } = await import("../client/web-keyboard");

@@ -771,6 +771,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   ];
   type TimelineItem = { type: "plugin"; id: string; kind: string; version: number; data: unknown; pluginId?: string };
   const timelineRows = new Map<string, TimelineItem[]>();
+  const olderTimelineRows = new Map<string, TimelineItem[]>();
+  const olderTimelineReads: string[] = [];
   const turnMessages = new Map<string, { turnId: string; item: { type: "assistant_message" | "user_message"; text: string } }[]>();
   const paseo = {
     agents: {
@@ -786,10 +788,18 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
       },
       ref: (id: string) => ({
         timeline: {
-          refetch: async (options: { wholeTurns?: boolean }) => ({
-            entries: options.wholeTurns ? turnMessages.get(id) ?? [] : (timelineRows.get(id) ?? []).map((item) => ({ item })),
-            hasOlder: false,
-          }),
+          refetch: async (options: { wholeTurns?: boolean; direction?: string; cursor?: { seq: number } }) => {
+            if (options.wholeTurns) return { entries: turnMessages.get(id) ?? [], hasOlder: false };
+            const older = olderTimelineRows.get(id);
+            if (options.direction === "before") {
+              olderTimelineReads.push(id);
+              const seq = (options.cursor?.seq ?? 0) - 100;
+              return seq > 100 ? { entries: [], startCursor: { epoch: "fixture", seq }, hasOlder: true, epoch: "fixture" }
+                : { entries: (older ?? []).map((item) => ({ item })), hasOlder: false, epoch: "fixture" };
+            }
+            return { entries: (timelineRows.get(id) ?? []).map((item) => ({ item })),
+              hasOlder: Boolean(older), startCursor: { epoch: "fixture", seq: 500 }, epoch: "fixture" };
+          },
           append: async (item: TimelineItem) => {
             const rows = timelineRows.get(id) ?? [];
             timelineRows.set(id, [...rows, { ...item, pluginId: "work-board" }]);
@@ -879,7 +889,8 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     async (serverId) => serverId === "fixture");
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
-    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, turnMessages };
+    directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, olderTimelineRows,
+    olderTimelineReads, turnMessages };
 }
 
 test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
@@ -2450,7 +2461,7 @@ test("the orchestrator walkthrough presents one source question on each complete
     ]);
     await f.finishTurn(agent, turnId);
   }
-  const published = () => f.timelineRows.get("parent")?.map(({ id }) => id.split("/").at(-1)) ?? [];
+  const published = () => f.timelineRows.get("parent")?.map(({ data }) => (data as { questionId: string }).questionId) ?? [];
   await turn("reviewer", "other-role", "/o", first);
   assert.equal(f.timelineRows.has("reviewer"), false);
   await turn("parent", "info", "/o", "Say continue for the next Work Board item.");
@@ -2459,7 +2470,7 @@ test("the orchestrator walkthrough presents one source question on each complete
   assert.deepEqual(published(), []);
   await turn("parent", "typed", "/o work", "One item to review.\n\n" + first);
   await turn("parent", "button", "/o", first);
-  assert.deepEqual(published(), ["q-rate"]);
+  assert.deepEqual(published(), ["q-rate", "q-rate"]);
 
   const target = { ...f.target, scope: { kind: "workspace", workspaceId: "main" } as const };
   const { item } = await f.rpc(boardShowRpc, target);
@@ -2470,8 +2481,52 @@ test("the orchestrator walkthrough presents one source question on each complete
   assert.equal(f.messages.length, 1);
   assert.equal(f.messages[0][0], "reviewer");
   await turn("parent", "next", "Continue", second);
-  assert.deepEqual(published(), ["q-rate", "q-next"]);
+  assert.deepEqual(published(), ["q-rate", "q-rate", "q-next"]);
 });
+
+for (const [orchestratorProvider, askerProvider] of [
+  ["claude", "claude"], ["codex", "codex"], ["claude", "codex"], ["codex", "claude"],
+] as const) {
+  test(`walkthrough re-presents a question from older history (${orchestratorProvider}/${askerProvider})`, async (t) => {
+    const f = await fixture(t);
+    f.agents.get("parent")!.provider = orchestratorProvider;
+    f.agents.get("reviewer")!.provider = askerProvider;
+    f.cli(f.repo, "with-owner", "work", "q-rate");
+    const target = { ...f.target, scope: { kind: "workspace", workspaceId: "main" } as const };
+    const { item } = await f.rpc(boardShowRpc, target);
+    const [existing] = timelineQuestions([item], target.repositoryKey, "lead");
+    f.olderTimelineRows.set("parent", [{
+      ...existing, type: "plugin", pluginId: "work-board", kind: "board-question", version: 1,
+    }]);
+
+    async function present(turnId: string) {
+      f.turnMessages.set("parent", [
+        { turnId, item: { type: "user_message", text: "/o" } },
+        { turnId, item: { type: "assistant_message", text: "Review this choice.\n\nWork Board walk-through · work/q-rate" } },
+      ]);
+      await f.finishTurn("parent", turnId);
+    }
+
+    await present("first");
+    await present("second");
+    await f.finishTurn("parent", "second");
+    const copies = f.timelineRows.get("parent") ?? [];
+    assert.equal(copies.length, 2);
+    assert.equal(new Set([existing.id, ...copies.map(({ id }) => id)]).size, 3);
+    assert.deepEqual(copies.map(({ data }) => data), [existing.data, existing.data]);
+    assert.equal(f.olderTimelineReads.length, 0);
+
+    const preview = { ...target, revision: item.updated_at, kind: "answer", questionId: existing.data.questionId } as const;
+    const confirmedRecipients = await f.confirmation(preview);
+    await f.rpc(boardActionRpc, { ...preview, confirmedRecipients, text: "Per-IP" });
+    const { item: refreshed } = await f.rpc(boardShowRpc, target);
+    assert.equal(refreshed.questions[0].answer?.text, "Per-IP");
+    await assert.rejects(f.rpc(boardActionRpc, { ...preview, confirmedRecipients, text: "Per-account" }), /changed|already answered/i);
+    assert.deepEqual(f.messages.map(([recipient]) => recipient), ["reviewer"]);
+    await present("after-answer");
+    assert.equal((f.timelineRows.get("parent") ?? []).length, 2);
+  });
+}
 
 test("guided setup consent stays in Queue after the assigned agent completes an ordinary turn", async (t) => {
   const f = await fixture(t);
