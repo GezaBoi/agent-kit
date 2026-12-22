@@ -62,9 +62,10 @@ Do this quietly. Don't ask the owner anything yet.
 
    Use current context when it already explains the decision and consequences. After publishing, check that the board projects the new context for this question. If the item changed, reread it before deciding whether it still needs context. If context is unavailable, the card still shows the recorded question. Include any essential missing detail in chat.
 
-   When the card has current context, use one sentence pointing to it. If the answer goes to another agent, the sentence can say to answer in the card, then say `continue` here. Finish with the exact plain-text line below, replacing both placeholders with the filed question's IDs. Use one reference, at the end of the final message, with no tool call after it.
+   When the card has current context, keep the choice recap, recommendation and consequences inside the card. Copy the first sentence below verbatim, then add the reference with the filed question's IDs. Use one reference, at the end of the final message, with no tool call after it.
 
    ```text
+   Answer in the card below, then say continue here.
    Work Board walk-through · DELIVERABLE/QUESTION_ID
    ```
 
