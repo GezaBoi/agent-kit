@@ -27,6 +27,17 @@ ajv.addFormat('date-time', value => {
     Number(hour) < 24 && Number(minute) < 60 && Number(second) <= 60 &&
     Number(zoneHour) < 24 && Number(zoneMinute) < 60;
 });
+// Cleanup annotations are consumed by the two position evaluators. They do
+// not change the stored Board validation or its exported record shape.
+ajv.addKeyword({ keyword: 'x-erasure-role', schemaType: 'string',
+  metaSchema: { enum: ['display', 'coordinate', 'actor', 'extension'] }, valid: true });
+ajv.addKeyword({ keyword: 'x-erasure-actor-references', schemaType: 'object',
+  metaSchema: { additionalProperties: { enum: ['associate', 'coordinate'] } }, valid: true });
+ajv.addKeyword({ keyword: 'x-erasure-legacy-properties', schemaType: 'object',
+  metaSchema: { additionalProperties: {
+    type: 'object', required: ['type', 'x-erasure-role'], additionalProperties: false,
+    properties: { type: { const: 'string' }, 'x-erasure-role': { const: 'display' } },
+  } }, valid: true });
 const validate = ajv.compile<StoredBoard>(schema);
 const validatePin = ajv.compile<FeedbackPin>({ $defs: schema.$defs, $ref: '#/$defs/FeedbackPin' });
 
@@ -45,7 +56,16 @@ export function normalize(value: Json): string {
     .map(key => JSON.stringify(key) + ':' + normalize(value[key])).join(',') + '}';
 }
 
+type CleanupRole = 'display' | 'coordinate' | 'actor' | 'extension';
+
+type ActorReferences = Record<string, 'associate' | 'coordinate'>;
+
 type Shape = {
+  type?: string;
+  required?: string[];
+  'x-erasure-role'?: CleanupRole;
+  'x-erasure-actor-references'?: ActorReferences;
+  'x-erasure-legacy-properties'?: Record<string, Shape>;
   $ref?: string;
   properties?: Record<string, Shape>;
   additionalProperties?: Shape | boolean;
@@ -122,78 +142,136 @@ const coordinateFields = new Set(['question_id', 'source_person', 'authority_per
   'question_version', 'displayed_version', 'questionRevision', 'message_ref', 'attachment_hash', 'retry_of']);
 const identityTypes = new Set(['PersonIdentity', 'AgentIdentity', 'ProjectRef', 'DeliveryReceipt']);
 const definitionName = (shape?: Shape) => shape?.$ref?.split('/').at(-1) ?? '';
-const cleanupText = new Set(['answered_by', 'approved_by', 'body', 'by', 'comment', 'completed_by', 'description',
-  'flagged_by', 'for', 'goal', 'headline', 'label', 'message', 'name', 'next', 'note', 'owner', 'person',
-  'project_owner', 'raw', 'reason', 'recorded_by', 'review', 'summary', 'text', 'title']);
-const cleanupLists = new Set(['choices', 'owner_aliases']);
-const actorLabels = new Set(['answered_by', 'approved_by', 'by', 'completed_by', 'flagged_by', 'for', 'owner',
-  'person', 'project_owner', 'recorded_by']);
 const uuid = /^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$(?![\s\S])/u;
 const routeId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$(?![\s\S])/u;
 
-function actorId(value: string, parent: JsonObject, key: string): boolean {
-  if (!actorLabels.has(key)) return false;
-  if (uuid.test(value)) return true;
-  let display = false;
-  for (const reference of [parent[key + '_identity'], parent.recipient_identity,
-    parent.recorded_by, parent.answered_by, parent.lease]) {
-    let ref = reference;
-    while (object(ref)) {
-      if ((ref.kind === 'agent' || ref.kind === 'person') && ref.id === value) return true;
-      if (ref.holder === value) return true;
-      if (ref.name === value || ref.raw === value) display = true;
-      ref = ref.on_behalf_of;
+function schemaType(value: Json) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+// Pick stored union branches using their declared scalar discriminants and
+// required fields. Full Board validation takes place before planning.
+function positionMatches(shape: Shape, value: Json, inspectFields = true): boolean {
+  if (shape.$ref && !positionMatches(schema.$defs[definitionName(shape)], value, inspectFields)) return false;
+  if (shape.type && shape.type !== schemaType(value) &&
+      !(shape.type === 'integer' && typeof value === 'number' && Number.isInteger(value))) return false;
+  if ((Object.hasOwn(shape, 'const') && shape.const !== value) || (shape.enum && !shape.enum.includes(value))) return false;
+  if (object(value) && inspectFields) {
+    if (shape.required?.some(key => !Object.hasOwn(value, key))) return false;
+    for (const [key, member] of Object.entries(shape.properties ?? {})) {
+      if (Object.hasOwn(value, key) && !positionMatches(member, value[key], false)) return false;
     }
   }
-  return routeId.test(value) && !display;
+  return (shape.allOf ?? []).every(member => positionMatches(member, value, inspectFields)) &&
+    [shape.anyOf, shape.oneOf].every(variants => !variants || variants.some(member => positionMatches(member, value, inspectFields)));
+}
+
+function selectedPosition(shape: Shape | undefined, value: Json): Shape[] {
+  if (!shape || !positionMatches(shape, value)) return [];
+  const members: Shape[] = [...(shape.allOf ?? [])];
+  if (shape.$ref) members.push(schema.$defs[definitionName(shape)]);
+  for (const variants of [shape.anyOf, shape.oneOf]) {
+    if (!variants) continue;
+    const matches = variants.filter(member => positionMatches(member, value));
+    if (matches.length !== 1) return [];
+    members.push(matches[0]);
+  }
+  const selected = [shape];
+  for (const member of members) {
+    const branch = selectedPosition(member, value);
+    if (!branch.length) return [];
+    selected.push(...branch);
+  }
+  return selected;
+}
+
+// Properties are relative to the selected schema node. Only a declared map
+// can pass its value shape through an arbitrary key.
+function cleanupChild(members: Shape[], key: string | number): Shape | undefined {
+  const positions = typeof key === 'number' ? members.map(member => member.items) :
+    members.map(member => {
+      for (const fields of [member.properties, member['x-erasure-legacy-properties']]) {
+        if (fields && Object.hasOwn(fields, key)) return fields[key];
+      }
+    });
+  const fixed = positions.filter(position => position !== undefined);
+  if (fixed.length) return fixed.length === 1 ? fixed[0] : undefined;
+  if (typeof key === 'number') return undefined;
+  const maps = members.map(member => member.additionalProperties).filter(value => typeof value === 'object');
+  return maps.length === 1 ? maps[0] : undefined;
+}
+
+function actorField(value: string, parent: JsonObject, members: Shape[], references: ActorReferences):
+  'display' | 'coordinate' | 'unsupported' {
+  if (uuid.test(value)) return 'coordinate';
+  let display = false;
+  for (const [key, role] of Object.entries(references)) {
+    let identity = parent[key];
+    let shape = cleanupChild(members, key);
+    let primary = true;
+    while (object(identity)) {
+      const current = selectedPosition(shape, identity);
+      if (!current.length) break;
+      const fieldRole = (field: string) => cleanupChild(current, field)?.['x-erasure-role'];
+      if (fieldRole('id') === 'coordinate' && identity.id === value) return 'coordinate';
+      if (primary && role === 'associate' && fieldRole('name') === 'display' && identity.name === value) display = true;
+      primary = false;
+      const delegate = cleanupChild(current, 'on_behalf_of');
+      shape = delegate ?? cleanupChild(current, 'holder');
+      identity = delegate ? identity.on_behalf_of : identity.holder;
+    }
+  }
+  return routeId.test(value) && !display ? 'unsupported' : 'display';
 }
 
 export function cleanupField(board: JsonObject, path: number[], order: WeakMap<JsonObject, string[]>):
   'display' | 'coordinate' | 'unsupported' {
   let node: Json = board;
-  let shape: Shape | undefined = { $ref: '#/$defs/StoredBoard' };
-  let fieldName: string | undefined;
+  let shape: Shape | undefined = schema;
   let extension = false;
-  for (const [offset, index] of path.entries()) {
-    const expanded = shapes(shape);
+  let parent: Json = null;
+  let parentMembers: Shape[] = [];
+  for (let offset = 0; ; offset++) {
+    const members = selectedPosition(shape, node);
+    if (!members.length) return 'unsupported';
+    const roles = members.flatMap(member => member['x-erasure-role'] ? [member['x-erasure-role']] : []);
+    if (roles.includes('coordinate')) return 'coordinate';
+    if (roles.includes('extension')) extension = true;
+    if (offset === path.length) {
+      if (typeof node !== 'string') return 'unsupported';
+      if (roles.includes('actor') && object(parent)) {
+        const references: ActorReferences = Object.assign({},
+          ...members.map(member => member['x-erasure-actor-references']));
+        return actorField(node, parent, parentMembers, references);
+      }
+      return extension || roles.includes('display') ? 'display' : 'unsupported';
+    }
+    const index = path[offset];
+    let key: string | number;
+    let child: Json;
     if (Array.isArray(node)) {
-      const child: Json = node[index];
-      if (offset === path.length - 1) return typeof child === 'string' &&
-        (extension || (fieldName !== undefined && cleanupLists.has(fieldName))) ? 'display' : 'unsupported';
-      node = child;
-      shape = expanded.find(member => member.items)?.items;
+      if (index >= node.length) return 'unsupported';
+      key = index;
+      child = node[index];
     } else if (object(node)) {
       let keys = order.get(node);
       if (!keys) {
         keys = Object.keys(node).sort();
         order.set(node, keys);
       }
-      const key: string = keys[index];
-      const child: Json = node[key];
-      if (offset === 0) {
-        if (!['items', 'goals', 'repository', 'ext'].includes(key) ||
-            (path.length <= 2 && (key === 'items' || key === 'goals'))) return 'unsupported';
-        extension = key === 'ext';
-      }
-      if (!extension && ['origin', 'project_ref'].includes(key)) return 'coordinate';
-      if (offset === path.length - 1) {
-        if (typeof child !== 'string') return 'unsupported';
-        if (extension) return 'display';
-        if (['id', 'asked_by', 'agent', 'agentId', 'workspaceId', 'cwd', 'worktree'].includes(key) ||
-            actorId(child, node, key)) return 'coordinate';
-        const declared = field(expanded, key).fixed;
-        // Historical receipts carry a readable message alongside the declared recipient fields.
-        const receiptMessage = key === 'message' && definitionName(shape) === 'DeliveryRecipient';
-        return (declared || receiptMessage) && cleanupText.has(key) ? 'display' : 'unsupported';
-      }
-      node = child;
-      shape = field(expanded, key).child;
-      fieldName = key;
+      if (index >= keys.length) return 'unsupported';
+      key = keys[index];
+      child = node[key];
     } else {
       return 'unsupported';
     }
+    parent = node;
+    parentMembers = members;
+    shape = cleanupChild(members, key);
+    node = child;
   }
-  return 'unsupported';
 }
 
 export function projectErased(value: Json, policy: ErasureText, definition = 'StoredBoard', preserveIncomplete = false,

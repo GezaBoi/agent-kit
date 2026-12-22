@@ -128,12 +128,13 @@ syncs as well as uploads. `agent-kit board server status` reports pending local
 history cleanup. Automatic sync leaves local history intact. To check the
 current local export and redact matching fields, run
 `agent-kit board server cleanup` from the linked repository as its owner.
-The command preserves record IDs and receipt outcomes. Cleanup waits if an
-affected Decision still needs its delivery outcome reconciled. Run the command
-again after reconciliation. Each run checks a fresh export with the server.
-Actor routing IDs and unrelated receipt histories remain intact. Contact
-checks use the same text rules in the CLI and server. The server keeps erased
-label fingerprints private and supports older fingerprints.
+The command preserves record IDs, actor routing data, and receipt outcomes.
+Cleanup stays pending when a matching value lacks a supported schema position
+or an affected Decision still needs its delivery outcome reconciled. Each run
+checks a fresh export with the server. Contact checks use the same text rules
+in the CLI and server, including logical line breaks and punctuation spans.
+The server keeps erased label fingerprints private and supports older
+fingerprints.
 
 ## Share mock-ups and collect feedback
 

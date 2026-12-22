@@ -3,7 +3,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { compile } from 'json-schema-to-typescript';
 
 const schema = await readFile(new URL('../../schemas/work-board.schema.json', import.meta.url));
-const root = JSON.parse(schema);
+const erasureAnnotations = new Set(['x-erasure-role', 'x-erasure-actor-references', 'x-erasure-legacy-properties']);
+const root = JSON.parse(schema, (key, value) => erasureAnnotations.has(key) ? undefined : value);
 // These keywords constrain containers when present, and leave scalar values valid.
 const extension = root.$defs.ExtensionValue;
 root.$defs.ExtensionValue = {

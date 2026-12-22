@@ -570,11 +570,14 @@ class RelayTests(unittest.TestCase):
         board = json.loads(self.state.read_text())
         question = board['items']['work']['questions'][0]
         question['asker_identity']['on_behalf_of'] = {'kind': 'person', 'id': PERSON}
+        item = board['items']['work']
+        item['origin'] = {'host': 'fixture.test', 'repository': 'fixture/work'}
+        item['project_ref'] = {'id': 'fixture-project', 'repository': 'fixture/work'}
         self.state.write_text(json.dumps(board))
         original_board = self.state.read_text()
         original_link = self.binding_path.read_text()
         for scenario in ('nonce', 'contentRevision', 'generation', 'scope', 'revision', 'position', 'identity', 'routing',
-                         'typed-agent', 'delegated', 'duplicate', 'edit', 'relink', 'machine', 'evidence'):
+                         'typed-agent', 'delegated', 'origin', 'project_ref', 'duplicate', 'edit', 'relink', 'machine', 'evidence'):
             with self.subTest(scenario=scenario):
                 def change(plan):
                     if scenario in ('nonce', 'contentRevision', 'generation'):
@@ -600,6 +603,12 @@ class RelayTests(unittest.TestCase):
                         else:
                             path.append(sorted(question).index('id' if scenario == 'identity' else 'asked_by'))
                         plan['positions'].append(path)
+                    elif scenario in ('origin', 'project_ref'):
+                        board = json.loads(original_board)
+                        item = board['items']['work']
+                        key = 'host' if scenario == 'origin' else 'id'
+                        plan['positions'].append([sorted(board).index('items'), 0, sorted(item).index(scenario),
+                                                  sorted(item[scenario]).index(key)])
                     elif scenario == 'duplicate':
                         plan['positions'].append(plan['positions'][0])
                     elif scenario == 'edit':
@@ -641,6 +650,22 @@ class RelayTests(unittest.TestCase):
         self.assertNotIn('goals', after)
         self.assertEqual(after['repository'], board['repository'])
         self.assertNotIn('sample.person', self.state.read_text())
+
+    def test_owner_cleanup_declines_v2_goal_position_in_stored_v1(self):
+        self.offer(prompt='Proceed with sample.person?')
+        board = json.loads(self.state.read_text())
+        board['version'] = 1
+        board['goals'] = {'origin': {'title': 'A preserved historical value'}}
+        self.state.write_text(json.dumps(board))
+        original_board = self.state.read_bytes()
+        original_link = self.binding_path.read_bytes()
+        path = [sorted(board).index('goals'), 0, 0]
+        self.after_cleanup_plan = lambda plan: plan['positions'].append(path)
+        result = self.cleanup()
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn('unsupported Work Board cleanup field', result.stderr)
+        self.assertEqual(self.state.read_bytes(), original_board)
+        self.assertEqual(self.binding_path.read_bytes(), original_link)
 
     def test_changed_or_removed_receipt_cannot_claim_acceptance_or_replay(self):
         changes = {

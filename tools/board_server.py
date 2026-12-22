@@ -767,7 +767,7 @@ def run(args, board_directory):
             if args.json:
                 print(json.dumps(result))
             elif result['pending']:
-                print('Work Board cleanup is pending relay review.')
+                print('Work Board cleanup is pending.')
             else:
                 print(f"Work Board cleanup redacted {result['redacted']} fields.")
             return

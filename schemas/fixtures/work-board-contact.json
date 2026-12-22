@@ -1,6 +1,7 @@
 {
   "entryPoints": {
     "punctuatedLabel": "Fixture J.",
+    "symbolLabel": "[!]",
     "actorCollision": "fixture-asker",
     "registeredHandle": "sample.person",
     "extensionLabel": "Erased fixture label",
@@ -19,11 +20,35 @@
     ["Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3.", false],
     ["The generated adapter change includes\n+@AGENTS.md\n", false],
     ["@AGENTS.md", false],
+    ["Before\r+@AGENTS.md\rAfter", false],
+    ["Before\n+@AGENTS.md\nAfter", false],
+    ["Before\r\n+@AGENTS.md\r\nAfter", false],
+    ["Before\u2028+@AGENTS.md\u2028After", false],
+    ["Before\u2029+@AGENTS.md\u2029After", false],
+    ["Before\u0085+@AGENTS.md\u0085After", false],
+    ["Before\u0085+@AGENTS.md with commentary\u0085After", true],
+    ["Before\u2028+@AGENTS.md\u2029Then contact @sample.person.", true],
     ["Leave the draft unchanged.", false],
     ["Keep an ordinary (initial J.) in a sentence.", false],
     ["Ask [@sample.person] or the owner.", true],
     ["Read @fixture/package@v2.0.0, then continue.", false],
     ["Contact café＠fixture.test.", true]
+  ],
+  "lineMask": [
+    ["Before\r+@AGENTS.md\rAfter", "Before\r \rAfter"],
+    ["Before\n+@AGENTS.md\nAfter", "Before\n \nAfter"],
+    ["Before\r\n+@AGENTS.md\r\nAfter", "Before\r\n \r\nAfter"],
+    ["Before\u2028+@AGENTS.md\u2028After", "Before\u2028 \u2028After"],
+    ["Before\u2029+@AGENTS.md\u2029After", "Before\u2029 \u2029After"],
+    ["Before\u0085+@AGENTS.md\u0085After", "Before\u0085 \u0085After"],
+    ["Before\u0085+@AGENTS.md with commentary\u0085After", "Before\u0085+@AGENTS.md with commentary\u0085After"],
+    ["+@AGENTS.md\r\n-@AGENTS.md\u2028Read @fixture/package@v2.0.0.", " \r\n \u2028Read  ."]
+  ],
+  "budget": [
+    {"mode":"erasedLegacy","unit":"!","repeat":8,"operations":4,"bytes":64,"expected":"incomplete","operationsLeft":0,"bytesLeft":45,"checked":2},
+    {"mode":"erasedModern","unit":"🟊","repeat":8,"operations":100,"bytes":72,"expected":"incomplete","operationsLeft":97,"bytesLeft":0,"checked":2},
+    {"mode":"erasedLegacy","unit":"!","repeat":5000,"operations":8192,"bytes":20000,"expected":"incomplete","operationsLeft":4096,"bytesLeft":5905,"checked":2},
+    {"mode":"erasedModern","unit":"!","repeat":131073,"operations":20,"bytes":160000,"expected":"incomplete","operationsLeft":20,"bytesLeft":160000,"checked":0}
   ],
   "modes": [
     ["known", "Ask (Fixture J.) before proceeding?", ["Fixture J."], true],
@@ -60,6 +85,15 @@
     ["erasedModern", "Ask (fixture.person), then continue.", ["fixture.person"], true],
     ["erasedModern", "Use -Fixture.person! today.", ["-Fixture.person!"], true],
     ["erasedModern", "Use Fixture.person!west today.", ["Fixture.person!"], false],
-    ["erasedModern", "Use [!] today.", ["[!]"], true]
+    ["erasedModern", "Use [!] today.", ["[!]"], true],
+    ["erasedLegacy", "Use ([!].), today.", ["[!]"], true],
+    ["erasedModern", "Use (［！］.), today.", ["[!]"], true],
+    ["erasedLegacy", "Use (［！］.), today.", ["[!]"], false],
+    ["erasedLegacy", "Use ([!].), today.", ["[?]"], false],
+    ["erasedModern", "Usewith[!] today.", ["[!]"], false],
+    ["erasedLegacy", "Use [!]without space.", ["[!]"], false],
+    ["erasedModern", "Use word.[!] joined.", ["[!]"], false],
+    ["knownProse", "Before\r+@AGENTS.md\rAfter", ["@AGENTS.md"], false],
+    ["knownProse", "Before\u0085+@AGENTS.md\u0085After", ["@AGENTS.md"], false]
   ]
 }

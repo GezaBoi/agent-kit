@@ -7,6 +7,7 @@
 - Keep erased Work Board fields withheld across mirror uploads. Advance past a second Decision when the first has a verified non-delivery receipt, and record the block on the local item.
 - Let the owner run `agent-kit board server cleanup` to redact erased fields from local Work Board history after checking the current export and reconciling affected delivery receipts.
 - Match erased labels with literal punctuation and preserve routing IDs and unrelated receipts during owner cleanup.
+- Resolve owner cleanup against stored schema positions, and match punctuation-only erased labels and logical line breaks consistently.
 - Require local approval for reserved actions, and send integration gate completion after candidate cleanup.
 
 # 0.9.26

@@ -16,6 +16,15 @@ PLUGIN_DEFINITIONS = (
     'BoardQuestion', 'BoardItem', 'BoardGoal', 'GoalStep', 'DeliveryRecipient',
     'ShowResult', 'ItemResult', 'GoalResult', 'AllListResult', 'AllGoalListResult', 'AttentionResult',
 )
+ERASURE_ANNOTATIONS = {'x-erasure-role', 'x-erasure-actor-references', 'x-erasure-legacy-properties'}
+
+
+def type_definitions(source):
+    # Cleanup annotations describe stored positions. They do not add types or
+    # validation rules to the generated client contracts.
+    return json.loads(source, object_hook=lambda entry: {
+        key: value for key, value in entry.items() if key not in ERASURE_ANNOTATIONS
+    })['$defs']
 
 
 def identifier(name):
@@ -164,7 +173,7 @@ class PythonGenerator(Generator):
 
 
 def generate_python(source):
-    definitions = json.loads(source)['$defs']
+    definitions = type_definitions(source)
     generator = PythonGenerator(definitions)
     for name in ('StoredBoard', *PLUGIN_DEFINITIONS, *RESERVED_DEFINITIONS):
         generator.declare(name)
@@ -181,7 +190,7 @@ def generate_python(source):
 
 
 def generate(source):
-    definitions = json.loads(source)['$defs']
+    definitions = type_definitions(source)
     generator = Generator(definitions)
     for name in (*PLUGIN_DEFINITIONS, *RESERVED_DEFINITIONS):
         generator.declare(name)

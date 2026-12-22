@@ -320,6 +320,118 @@ def owner_projection():
         print('clean routed', flush=True)
 
 
+def changed_paths(before, after, path=()):
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in before.keys() | after.keys():
+            if key not in before or key not in after:
+                yield path + (key,)
+            else:
+                yield from changed_paths(before[key], after[key], path + (key,))
+    elif isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+        for index, (old, new) in enumerate(zip(before, after)):
+            yield from changed_paths(old, new, path + (index,))
+    elif before != after:
+        yield path
+
+
+def schema_cleanup():
+    fixture = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix='board-schema-cleanup-') as temp:
+        base = Path(temp)
+        repo = repo_at(base, 'repo')
+        env = {**os.environ, 'XDG_STATE_HOME': str(base / 'state'), 'AGENT_KIT_CONFIG_HOME': str(base / 'config'),
+               'PASEO_HOME': str(base / 'paseo'), 'PASEO_AGENT_ID': '', 'AGENT_KIT_BOARD_REMINDER_AUTOSTART': '0'}
+        label = fixture['label']
+        command(repo, env, 'add', 'Initial title', '--deliverable', 'work')
+        if fixture['scenario'] == 'symbols':
+            command(repo, env, 'ask', 'work', 'Consult ' + fixture['spelling'] + '. before filing.',
+                    '--id', 'historic', '--by', 'fixture-asker')
+            command(repo, env, 'ask', 'work', 'Keep the clean question?', '--id', 'clean', '--by', 'fixture-asker')
+        else:
+            for slug in ('origin', 'project_ref'):
+                command(repo, env, 'goal', 'create', 'Coordinate goal', '--id', slug)
+                command(repo, env, 'add', 'Coordinate work', '--deliverable', slug, '--goal-id', slug)
+                command(repo, env, 'ask', slug, 'Ask (' + label + ') before going on?',
+                        '--id', 'historic', '--by', 'fixture-asker')
+        key = json.loads(command(repo, env, 'list', '--json'))['repository_key']
+        sidecar = base / 'state' / 'agent-kit' / 'board-server' / (key + '.json')
+        state = sidecar.parent.parent / 'board' / sidecar.name
+        board = json.loads(state.read_text())
+        if fixture['scenario'] == 'slugs':
+            board['ext'] = {'x-fixture': {'adapter_lines': fixture['safeLines']}}
+            for slug in ('origin', 'project_ref'):
+                item, goal = board['items'][slug], board['goals'][slug]
+                goal['title'] = 'Goal with ' + label
+                item['title'] = 'Work with ' + label
+                item['questions'][0]['asker_identity'] = {
+                    'kind': 'agent', 'id': 'fixture-asker' if slug == 'origin' else None, 'name': label,
+                    'on_behalf_of': {'kind': 'person', 'id': fixture['person']},
+                }
+                for record in (item, goal):
+                    record['origin'] = {'host': 'fixture.test', 'repository': 'fixture/work'}
+                    record['project_ref'] = {'id': 'fixture-project', 'repository': 'fixture/work'}
+            state.write_text(json.dumps(board))
+        link(repo, env, fixture['origin'], fixture['project'], fixture['token'], (), fixture['person'], fixture['org'])
+        binding = json.loads(sidecar.read_text())
+        binding['source'] = fixture['source']
+        sidecar.write_text(json.dumps(binding))
+        command(repo, env, 'server', 'push')
+        print('published', flush=True)
+        assert sys.stdin.readline().strip() == 'continue'
+        if fixture['scenario'] == 'symbols':
+            board = json.loads(state.read_text())
+            board['items']['work']['title'] = 'Changed title'
+            state.write_text(json.dumps(board))
+            command(repo, env, 'server', 'push')
+            print('re-uploaded', flush=True)
+            assert sys.stdin.readline().strip() == 'continue'
+        board = json.loads(state.read_text())
+        result = json.loads(command(repo, env, 'server', 'cleanup', '--json'))
+        after = json.loads(state.read_text())
+        deliverables = ('work',) if fixture['scenario'] == 'symbols' else ('origin', 'project_ref')
+        for deliverable in deliverables:
+            activity, = (row for row in board['items'][deliverable]['activity']
+                         if row['text'].startswith('Asked historic:'))
+            activity['text'] = 'deleted person'
+        if fixture['scenario'] == 'symbols':
+            board['items']['work']['questions'][0]['text'] = 'deleted person'
+            assert after == board, ('real owner cleanup left the erased symbol span', result,
+                                    list(changed_paths(board, after)))
+            assert result == {'redacted': 2, 'pending': False}
+        else:
+            for slug in ('origin', 'project_ref'):
+                board['items'][slug]['title'] = board['goals'][slug]['title'] = 'deleted person'
+                question = board['items'][slug]['questions'][0]
+                question['text'] = question['asker_identity']['name'] = 'deleted person'
+            assert after == board, ('real owner cleanup left matched display fields under valid map slugs', result,
+                                    list(changed_paths(board, after)))
+            assert result == {'redacted': 10, 'pending': False}
+        print('owner cleaned', flush=True)
+        if fixture['scenario'] == 'slugs':
+            assert sys.stdin.readline().strip() == 'continue'
+            for reason in ('undeclared', 'ambiguous', 'stored-version'):
+                candidate = json.loads(json.dumps(after))
+                target = candidate['items']['origin']
+                if reason == 'undeclared':
+                    target['historic_record'] = {'message': 'Archive for ' + label}
+                elif reason == 'ambiguous':
+                    target['owner_identity'] = {'kind': 'legacy', 'raw': label}
+                else:
+                    candidate['version'] = 1
+                    candidate['goals']['origin']['title'] = 'Historical extra goal for ' + label
+                candidate['items']['project_ref']['title'] = 'Another edit for ' + label
+                state.write_text(json.dumps(candidate))
+                before = state.read_bytes()
+                for _ in range(2):
+                    result = json.loads(command(repo, env, 'server', 'cleanup', '--json'))
+                    assert result == {'redacted': 0, 'pending': True}
+                    assert state.read_bytes() == before
+                    assert 'erasure_cleaned_snapshot' not in json.loads(sidecar.read_text())
+                    status = json.loads(command(repo, env, 'server', 'status', '--json'))
+                    assert status['erasure_pending'] is True
+            print('unsupported pending', flush=True)
+
+
 def mirror_session(repo, env, binding, sequence, outcome, asker='fixture-asker'):
     generation = hashlib.sha256(json.dumps([binding['generation'], binding['account']],
                                          separators=(',', ':')).encode()).hexdigest()
@@ -532,6 +644,8 @@ if __name__ == '__main__':
         erasure_resync()
     elif sys.argv[1:] == ['--owner-projection']:
         owner_projection()
+    elif sys.argv[1:] == ['--schema-cleanup']:
+        schema_cleanup()
     elif sys.argv[1:] == ['--receipt-liveness']:
         receipt_liveness()
     else:

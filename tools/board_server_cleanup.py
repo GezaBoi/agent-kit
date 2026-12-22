@@ -14,15 +14,6 @@ from . import board_export, board_relay as relay, board_server as server, board_
 
 _MEDIA = 'application/vnd.agent-kit.erasure-check+json'
 _REDACTED = 'deleted person'
-_TEXT_FIELDS = {
-    'answered_by', 'approved_by', 'body', 'by', 'comment', 'completed_by', 'description',
-    'flagged_by', 'for', 'goal', 'headline', 'label', 'message', 'name', 'next', 'note', 'owner', 'person',
-    'project_owner', 'raw', 'reason', 'recorded_by', 'review', 'summary', 'text', 'title',
-}
-_TEXT_LISTS = {'choices', 'owner_aliases'}
-_ROOTS = {'items', 'goals', 'repository', 'ext'}
-_ACTOR_LABELS = {'answered_by', 'approved_by', 'by', 'completed_by', 'flagged_by', 'for', 'owner',
-                 'person', 'project_owner', 'recorded_by'}
 _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I | re.ASCII)
 _QUESTION_PROOF_FIELDS = {'answer', 'choice_details', 'choices', 'context', 'headline', 'preview', 'text'}
 
@@ -48,6 +39,12 @@ def _request(directory, binding, snapshot):
         raise ValueError('Work Board cleanup export exceeds the server limit')
     status, content = server._response(directory, binding, 'POST', server._mirror_path(binding) + '/erasure-check',
                                        body, content_type=_MEDIA)
+    if status == 400 and len(content) <= 128:
+        try:
+            if json.loads(content) == {'error': 'unsupported_cleanup_plan'}:
+                return None
+        except ValueError:
+            pass
     if status != 200 or len(content) > server._LIMIT:
         raise ValueError('server could not complete the Work Board cleanup check')
     pin = {key: binding[key] for key in ('org', 'project', 'source')}
@@ -83,64 +80,130 @@ def _field(board, position, order):
             key = order[id(parent)][index]
         path.append(key)
         value = parent[key]
-    return tuple(path), parent, key, value
+    return tuple(path), value
 
 
 @cache
-def _definitions():
-    schema = Path(__file__).resolve().parents[1] / 'schemas' / 'work-board.schema.json'
-    return json.loads(schema.read_text(encoding='utf-8'))['$defs']
+def _schema():
+    path = Path(__file__).resolve().parents[1] / 'schemas' / 'work-board.schema.json'
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
-def _shapes(shape):
-    if not shape:
-        return
+def _reference(shape):
+    return _schema()['$defs'][shape['$ref'].split('/')[-1]]
+
+
+_SCHEMA_TYPES = {'string': (str,), 'object': (dict,), 'array': (list,), 'number': (int, float),
+                 'integer': (int,), 'boolean': (bool,), 'null': (type(None),)}
+
+
+def _same_scalar(value, expected):
+    return value == expected and (type(value) is type(expected)
+                                  or type(value) in (int, float) and type(expected) in (int, float))
+
+
+def _position_matches(shape, value, inspect_fields=True):
+    if '$ref' in shape and not _position_matches(_reference(shape), value, inspect_fields):
+        return False
+    if 'type' in shape and type(value) not in _SCHEMA_TYPES[shape['type']]:
+        if not (shape['type'] == 'integer' and type(value) is float and value.is_integer()):
+            return False
+    if 'const' in shape and not _same_scalar(value, shape['const']):
+        return False
+    if 'enum' in shape and not any(_same_scalar(value, member) for member in shape['enum']):
+        return False
+    if isinstance(value, dict) and inspect_fields:
+        if any(key not in value for key in shape.get('required', ())):
+            return False
+        for key, member in shape.get('properties', {}).items():
+            if key in value and not _position_matches(member, value[key], False):
+                return False
+    return (all(_position_matches(member, value, inspect_fields) for member in shape.get('allOf', ()))
+            and all(any(_position_matches(member, value, inspect_fields) for member in shape[form])
+                    for form in ('anyOf', 'oneOf') if form in shape))
+
+
+def _selected_position(shape, value):
+    if shape is None or not _position_matches(shape, value):
+        return ()
+    members = list(shape.get('allOf', ()))
     if '$ref' in shape:
-        yield from _shapes(_definitions()[shape['$ref'].split('/')[-1]])
-        return
-    yield shape
-    for form in ('anyOf', 'oneOf', 'allOf'):
-        for member in shape.get(form, ()):
-            yield from _shapes(member)
+        members.append(_reference(shape))
+    for form in ('anyOf', 'oneOf'):
+        if form in shape:
+            matches = [member for member in shape[form] if _position_matches(member, value)]
+            if len(matches) != 1:
+                return ()
+            members.append(matches[0])
+    selected = [shape]
+    for member in members:
+        branch = _selected_position(member, value)
+        if not branch:
+            return ()
+        selected.extend(branch)
+    return selected
 
 
-def _actor_id(value, parent, key):
-    if key not in _ACTOR_LABELS:
-        return False
+def _cleanup_child(members, key):
+    if type(key) is int:
+        positions = [member['items'] for member in members if 'items' in member]
+    else:
+        positions = [member[field][key] for member in members
+                     for field in ('properties', 'x-erasure-legacy-properties') if key in member.get(field, {})]
+    if positions:
+        return positions[0] if len(positions) == 1 else None
+    if type(key) is int:
+        return None
+    maps = [member['additionalProperties'] for member in members
+            if isinstance(member.get('additionalProperties'), dict)]
+    return maps[0] if len(maps) == 1 else None
+
+
+def _actor_display(value, parent, members, references):
     if _UUID.fullmatch(value):
-        return True
-    display = False
-    for ref in (parent.get(key + '_identity'), parent.get('recipient_identity'), parent.get('recorded_by'),
-                parent.get('answered_by'), parent.get('lease')):
-        while isinstance(ref, dict):
-            if (ref.get('kind') in ('agent', 'person') and ref.get('id') == value) or ref.get('holder') == value:
-                return True
-            if ref.get('name') == value or ref.get('raw') == value:
-                display = True
-            ref = ref.get('on_behalf_of')
-    return bool(store.AGENT_ID.fullmatch(value)) and not display
-
-
-def _display_field(path, parent, value):
-    if path[0] == 'ext':
-        return True
-    if (path[0] in ('items', 'goals') and len(path) < 3) or {'origin', 'project_ref'}.intersection(path):
         return False
-    shape = {'$ref': '#/$defs/StoredBoard'}
-    for offset, key in enumerate(path):
-        shapes = tuple(_shapes(shape))
-        if type(key) is int:
-            if offset == len(path) - 1:
-                return path[offset - 1] in _TEXT_LISTS
-            shape = next((entry['items'] for entry in shapes if 'items' in entry), None)
-            continue
-        props = next((entry['properties'] for entry in shapes if key in entry.get('properties', {})), None)
-        if offset == len(path) - 1:
-            message = key == 'message' and (shape or {}).get('$ref') == '#/$defs/DeliveryRecipient'
-            return key in _TEXT_FIELDS and (props is not None or message) and not _actor_id(value, parent, key)
-        shape = (props[key] if props is not None else next(
-            (entry['additionalProperties'] for entry in shapes if isinstance(entry.get('additionalProperties'), dict)),
-            None))
+    display = False
+    for key, role in references.items():
+        identity, shape = parent.get(key), _cleanup_child(members, key)
+        primary = True
+        while isinstance(identity, dict):
+            current = _selected_position(shape, identity)
+            if not current:
+                break
+            position = _cleanup_child(current, 'id') or {}
+            if position.get('x-erasure-role') == 'coordinate' and identity.get('id') == value:
+                return False
+            position = _cleanup_child(current, 'name') or {}
+            if (primary and role == 'associate' and position.get('x-erasure-role') == 'display'
+                    and identity.get('name') == value):
+                display = True
+            primary = False
+            delegate = _cleanup_child(current, 'on_behalf_of')
+            shape = delegate or _cleanup_child(current, 'holder')
+            identity = identity.get('on_behalf_of' if delegate else 'holder')
+    return display or not store.AGENT_ID.fullmatch(value)
+
+
+def _display_field(board, path):
+    node, shape = board, _schema()
+    parent, parent_members, extension = None, (), False
+    for offset in range(len(path) + 1):
+        members = _selected_position(shape, node)
+        if not members:
+            return False
+        roles = {member.get('x-erasure-role') for member in members}
+        if 'coordinate' in roles:
+            return False
+        extension = extension or 'extension' in roles
+        if offset == len(path):
+            if 'actor' in roles and isinstance(parent, dict):
+                references = {field: role for member in members
+                              for field, role in member.get('x-erasure-actor-references', {}).items()}
+                return _actor_display(node, parent, parent_members, references)
+            return extension or 'display' in roles
+        key = path[offset]
+        parent, parent_members = node, members
+        node, shape = node[key], _cleanup_child(members, key)
     return False
 
 
@@ -149,11 +212,11 @@ def _fields(board, positions):
     seen = set()
     order = {}
     for position in positions:
-        path, parent, _, value = _field(board, position, order)
-        if path in seen or not isinstance(value, str) or path[0] not in _ROOTS:
+        path, value = _field(board, position, order)
+        if path in seen or not isinstance(value, str):
             raise ValueError('unsupported Work Board cleanup position')
         seen.add(path)
-        if not _display_field(path, parent, value):
+        if not _display_field(board, path):
             raise ValueError('unsupported Work Board cleanup field')
         if value == _REDACTED:
             continue
@@ -295,6 +358,19 @@ def run(board_directory, root, common, key):
     expected_binding = _expected(binding)
     expected_export = _expected(snapshot)
     plan = _request(state, binding, snapshot)
+    if plan is None:
+        # The authenticated server found a match outside the editable shape.
+        # Retire any prior completion marker for this exact local export.
+        with relay._binding(board_directory, root, common, key) as (_, _, current):
+            if (_expected(current) != expected_binding or _expected(store.read_board(board_directory, key)) != expected_board
+                    or _expected(_export_input(original, current)) != expected_export):
+                raise ValueError('Work Board or server link changed during cleanup; run the command again')
+            revision = server._erasure_revision(state, current)
+            server._remember_erasure(current, {'erasureRevision': revision})
+            current.pop('erasure_cleaned_revision', None)
+            current.pop('erasure_cleaned_snapshot', None)
+            server._save(path, current)
+        return {'redacted': 0, 'pending': True}
     edits = _fields(snapshot['board'], plan['positions'])
     lease_scope, affected, receipt_ids = _relay_scope(original, edits)
     recovered = set()

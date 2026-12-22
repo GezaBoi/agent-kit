@@ -13,20 +13,24 @@
     },
     "Timestamp": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "x-erasure-role": "coordinate"
     },
     "Slug": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,99}$"
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,99}$",
+      "x-erasure-role": "coordinate"
     },
     "RepositoryKey": {
       "type": "string",
-      "pattern": "^[a-f0-9]{64}$"
+      "pattern": "^[a-f0-9]{64}$",
+      "x-erasure-role": "coordinate"
     },
     "GlobalId": {
       "type": "string",
       "minLength": 1,
-      "description": "Opaque globally unique identifier. New IDs are UUIDs or ULIDs assigned independently of local slugs and paths."
+      "description": "Opaque globally unique identifier. New IDs are UUIDs or ULIDs assigned independently of local slugs and paths.",
+      "x-erasure-role": "coordinate"
     },
     "Origin": {
       "type": "object",
@@ -50,7 +54,8 @@
       "required": [
         "host",
         "repository"
-      ]
+      ],
+      "x-erasure-role": "coordinate"
     },
     "ProjectRef": {
       "type": "object",
@@ -67,7 +72,8 @@
       },
       "required": [
         "id"
-      ]
+      ],
+      "x-erasure-role": "coordinate"
     },
     "PersonIdentity": {
       "type": "object",
@@ -75,16 +81,20 @@
         "kind": {
           "enum": [
             "person"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "id": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "host": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         }
       },
       "propertyNames": {
@@ -101,19 +111,23 @@
         "kind": {
           "enum": [
             "agent"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "id": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "host": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "on_behalf_of": {
           "$ref": "#/$defs/PersonIdentity"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         }
       },
       "propertyNames": {
@@ -130,13 +144,16 @@
         "kind": {
           "enum": [
             "owner"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "host": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         }
       },
       "propertyNames": {
@@ -153,16 +170,20 @@
         "kind": {
           "enum": [
             "role"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "role": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "host": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         }
       },
       "propertyNames": {
@@ -179,10 +200,12 @@
         "kind": {
           "enum": [
             "legacy"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "raw": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor"
         }
       },
       "propertyNames": {
@@ -218,16 +241,20 @@
         "kind": {
           "enum": [
             "agent"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "id": {
-          "type": "null"
+          "type": "null",
+          "x-erasure-role": "coordinate"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "host": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "on_behalf_of": {
           "$ref": "#/$defs/PersonIdentity"
@@ -271,7 +298,8 @@
           "type": "string"
         },
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "released_at": {
           "$ref": "#/$defs/Timestamp"
@@ -297,10 +325,16 @@
       "type": "object",
       "properties": {
         "by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "by_identity": "associate",
+            "lease": "coordinate"
+          }
         },
         "note": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "since": {
           "$ref": "#/$defs/Timestamp"
@@ -344,10 +378,12 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "global_id": {
           "$ref": "#/$defs/GlobalId"
@@ -382,10 +418,12 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "stage": {
           "enum": [
@@ -509,14 +547,24 @@
       "type": "object",
       "properties": {
         "person": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "answered_by": "associate"
+          }
         },
         "legacy_person": {"type": "boolean"},
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "by_identity": "associate",
+            "recorded_by": "coordinate"
+          }
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -557,7 +605,7 @@
       "type": "object",
       "properties": {
         "channel": {"type": "string"},
-        "message_ref": {"type": "string"}
+        "message_ref": {"type": "string", "x-erasure-role": "coordinate"}
       },
       "required": ["channel", "message_ref"]
     },
@@ -566,10 +614,17 @@
       "properties": {
         "intent": {"const": "decision"},
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "by_identity": "associate",
+            "recorded_by": "coordinate",
+            "answered_by": "associate"
+          }
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -587,7 +642,8 @@
           "const": true
         },
         "note": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "by_identity": {
           "$ref": "#/$defs/IdentityRef"
@@ -627,7 +683,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "display"
         }
       },
       "propertyNames": {
@@ -738,7 +795,8 @@
           "$ref": "#/$defs/ProjectRef"
         },
         "note": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "_attempted_at": {
           "$ref": "#/$defs/Timestamp"
@@ -775,10 +833,15 @@
       "type": "object",
       "properties": {
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "by_identity": "associate"
+          }
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -809,10 +872,15 @@
       "type": "object",
       "properties": {
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "by_identity": "associate"
+          }
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -840,7 +908,8 @@
       "type": "object",
       "properties": {
         "note": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -953,7 +1022,12 @@
           "$ref": "#/$defs/Slug"
         },
         "for": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "for_identity": "associate",
+            "recipient_identity": "associate"
+          }
         },
         "for_identity": {
           "$ref": "#/$defs/IdentityRef"
@@ -962,7 +1036,8 @@
         "next_check_in_at": {"$ref": "#/$defs/Timestamp"},
         "default_check_in": {"type": "boolean"},
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "since": {
           "$ref": "#/$defs/Timestamp"
@@ -997,7 +1072,8 @@
       "type": "object",
       "properties": {
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "severity": {
           "type": "string"
@@ -1053,7 +1129,8 @@
           ]
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "status": {
           "enum": [
@@ -1082,7 +1159,11 @@
           "$ref": "#/$defs/ProjectRef"
         },
         "completed_by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "completed_by_identity": "associate"
+          }
         },
         "flagged_by": {
           "anyOf": [
@@ -1092,10 +1173,15 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "completed_by_identity": "coordinate"
+          }
         },
         "note": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "since": {
           "$ref": "#/$defs/Timestamp"
@@ -1142,7 +1228,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "display"
         }
       },
       "propertyNames": {
@@ -1168,7 +1255,8 @@
         "finished_at": {"$ref": "#/$defs/Timestamp"},
         "exit_code": {"type": "integer"},
         "label": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "kind": {
           "type": "string"
@@ -1193,16 +1281,20 @@
           "enum": [
             "primary",
             "notice"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "workspaceId": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "status": {
           "enum": [
@@ -1210,7 +1302,8 @@
             "accepted",
             "unconfirmed",
             "not_sent"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "global_id": {
           "$ref": "#/$defs/GlobalId"
@@ -1236,28 +1329,36 @@
         {
           "$ref": "#/$defs/DeliveryTimestamps"
         }
-      ]
+      ],
+      "x-erasure-legacy-properties": {
+        "message": {
+          "type": "string",
+          "x-erasure-role": "display"
+        }
+      }
     },
     "DeliveryReceipt": {
       "type": "object",
       "properties": {
         "routing_version": {"const": 2},
-        "intent": {"const": "decision"},
-        "authority_person": {"$ref": "#/$defs/RoutingPersonId"},
+        "intent": {"const": "decision", "x-erasure-role": "coordinate"},
+        "authority_person": {"$ref": "#/$defs/RoutingPersonId", "x-erasure-role": "coordinate"},
         "authority_kind": {"$ref": "#/$defs/DecisionAuthority"},
-        "source_person": {"$ref": "#/$defs/RoutingPersonId"},
-        "consent_revision": {"type": "integer", "minimum": 0},
+        "source_person": {"$ref": "#/$defs/RoutingPersonId", "x-erasure-role": "coordinate"},
+        "consent_revision": {"type": "integer", "minimum": 0, "x-erasure-role": "coordinate"},
         "receipt_version": {"const": 1},
-        "displayed_version": {"$ref": "#/$defs/RepositoryKey"},
-        "question_version": {"type": "string", "pattern": "^[a-f0-9]{64}$(?![\\s\\S])"},
+        "displayed_version": {"$ref": "#/$defs/RepositoryKey", "x-erasure-role": "coordinate"},
+        "question_version": {"type": "string", "pattern": "^[a-f0-9]{64}$(?![\\s\\S])", "x-erasure-role": "coordinate"},
         "retry_of": {
-          "$ref": "#/$defs/RepositoryKey"
+          "$ref": "#/$defs/RepositoryKey",
+          "x-erasure-role": "coordinate"
         },
         "approval_binding": {
           "$ref": "#/$defs/RepositoryKey"
         },
         "id": {
-          "$ref": "#/$defs/Slug"
+          "$ref": "#/$defs/Slug",
+          "x-erasure-role": "coordinate"
         },
         "kind": {
           "enum": [
@@ -1265,7 +1366,8 @@
             "claim",
             "resume",
             "discuss"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "question_id": {
           "anyOf": [
@@ -1604,7 +1706,8 @@
           "$ref": "#/$defs/Slug"
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
@@ -1653,7 +1756,11 @@
           "$ref": "#/$defs/Timestamp"
         },
         "by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "by_identity": "associate"
+          }
         },
         "role": {
           "enum": [
@@ -1662,7 +1769,11 @@
           ]
         },
         "approved_by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "approved_by_identity": "associate"
+          }
         },
         "approval": {
           "anyOf": [
@@ -1706,7 +1817,7 @@
       "properties": {
         "at": {"$ref": "#/$defs/Timestamp"},
         "by": {"$ref": "#/$defs/IdentityRef"},
-        "reason": {"type": "string"}
+        "reason": {"type": "string", "x-erasure-role": "display"}
       },
       "required": ["at", "by"]
     },
@@ -1714,7 +1825,8 @@
       "type": "object",
       "properties": {
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -1895,15 +2007,21 @@
           "type": "string"
         },
         "cwd": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "project_owner": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "project_owner_identity": "associate"
+          }
         },
         "owner_aliases": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "x-erasure-role": "display"
           }
         },
         "outside_people": {
@@ -1956,7 +2074,8 @@
           "minimum": 1
         },
         "ext": {
-          "$ref": "#/$defs/Extensions"
+          "$ref": "#/$defs/Extensions",
+          "x-erasure-role": "extension"
         }
       },
       "propertyNames": {
@@ -2009,7 +2128,8 @@
           "minimum": 1
         },
         "ext": {
-          "$ref": "#/$defs/Extensions"
+          "$ref": "#/$defs/Extensions",
+          "x-erasure-role": "extension"
         }
       },
       "propertyNames": {
@@ -2632,7 +2752,7 @@
     "OutsidePerson": {
       "type": "object",
       "properties": {
-        "name": {"type": "string"},
+        "name": {"type": "string", "x-erasure-role": "display"},
         "id": {"type": "string"}
       },
       "required": ["name", "id"]
@@ -2820,14 +2940,16 @@
         },
         "note": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "x-erasure-role": "display"
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
         },
         "by": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "x-erasure-role": "actor"
         }
       },
       "required": [
@@ -2937,7 +3059,8 @@
         "text": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 4000
+          "maxLength": 4000,
+          "x-erasure-role": "display"
         },
         "recorded_at": {
           "$ref": "#/$defs/Timestamp"
@@ -2969,7 +3092,8 @@
     },
     "RoutingPersonId": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$(?![\\s\\S])"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$(?![\\s\\S])",
+      "x-erasure-role": "coordinate"
     },
     "DecisionAuthority": {
       "enum": ["project_owner", "source_holder"]
@@ -2978,7 +3102,7 @@
       "type": "object",
       "properties": {
         "optionId": {"type": "string", "minLength": 1},
-        "note": {"type": "string", "maxLength": 500}
+        "note": {"type": "string", "maxLength": 500, "x-erasure-role": "display"}
       },
       "required": ["optionId", "note"],
       "additionalProperties": false
@@ -2989,7 +3113,7 @@
         "kind": {"enum": ["project", "goal", "deliverable", "attachment"]},
         "ref": {"$ref": "#/$defs/GlobalId"},
         "revision": {"type": "string"},
-        "label": {"type": "string", "maxLength": 120}
+        "label": {"type": "string", "maxLength": 120, "x-erasure-role": "display"}
       },
       "required": ["kind", "ref", "label"],
       "additionalProperties": false
@@ -3001,7 +3125,7 @@
         "contextRevision": {"type": "integer", "minimum": 1},
         "publishedAt": {"type": "string", "format": "date-time", "pattern": "(Z|[+]00:00)$(?![\\s\\S])"},
         "publishedBy": {"$ref": "#/$defs/IdentityRef"},
-        "summary": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 1000, "x-erasure-role": "display"},
         "optionNotes": {"type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/QuestionContextOptionNote"}},
         "sources": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/QuestionContextSource"}}
       },
@@ -3023,16 +3147,19 @@
           "$ref": "#/$defs/ApprovalAttempt"
         },
         "id": {
-          "$ref": "#/$defs/Slug"
+          "$ref": "#/$defs/Slug",
+          "x-erasure-role": "coordinate"
         },
         "outside_person_request": {"type": "string"},
         "text": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "choices": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "x-erasure-role": "display"
           }
         },
         "feedback_notes": {
@@ -3045,7 +3172,8 @@
           "type": "boolean"
         },
         "asked_by": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "asked_at": {
           "$ref": "#/$defs/Timestamp"
@@ -3076,7 +3204,8 @@
           "type": "string"
         },
         "headline": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "choice_details": {
           "type": "array",
@@ -3172,7 +3301,8 @@
           "$ref": "#/$defs/Slug"
         },
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "at": {
           "$ref": "#/$defs/Timestamp"
@@ -3195,13 +3325,16 @@
           "$ref": "#/$defs/Superseded"
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "goal": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "worktree": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "coordinate"
         },
         "branch": {
           "type": "string"
@@ -3214,7 +3347,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "owner_identity": "associate"
+          }
         },
         "role": {
           "anyOf": [
@@ -3234,7 +3371,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-erasure-role": "display"
         },
         "status": {
           "enum": [
@@ -3383,7 +3521,8 @@
           "$ref": "#/$defs/Slug"
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "implicit": {
           "type": "boolean"
@@ -3514,7 +3653,12 @@
       "type": "object",
       "properties": {
         "for": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "for_identity": "associate",
+            "recipient_identity": "associate"
+          }
         },
         "for_identity": {
           "$ref": "#/$defs/IdentityRef"
@@ -3523,7 +3667,8 @@
         "next_check_in_at": {"$ref": "#/$defs/Timestamp"},
         "default_check_in": {"type": "boolean"},
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "since": {
           "$ref": "#/$defs/Timestamp"
@@ -3576,12 +3721,17 @@
       "type": "object",
       "properties": {
         "person": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "actor",
+          "x-erasure-actor-references": {
+            "recipient_identity": "associate"
+          }
         },
-        "person_id": {"type": "string"},
+        "person_id": {"type": "string", "x-erasure-role": "coordinate"},
         "legacy_person": {"type": "boolean"},
         "reason": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         },
         "since": {
           "$ref": "#/$defs/Timestamp"
@@ -3627,10 +3777,12 @@
         "kind": {
           "enum": [
             "outside"
-          ]
+          ],
+          "x-erasure-role": "coordinate"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "x-erasure-role": "display"
         }
       },
       "propertyNames": {
@@ -3643,7 +3795,8 @@
     },
     "ContentHash": {
       "type": "string",
-      "pattern": "^sha256:[0-9a-fA-F]{64}$"
+      "pattern": "^sha256:[0-9a-fA-F]{64}$",
+      "x-erasure-role": "coordinate"
     },
     "ExtensionKeySafety": {
       "type": "string",

@@ -5,12 +5,16 @@ import re
 import unicodedata
 
 _SPEC = json.loads(Path(__file__).with_name('board-contact.json').read_text(encoding='utf-8'))
-_CODE = [re.compile(pattern, re.M | re.ASCII) for pattern in _SPEC['code']]
+_LINE_BREAK = re.compile('(' + '|'.join(map(re.escape, _SPEC['lineBreaks'])) + ')')
+_LINE_CODE = re.compile(_SPEC['lineCode'], re.ASCII)
+_INLINE_CODE = [re.compile(pattern, re.ASCII) for pattern in _SPEC['inlineCode']]
 _CONTACT = [re.compile(pattern, re.I | re.ASCII) for pattern in _SPEC['contact']]
 _KEY = re.compile(_SPEC['contactKey'], re.I | re.ASCII)
 _CREDENTIAL = re.compile(_SPEC['credential'], re.ASCII)
 _GRAMMAR = _SPEC['grammar']
-_SPANS = tuple(re.compile(_GRAMMAR[field]) for field in ('wordRun', 'isolatedEdges'))
+_WORD_RUN = re.compile(_GRAMMAR['wordRun'])
+_ISOLATED_EDGES = re.compile(_GRAMMAR['isolatedEdges'])
+ERASURE_BUDGET = _SPEC['erasureBudget']
 _LEFT_JOIN = re.compile(_GRAMMAR['leftJoin'])
 _RIGHT_JOIN = re.compile(_GRAMMAR['rightJoin'])
 _EDGE = re.compile(_GRAMMAR['edge'])
@@ -22,7 +26,9 @@ def normalize_contact(value, mode, *, source=False):
         return value
     text = unicodedata.normalize(rule['form'], value) if 'form' in rule else value
     if source and rule.get('code'):
-        for code in _CODE:
+        text = ''.join(' ' if index % 2 == 0 and _LINE_CODE.fullmatch(part) else part
+                       for index, part in enumerate(_LINE_BREAK.split(text)))
+        for code in _INLINE_CODE:
             text = code.sub(' ', text)
     if equivalents := rule.get('equivalents'):
         text = ''.join(equivalents.get(char, char) for char in text)
@@ -54,7 +60,16 @@ def contact_candidates(value, mode):
     if _SPEC['modes'][mode]['boundary'] != 'token':
         return
     alphabet = ''.join(map(_token_alphabet, text))
-    tokens = sorted(match.span() for pattern in _SPANS for match in pattern.finditer(alphabet))
+    isolated = [match.span() for match in _ISOLATED_EDGES.finditer(alphabet)]
+    if _GRAMMAR['isolatedSpans'] == 'contiguous':
+        for first, last in isolated:
+            # The token pass covers the full run. Attempt every proper inner span.
+            for width in range(1, last - first):
+                for start in range(first, last - width + 1):
+                    end = start + width
+                    if not _joins_left(alphabet, start) and not _joins_right(alphabet, end):
+                        yield text[start:end]
+    tokens = sorted([match.span() for match in _WORD_RUN.finditer(alphabet)] + isolated)
 
     for width in range(1, len(tokens) + 1):
         for index in range(len(tokens) - width + 1):
@@ -62,12 +77,41 @@ def contact_candidates(value, mode):
             for left in range(first, -1, -1):
                 if not _joins_left(alphabet, left):
                     for right in range(last, len(alphabet) + 1):
-                        if not _joins_right(alphabet, right) and (left != 0 or right != len(alphabet)):
+                        if not _joins_right(alphabet, right):
                             yield text[left:right]
                         if right == len(alphabet) or not _EDGE.fullmatch(alphabet[right]):
                             break
                 if left == 0 or not _EDGE.fullmatch(alphabet[left - 1]):
                     break
+
+
+def scan_erased_candidates(value, modes, membership, work):
+    size = len(value.encode('utf-8', 'surrogatepass'))
+    if size > ERASURE_BUDGET['valueBytes'] or work['bytes'] < size or not work['operations']:
+        return 'incomplete'
+    work['bytes'] -= size
+    remaining = ERASURE_BUDGET['perValue']
+    forms = [(mode, contact_candidates(value, mode), set()) for mode in modes]
+    while forms:
+        active = []
+        for mode, candidates, seen in forms:
+            candidate = next(candidates, None)
+            if candidate is None:
+                continue
+            active.append((mode, candidates, seen))
+            length = len(candidate.encode('utf-8', 'surrogatepass'))
+            if not remaining or not work['operations'] or work['bytes'] < length:
+                return 'incomplete'
+            remaining -= 1
+            work['operations'] -= 1
+            work['bytes'] -= length
+            normalized = normalize_contact(candidate, mode)
+            if normalized not in seen:
+                seen.add(normalized)
+                if membership(normalized, mode):
+                    return 'match'
+        forms = active
+    return 'clear'
 
 
 def has_handle(value, handles, mode='known'):

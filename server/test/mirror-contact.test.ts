@@ -16,17 +16,23 @@ import { fixture } from './fixture.ts';
 import { backends, testDatabase } from './storage.ts';
 
 const examples = JSON.parse(readFileSync(new URL('../../schemas/fixtures/work-board-contact.json', import.meta.url), 'utf8')) as {
-  entryPoints: { punctuatedLabel: string; actorCollision: string; registeredHandle: string;
+  entryPoints: { punctuatedLabel: string; symbolLabel: string; actorCollision: string; registeredHandle: string;
     budgetWords: number; budgetCandidates: number };
   contact: Array<[string, boolean]>;
+  lineMask: Array<[string, string]>;
+  budget: Array<{ mode: 'erasedLegacy' | 'erasedModern'; unit: string; repeat: number; operations: number;
+    bytes: number; expected: string; operationsLeft: number; bytesLeft: number; checked: number }>;
   modes: Array<['key' | 'legacyKey' | 'known' | 'knownProse' | 'importLegacy' | 'legacyLabel' | 'erasedLegacy' | 'erasedModern',
     string, string[], boolean]>;
 };
 
 test('portable Work Board contact matcher has Python and TypeScript parity', async () => {
-  const { contactCandidates, contactKeyName, erasureBudget, hasHandle, normalizeContact, unsafeText } =
+  const { contactCandidates, contactKeyName, erasureBudget, hasHandle, normalizeContact, scanErasedCandidates, unsafeText } =
     await import('../src/board-contact.ts');
   for (const [value, unsafe] of examples.contact) assert.equal(unsafeText(value), unsafe, value);
+  for (const [value, expected] of examples.lineMask) {
+    assert.equal(normalizeContact(value, 'contact', true), expected, JSON.stringify(value));
+  }
   for (const [mode, input, labels, expected] of examples.modes) {
     let actual;
     if (mode === 'known' || mode === 'knownProse' || mode === 'importLegacy') {
@@ -45,6 +51,17 @@ test('portable Work Board contact matcher has Python and TypeScript parity', asy
       }
     }
     assert.equal(actual, expected, JSON.stringify([mode, input]));
+  }
+  for (const example of examples.budget) {
+    const work = { operations: example.operations, bytes: example.bytes };
+    const checked = new Set<string>();
+    const result = scanErasedCandidates(example.unit.repeat(example.repeat), [example.mode], candidate => {
+      assert.equal(checked.has(candidate), false);
+      checked.add(candidate);
+      return false;
+    }, work);
+    assert.deepEqual([result, work.operations, work.bytes, checked.size],
+      [example.expected, example.operationsLeft, example.bytesLeft, example.checked], JSON.stringify(example));
   }
   assert.equal(erasureBudget.perValue, examples.entryPoints.budgetCandidates);
   const long = Array.from({ length: examples.entryPoints.budgetWords }, (_, index) => 'clean' + index).join(' ');
@@ -112,6 +129,91 @@ async function tempDatabase(t: TestContext) {
 }
 
 for (const backend of backends) {
+  for (const scenario of ['slugs', 'legacy', 'modern'] as const) {
+    test(backend + ': schema cleanup ' + scenario, { timeout: 45_000 }, async t => {
+      const f = await setup(t, backend);
+      const source = randomUUID();
+      const api = f.api.replace(f.source, source);
+      const origin = await f.app.listen({ host: '127.0.0.1', port: 0 });
+      const driver = spawn('python3', [new URL('./cli-fixture.py', import.meta.url).pathname, '--schema-cleanup'],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+      let diagnostics = '';
+      driver.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
+      const closed = once(driver, 'close');
+      t.after(() => { if (driver.exitCode === null) driver.kill(); });
+      const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
+      const label = scenario === 'slugs' ? examples.entryPoints.actorCollision : examples.entryPoints.symbolLabel;
+      const spelling = scenario === 'modern' ? '［！］' : label;
+      const safeLines = examples.contact.filter(([input, unsafe]) => !unsafe && input.startsWith('Before'))
+        .map(([input]) => input);
+      driver.stdin.write(JSON.stringify({ ...scope, source, person: f.viewer.id, token: f.grant.token, origin,
+        label, spelling, safeLines, scenario: scenario === 'slugs' ? 'slugs' : 'symbols' }) + '\n');
+      const phase = async (expected: string) => {
+        const reply = (await lines.next()).value;
+        if (reply === undefined) await closed;
+        assert.equal(reply, expected, diagnostics);
+      };
+      await phase('published');
+      if (scenario === 'slugs') {
+        const published = await f.app.inject({ url: api, headers: f.bearer });
+        assert.equal(published.statusCode, 200);
+        assert.deepEqual(published.json().board.ext['x-fixture'].adapter_lines, safeLines);
+      }
+      const stored = () => f.engine.transaction(false, async db =>
+        (await db.get('SELECT board FROM mirror_sources WHERE org = ? AND project = ? AND source = ?',
+          scope.org, scope.project, source))?.board);
+      const before = await stored();
+      const erased = await f.store.createPerson(scope.org, f.viewer.id, label);
+      await f.store.deletePerson(scope.org, f.viewer.id, erased);
+      const deleted = await f.engine.transaction(false, db =>
+        db.get('SELECT name, deleted FROM persons WHERE org = ? AND id = ?', scope.org, erased));
+      assert.equal(deleted?.name, null);
+      assert.ok(deleted?.deleted);
+      const after = await stored();
+      if (scenario !== 'slugs') {
+        await f.engine.transaction(true, async db => {
+          const digests = await db.all('SELECT digest FROM erased_labels WHERE org = ? AND person = ?', scope.org, erased);
+          assert.equal(digests.length, 2);
+          for (const { digest } of digests) {
+            if (scenario === 'legacy' || !String(digest).startsWith('v2:')) {
+              await db.run('DELETE FROM erased_labels WHERE org = ? AND digest = ?', scope.org, digest);
+            }
+          }
+          if (scenario === 'legacy') {
+            const key = String((await db.get('SELECT key FROM erasure_key WHERE id = 1'))?.key);
+            const digest = createHmac('sha256', key)
+              .update(JSON.stringify([scope.org, label.normalize('NFC').toLowerCase()])).digest('hex');
+            await db.run('INSERT INTO erased_labels VALUES (?, ?, ?)', scope.org, digest, erased);
+          }
+        });
+        const replaceFixture = (board: unknown) => f.engine.transaction(true, db =>
+          db.run('UPDATE mirror_sources SET board = ? WHERE org = ? AND project = ? AND source = ?',
+            String(board), scope.org, scope.project, source));
+        await replaceFixture(before);
+        const read = await f.app.inject({ url: api, headers: f.bearer });
+        assert.equal(read.statusCode, 200);
+        assert.match(read.body, /Keep the clean question/);
+        await replaceFixture(after);
+        driver.stdin.write('continue\n');
+        await phase('re-uploaded');
+        const push = await f.app.inject({ url: api, headers: f.bearer });
+        assert.equal(push.statusCode, 200);
+        assert.equal(push.json().board.items.work.title, 'Changed title');
+        const storedAfterPush = await stored();
+        assert.deepEqual([String(after), push.body, String(storedAfterPush), read.body].map(body => body.includes(spelling)),
+          [false, false, false, false], 'erased punctuation label survived deletion, real re-upload, storage, or stale read');
+      }
+      driver.stdin.write('continue\n');
+      await phase('owner cleaned');
+      if (scenario === 'slugs') {
+        driver.stdin.write('continue\n');
+        await phase('unsupported pending');
+      }
+      driver.stdin.end();
+      assert.equal((await closed)[0], 0);
+    });
+  }
+
   for (const label of [examples.entryPoints.punctuatedLabel, examples.entryPoints.actorCollision]) {
     test(backend + ': owner cleanup preserves routing and erases ' + label, { timeout: 45_000 }, async t => {
       const f = await setup(t, backend);
