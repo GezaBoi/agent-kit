@@ -116,7 +116,7 @@ class EventWatchTests(unittest.TestCase):
         self.fail(f'Watch did not finish: {data["state"]}')
 
     @contextmanager
-    def watch_registrations(self, env):
+    def watch_registration(self, env, *args):
         launch = watch.launch_watch
 
         def join(process):
@@ -135,15 +135,13 @@ class EventWatchTests(unittest.TestCase):
                 children.callback(join, process)
                 return process
 
-            def register(*args):
-                # Run the registration entry point here so this test owns the child process.
-                stdout = io.StringIO()
-                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', [str(TOOL), *args]), \
-                        patch.object(watch, 'launch_watch', side_effect=track), contextlib.redirect_stdout(stdout):
-                    self.assertEqual(watch.main(), 0)
-                return stdout.getvalue()
-
-            yield register
+            # Run the registration entry point here so this test owns the child process.
+            stdout = io.StringIO()
+            with (patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', [str(TOOL), *args]),
+                  patch.object(watch, 'launch_watch', side_effect=track) as launcher, contextlib.redirect_stdout(stdout)):
+                self.assertEqual(watch.main(), 0)
+            self.assertEqual(launcher.call_count, 1, 'registration should start its own watcher')
+            yield stdout.getvalue()
 
     def test_agent_defaults_and_read_only_recovery_in_all_provider_modes(self):
         for mode, provider, connector in [
@@ -153,18 +151,18 @@ class EventWatchTests(unittest.TestCase):
                 caller = 'agent-' + provider
                 env = self.setup_fixture(directory, caller, provider, connector)
                 args = ('--repo', 'owner/repo', '--pr', '7', '--review-wait', '0s', '--no-post')
-                with self.watch_registrations(env) as register:
-                    result = register(*args)
+                with self.watch_registration(env, *args) as result:
                     command = next(line for line in result.splitlines()
                                    if line.startswith('Recovery: agent-kit pr-watch --recover '))
                     identifier = command.split()[-1]
                     self.finished(env, identifier)
-                    saved = Path(env['SEND_LOG']).read_text().splitlines()
-                    sends = [json.loads(line) for line in saved]
-                    self.assertTrue(all(target == identity == caller and flags == ['--no-wait', '--behavior', 'queue']
-                                        for target, _, identity, flags in sends))
-                    self.assertEqual(len(sends), 3)
-                    again = register(*args)
+                saved = Path(env['SEND_LOG']).read_text().splitlines()
+                sends = [json.loads(line) for line in saved]
+                self.assertTrue(all(target == identity == caller and flags == ['--no-wait', '--behavior', 'queue']
+                                    for target, _, identity, flags in sends))
+                self.assertEqual(len(sends), 3)
+
+                with self.watch_registration(env, *args) as again:
                     self.assertIn(identifier, again)
                     snapshot = self.cli(env, '--repo', 'owner/repo', '--pr', '7', '--snapshot', '--head', HEAD)
                     self.assertEqual(snapshot.returncode, 0, snapshot.stderr)
