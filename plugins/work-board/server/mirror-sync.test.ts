@@ -19,7 +19,7 @@ test("the mirror worker watches atomic board writes, coalesces updates, and retr
   const uploads = new EventEmitter();
   function nextUpload() {
     const deadline = new AbortController();
-    const watchdog = setTimeout(() => deadline.abort(new Error("Mirror upload did not arrive")), 15_000);
+    const watchdog = setTimeout(() => deadline.abort(), 15_000);
     return once(uploads, "upload", { signal: deadline.signal }).finally(() => clearTimeout(watchdog));
   }
 

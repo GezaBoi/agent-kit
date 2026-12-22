@@ -30,7 +30,7 @@ import { liveCards } from "../client/live-questions";
 import { messageIdentity } from "./answer-delivery";
 import { BoardCli, runBoardProcess } from "./cli";
 import { registerBoardHandlers } from "./handlers";
-import contribute from "../index.server";
+import { registerQuestionTimeline } from "./question-timeline";
 import {
   boardActionRpc,
   boardAttentionRpc,
@@ -858,7 +858,10 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
       return () => { turnHooks.delete(handler); };
     },
   };
-  const cleanup = contribute(stub as unknown as PluginServerContext);
+  const server = stub as unknown as PluginServerContext;
+  // Rehearse requests and turn hooks without starting an unrelated mirror scan.
+  registerBoardHandlers(server);
+  const cleanup = registerQuestionTimeline(server);
   t.after(() => {
     cleanup?.();
     assert.equal(turnHooks.size, 0);
@@ -885,8 +888,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     const { recipients } = await rpc(boardPreviewRpc, preview);
     return recipients.map(({ agentId, kind }) => ({ agentId, kind }));
   }
-  const enableDurableAnswers = () => registerBoardHandlers(stub as unknown as PluginServerContext,
-    async (serverId) => serverId === "fixture");
+  const enableDurableAnswers = () => registerBoardHandlers(server, async (serverId) => serverId === "fixture");
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, olderTimelineRows,
