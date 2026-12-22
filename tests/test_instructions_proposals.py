@@ -464,6 +464,8 @@ esac
                                   ('CLAUDE.md', None, f'{BEGIN}\n@AGENTS.md\n{END}\n'),
                                   ('handbook/start.md', None, 'Start here\n'), source='migration')
         self.next()
+        question, = self.board('list')['items'][0]['questions']
+        self.assertIn('\n+@AGENTS.md\n', question['text'])
         self.reply(identifier)
         self.proposal('proposal-apply', identifier)
         self.assertTrue((self.root/'handbook/start.md').is_file())

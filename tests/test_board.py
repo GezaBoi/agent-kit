@@ -1454,7 +1454,7 @@ esac
                              '--check-in', '1d')['question']['id']
         path = self.state_file()
         before = path.read_bytes()
-        for handle in ('partner@example.test', '@fixture-partner', '+1 (202) 555-0142'):
+        for handle in ('partner@example.test', '@fixture-partner', '@AGENTS.md.extra', '+1 (202) 555-0142'):
             for command in (
                 ('ask', 'work', 'Contact '+handle, '--waiting-on', 'Outside partner', '--check-in', '1d'),
                 ('ask', 'work', 'Check timing?', '--waiting-on', 'Outside partner '+handle, '--check-in', '1d'),
@@ -1469,9 +1469,10 @@ esac
                     self.assertIn('contact details', error)
                     self.assertNotIn(handle, error)
                     self.assertEqual(path.read_bytes(), before)
-        versioned = 'Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3'
-        self.board('ask', 'work', versioned + '?')
-        self.board('answer', 'work', direct, '--text', versioned)
+        references = ('Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3.\n'
+                      'The Claude adapter adds this line:\n+@AGENTS.md\n')
+        self.board('ask', 'work', references)
+        self.board('answer', 'work', direct, '--text', references)
         self.board('outside-answer', 'work', outside, '--text', 'Confirmed')
 
     def test_owner_waits_project_independent_open_questions(self):

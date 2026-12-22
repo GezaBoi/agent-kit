@@ -20,6 +20,7 @@ const contactDetails = [
   /\b(?:mailto|tel|sip):/iu,
   /(?<![\p{L}\p{N}_-])(?:\+\d(?:[ ().-]*\d){6,14}|(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?![\p{L}\p{N}_-])/u,
 ];
+const adapterDiffLine = /^[-+ ]@AGENTS\.md\r?$/gm;
 const dateTime = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/iu;
 
 const ajv = new Ajv2020({ strictSchema: true, strictTypes: false });
@@ -60,7 +61,10 @@ export function unsafeField(value: unknown, handles: ReadonlySet<string>, inExte
 }
 
 export function hasContactDetails(value: unknown): boolean {
-  if (typeof value === 'string') return contactDetails.some(pattern => pattern.test(value));
+  if (typeof value === 'string') {
+    const text = value.replace(adapterDiffLine, '');
+    return contactDetails.some(pattern => pattern.test(text));
+  }
   if (Array.isArray(value)) return value.some(hasContactDetails);
   return value !== null && typeof value === 'object' &&
     Object.entries(value).some(([key, child]) => hasContactDetails(key) || hasContactDetails(child));

@@ -65,7 +65,8 @@ for (const backend of backends) {
     const peer = randomUUID();
     const staleSource = randomUUID();
     const board = fixture('kit');
-    fixtureItem(board).next = 'Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3';
+    fixtureItem(board).next = 'Use /opt/fixture/python@3.14/bin/python with @fixture/package@1.2.3.\n' +
+      'The Claude adapter adds this line:\n+@AGENTS.md\n';
     const headers = { authorization: 'Bearer ' + token };
     const push = (id: string, revision: number, boardInput: JsonObject = board, credential = token, machine = 'machine-alpha') =>
       app.inject({ method: 'PUT', url: url(id), headers: { authorization: 'Bearer ' + credential },
@@ -80,7 +81,7 @@ for (const backend of backends) {
     assert.equal(initial.json().revision, 1);
     assert.deepEqual((await read(source)).json().board, board);
     assert.equal((await push(source, 1)).json().revision, 1);
-    for (const contact of ['partner@example.test', '@fixture-partner', '+1 (202) 555-0142']) {
+    for (const contact of ['partner@example.test', '@fixture-partner', '@AGENTS.md.extra', '+1 (202) 555-0142']) {
       const attempt = structuredClone(board);
       fixtureItem(attempt).title = 'Contact ' + contact;
       const response = await push(source, 1, attempt);

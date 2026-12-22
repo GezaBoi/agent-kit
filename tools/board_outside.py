@@ -12,11 +12,13 @@ CONTACT_DETAILS = re.compile(
     r'|(?<![\w-])(?:\+\d(?:[ ().-]*\d){6,14}|(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?![\w-])',
     re.I,
 )
+# The generated Claude adapter has this exact import as a unified diff line.
+ADAPTER_DIFF_LINE = re.compile(r'^[-+ ]@AGENTS\.md\r?$', re.M)
 
 
 def has_contact_details(value):
     if isinstance(value, str):
-        return bool(CONTACT_DETAILS.search(value))
+        return bool(CONTACT_DETAILS.search(ADAPTER_DIFF_LINE.sub('', value)))
     if isinstance(value, dict):
         return any(has_contact_details(key) or has_contact_details(child) for key, child in value.items())
     if isinstance(value, (list, tuple)):
