@@ -16,6 +16,12 @@ export function answerDraftKey(host: string, item: BoardItem, question: Question
   return JSON.stringify([host, item.repository_key, item.deliverable, answerVersion(question, item.owner_wait)]);
 }
 
+export function choiceConsequence(question: Question, index: number, optionNotes?: NonNullable<Question["context"]>["optionNotes"]) {
+  const recorded = question.choice_details?.[index]?.consequence;
+  const walkthrough = optionNotes?.find(({ optionId }) => optionId === question.choices[index])?.note;
+  return walkthrough && recorded && walkthrough !== recorded ? `${recorded}\n${walkthrough}` : recorded || walkthrough;
+}
+
 export function answerControls(
   question: Question,
   wait: BoardItem["owner_wait"],

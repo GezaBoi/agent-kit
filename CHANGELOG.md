@@ -1,3 +1,7 @@
+# Unreleased
+
+- Put the decision summary, choice consequences and supporting links in the inline Work Board walkthrough card. Keep `/o` chat replies short.
+
 # 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.

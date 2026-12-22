@@ -51,6 +51,16 @@ export function BoardText({ text, ...props }: BoardTextProps & { text: string; t
   return <SelectableLinks {...props} parts={parseBoardLinks(text)} />;
 }
 
+export function BoardSupportingLinks({ text, target, exclude }: { text: string[]; target: FileTarget; exclude: (string | undefined)[] }) {
+  const links = new Map<string, BoardLinkPart>();
+  for (const part of text.flatMap(parseBoardLinks)) {
+    const destination = part.href ?? part.path;
+    if (destination && !exclude.includes(destination) && !links.has(destination)) links.set(destination, part);
+  }
+  return [...links].map(([destination, part]) =>
+    <SelectableLinks key={destination} parts={[part]} target={target} />);
+}
+
 export function PreviewBoardLink({ label, url }: { label: string; url: string }) {
   const part = webDestination(label, url);
   if (!part.href) return null;

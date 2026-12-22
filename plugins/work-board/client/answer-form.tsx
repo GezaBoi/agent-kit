@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import type { BoardItem } from "../shared/board";
-import { answerControls, emptyAnswerDraft, selectAnswerChoice, type AnswerDraft } from "./answer-draft";
+import { answerControls, choiceConsequence, emptyAnswerDraft, selectAnswerChoice, type AnswerDraft } from "./answer-draft";
 import { Choice, itemFileTarget } from "./board-links";
 import { Button, Copy, Input, styles, SubmitHint, useAppearance } from "./ui";
 import { answerFormKey, type AnswerKeyEvent } from "./web-keyboard";
@@ -14,9 +14,12 @@ type WebFormRoot = {
   removeEventListener: WebFormRoot["addEventListener"];
 };
 
-export function AnswerForm({ item, question, target, disabled, busy, submit, draft, changeDraft, compact, queue, focus }: {
+type Question = BoardItem["questions"][number];
+
+export function AnswerForm({ item, question, optionNotes, target, disabled, busy, submit, draft, changeDraft, compact, queue, focus }: {
   item: BoardItem;
-  question: BoardItem["questions"][number];
+  question: Question;
+  optionNotes?: NonNullable<Question["context"]>["optionNotes"];
   target: ReturnType<typeof itemFileTarget>;
   disabled: boolean;
   busy: boolean;
@@ -59,7 +62,8 @@ export function AnswerForm({ item, question, target, disabled, busy, submit, dra
     {question.choices.length > 0 && <View accessibilityRole="radiogroup" accessibilityLabel="Your answer" style={styles.stack}>
       {question.choices.map((label, index) => <Choice key={index} text={label} target={target}
         index={queue ? index : undefined} selected={selected === index} disabled={disabled} radio androidTouchTarget
-        recommended={question.choice_details?.[index]?.recommended} consequence={question.choice_details?.[index]?.consequence}
+        recommended={question.choice_details?.[index]?.recommended}
+        consequence={choiceConsequence(question, index, optionNotes)}
         press={() => select(index)} />)}
       {question.free_text_allowed && <Button label="Other" selected={other} disabled={disabled}
         radio androidTouchTarget press={() => select("other")} />}

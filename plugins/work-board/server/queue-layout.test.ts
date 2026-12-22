@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PluginScreenParams, PluginScreenProps } from "@getpaseo/plugin/client";
 import type { ReactElement } from "react";
-import type { BoardGoal, BoardItem } from "../shared/board";
+import type { BoardGoal, BoardItem, GoalRepository } from "../shared/board";
 import { boardQuestion } from "../shared/board";
 import type { BoardList, Repository } from "../client/data";
 import type { LiveCard } from "../client/live-questions";
@@ -158,6 +158,75 @@ test("a persisted guided setup consent row stays hidden in chat", async () => {
     board: { data: { repositories: [{ repository_key: item.repository_key, items: [item] }] } as BoardList, error: null },
   } as Parameters<typeof TimelineQuestionContent>[0];
   assert.equal(TimelineQuestionContent(props), null);
+});
+
+test("the walkthrough renders the full summary and keeps only supported existing links", async () => {
+  const { WalkthroughContext } = await import("../client/walkthrough-context");
+  const { Copy } = await import("../client/ui");
+  const summary = "Every description fits on the card. ".repeat(24).trim();
+  const context = {
+    questionRevision: "a".repeat(64), contextRevision: 1, publishedAt: "2026-01-01T00:00:00Z",
+    publishedBy: { kind: "legacy" as const, raw: "orchestrator" }, summary,
+  };
+  const target = { scope: { kind: "workspace" as const, workspaceId: "workspace" },
+    repositoryKey: "a".repeat(64), deliverable: "work" };
+  const root = WalkthroughContext({
+    context, target, hostId: "host", exclude: ["https://example.com/preview"],
+    text: ["Read [pilot checks](docs/checks.md) or [a preview](https://example.com/preview).",
+      "[Unsafe](javascript:alert(1)) and [repeat](docs/checks.md)"],
+  });
+  const [copy, supporting] = root.props.children;
+  assert.equal(copy.type, Copy);
+  assert.equal(copy.props.children, summary);
+  assert.equal(copy.props.lines, undefined);
+  const [link] = supporting.type(supporting.props);
+  assert.deepEqual(link.props.parts, [{ text: "pilot checks", path: "docs/checks.md" }]);
+  assert.equal(supporting.type(supporting.props).length, 1);
+});
+
+test("walkthrough consequences match exact stored options and retain the original answer contract", async () => {
+  const { answerControls, answerVersion, choiceConsequence, emptyAnswerDraft, selectAnswerChoice } =
+    await import("../client/answer-draft");
+  const question = { ...fixtureQuestion(), choices: ["Start with the Pilot ", "Wait for checks", "Skip the pilot"],
+    choice_details: [{ consequence: "Open six accounts" }, { consequence: "Finish the audit", requires_note: true }, {}] };
+  const optionNotes = [
+    { optionId: "Start with the Pilot ", note: "Open access on Monday" },
+    { optionId: "Start with the Pilot", note: "Wrong whitespace" },
+    { optionId: "wait for checks", note: "Wrong case" },
+    { optionId: "Skip the pilot", note: "Revisit next quarter" },
+  ];
+  assert.equal(choiceConsequence(question, 0), "Open six accounts");
+  assert.equal(choiceConsequence(question, 0, optionNotes), "Open six accounts\nOpen access on Monday");
+  assert.equal(choiceConsequence(question, 1, optionNotes), "Finish the audit");
+  assert.equal(choiceConsequence(question, 2, optionNotes), "Revisit next quarter");
+  const context = {
+    questionRevision: "b".repeat(64), contextRevision: 1, publishedAt: "2026-01-01T00:00:00Z",
+    publishedBy: { kind: "legacy" as const, raw: "orchestrator" }, summary: "Pilot plan", optionNotes,
+  };
+  const withContext = { ...question, context };
+  assert.equal(answerVersion(question, null), answerVersion(withContext, null));
+  const answer = answerControls(withContext, null, selectAnswerChoice(emptyAnswerDraft, 1), false, () => {
+    assert.fail("Sent a choice without its required note");
+  });
+  assert.equal(answer.choice, "Wait for checks");
+  assert.equal(answer.canSend, false);
+  answer.send();
+});
+
+test("typed walkthrough links resolve inside the visible repository and never interpret references as URLs", async () => {
+  const { walkthroughDestination } = await import("../client/walkthrough-context");
+  const item = { ...fixtureItem(fixtureQuestion()), global_id: "item-id" };
+  const repo = {
+    global_id: "repository-id", repository_key: item.repository_key,
+    goals: [{ global_id: "goal-id", id: "launch", deliverables: [item] }],
+  } as GoalRepository;
+  assert.deepEqual(walkthroughDestination(repo, { kind: "project", ref: "repository-id", label: "Project" }), {});
+  assert.deepEqual(walkthroughDestination(repo, { kind: "goal", ref: "goal-id", label: "Goal" }), { goalId: "launch" });
+  assert.deepEqual(walkthroughDestination(repo, { kind: "deliverable", ref: "item-id", label: "Item" }),
+    { goalId: "launch", deliverable: "work" });
+  assert.equal(walkthroughDestination(repo, { kind: "attachment", ref: "https://example.com/hidden", label: "Attachment" }), null);
+  assert.equal(walkthroughDestination(repo, { kind: "goal", ref: "goal-id", revision: "pinned", label: "Old goal" }), null);
+  assert.equal(walkthroughDestination(repo, { kind: "deliverable", ref: "inaccessible-id", label: "Unavailable" }), null);
 });
 
 test("selection sends nothing until a valid draft is explicitly sent in its focused form", async () => {

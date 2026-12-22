@@ -11,12 +11,14 @@ import { isOrchestratorRole } from "../shared/roles";
 import { BoardActions, confirmation, DeliveryStatus, useDelivery, usePreview } from "./actions";
 import { BoardText, itemFileTarget } from "./board-links";
 import { isQueueOnlyQuestion, ownerQuestions, questionTimelineRef } from "../shared/question-timeline";
-import { boardReadError, errorText, useBoardList, type Target } from "./data";
+import { boardReadError, errorText, useBoardList } from "./data";
+import { Disclosure } from "./board-summary";
 import { linkedDesignReview } from "./design-review";
 import { QuestionDiscussion } from "./question-discussion";
 import { QuestionPreviewLinks, RequestPoints } from "./question-details";
 import { BoardAppearance, Card, Copy, styles } from "./ui";
 import { ownerRequests } from "./view-data";
+import { WalkthroughContext, type WalkthroughTarget } from "./walkthrough-context";
 
 type TimelineProps = PluginTimelineItemProps<z.infer<typeof questionTimelineRef>> & Pick<PluginScreenProps, "openScreen">;
 
@@ -76,7 +78,7 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
   navigation: { openAgent: (ref: { agentId: string; serverId?: string }) => Promise<void> };
   item: BoardItem;
   question: Question;
-  target: Target;
+  target: WalkthroughTarget;
   readOnly: boolean;
   canAnswer: boolean;
 }) {
@@ -91,6 +93,11 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
   const { headline, parts, details } = questionCopy(question);
   const files = itemFileTarget(item, target.scope);
   const review = linkedDesignReview(question.id, item.owner_wait);
+  const context = question.context;
+  const questionBody = <>
+    <RequestPoints parts={parts} target={files} />
+    {details && <BoardText text={details} target={files} />}
+  </>;
 
   function send(text: string, other?: true, note?: string) {
     if (!input || !recipients || disabled) return;
@@ -103,8 +110,8 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
       <Copy tone={question.answer ? "success" : "muted"}>{question.answer ? "Answered" : canAnswer ? "Waiting on you" : "Question closed or no longer waiting here"}</Copy>
     </View>
     <BoardText heading="section" text={headline} target={files} />
-    <RequestPoints parts={parts} target={files} />
-    {details && <BoardText text={details} target={files} />}
+    {context ? <WalkthroughContext context={context} hostId={host.id} target={target} text={[...parts, details]}
+      exclude={[question.preview?.tailnet_url ?? undefined, question.preview?.local_url, review?.url]} /> : questionBody}
     <QuestionPreviewLinks preview={question.preview} reviewUrl={review?.url} />
     {question.answer ? <View accessibilityLiveRegion="polite" style={styles.stack}>
       <BoardText text={question.answer.text} target={files} />
@@ -113,7 +120,7 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
     </View> : canAnswer ? <>
       {item.owner_wait?.question_id === question.id && item.owner_wait.design_preview_status &&
         <Copy tone="warning">{item.owner_wait.design_preview_status}</Copy>}
-      <AnswerForm key={answerVersion(question, item.owner_wait)} item={item} question={question}
+      <AnswerForm key={answerVersion(question, item.owner_wait)} item={item} question={question} optionNotes={context?.optionNotes}
         target={files} disabled={disabled} busy={busy} submit={send} />
       <View style={styles.row}>
         {ownerRequests(item).some(({ question: asked }) => asked?.id === question.id) &&
@@ -125,5 +132,6 @@ function TimelineQuestionCard({ host, navigation, item, question, target, readOn
         {delivery.isError && <Copy tone="warning">{errorText(delivery.error)} Check the refreshed board before answering again.</Copy>}
       </View>
     </> : null}
+    {context && (parts.length > 0 || details) && <Disclosure label="Question background">{questionBody}</Disclosure>}
   </Card>;
 }
