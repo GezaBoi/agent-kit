@@ -185,7 +185,7 @@ test("the walkthrough renders the full summary and keeps only supported existing
 });
 
 test("walkthrough consequences match exact stored options and retain the original answer contract", async () => {
-  const { answerControls, answerVersion, choiceConsequence, emptyAnswerDraft, selectAnswerChoice } =
+  const { answerControls, answerVersion, emptyAnswerDraft, selectAnswerChoice, walkthroughOptionNote } =
     await import("../client/answer-draft");
   const question = { ...fixtureQuestion(), choices: ["Start with the Pilot ", "Wait for checks", "Skip the pilot"],
     choice_details: [{ consequence: "Open six accounts" }, { consequence: "Finish the audit", requires_note: true }, {}] };
@@ -195,10 +195,10 @@ test("walkthrough consequences match exact stored options and retain the origina
     { optionId: "wait for checks", note: "Wrong case" },
     { optionId: "Skip the pilot", note: "Revisit next quarter" },
   ];
-  assert.equal(choiceConsequence(question, 0), "Open six accounts");
-  assert.equal(choiceConsequence(question, 0, optionNotes), "Open six accounts\nOpen access on Monday");
-  assert.equal(choiceConsequence(question, 1, optionNotes), "Finish the audit");
-  assert.equal(choiceConsequence(question, 2, optionNotes), "Revisit next quarter");
+  assert.equal(walkthroughOptionNote(question, 0), undefined);
+  assert.equal(walkthroughOptionNote(question, 0, optionNotes), "Open access on Monday");
+  assert.equal(walkthroughOptionNote(question, 1, optionNotes), undefined);
+  assert.equal(walkthroughOptionNote(question, 2, optionNotes), "Revisit next quarter");
   const context = {
     questionRevision: "b".repeat(64), contextRevision: 1, publishedAt: "2026-01-01T00:00:00Z",
     publishedBy: { kind: "legacy" as const, raw: "orchestrator" }, summary: "Pilot plan", optionNotes,
@@ -211,6 +211,28 @@ test("walkthrough consequences match exact stored options and retain the origina
   assert.equal(answer.choice, "Wait for checks");
   assert.equal(answer.canSend, false);
   answer.send();
+});
+
+test("walkthrough option notes remain plain text alongside originally linked consequences", async () => {
+  const { BoardText, Choice } = await import("../client/board-links");
+  const { Button, Copy } = await import("../client/ui");
+  const target = { scope: { kind: "global" as const }, repositoryKey: "a".repeat(64), deliverable: "work" };
+  const walkthroughNote = "Details https://example.com/note and [note file](docs/note.md).";
+  const props = { text: "Open the pilot", target, walkthroughNote, press: () => {}, radio: true };
+  const plain = Choice({ ...props, consequence: "Open six accounts" });
+  assert.equal(plain.type, Button);
+  assert.equal(plain.props.note, `Open six accounts\n${walkthroughNote}`);
+
+  const linked = Choice({ ...props, consequence: "Consult [pilot results](docs/results.md)" });
+  const [, original, note, select] = linked.props.children;
+  assert.equal(original.type, BoardText);
+  assert.deepEqual(BoardText(original.props).props.parts, [
+    { text: "Consult " }, { text: "pilot results", path: "docs/results.md" },
+  ]);
+  assert.equal(note.type, Copy);
+  assert.equal(note.props.children, walkthroughNote);
+  assert.equal(note.props.lines, undefined);
+  assert.equal(select.type, Button);
 });
 
 test("typed walkthrough links resolve inside the visible repository and never interpret references as URLs", async () => {
@@ -226,6 +248,7 @@ test("typed walkthrough links resolve inside the visible repository and never in
     { goalId: "launch", deliverable: "work" });
   assert.equal(walkthroughDestination(repo, { kind: "attachment", ref: "https://example.com/hidden", label: "Attachment" }), null);
   assert.equal(walkthroughDestination(repo, { kind: "goal", ref: "goal-id", revision: "pinned", label: "Old goal" }), null);
+  assert.equal(walkthroughDestination(repo, { kind: "goal", ref: "goal-id", label: "  " }), null);
   assert.equal(walkthroughDestination(repo, { kind: "deliverable", ref: "inaccessible-id", label: "Unavailable" }), null);
 });
 

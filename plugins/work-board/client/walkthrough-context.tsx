@@ -31,7 +31,7 @@ function WalkthroughSources({ sources, target, hostId }: {
 }) {
   const { openScreen } = useAppearance();
   const { scope, repositoryKey } = target;
-  const canResolve = sources.some(({ kind, revision }) => kind !== "attachment" && revision === undefined);
+  const canResolve = sources.some(({ kind, revision, label }) => kind !== "attachment" && revision === undefined && label.trim());
   const board = useGoalList({ scope, repositoryKey }, hostId, Boolean(openScreen && canResolve));
   const repo = boardReadError(board) ? undefined : board.data?.repositories.find((row) => row.repository_key === repositoryKey);
   if (!repo || !openScreen) return null;
@@ -41,7 +41,7 @@ function WalkthroughSources({ sources, target, hostId }: {
     if (!destination) return null;
 
     return <Pressable key={index} accessibilityRole="link"
-      style={{ minHeight: 48, justifyContent: "center", alignSelf: "flex-start", maxWidth: "100%" }}
+      style={{ minHeight: 48, minWidth: 48, justifyContent: "center", alignSelf: "flex-start", maxWidth: "100%" }}
       onPress={() => openScreen({ screenId: goalScreenId, params: {
         workspaceId: scope.workspaceId, repositoryKey, ...destination,
       } })}>
@@ -50,10 +50,10 @@ function WalkthroughSources({ sources, target, hostId }: {
   });
 }
 
-export function walkthroughDestination(repo: GoalRepository, { kind, ref, revision }: Source): PluginScreenParams | null {
+export function walkthroughDestination(repo: GoalRepository, { kind, ref, revision, label }: Source): PluginScreenParams | null {
   // The host can resolve only records already visible in this workspace's
   // Board. Remote attachments and pinned revisions need a source resolver.
-  if (revision !== undefined || kind === "attachment") return null;
+  if (revision !== undefined || kind === "attachment" || !label.trim()) return null;
   if (kind === "project") return repo.global_id === ref ? {} : null;
   for (const goal of repo.goals) {
     if (kind === "goal" && goal.global_id === ref) return { goalId: goal.id };
