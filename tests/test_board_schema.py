@@ -102,6 +102,7 @@ class BoardSchemaTest(test_board.BoardTest):
         self.assertEqual(exported['items']['work']['questions'][0]['context']['questionRevision'], revision)
 
     def test_project_orchestrator_publishes_context_without_changing_the_question(self):
+        self.env.pop('PASEO_HOST', None)
         context = {'summary': 'Scope and timing for the pilot.',
                    'optionNotes': [{'optionId': 'Pilot  only', 'note': 'Start Monday with six accounts.'}]}
         for asker, publisher in (('claude', 'claude'), ('codex', 'codex'), ('claude', 'codex'), ('codex', 'claude')):
@@ -132,6 +133,7 @@ class BoardSchemaTest(test_board.BoardTest):
                 self.assertEqual(published['contextRevision'], 1)
 
     def test_delegated_question_context_rejects_foreign_remote_and_stale_publication(self):
+        self.env.pop('PASEO_HOST', None)
         agents = Path(self.env['PASEO_HOME'])/'agents'/'claude'
         agents.mkdir(parents=True)
         actor = agents/'project-orchestrator.json'
