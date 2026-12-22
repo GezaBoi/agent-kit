@@ -21,6 +21,25 @@ KEYWORDS = {
     'pattern', 'format', 'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems',
     'minimum', 'maximum',
 }
+ERASURE_ANNOTATIONS = {'x-erasure-role', 'x-erasure-actor-references', 'x-erasure-legacy-properties'}
+
+
+def check_erasure_annotations(schema):
+    if 'x-erasure-role' in schema and schema['x-erasure-role'] not in (
+            'display', 'coordinate', 'actor', 'extension'):
+        raise ValueError('Invalid x-erasure-role annotation')
+    if 'x-erasure-actor-references' in schema:
+        references = schema['x-erasure-actor-references']
+        if not isinstance(references, dict) or any(
+                not isinstance(key, str) or role not in ('associate', 'coordinate')
+                for key, role in references.items()):
+            raise ValueError('Invalid x-erasure-actor-references annotation')
+    if 'x-erasure-legacy-properties' in schema:
+        properties = schema['x-erasure-legacy-properties']
+        if not isinstance(properties, dict) or any(
+                not isinstance(key, str) or child != {'type': 'string', 'x-erasure-role': 'display'}
+                for key, child in properties.items()):
+            raise ValueError('Invalid x-erasure-legacy-properties annotation')
 
 
 class InvalidValue(AssertionError):
@@ -39,9 +58,10 @@ class Validator:
         self.check_keywords(schema)
 
     def check_keywords(self, schema):
-        unknown = schema.keys() - KEYWORDS
+        unknown = schema.keys() - KEYWORDS - ERASURE_ANNOTATIONS
         if unknown:
             raise ValueError(f'Unsupported schema keywords: {sorted(unknown)}')
+        check_erasure_annotations(schema)
         if 'type' in schema and schema['type'] not in TYPES:
             raise ValueError(f"Unsupported schema type: {schema['type']}")
         if 'format' in schema and schema['format'] != 'date-time':

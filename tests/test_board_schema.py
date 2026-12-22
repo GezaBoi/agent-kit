@@ -19,6 +19,33 @@ class BoardSchemaTest(test_board.BoardTest):
                      'BoardClaim', 'IdentityRef', 'ListResult', 'ShowResult', 'GoalListResult'):
             self.assertIn(name, schema['$defs'])
 
+    def test_test_validator_checks_only_declared_erasure_annotations(self):
+        display = {'type': 'string', 'x-erasure-role': 'display'}
+        validator = Validator({'$defs': {'Fixture': {
+            **display,
+            'x-erasure-actor-references': {'actor_identity': 'associate', 'holder': 'coordinate'},
+            'x-erasure-legacy-properties': {'message': display},
+        }}})
+        validator.validate('Display label', 'Fixture')
+        with self.assertRaises(InvalidValue):
+            validator.validate(42, 'Fixture')
+
+        invalid = (
+            ('x-erasure-role', []),
+            ('x-erasure-role', 'unrecognized'),
+            ('x-erasure-actor-references', ['actor_identity']),
+            ('x-erasure-actor-references', {'actor_identity': 'display'}),
+            ('x-erasure-legacy-properties', []),
+            ('x-erasure-legacy-properties', {'message': True}),
+            ('x-erasure-legacy-properties', {'message': {'type': 'string'}}),
+            ('x-erasure-legacy-properties', {'message': {**display, 'type': 'integer'}}),
+            ('x-erasure-legacy-properties', {'message': {**display, 'minLength': 1}}),
+            ('x-erasure-unknown', 'display'),
+        )
+        for keyword, value in invalid:
+            with self.subTest(keyword=keyword, value=value), self.assertRaisesRegex(ValueError, keyword):
+                Validator({'$defs': {'Fixture': {'type': 'string', keyword: value}}})
+
     def test_relayed_answer_provenance_is_optional_and_validated(self):
         path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
         validator = Validator(json.loads(path.read_text()))
