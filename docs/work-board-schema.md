@@ -85,3 +85,22 @@ Request dispositions use `new`, `accepted`, `declined` or `converted` status and
 Authority never comes from a message. An answer binds only the question it answers, and only when it comes from the person asked. Secrets, credentials, files outside the project, money, deletes and deploys are a fixed hard floor that no message can unlock.
 
 Credentials and secret values are forbidden anywhere in board data, including extension fields and free text. The schema rejects common secret-bearing property names on typed records. Extension key checks are case-insensitive at every nesting level, including objects inside arrays, and the CLI refuses writes containing those keys. Schema validation cannot determine whether arbitrary text contains a secret.
+
+### Rehearsing answer delivery
+
+Run `npm run rehearse` in `plugins/work-board` for the standard fixture
+suite. It scrubs caller daemon settings and blocks unconfigured Paseo commands.
+
+To exercise durable answer delivery across connections, provision a separate
+Paseo daemon in a scratch directory with the `board-answer-fixture` provider.
+Use a scratch HOME, Paseo home, state directory and receipt file. From
+`plugins/work-board`, run the direct integration test with only those fixture
+settings and a PATH containing Node and the Paseo CLI.
+
+```sh
+env -i PATH="$PATH" HOME="$scratch/home" \
+  XDG_STATE_HOME="$scratch/state" PASEO_HOME="$scratch/paseo" \
+  AGENT_KIT_ANSWER_FIXTURE_AGENT="$fixture_agent_id" \
+  AGENT_KIT_ANSWER_FIXTURE_RECEIPTS="$scratch/receipts.jsonl" \
+  node --import tsx --test --test-reporter=dot server/answer-delivery.test.ts
+```
