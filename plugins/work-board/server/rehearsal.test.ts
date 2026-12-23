@@ -764,6 +764,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
     onProjectList: () => {},
     onWorkspaceList: () => {},
     onSend: async (_id: string) => {},
+    onTimelineRead: async (_id: string, _direction: string | undefined) => {},
   };
   const directory = [
     { projectId: "project", projectRootPath: repo, projectKind: "git" },
@@ -773,6 +774,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   const timelineRows = new Map<string, TimelineItem[]>();
   const olderTimelineRows = new Map<string, TimelineItem[]>();
   const olderTimelineReads: string[] = [];
+  const timelineEpochs = new Map<string, string>();
   const turnMessages = new Map<string, { turnId: string; item: { type: "assistant_message" | "user_message"; text: string } }[]>();
   const paseo = {
     agents: {
@@ -790,20 +792,22 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
         timeline: {
           refetch: async (options: { wholeTurns?: boolean; direction?: string; cursor?: { seq: number } }) => {
             if (options.wholeTurns) return { entries: turnMessages.get(id) ?? [], hasOlder: false };
+            await hooks.onTimelineRead(id, options.direction);
+            const epoch = timelineEpochs.get(id) ?? "fixture";
             const older = olderTimelineRows.get(id);
             if (options.direction === "before") {
               olderTimelineReads.push(id);
               const seq = (options.cursor?.seq ?? 0) - 100;
-              return seq > 100 ? { entries: [], startCursor: { epoch: "fixture", seq }, hasOlder: true, epoch: "fixture" }
-                : { entries: (older ?? []).map((item) => ({ item })), hasOlder: false, epoch: "fixture" };
+              return seq > 100 ? { entries: [], startCursor: { epoch, seq }, hasOlder: true, epoch }
+                : { entries: (older ?? []).map((item) => ({ item })), hasOlder: false, epoch };
             }
             return { entries: (timelineRows.get(id) ?? []).map((item) => ({ item })),
-              hasOlder: Boolean(older), startCursor: { epoch: "fixture", seq: 500 }, epoch: "fixture" };
+              hasOlder: Boolean(older), startCursor: { epoch, seq: 500 }, epoch };
           },
           append: async (item: TimelineItem) => {
             const rows = timelineRows.get(id) ?? [];
             timelineRows.set(id, [...rows, { ...item, pluginId: "work-board" }]);
-            return { seq: rows.length + 1, epoch: "fixture" };
+            return { seq: rows.length + 1, epoch: timelineEpochs.get(id) ?? "fixture" };
           },
         },
         address: { serverId: "fixture", agentId: id },
@@ -848,14 +852,16 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   type TurnHook = (event: { agent: Agent; turnId: string; outcome: { kind: "completed" } },
     context: { paseo: typeof paseo }) => Promise<void>;
   const turnHooks = new Set<TurnHook>();
+  const closeHooks = new Set<TurnHook>();
   const stub = {
     handle(contract: { name: string }, handler: Handler) {
       registered.set(contract.name, handler);
     },
     addHook(name: string, handler: TurnHook) {
-      assert.equal(name, "agent.turn.after");
-      turnHooks.add(handler);
-      return () => { turnHooks.delete(handler); };
+      assert.ok(["agent.turn.after", "agent.close.after", "agent.archive.after"].includes(name));
+      const callbacks = name === "agent.turn.after" ? turnHooks : closeHooks;
+      callbacks.add(handler);
+      return () => { callbacks.delete(handler); };
     },
   };
   const server = stub as unknown as PluginServerContext;
@@ -865,12 +871,19 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   t.after(() => {
     cleanup?.();
     assert.equal(turnHooks.size, 0);
+    assert.equal(closeHooks.size, 0);
   });
   async function finishTurn(id: string, turnId = "fixture-turn") {
     const agent = agents.get(id);
     assert.ok(agent);
     assert.equal(turnHooks.size, 1);
     for (const hook of turnHooks) await hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
+  }
+  async function closeChat(id: string) {
+    const agent = agents.get(id);
+    assert.ok(agent);
+    const [close] = closeHooks;
+    await close({ agent, turnId: "fixture-turn", outcome: { kind: "completed" } }, { paseo });
   }
   async function rpc<I extends ZodType, O extends ZodType>(
     contract: PluginRpcContract<I, O>, value: input<I>,
@@ -892,7 +905,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   return { repo, linked, foreign, cli, agents, workspaces, messages, deliveryBehaviors, deliveryMessageIds,
     enableDurableAnswers, hooks, sendFailures, rpc, target, actionTarget,
     directory, confirmation, argvLog, base, bin, machine, makeRepo, paseo, execute, finishTurn, timelineRows, olderTimelineRows,
-    olderTimelineReads, turnMessages };
+    olderTimelineReads, turnMessages, timelineEpochs, closeChat, stopTimeline: cleanup };
 }
 
 test("global Work Board names a damaged project and still shows healthy projects", async (t) => {
@@ -2498,6 +2511,23 @@ test("the orchestrator walkthrough presents one source question on each complete
 for (const [orchestratorProvider, askerProvider] of [
   ["claude", "claude"], ["codex", "codex"], ["claude", "codex"], ["codex", "claude"],
 ] as const) {
+  test(`cold history publishes a new owner question without another turn (${orchestratorProvider}/${askerProvider})`, async (t) => {
+    const f = await fixture(t);
+    f.agents.get("lead")!.provider = orchestratorProvider;
+    f.agents.get("reviewer")!.provider = askerProvider;
+    f.cli(f.repo, "with-owner", "work", "q-rate");
+    f.olderTimelineRows.set("lead", []);
+
+    await f.finishTurn("lead");
+    assert.deepEqual(f.olderTimelineReads, ["lead", "lead"]);
+    assert.equal(f.timelineRows.has("lead"), false);
+    const deadline = Date.now() + 3000;
+    while (!f.timelineRows.has("lead") && Date.now() < deadline) await delay(20);
+    assert.equal(f.timelineRows.get("lead")?.[0]?.id, f.target.repositoryKey + "/work/q-rate");
+    assert.equal(f.timelineRows.get("lead")?.length, 1);
+    assert.deepEqual(f.olderTimelineReads, ["lead", "lead", "lead", "lead"]);
+  });
+
   test(`walkthrough re-presents a question from older history (${orchestratorProvider}/${askerProvider})`, async (t) => {
     const f = await fixture(t);
     f.agents.get("parent")!.provider = orchestratorProvider;
@@ -2536,6 +2566,64 @@ for (const [orchestratorProvider, askerProvider] of [
     assert.deepEqual(f.messages.map(([recipient]) => recipient), ["reviewer"]);
     await present("after-answer");
     assert.equal((f.timelineRows.get("parent") ?? []).length, 2);
+  });
+}
+
+test("a cold history continuation serializes with a normal turn in the same chat", { timeout: 15_000 }, async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.olderTimelineRows.set("lead", []);
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const scanning = new Promise<void>((resolve) => { started = resolve; });
+  let tails = 0;
+  f.hooks.onTimelineRead = async (_id, direction) => {
+    if (direction === "tail" && ++tails === 2) {
+      started();
+      await blocked;
+    }
+  };
+  await f.finishTurn("lead");
+  await scanning;
+  const normal = f.finishTurn("lead", "new-turn");
+  release();
+  await normal;
+  assert.equal(f.timelineRows.get("lead")?.length, 1);
+  assert.deepEqual(f.olderTimelineReads, ["lead", "lead", "lead", "lead"]);
+  assert.equal(tails, 3);
+});
+
+for (const interruption of ["epoch change", "read error", "plugin unload", "chat close"] as const) {
+  test(`cold history continuation stops on ${interruption}`, { timeout: 15_000 }, async (t) => {
+    const f = await fixture(t);
+    f.cli(f.repo, "with-owner", "work", "q-rate");
+    f.olderTimelineRows.set("lead", []);
+    let started!: () => void;
+    const scanning = new Promise<void>((resolve) => { started = resolve; });
+    const warning = t.mock.method(console, "warn", () => {});
+    let reads = 0;
+    f.hooks.onTimelineRead = async () => {
+      if (++reads !== 4) return;
+      if (interruption === "epoch change") {
+        f.timelineEpochs.set("lead", "replaced");
+        f.olderTimelineRows.delete("lead");
+      }
+      if (interruption === "plugin unload") f.stopTimeline();
+      if (interruption === "chat close") await f.closeChat("lead");
+      started();
+      if (interruption === "read error") throw new Error("Timeline unavailable");
+    };
+    await f.finishTurn("lead");
+    await scanning;
+    await delay(150);
+    assert.equal(reads, 4);
+    assert.equal(f.timelineRows.has("lead"), false);
+    assert.equal(warning.mock.callCount(), interruption === "read error" ? 1 : 0);
+    if (interruption === "epoch change" || interruption === "read error") {
+      await f.finishTurn("lead", "retry");
+      assert.equal(f.timelineRows.get("lead")?.length, 1);
+    }
   });
 }
 

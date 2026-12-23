@@ -1,3 +1,7 @@
+# Unreleased
+
+- Finish checking long chat histories in the background so new Work Board questions appear inline without another agent turn.
+
 # 0.9.27
 
 - Keep the Work Board server copy up to date when a busy Mac misses a local change notification.
