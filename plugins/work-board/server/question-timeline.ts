@@ -116,6 +116,8 @@ export function registerQuestionTimeline(server: PluginServerContext) {
     history: History;
     controller: AbortController;
     turns: number;
+    turnSequence: number;
+    latestAutomatic: number;
     timer?: ReturnType<typeof setTimeout>;
   };
   const chats = new Map<string, Chat>();
@@ -171,10 +173,14 @@ export function registerQuestionTimeline(server: PluginServerContext) {
 
   const stopTurn = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     if (stopped || !agent.workspaceId || agent.background) return;
-    const chat = chats.get(agent.id) ?? { history: { seen: new Set<string>() }, controller: new AbortController(), turns: 0 };
+    const chat = chats.get(agent.id) ?? {
+      history: { seen: new Set<string>() }, controller: new AbortController(),
+      turns: 0, turnSequence: 0, latestAutomatic: 0,
+    };
     chats.delete(agent.id);
     chats.set(agent.id, chat);
     chat.turns++;
+    const sequence = ++chat.turnSequence;
     const { signal } = chat.controller;
     try {
       const { cwd, projectId } = await resolveScope(paseo, { kind: "workspace", workspaceId: agent.workspaceId });
@@ -203,6 +209,10 @@ export function registerQuestionTimeline(server: PluginServerContext) {
         }
       }
       await serialize(agent.id, chat, async () => {
+        // Scope and Board reads can finish out of order. An earlier turn
+        // cannot supersede the continuation selected by a later turn.
+        if (sequence < chat.latestAutomatic) return;
+        chat.latestAutomatic = sequence;
         clearContinuation(chat);
         const rows = timelineQuestions(board.items, board.repository_key, agent.id);
         const epoch = await publishQuestions(handle.timeline, rows, chat.history, "automatic", { signal });

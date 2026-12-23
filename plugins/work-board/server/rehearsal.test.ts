@@ -759,7 +759,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
   const deliveryMessageIds: (string | undefined)[] = [];
   const sendFailures = new Set<string>();
   const hooks = {
-    onRefresh: (_id: string) => {},
+    onRefresh: (_id: string): void | Promise<void> => {},
     onAgentList: () => {},
     onProjectList: () => {},
     onWorkspaceList: () => {},
@@ -812,7 +812,7 @@ async function fixture(t: TestContext, sendingEnabled = true, legacySend = "", r
         },
         address: { serverId: "fixture", agentId: id },
         refresh: async () => {
-          hooks.onRefresh(id);
+          await hooks.onRefresh(id);
           const agent = agents.get(id);
           if (!agent) return null;
           return {
@@ -2586,12 +2586,77 @@ test("a cold history continuation serializes with a normal turn in the same chat
   };
   await f.finishTurn("lead");
   await scanning;
+  let refreshed!: () => void;
+  const refreshing = new Promise<void>((resolve) => { refreshed = resolve; });
+  f.hooks.onRefresh = () => { refreshed(); };
   const normal = f.finishTurn("lead", "new-turn");
-  release();
+  try {
+    await refreshing;
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.equal(tails, 2, "the newer turn reached publication while the continuation held the queue");
+  } finally {
+    release();
+  }
   await normal;
   assert.equal(f.timelineRows.get("lead")?.length, 1);
   assert.deepEqual(f.olderTimelineReads, ["lead", "lead", "lead", "lead"]);
   assert.equal(tails, 3);
+});
+
+test("a cold history continuation survives an older turn with a stale snapshot", { timeout: 15_000 }, async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "add", "Other work", "--deliverable", "other", "--owner", "reviewer");
+  f.cli(f.repo, "ask", "other", "Other decision?", "--id", "q-other", "--by", "reviewer", "--with-owner");
+  f.olderTimelineRows.set("lead", []);
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const refreshing = new Promise<void>((resolve) => { started = resolve; });
+  let refreshes = 0;
+  f.hooks.onRefresh = async () => {
+    if (++refreshes !== 1) return;
+    started();
+    await blocked;
+  };
+  const older = f.finishTurn("lead", "older");
+  await refreshing;
+  try {
+    f.cli(f.repo, "with-owner", "work", "q-rate");
+    await f.finishTurn("lead", "newer");
+    assert.deepEqual(f.olderTimelineReads, ["lead", "lead"]);
+  } finally {
+    release();
+  }
+  await older;
+  const deadline = Date.now() + 3000;
+  while (!f.timelineRows.has("lead") && Date.now() < deadline) await delay(20);
+  assert.deepEqual(f.timelineRows.get("lead")?.map(({ id }) => id), [f.target.repositoryKey + "/work/q-rate"]);
+});
+
+test("a cold history continuation preserves an automatic placement on its oldest page", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.olderTimelineRows.set("lead", [{
+    type: "plugin", pluginId: "work-board", kind: "board-question", version: 1,
+    id: f.target.repositoryKey + "/work/q-rate",
+    data: { repositoryKey: f.target.repositoryKey, deliverable: "work", questionId: "q-rate" },
+  }]);
+  await f.finishTurn("lead");
+  const deadline = Date.now() + 3000;
+  while (f.olderTimelineReads.length < 4 && Date.now() < deadline) await delay(20);
+  assert.deepEqual(f.olderTimelineReads, ["lead", "lead", "lead", "lead"]);
+  assert.equal(f.timelineRows.has("lead"), false);
+});
+
+test("a cold history continuation skips a question withdrawn after the turn", async (t) => {
+  const f = await fixture(t);
+  f.cli(f.repo, "with-owner", "work", "q-rate");
+  f.olderTimelineRows.set("lead", []);
+  await f.finishTurn("lead");
+  f.cli(f.repo, "withdraw", "work", "q-rate", "--reason", "No longer needed");
+  await delay(500);
+  assert.deepEqual(f.olderTimelineReads, ["lead", "lead"]);
+  assert.equal(f.timelineRows.has("lead"), false);
 });
 
 for (const interruption of ["epoch change", "read error", "plugin unload", "chat close"] as const) {
