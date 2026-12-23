@@ -1,5 +1,6 @@
 # Unreleased
 
+- Keep the Work Board server copy up to date when a busy Mac misses a local change notification.
 - Show a fresh inline card when `/o` presents a Work Board question again. All copies show the recorded answer.
 - Refresh Work Board’s Next evidence when the current action or its timestamp changes, including checkpoint updates.
 
