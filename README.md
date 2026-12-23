@@ -1146,7 +1146,8 @@ Type `/o` in the project orchestrator's chat or choose **Walk me through open
 items** in Work Board. The orchestrator checks live state, fixes stale entries
 and walks through one owner item per turn. The filed Board question appears as
 an inline row in that chat when the turn ends. You can answer there or in Queue,
-ask a follow-up in chat, or skip the item. Say `continue` after answering a
+ask a follow-up in chat, or skip the item. Presenting the question again shows
+a new card, and an answer updates every copy. Say `continue` after answering a
 question filed by another agent. The orchestrator reads the recorded decision
 before it advances. Informational items use plain chat, and
 guided-setup consent stays in Queue. `/o <deliverable>` starts with that item.

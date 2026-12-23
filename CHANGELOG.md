@@ -2,6 +2,12 @@
 
 - Put the decision summary, choice consequences and supporting links in the inline Work Board walkthrough card. Keep `/o` chat replies short.
 
+# 0.9.27
+
+- Keep the Work Board server copy up to date when a busy Mac misses a local change notification.
+- Show a fresh inline card when `/o` presents a Work Board question again. All copies show the recorded answer.
+- Refresh Work Board’s Next evidence when the current action or its timestamp changes, including checkpoint updates.
+
 # 0.9.26
 
 - Route Work Board server Decisions to the asking agent with verified authority and source consent, and return advisory Input privately to the requester.
