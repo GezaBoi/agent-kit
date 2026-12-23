@@ -9,13 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
 
-class NotificationTests(unittest.TestCase):
+class NotificationTests(IsolatedTestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='agent-kit-notification-'); self.addCleanup(self.temp.cleanup)
         self.base=Path(self.temp.name); self.bin=self.base/'bin'; self.bin.mkdir()
@@ -54,6 +54,29 @@ else: raise SystemExit(2)
         data=json.loads(self.agents.read_text()); data.setdefault(key,{}).update(values); self.agents.write_text(json.dumps(data))
     def sends(self):
         return [row for row in map(json.loads,self.calls.read_text().splitlines()) if row[0]=='send'] if self.calls.exists() else []
+    def test_orphaned_fixture_respects_state_directory_precedence(self):
+        mod = self.module()
+        home = self.base/'shadow-home'
+        state = self.base/'xdg-state'
+        explicit = self.base/'explicit-heavy'
+        legacy = home/'.local/state/heavy'
+        with patch.dict(os.environ, HOME=str(home), AGENT_KIT_NOTIFY_PROBE_WINDOW='0'):
+            for state_home, heavy_home, expected in (
+                (str(state), '', state/'heavy'),
+                (str(state), str(explicit), explicit),
+                ('', '', legacy),
+            ):
+                with self.subTest(expected=expected), patch.dict(
+                    os.environ, XDG_STATE_HOME=state_home, HEAVY_STATE_DIR=heavy_home,
+                ):
+                    identifier = mod.register('heavy', 'fixture-unknown')
+                    self.assertFalse(mod.deliver(identifier, 'Fixture completion'))
+                    notice = expected/'notifications'/f'{identifier}.json'
+                    self.assertEqual(json.loads(notice.read_text())['state'], 'orphaned')
+                    if expected != legacy:
+                        self.assertFalse((legacy/'notifications'/notice.name).exists())
+        self.assertEqual(self.sends(), [])
+
     def test_parent_fallback_is_recorded_at_submit_and_used_after_archive(self):
         mod=self.module(); identifier=mod.register('heavy','target',log='job.log')
         self.change('target',Status='closed',Archived=True,ParentAgentId='some-new-owner')

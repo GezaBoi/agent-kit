@@ -13,12 +13,14 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import instructions_check, instructions_migration as migration
 
 
-class MigrationTest(unittest.TestCase):
+class MigrationTest(IsolatedTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

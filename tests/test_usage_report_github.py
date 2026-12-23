@@ -5,13 +5,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools.usage_report import merged_pr_counts
 
 
-class GitHubMergeCountTests(unittest.TestCase):
+class GitHubMergeCountTests(IsolatedTestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         root = Path(directory)

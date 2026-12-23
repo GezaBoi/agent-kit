@@ -2,14 +2,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import unittest
+from test_isolation import IsolatedTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_PYTHON = Path('/usr/bin/python3')
 ENTRY_POINTS = ('heavy', 'friction', 'checkpoint', 'pr-watch', 'run-quiet')
 
 
-class PythonGuardTests(unittest.TestCase):
+class PythonGuardTests(IsolatedTestCase):
     def setUp(self):
         if not SYSTEM_PYTHON.exists():
             self.skipTest('/usr/bin/python3 is unavailable')

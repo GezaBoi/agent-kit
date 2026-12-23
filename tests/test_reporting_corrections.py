@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,7 +20,7 @@ DAY = "2024-06-12"
 STAMP = DAY + "T12:00:00Z"
 
 
-class ReportingCorrectionsTests(unittest.TestCase):
+class ReportingCorrectionsTests(IsolatedTestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

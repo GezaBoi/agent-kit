@@ -17,7 +17,10 @@ import uuid
 
 
 def root():
-    return Path(os.environ.get('HEAVY_STATE_DIR') or Path.home()/'.local/state/heavy')/'notifications'
+    if override := os.environ.get('HEAVY_STATE_DIR'):
+        return Path(override)/'notifications'
+    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')
+    return state/'heavy'/'notifications'
 
 
 def agent_id(value):

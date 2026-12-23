@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 
 CLI = Path(__file__).resolve().parents[1] / 'agent-kit'
 HOST = 'owner@host.example.ts.net'
@@ -43,7 +43,7 @@ while True:
 """
 
 
-class ConnectTest(unittest.TestCase):
+class ConnectTest(IsolatedTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

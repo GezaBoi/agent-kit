@@ -2,14 +2,14 @@ import importlib.util
 from pathlib import Path
 import subprocess
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 spec = importlib.util.spec_from_file_location('kit_suites', Path(__file__).with_name('run.py'))
 suites = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(suites)
 
 
-class SuiteSelectionTests(unittest.TestCase):
+class SuiteSelectionTests(IsolatedTestCase):
     def test_selects_direct_tests_and_known_dependencies(self):
         available = {'test_gate.py', 'test_board.py', 'test_kit.py'}
         self.assertEqual(suites.affected({'tools/gate.py', 'tests/test_board.py'}, available),

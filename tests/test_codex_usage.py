@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tempfile
 import tracemalloc
-import unittest
+from test_isolation import IsolatedTestCase
 from itertools import chain
 from pathlib import Path
 from unittest.mock import patch
@@ -34,7 +34,7 @@ def snapshot(total, last=None, timestamp=TIMESTAMP, **payload):
                  info=dict(total_token_usage=usage(total), last_token_usage=usage(last)), **payload)
 
 
-class CodexUsageTests(unittest.TestCase):
+class CodexUsageTests(IsolatedTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

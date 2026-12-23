@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import types
 import unittest
+
+from test_isolation import IsolatedTestCase
 import zipfile
 from unittest.mock import patch
 import tomllib
@@ -35,7 +37,7 @@ from tools.merge_train_cli import (
 )
 
 
-class MergeTrainCliTests(unittest.TestCase):
+class MergeTrainCliTests(IsolatedTestCase):
     def fake_program(self, directory, name, content):
         path = Path(directory) / name
         path.write_text('#!/bin/sh\n' + content)

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
@@ -117,7 +117,7 @@ print(json.dumps(result))
 '''
 
 
-class EfficiencySetupTests(unittest.TestCase):
+class EfficiencySetupTests(IsolatedTestCase):
     def setUp(self):
         launcher = Path('/example/.local/bin/agent-kit')
         self.enterContext(patch.object(setup_efficiency.command_link, 'installed_launcher', return_value=launcher))
@@ -283,7 +283,7 @@ class EfficiencySetupTests(unittest.TestCase):
             self.assertIn('providers', json.loads(source.read_text()))
 
 
-class WeeklyIntegrationTests(unittest.TestCase):
+class WeeklyIntegrationTests(IsolatedTestCase):
     sunday = dt.datetime(2026, 12, 13, 21, 40, tzinfo=dt.timezone.utc)
     completed_week_end = dt.date(2026, 12, 6)
 

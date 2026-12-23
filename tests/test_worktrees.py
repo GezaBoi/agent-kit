@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 
+from test_isolation import IsolatedTestCase
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -21,7 +23,7 @@ def git(cwd, *args, env=None):
     return result.stdout.strip()
 
 
-class WorktreeTests(unittest.TestCase):
+class WorktreeTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='agent-kit-worktrees-')
         self.addCleanup(temp.cleanup)

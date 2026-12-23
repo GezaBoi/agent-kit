@@ -12,6 +12,8 @@ import sys
 import tempfile
 import tomllib
 import unittest
+
+from test_isolation import IsolatedTestCase
 from durable_fixtures import durable_fixture
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -120,7 +122,7 @@ if result is not None:
 """
 
 
-class SetupTests(unittest.TestCase):
+class SetupTests(IsolatedTestCase):
     @classmethod
     def setUpClass(cls):
         scratch = tempfile.TemporaryDirectory()

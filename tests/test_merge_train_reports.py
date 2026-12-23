@@ -2,6 +2,8 @@
 import io
 import json
 import unittest
+
+from test_isolation import IsolatedTestCase
 import zipfile
 
 from tools.merge_train_reports import EVENTS, WORKFLOW_PATH, attest_report, trusted_run
@@ -65,7 +67,7 @@ def fixture(event='schedule'):
     return [payload, workflow, run, artifacts, calls, read_json, read_bytes, lambda: data]
 
 
-class AttestReportTests(unittest.TestCase):
+class AttestReportTests(IsolatedTestCase):
     def invoke(self, values, *, number=23, head=HEAD, reason=REASON):
         return attest_report(
             repository=REPOSITORY, default_branch=DEFAULT_BRANCH, number=number,

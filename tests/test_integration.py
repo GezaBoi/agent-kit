@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from board_schema_validation import InvalidValue, Validator
@@ -23,7 +23,7 @@ URL = f'https://github.com/{NAME}.git'
 GIT = shutil.which('git')
 
 
-class IntegrationSchemaTests(unittest.TestCase):
+class IntegrationSchemaTests(IsolatedTestCase):
     def test_integration_overlay_schema(self):
         overlay = json.loads((ROOT/'core/overlay.schema.json').read_text())
         validator = Validator({'$defs': {'Integration': overlay['properties']['integration']}})
@@ -39,7 +39,7 @@ class IntegrationSchemaTests(unittest.TestCase):
                 validator.validate(invalid, 'Integration')
 
 
-class IntegrationTests(unittest.TestCase):
+class IntegrationTests(IsolatedTestCase):
     def setUp(self):
         fixture = tempfile.TemporaryDirectory(prefix='integration-test-')
         self.addCleanup(fixture.cleanup)

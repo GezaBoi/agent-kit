@@ -6,14 +6,14 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 
 from tools.machine import gate_steps
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class GateTests(unittest.TestCase):
+class GateTests(IsolatedTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='gate-test-')
         self.addCleanup(temporary.cleanup)

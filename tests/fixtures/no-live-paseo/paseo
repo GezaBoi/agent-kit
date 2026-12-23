@@ -1,0 +1,5 @@
+#!/bin/sh
+# A missing fixture is a test failure even when the caller ignores the exit code.
+printf 'Unexpected Paseo CLI call in a test. Install a fixture stub.\n' >&2
+[ -z "${TEST_PASEO_VIOLATION:-}" ] || : > "$TEST_PASEO_VIOLATION"
+exit 97

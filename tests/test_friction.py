@@ -11,14 +11,14 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import friction_store, weekly_usage
 
 ROOT = Path(__file__).resolve().parents[1]
 
-class FrictionTests(unittest.TestCase):
+class FrictionTests(IsolatedTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='agent-kit-friction-')
         self.addCleanup(self.temp.cleanup)

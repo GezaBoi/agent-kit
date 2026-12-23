@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 PASEO = r'''
@@ -73,7 +73,7 @@ else:
 '''
 
 
-class SetupOrchestratorTests(unittest.TestCase):
+class SetupOrchestratorTests(IsolatedTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

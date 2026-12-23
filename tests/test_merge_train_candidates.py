@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 from tools.merge_train_candidates import (
     describe_candidate, failure_marker, held, is_single_lane, required_checks_pass,
@@ -16,7 +16,7 @@ PR = {'number': 7, 'state': 'open', 'draft': False, 'user': {'login': 'Contribut
       'created_at': '2026-01-02T03:04:05Z', 'labels': [{'name': 'merge-train:urgent'}]}
 
 
-class MergeTrainCandidateTests(unittest.TestCase):
+class MergeTrainCandidateTests(IsolatedTestCase):
     def describe(self, pr=PR, prefixes=(), authors=()):
         return describe_candidate(pr, base_branch='main', branch_prefixes=prefixes, authors=authors,
                                   urgent_label='merge-train:urgent', single_lane_label=None)

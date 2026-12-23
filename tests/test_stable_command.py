@@ -5,14 +5,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ('heavy', 'friction', 'checkpoint', 'pr-watch', 'run-quiet')
 
 
-class StableCommandTests(unittest.TestCase):
+class StableCommandTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='agent-kit-command-')
         self.addCleanup(temp.cleanup)

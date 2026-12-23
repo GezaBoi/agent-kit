@@ -2,7 +2,7 @@
 from datetime import timezone
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 from tools.merge_train_approval import parse_utc, pinned_approvers, approval_allowed
 
@@ -16,7 +16,7 @@ def review(login, state, sequence, commit=HEAD):
             'submitted_at': f'2026-01-02T03:04:{sequence:02d}Z', 'id': sequence}
 
 
-class MergeTrainApprovalTests(unittest.TestCase):
+class MergeTrainApprovalTests(IsolatedTestCase):
     def approvers(self, *reviews):
         return pinned_approvers(reviews, head=HEAD, author='Author',
                                 allowed={'REVIEWER', 'second', 'author'})

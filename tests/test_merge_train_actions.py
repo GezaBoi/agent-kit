@@ -6,7 +6,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-import unittest
+from test_isolation import IsolatedTestCase
 
 import generate
 from tools.merge_train_actions import GitHub, TrainError, gate_status, read_proposal, repository
@@ -23,7 +23,7 @@ ENABLED = {
 }
 
 
-class MergeTrainSchemaTests(unittest.TestCase):
+class MergeTrainSchemaTests(IsolatedTestCase):
     def test_typed_defaults_and_explicit_enabled_settings(self):
         defaults = validate_merge_train({})
         self.assertEqual((defaults.enabled, defaults.min_batch, defaults.max_wait_hours,
@@ -54,7 +54,7 @@ class MergeTrainSchemaTests(unittest.TestCase):
             generate.validate_overlay({**example, 'merge_train': {'enabled': True}})
 
 
-class MergeTrainWorkflowTests(unittest.TestCase):
+class MergeTrainWorkflowTests(IsolatedTestCase):
     def test_proposal_validation_bounds_cross_job_output(self):
         proposal = {**IDENTITY, 'base_sha': BASE, 'selected': [{'number': 7, 'head_sha': HEAD}],
                     'green_tip': TIP, 'green_count': 1, 'culprit': None, 'culprit_reason': None,

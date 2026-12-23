@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 
 RUNNER = Path(__file__).resolve().parents[1] / "sync.py"
@@ -29,7 +29,7 @@ def claude_call(index, *, context=10, cached=0, written=0, output=1, **fields):
             cache_creation_input_tokens=written, output_tokens=output), **fields))
 
 
-class ReportingAttributionTests(unittest.TestCase):
+class ReportingAttributionTests(IsolatedTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

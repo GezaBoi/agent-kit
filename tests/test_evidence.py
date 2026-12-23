@@ -8,13 +8,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_worktrees as wt
-import unittest
+from test_isolation import IsolatedTestCase
 from tools.machine import evidence_directory
 from tools import evacuate as ev
 from tools import evidence
 
 
-class EvidenceTests(unittest.TestCase):
+class EvidenceTests(IsolatedTestCase):
     setUp = wt.WorktreeTests.setUp
     binary = wt.WorktreeTests.binary
     worktree = wt.WorktreeTests.worktree

@@ -5,7 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from contextlib import closing
 
 from tools.weekly_usage import summary
@@ -22,7 +22,7 @@ def strict_json(data):
     return json.loads(data, parse_constant=invalid)
 
 
-class ReportingPricingTests(unittest.TestCase):
+class ReportingPricingTests(IsolatedTestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

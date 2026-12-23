@@ -8,6 +8,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 TOOL=Path(__file__).resolve().parents[1]/'tools/pr-watch'
@@ -15,7 +17,7 @@ loader=importlib.machinery.SourceFileLoader('pr_watch',str(TOOL))
 spec=importlib.util.spec_from_loader(loader.name,loader); watch=importlib.util.module_from_spec(spec); loader.exec_module(watch)
 PASS={'name':'CI','bucket':'pass'}; PENDING={'name':'E2E','bucket':'pending'}
 
-class WatchTests(unittest.TestCase):
+class WatchTests(IsolatedTestCase):
     def invoke(self,checks,extra=()):
         clock=[0]; sleeps=[]; calls=[]; responses=iter(checks); latest=[None]
         def fake_json(args):
@@ -70,7 +72,7 @@ HEAD='b'*40
 EVIDENCE={'version':1,'eligible':True,'carried_from':OLD,
           'original_review_provenance':{'reviewedHeadSha':OLD,'source':'review'},'reason':None}
 
-class PolicyTests(unittest.TestCase):
+class PolicyTests(IsolatedTestCase):
     def verify(self, code=0, output=None):
         proc=SimpleNamespace(returncode=code,stdout=json.dumps(EVIDENCE) if output is None else output)
         with patch.object(policy.subprocess,'run',return_value=proc) as run:
@@ -99,7 +101,7 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(table=table), self.assertRaises(ValueError): machine.pr_watch({'pr_watch':table})
         self.assertEqual(machine.pr_watch({}),{'codex_request':'off'})
 
-class RequestTests(unittest.TestCase):
+class RequestTests(IsolatedTestCase):
     def invoke(self, reviewed=False, changed=True, draft=False, no_post=False, carried=False, rerun=False):
         comments=[]; posts=[]
         def history(repo,pr): return ([("2026",OLD)] if reviewed else [],reviewed,comments)
@@ -128,7 +130,7 @@ class RequestTests(unittest.TestCase):
         note,posts=self.invoke(no_post=True); self.assertIn('Would post',note); self.assertEqual(posts,[])
     def test_carried(self): self.assertEqual(self.invoke(reviewed=True,carried=True),(None,[]))
 
-class CarryWatchTests(unittest.TestCase):
+class CarryWatchTests(IsolatedTestCase):
     def invoke(self, findings=(), thread=False, marker=None, config=None):
         opts=watch.parser().parse_args(['--repo','owner/repo','--pr','7','--notify','agent',
                                       '--review-wait','0s','--no-post','--dry-run'])
@@ -167,7 +169,7 @@ class CarryWatchTests(unittest.TestCase):
         self.assertIn('Review carry-over declined: current blockers unavailable', notes)
         request.assert_called_once_with('/repo', 'owner/repo', 7, HEAD, False, True)
 
-class GitComparisonTests(unittest.TestCase):
+class GitComparisonTests(IsolatedTestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -262,14 +264,14 @@ class GitComparisonTests(unittest.TestCase):
         self.git('config','remote.origin.url',str(self.remote.parent/'missing'/'owner/repo'))
         with self.assertRaises(subprocess.CalledProcessError): self.changed()
 
-class VerifierExecutableTests(unittest.TestCase):
+class VerifierExecutableTests(IsolatedTestCase):
     def test_external_verifier_contract(self):
         with tempfile.TemporaryDirectory() as directory:
             script=Path(directory)/'verify.py'
             script.write_text('import json,sys\nassert sys.argv[1:]=='+repr(['--repository','owner/repo','--pr','7','--head',HEAD,'--reviewed-source',OLD])+'\nprint('+repr(json.dumps(EVIDENCE))+')\n')
             self.assertEqual(policy.verify([sys.executable,str(script)],directory,'owner/repo',7,HEAD,OLD),(EVIDENCE,None))
 
-class FakeCommandTests(unittest.TestCase):
+class FakeCommandTests(IsolatedTestCase):
     def test_fake_gh_and_verifier_end_to_end(self):
         import os
         with tempfile.TemporaryDirectory() as directory:
@@ -368,7 +370,7 @@ class TimeoutAndDiscoveryTests(WatchTests):
             with paths[0].open('a') as handle:
                 policy.fcntl.flock(handle,policy.fcntl.LOCK_EX | policy.fcntl.LOCK_NB)
 
-class DiffSignatureTests(unittest.TestCase):
+class DiffSignatureTests(IsolatedTestCase):
     def test_offsets_and_base_blob_ids_ignored_but_all_whitespace_preserved(self):
         before=b'diff --git a/x b/x\nindex 111..222 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@ label\n-old\n+print("a b") \r\n'
         moved=before.replace(b'111..222',b'333..444').replace(b'@@ -1 +1 @@ label',b'@@ -10 +40 @@ other')
@@ -377,7 +379,7 @@ class DiffSignatureTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertNotEqual(policy.patch_signature(before),policy.patch_signature(before.replace(old,new)))
 
-class FailFastAndPhaseTests(unittest.TestCase):
+class FailFastAndPhaseTests(IsolatedTestCase):
     def invoke(self, checks, extra=(), overlay=None, reviews=None, interim_error=None, heads=None):
         opts=watch.parser().parse_args(['--repo','owner/repo','--pr','7','--notify','agent',
                                       '--timeout','10m','--review-wait','10m',*extra])
@@ -510,7 +512,7 @@ class FailFastAndPhaseTests(unittest.TestCase):
             with patch.object(watch.subprocess,'run',return_value=SimpleNamespace(returncode=code,stdout=json.dumps([PENDING]),stderr='')):
                 self.assertEqual(watch.json_cmd(['gh','pr','checks','7']),[PENDING])
 
-class InterimRecordTests(unittest.TestCase):
+class InterimRecordTests(IsolatedTestCase):
     def test_interim_routes_without_consuming_final_delivery(self):
         import os
         notify=watch.notifications
@@ -540,7 +542,7 @@ class InterimRecordTests(unittest.TestCase):
                     self.assertEqual(notify.status(probe=False),{'pending':[],'orphaned':[]})
 
 
-class FailureExcerptTests(unittest.TestCase):
+class FailureExcerptTests(IsolatedTestCase):
     def fixture(self, name):
         return (TOOL.parents[1]/'tests/fixtures/pr-watch'/f'{name}.log').read_text()
 

@@ -5,13 +5,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 PARENT = 'paseo.parent-agent-id'
 
 
-class AgentTests(unittest.TestCase):
+class AgentTests(IsolatedTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='agent-kit-agents-')
         self.addCleanup(self.temp.cleanup)

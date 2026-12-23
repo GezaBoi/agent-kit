@@ -10,12 +10,14 @@ import tempfile
 import time
 import unittest
 
+from test_isolation import IsolatedTestCase
+
 SOURCE = Path(__file__).resolve().parents[1]
 BEGIN = '<!-- agent-kit:begin -->'
 END = '<!-- agent-kit:end -->'
 
 
-class InstructionsProposalsTest(unittest.TestCase):
+class InstructionsProposalsTest(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='instruction-proposals-')
         self.addCleanup(temp.cleanup)

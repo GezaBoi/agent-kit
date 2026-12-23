@@ -14,6 +14,8 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from test_pr_watch import watch
@@ -77,7 +79,7 @@ else:
 '''
 
 
-class EventWatchTests(unittest.TestCase):
+class EventWatchTests(IsolatedTestCase):
     def setup_fixture(self, directory, caller, provider, connector):
         root = Path(directory)
         for name, body in [('gh', FAKE_GH), ('paseo', FAKE_PASEO)]:
@@ -418,7 +420,7 @@ class EventWatchTests(unittest.TestCase):
                 self.assertEqual(len(self.finished(env, identifier)['events']), 3)
 
 
-class IdlePollingTests(unittest.TestCase):
+class IdlePollingTests(IsolatedTestCase):
     base = 'repos/owner/repo/actions/workflows'
     head = {'headRefOid': HEAD, 'state': 'OPEN'}
     empty = {'total_count': 0, 'workflow_runs': []}

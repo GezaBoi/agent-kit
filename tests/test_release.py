@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 import unicodedata
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from durable_fixtures import durable_fixture
@@ -29,7 +29,7 @@ TAG = 'v0.9.3'
 SECRET = 'fixture-credential-never-echo'
 
 
-class ReleaseTests(unittest.TestCase):
+class ReleaseTests(IsolatedTestCase):
     def setUp(self):
         # This fixture enrolls repositories as ordinary durable checkouts.
         temp = durable_fixture('agent-kit-release-test-')
@@ -2169,7 +2169,7 @@ exec {real_git} "$@"
         self.assertEqual(self.registry()[common]['repo'], str(repo))
 
 
-class ReleaseGateTests(unittest.TestCase):
+class ReleaseGateTests(IsolatedTestCase):
     def test_timeout_setting_defaults_and_bounds(self):
         from tools import release_gate
 

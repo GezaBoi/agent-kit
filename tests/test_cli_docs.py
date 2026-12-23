@@ -1,5 +1,5 @@
 import sys
-import unittest
+from test_isolation import IsolatedTestCase
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -7,7 +7,7 @@ sys.path.insert(0, str(ROOT))
 from tools.check_cli_docs import check_docs, checker, examples
 
 
-class CliDocsTests(unittest.TestCase):
+class CliDocsTests(IsolatedTestCase):
     def test_checked_in_examples(self):
         errors = check_docs(ROOT)
         self.assertFalse(errors, '\n'.join(errors))

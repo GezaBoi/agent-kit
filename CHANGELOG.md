@@ -1,3 +1,7 @@
+# Unreleased
+
+- Isolate Python and Work Board tests from the live Paseo daemon. Completion notices honor `XDG_STATE_HOME` when `HEAVY_STATE_DIR` is unset.
+
 # 0.9.27
 
 - Keep the Work Board server copy up to date when a busy Mac misses a local change notification.

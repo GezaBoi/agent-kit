@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,7 +13,7 @@ from tools.machine import private_overlay_path
 from tools.versions import compatibility_warnings, paseo_compatibility, project_versions, relation
 
 
-class VersionsTests(unittest.TestCase):
+class VersionsTests(IsolatedTestCase):
     def test_relation(self):
         for version, expected in (
             ('0.19.9', 'older'),
