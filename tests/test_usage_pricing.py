@@ -1,9 +1,9 @@
-import unittest
+from test_isolation import IsolatedTestCase
 
 from tools.usage_pricing import price_call
 
 
-class UsagePricingTests(unittest.TestCase):
+class UsagePricingTests(IsolatedTestCase):
     def test_unlisted_model_uses_provider_and_model_rates_per_component(self):
         rates = {
             "example-model": {"inputPerToken": 1.0, "outputPerToken": 2.0},

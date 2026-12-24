@@ -2,7 +2,10 @@ import unittest, json, os, shutil, sys
 from test_kit import KitTests as _Fixture, run, ROOT, generate
 from tools import machine
 
-class PrSizeTests(unittest.TestCase):
+from test_isolation import IsolatedTestCase
+
+
+class PrSizeTests(IsolatedTestCase):
     setUp = _Fixture.setUp
     def test_validation(self):
         self.assertEqual(machine.pr_size({})['target'],400)

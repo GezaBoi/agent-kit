@@ -13,7 +13,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import board, preview, preview_live
@@ -121,7 +121,7 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
-class PreviewTest(unittest.TestCase):
+class PreviewTest(IsolatedTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -819,7 +819,7 @@ class PreviewTest(unittest.TestCase):
 
 
 
-class PreviewProbeTest(unittest.TestCase):
+class PreviewProbeTest(IsolatedTestCase):
     def test_missing_tailscale(self):
         with patch.object(preview.shutil, 'which', return_value=None):
             self.assertIn('not installed', preview.detect().reason)

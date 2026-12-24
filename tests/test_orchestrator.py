@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest import mock
 
 from tools import orchestrator
@@ -27,7 +29,7 @@ owner = "example"
 '''
 
 
-class OrchestratorTests(unittest.TestCase):
+class OrchestratorTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='agent-kit-orchestrator-')
         self.addCleanup(temp.cleanup)

@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import design_check
@@ -13,7 +13,7 @@ from tools import design_check
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class DesignCheckTests(unittest.TestCase):
+class DesignCheckTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

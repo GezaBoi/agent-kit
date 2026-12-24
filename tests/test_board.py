@@ -11,13 +11,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
+from test_isolation import IsolatedTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT/'agent-kit'
 
 
-class BoardTest(unittest.TestCase):
+class BoardTest(IsolatedTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='board-tests-')
         self.addCleanup(temporary.cleanup)
@@ -165,8 +165,10 @@ esac
     def test_heavy_attaches_failed_job_to_the_item_before_notification(self):
         self.board('add', 'Verify the guide', '--deliverable', 'work')
         env = {**self.env, 'HEAVY_SCHEDULER': '', 'HEAVY_LOG_DIR': str(self.base/'heavy-logs'),
-               'HEAVY_STATE_DIR': str(self.base/'heavy-state'), 'BOARD_TEST_HEAVY': '1',
+               'HOME': str(self.base/'shadow-home'), 'BOARD_TEST_HEAVY': '1',
+               'PASEO_HOST': '',
                'AGENT_KIT_NOTIFY_PROBE_WINDOW': '0', 'AGENT_KIT_NOTIFY_RESUME_WAIT': '0'}
+        env.pop('HEAVY_STATE_DIR', None)
         release = self.base/'finish-job'
         command = '''from pathlib import Path
 import sys
@@ -195,6 +197,11 @@ raise SystemExit(4)
         finally:
             release.touch()
         self.wait_for_sends(1)
+        shadow_scan = Path(env['HOME'])/'.local/state/heavy/notifications'
+        self.assertFalse((shadow_scan/f'{identifier}.json').exists(),
+                         'fixture completion escaped to the default fleet-watch scan path')
+        isolated_notice = self.state/'heavy/notifications'/f'{identifier}.json'
+        self.assertEqual(json.loads(isolated_notice.read_text())['target'], 'lead-full')
         stored = next(job for job in self.board('show', 'work')['item']['jobs'] if job.get('notification_id') == identifier)
         self.assertEqual(stored['notification_id'], identifier)
         self.assertEqual(stored['label'], 'Documentation tests')

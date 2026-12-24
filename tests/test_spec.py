@@ -1,10 +1,11 @@
 import json, sys, os
 from unittest.mock import patch
 from test_kit import KitTests as _Fixture, run, ROOT, generate
+from test_isolation import IsolatedTestCase
 from tools import machine
 
 
-class SpecTests(__import__('unittest').TestCase):
+class SpecTests(IsolatedTestCase):
     setUpClass = _Fixture.setUpClass
     tearDownClass = _Fixture.tearDownClass
     setUp = _Fixture.setUp

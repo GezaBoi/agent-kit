@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 import subprocess
 import tomllib
-import unittest
+from test_isolation import IsolatedTestCase
 from durable_fixtures import durable_fixture
 
 
@@ -46,7 +46,7 @@ class InstructionsFixture:
         return result
 
 
-class InstructionsTests(InstructionsFixture, unittest.TestCase):
+class InstructionsTests(InstructionsFixture, IsolatedTestCase):
     def test_init_creates_reusable_root_and_adapter_at_git_root(self):
         cwd = self.repo / 'src'
         cwd.mkdir()

@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+from test_isolation import IsolatedTestCase
+
 from tools import context_audit as audit
 
 
@@ -84,7 +86,7 @@ def write_transcript(home, provider, models, *, claude_blocks=False, codex_dupli
     return path
 
 
-class ContextAuditTests(unittest.TestCase):
+class ContextAuditTests(IsolatedTestCase):
     def run_audit(self, rates, *, claude_blocks=False, codex_duplicates=False,
                   codex_session=None, **sessions):
         with tempfile.TemporaryDirectory() as name:

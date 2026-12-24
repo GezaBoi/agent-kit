@@ -2,6 +2,8 @@ import datetime as dt
 import json
 import tempfile
 import unittest
+
+from test_isolation import IsolatedTestCase
 from pathlib import Path
 
 from tools import codex_usage
@@ -23,7 +25,7 @@ def row(**overrides):
                      ts=STAMP, model=MODEL, tok=COUNTS), **overrides)
 
 
-class CodexCacheTests(unittest.TestCase):
+class CodexCacheTests(IsolatedTestCase):
     def assert_reconciled(self, native, cached, expected):
         self.assertEqual(codex_usage.reconcile_cache(native, cached), expected)
 

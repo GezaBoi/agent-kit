@@ -5,14 +5,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 
 
 RUNNER = Path(__file__).resolve().parents[1] / "sync.py"
 TIMESTAMP = "2024-06-12T12:00:00Z"
 
 
-class ReportingPrivacyTests(unittest.TestCase):
+class ReportingPrivacyTests(IsolatedTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

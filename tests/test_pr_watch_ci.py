@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from test_pr_watch import watch
@@ -85,7 +85,7 @@ def poll(checks, replacement=REPLACEMENT, cancelled=CANCELLED):
     return {'checks': checks, 'runs': [replacement, cancelled]}
 
 
-class SupersededWorkflowTests(unittest.TestCase):
+class SupersededWorkflowTests(IsolatedTestCase):
     def invoke(self, polls, *, required=False):
         args = ['--repo', REPO, '--pr', str(CASE['pr']), '--notify', 'agent',
                 '--dry-run', '--no-post', '--review-wait', '0s', '--timeout', '4m']

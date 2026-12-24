@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "rehearse": "node --import tsx --test --test-reporter=dot server/*.test.ts"
+    "rehearse": "node server/rehearse.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.0",

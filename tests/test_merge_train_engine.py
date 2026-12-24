@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools.merge_train_engine import (
@@ -32,7 +32,7 @@ def numbers(batch):
     return tuple(entry.number for entry in batch)
 
 
-class SelectionTests(unittest.TestCase):
+class SelectionTests(IsolatedTestCase):
     def test_age_threshold_and_number_tie_break(self):
         young = [candidate(3, hours=23), candidate(1, hours=23)]
         self.assertEqual(select_batch(young, now=NOW), ())
@@ -126,7 +126,7 @@ class FakeChecks:
         return 0 <= length <= self.green_through
 
 
-class ScanTests(unittest.TestCase):
+class ScanTests(IsolatedTestCase):
     def setUp(self):
         self.batch = tuple(candidate(number) for number in range(1, 17))
 
@@ -252,7 +252,7 @@ class ScanTests(unittest.TestCase):
             scan_batch(BASE, self.batch, git=FakeGit(), check=lambda tip: None)
 
 
-class PublicationTests(unittest.TestCase):
+class PublicationTests(IsolatedTestCase):
     def setUp(self):
         self.git = FakeGit()
         self.batch = tuple(candidate(number) for number in range(1, 5))
@@ -308,7 +308,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.git.base, BASE)
 
 
-class BareGitTests(unittest.TestCase):
+class BareGitTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

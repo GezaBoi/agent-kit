@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 from types import SimpleNamespace
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from test_pr_watch import HEAD, PASS, PENDING, watch
@@ -160,7 +160,7 @@ def callback_replay(fixture, provider, connector, *, unavailable_threads=False, 
     return measure(actions, {**pr, **urgent}, 0, len(sends) + len(urgent))
 
 
-class NotifyReplayTest(unittest.TestCase):
+class NotifyReplayTest(IsolatedTestCase):
     def test_closed_and_merged_pr_stop_without_other_polls(self):
         fixture = {'poll_seconds': 60, 'pr_changes': {'ci': 300, 'reviews': 360, 'threads': 380},
                    'urgent_statuses': {}}

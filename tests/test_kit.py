@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from test_isolation import IsolatedTestCase
 from urllib.parse import unquote
 from durable_fixtures import durable_fixture
 
@@ -24,7 +26,7 @@ def run(*args, cwd=None, env=None, ok=True, input=None):
     if ok and p.returncode: raise AssertionError(f'{args}: {p.stdout}\n{p.stderr}')
     return p
 
-class KitTests(unittest.TestCase):
+class KitTests(IsolatedTestCase):
     @classmethod
     def setUpClass(cls):
         cls.release=tempfile.TemporaryDirectory(prefix='agent-kit-test-release-')

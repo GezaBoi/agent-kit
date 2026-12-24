@@ -3,13 +3,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class RunQuietTests(unittest.TestCase):
+class RunQuietTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='agent-kit-quiet-test-')
         self.addCleanup(temp.cleanup)

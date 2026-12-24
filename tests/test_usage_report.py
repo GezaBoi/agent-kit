@@ -5,6 +5,8 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+
+from test_isolation import IsolatedTestCase
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ from unittest.mock import patch
 from tools import quota_log, usage_report
 
 
-class UsageReportTest(unittest.TestCase):
+class UsageReportTest(IsolatedTestCase):
     def test_direct_codex_formats_and_replayed_history(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

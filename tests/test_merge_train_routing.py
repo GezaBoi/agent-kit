@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import merge_train_routing as routing
@@ -105,7 +107,7 @@ def comment(head=HEAD, reason='test-failure', run=RUN, attempt=ATTEMPT, number=N
             'body': f'Untrusted comment prose.\n{marker}'}
 
 
-class RoutingTest(unittest.TestCase):
+class RoutingTest(IsolatedTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='merge-train-routing-')
         self.addCleanup(temporary.cleanup)

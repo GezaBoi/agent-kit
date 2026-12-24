@@ -1,0 +1,8 @@
+#!/bin/sh
+# A version probe has no daemon target. Model an absent CLI and let tests with
+# version requirements supply their own stub.
+if [ "$#" = 1 ] && [ "$1" = --version ]; then exit 127; fi
+# A missing fixture is a test failure even when the caller ignores the exit code.
+printf 'Unexpected Paseo CLI call in a test. Install a fixture stub.\n' >&2
+[ -z "${TEST_PASEO_VIOLATION:-}" ] || : > "$TEST_PASEO_VIOLATION"
+exit 97

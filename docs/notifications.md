@@ -68,15 +68,18 @@ orchestrator fallback for root agents or when ancestry cannot be inspected.
 A leading `paseo:` is stripped from target and fallback IDs, including legacy
 records when they are read; status normalizes only its in-memory view.
 
-Records are private JSON files under `$HEAVY_STATE_DIR/notifications` (default
-`~/.local/state/heavy/notifications`), alongside scheduler state. They retain
+Records are private JSON files under `$HEAVY_STATE_DIR/notifications` when
+`HEAVY_STATE_DIR` is set and nonempty. Otherwise they use
+`$XDG_STATE_HOME/heavy/notifications`, with `~/.local/state/heavy/notifications`
+as the default when `XDG_STATE_HOME` is unset or empty. They retain
 worker PID, log path, report, recipient, each send attempt, routing and reason.
 Writes are locked and atomically replaced. `heavy status` lists pending and
 orphaned notifications, including dead workers. A warning on stderr lists the
 orphan count and each recent id, target, age and reason; orphans aged 72 hours
 or more are summarized in one line with a dismissal hint. JSON stdout still
 contains every undismissed orphan. Status never changes saved records. Raw scheduler
-status includes the same records without probing Paseo; portable heavy additionally checks recipients.
+status includes records in its configured state directory without probing Paseo.
+Portable heavy additionally checks recipients.
 
 Before delivery the notifier inspects the target through `paseo inspect --json`.
 Probe errors (CLI failure, timeout or invalid JSON) retry with exponential backoff

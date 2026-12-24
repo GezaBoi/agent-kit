@@ -3,7 +3,7 @@ import io
 import json
 import sqlite3
 import tempfile
-import unittest
+from test_isolation import IsolatedTestCase
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 
@@ -18,7 +18,7 @@ def assistant(tokens, **fields):
     return json.dumps({"role": "assistant", "tokens": tokens, **fields})
 
 
-class OpenCodeUsageTest(unittest.TestCase):
+class OpenCodeUsageTest(IsolatedTestCase):
     def read_messages(self, messages, *, legacy_session=False):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "opencode.db"

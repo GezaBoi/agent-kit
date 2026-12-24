@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 
+from test_isolation import IsolatedTestCase
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -21,7 +23,7 @@ def git(cwd, *args, env=None):
     return result.stdout.strip()
 
 
-class WorktreeTests(unittest.TestCase):
+class WorktreeTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='agent-kit-worktrees-')
         self.addCleanup(temp.cleanup)
@@ -556,7 +558,8 @@ os.execv({real_git!r}, [{real_git!r}]+args)
         (tree/'logs/run.log').write_text('only copy')
         for path in (tree, self.repo):
             (path/'.env.local').write_text('matching fixture')
-        self.assertEqual(self.rows()[tree.name]['verdict'], 'auto')
+        row = self.rows()[tree.name]
+        self.assertEqual(row['verdict'], 'auto', row['reasons'])
         for flags in (('--auto-only',), ('--archive', '--dry-run')):
             row = self.rows(*flags)[tree.name]
             self.assertEqual(row['verdict'], 'review')

@@ -7,6 +7,8 @@ import tempfile
 import tracemalloc
 from types import SimpleNamespace
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest.mock import Mock, patch
 
 from tools import context_audit, usage_report
@@ -33,7 +35,7 @@ def cached(key, output, *, timestamp=STAMP, provider="claude-code", breakdown=No
     }
 
 
-class ClaudeReconciliationTests(unittest.TestCase):
+class ClaudeReconciliationTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

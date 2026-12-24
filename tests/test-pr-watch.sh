@@ -30,7 +30,19 @@ case "$1" in
 esac
 SH
 chmod +x "$TMP/bin/gh" "$TMP/bin/paseo"
+# Keep project discovery and notifier state inside the fixture, even when the
+# release gate invokes this script from a registered worktree.
+cd "$TMP"
+mkdir "$TMP/home"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_CEILING_DIRECTORIES="$(pwd -P)"
+unset PASEO_HOST PASEO_SERVER_URL PASEO_AGENT_ID PASEO_WORKSPACE_ID PASEO_DAEMON_PASSWORD
+export HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg-config"
+export XDG_DATA_HOME="$TMP/xdg-data" XDG_STATE_HOME="$TMP/xdg-state"
+export AGENT_KIT_CONFIG_HOME="$TMP/kit-config" PASEO_HOME="$TMP/paseo"
 export PATH="$TMP/bin:$PATH" STATE="$TMP" HEAVY_STATE_DIR="$TMP/heavy-state"
+export PR_WATCH_LOG_DIR="$TMP/pr-watch"
 
 python3 "$ROOT/tools/pr-watch" --help >/dev/null
 if python3 "$ROOT/tools/pr-watch" --repo owner/repo --pr x --notify agent >/dev/null 2>&1; then

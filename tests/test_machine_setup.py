@@ -9,6 +9,8 @@ import sys
 import tempfile
 import tomllib
 import unittest
+
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import machine_setup
@@ -35,7 +37,7 @@ CLAUDE_ENV = {
 }
 
 
-class MachineSetupTests(unittest.TestCase):
+class MachineSetupTests(IsolatedTestCase):
     def setUp(self):
         scratch = self.enterContext(tempfile.TemporaryDirectory())
         self.base = Path(scratch).resolve()

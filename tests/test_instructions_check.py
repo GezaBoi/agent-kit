@@ -1,12 +1,12 @@
 import json
 import shutil
 import subprocess
-import unittest
+from test_isolation import IsolatedTestCase
 
 from test_instructions import CONFIG, KIT, InstructionsFixture
 
 
-class InstructionCheckTests(InstructionsFixture, unittest.TestCase):
+class InstructionCheckTests(InstructionsFixture, IsolatedTestCase):
     def check_layout(self, *, ok=True):
         result = self.cli('check', '--root', str(self.repo), '--json', cwd=self.base)
         report = json.loads(result.stdout)

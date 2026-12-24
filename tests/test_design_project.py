@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import unittest
+from test_isolation import IsolatedTestCase
 
 from generate import validate_overlay
 from tools.machine import impeccable_policy
@@ -17,7 +17,7 @@ PROMPT = 'Enable Impeccable design review for this project?'
 OWNER = 'Project decision maker'
 
 
-class DesignProjectTests(unittest.TestCase):
+class DesignProjectTests(IsolatedTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

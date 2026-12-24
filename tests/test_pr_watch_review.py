@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from test_pr_watch import watch
@@ -16,7 +16,7 @@ FIXTURES = Path(__file__).parent / 'fixtures/pr-watch'
 LOGIN = 'chatgpt-codex-connector[bot]'
 
 
-class ReviewRegressionTests(unittest.TestCase):
+class ReviewRegressionTests(IsolatedTestCase):
     def setUp(self):
         self.case = json.loads((FIXTURES / 'project-a-205.json').read_text())
         self.case['review_wait'] = '1s'

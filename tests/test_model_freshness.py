@@ -7,14 +7,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 from types import SimpleNamespace
-import unittest
+from test_isolation import IsolatedTestCase
 from unittest.mock import patch
 
 from tools import board_store, machine_setup, model_freshness as freshness, model_schedule
 from tools.setup_agent import BuiltinSteps
 
 
-class ModelFreshnessTests(unittest.TestCase):
+class ModelFreshnessTests(IsolatedTestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, {
