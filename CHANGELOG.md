@@ -2,6 +2,7 @@
 
 - Put the decision summary, choice consequences and supporting links in the inline Work Board walkthrough card. Keep `/o` chat replies short.
 - Isolate Python and Work Board tests from the live Paseo daemon. Completion notices honor `XDG_STATE_HOME` when `HEAVY_STATE_DIR` is unset.
+- Finish checking long chat histories in the background so new Work Board questions appear inline without another agent turn.
 
 # 0.9.27
 
