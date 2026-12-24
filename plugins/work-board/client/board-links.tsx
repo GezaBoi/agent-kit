@@ -51,6 +51,16 @@ export function BoardText({ text, ...props }: BoardTextProps & { text: string; t
   return <SelectableLinks {...props} parts={parseBoardLinks(text)} />;
 }
 
+export function BoardSupportingLinks({ text, target, exclude }: { text: string[]; target: FileTarget; exclude: (string | undefined)[] }) {
+  const links = new Map<string, BoardLinkPart>();
+  for (const part of text.flatMap(parseBoardLinks)) {
+    const destination = part.href ?? part.path;
+    if (destination && !exclude.includes(destination) && !links.has(destination)) links.set(destination, part);
+  }
+  return [...links].map(([destination, part]) =>
+    <SelectableLinks key={destination} parts={[part]} target={target} />);
+}
+
 export function PreviewBoardLink({ label, url }: { label: string; url: string }) {
   const part = webDestination(label, url);
   if (!part.href) return null;
@@ -84,24 +94,27 @@ function CopyLink({ href, label, showLabel }: { href: string; label: string; sho
     }} />;
 }
 
-export function Choice({ text, index, target, press, disabled, radio, selected, recommended, consequence, androidTouchTarget }: {
+export function Choice({ text, index, target, press, disabled, radio, selected, recommended, consequence, walkthroughNote, androidTouchTarget }: {
   text: string; index?: number; target?: FileTarget | null; press: () => void;
-  disabled?: boolean; radio?: boolean; selected?: boolean; recommended?: boolean; consequence?: string; androidTouchTarget?: boolean;
+  disabled?: boolean; radio?: boolean; selected?: boolean; recommended?: boolean; consequence?: string; walkthroughNote?: string;
+  androidTouchTarget?: boolean;
 }) {
   const prefix = index === undefined ? "" : `${index + 1}. `;
   const label = prefix + boardLinkLabels(text);
   const badge = recommended ? "Recommended" : undefined;
   const note = consequence ? boardLinkLabels(consequence) : undefined;
+  const description = [note, walkthroughNote].filter(Boolean).join("\n");
   const hasLinks = (value: string) => parseBoardLinks(value).some(({ path, href }) => href || (path && target));
   if (!hasLinks(text) && !(consequence && hasLinks(consequence))) {
     return <Button label={label} press={press} disabled={disabled} radio={radio} selected={selected}
-      badge={badge} note={note} androidTouchTarget={androidTouchTarget} selectable />;
+      badge={badge} note={description || undefined} androidTouchTarget={androidTouchTarget} selectable />;
   }
   const picking = radio || selected !== undefined;
   return <View style={styles.stack}>
     <BoardText prefix={prefix} text={text} target={target} />
     {consequence && <BoardText tone="muted" text={consequence} target={target} />}
-    <Button label={picking ? (selected ? "Selected" : "Select") : "Answer"} accessibilityLabel={[`${picking ? "Select" : "Answer"} ${label}`, badge, note].filter(Boolean).join(", ")}
+    {walkthroughNote && <Copy tone="muted" selectable>{walkthroughNote}</Copy>}
+    <Button label={picking ? (selected ? "Selected" : "Select") : "Answer"} accessibilityLabel={[`${picking ? "Select" : "Answer"} ${label}`, badge, description].filter(Boolean).join(", ")}
       press={press} disabled={disabled} radio={radio} selected={selected} badge={badge} note={note} androidTouchTarget={androidTouchTarget} />
   </View>;
 }

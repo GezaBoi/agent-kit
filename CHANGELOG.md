@@ -1,3 +1,7 @@
+# Unreleased
+
+- Put the decision summary, choice consequences and supporting links in the inline Work Board walkthrough card. Keep `/o` chat replies short.
+
 # 0.9.27
 
 - Keep the Work Board server copy up to date when a busy Mac misses a local change notification.

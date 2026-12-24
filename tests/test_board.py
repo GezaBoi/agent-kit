@@ -47,8 +47,9 @@ fi
 case "$2" in
   lead|lead-full)
     [ -z "${BOARD_TEST_PROBE_FAILURE:-}" ] && [ -z "${PASEO_HOST:-}" ] || exit 99
-    printf '{"Id":"lead-full","Provider":"codex","Status":"idle","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "$BOARD_TEST_AGENT_CWD" ;;
-  project-orchestrator) printf '{"Id":"project-orchestrator","Provider":"claude","Cwd":"%s"}' "${BOARD_TEST_ORCHESTRATOR_CWD:-$BOARD_TEST_AGENT_CWD}" ;;
+    printf '{"Id":"lead-full","Provider":"%s","Status":"idle","Cwd":"%s","ParentAgentId":"project-orchestrator","Labels":{"role":"Lead","deliverable":"work","project":"wrong"}}' "${BOARD_TEST_ASKER_PROVIDER:-codex}" "$BOARD_TEST_AGENT_CWD" ;;
+  project-orchestrator)
+    printf '{"Id":"project-orchestrator","Provider":"%s","Cwd":"%s"}' "${BOARD_TEST_ORCHESTRATOR_PROVIDER:-claude}" "${BOARD_TEST_ORCHESTRATOR_CWD:-$BOARD_TEST_AGENT_CWD}" ;;
   reviewer|reviewer-full) printf '{"Id":"reviewer-full","Cwd":"%s","Labels":{"role":"Reviewer","deliverable":"work"}}' "${BOARD_TEST_WATCHER_CWD:-}" ;;
   slow) sleep 5 ;;
   malformed) printf 'not json' ;;

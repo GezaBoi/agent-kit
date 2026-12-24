@@ -16,6 +16,11 @@ export function answerDraftKey(host: string, item: BoardItem, question: Question
   return JSON.stringify([host, item.repository_key, item.deliverable, answerVersion(question, item.owner_wait)]);
 }
 
+export function walkthroughOptionNote(question: Question, index: number, optionNotes?: NonNullable<Question["context"]>["optionNotes"]) {
+  const note = optionNotes?.find(({ optionId }) => optionId === question.choices[index])?.note;
+  return note?.trim() && note !== question.choice_details?.[index]?.consequence ? note : undefined;
+}
+
 export function answerControls(
   question: Question,
   wait: BoardItem["owner_wait"],

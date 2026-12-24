@@ -1,5 +1,6 @@
 """Exercise the published Board contract through the public runner."""
 import json
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -99,6 +100,77 @@ class BoardSchemaTest(test_board.BoardTest):
         self.assertNotIn('context', self.board('show', 'work')['item']['questions'][0])
         exported = json.loads(self.run_cmd(test_board.CLI, 'board', 'export').stdout)
         self.assertEqual(exported['items']['work']['questions'][0]['context']['questionRevision'], revision)
+
+    def test_project_orchestrator_publishes_context_without_changing_the_question(self):
+        self.env.pop('PASEO_HOST', None)
+        context = {'summary': 'Scope and timing for the pilot.',
+                   'optionNotes': [{'optionId': 'Pilot  only', 'note': 'Start Monday with six accounts.'}]}
+        for asker, publisher in (('claude', 'claude'), ('codex', 'codex'), ('claude', 'codex'), ('codex', 'claude')):
+            with self.subTest(asker=asker, publisher=publisher):
+                deliverable = f'{asker}-{publisher}'
+                env = {**self.env, 'PASEO_HOME': str(self.base/deliverable),
+                       'BOARD_TEST_ASKER_PROVIDER': asker, 'BOARD_TEST_ORCHESTRATOR_PROVIDER': publisher}
+                agents = Path(env['PASEO_HOME'])/'agents'/publisher
+                agents.mkdir(parents=True)
+                (agents/'project-orchestrator.json').write_text(json.dumps({
+                    'id': 'project-orchestrator', 'provider': publisher, 'cwd': str(self.repo),
+                    'labels': {'role': 'Orchestrator'},
+                }))
+                self.board('add', 'Pilot rollout', '--deliverable', deliverable, env=env)
+                asked = self.board('ask', deliverable, 'How should we open the pilot?',
+                                   '--choice', 'Pilot  only', '--choice', 'Wait for checks', '--with-owner',
+                                   '--choice-requires-note', '2', env=env)
+                question = asked['question']
+                publisher_env = {**env, 'PASEO_AGENT_ID': 'project-orchestrator'}
+                updated = self.board('question-context', deliverable, question['id'],
+                                     '--if-updated-at', asked['item']['updated_at'],
+                                     input=json.dumps(context), env=publisher_env)
+                enriched = updated['question']
+                published = enriched['context']
+                self.assertEqual({key: value for key, value in enriched.items() if key != 'context'}, question)
+                self.assertEqual(published['optionNotes'], context['optionNotes'])
+                self.assertEqual(published['publishedBy'], {'kind': 'agent', 'id': 'project-orchestrator'})
+                self.assertEqual(published['contextRevision'], 1)
+
+    def test_delegated_question_context_rejects_foreign_remote_and_stale_publication(self):
+        self.env.pop('PASEO_HOST', None)
+        agents = Path(self.env['PASEO_HOME'])/'agents'/'claude'
+        agents.mkdir(parents=True)
+        actor = agents/'project-orchestrator.json'
+        actor.write_text(json.dumps({'id': 'project-orchestrator', 'labels': {'role': 'Orchestrator'}}))
+        env = {**self.env, 'PASEO_AGENT_ID': 'project-orchestrator'}
+        self.board('add', 'Pilot rollout', '--deliverable', 'work')
+        asked = self.board('ask', 'work', 'Open the pilot?', '--choice', 'Yes', '--choice', 'Wait', '--with-owner')
+        command = ('question-context', 'work', asked['question']['id'])
+        guarded = (*command, '--if-updated-at', asked['item']['updated_at'])
+        payload = json.dumps({'summary': 'Scope and timing for the pilot.'})
+        path = self.state_file()
+        before = path.read_bytes()
+        for blocked in (
+            {**env, 'PASEO_HOST': 'another-host.invalid:6767'},
+            {**env, 'BOARD_TEST_ORCHESTRATOR_CWD': str(self.make_repo('other'))},
+            {**env, 'PASEO_HOME': str(self.base/'missing-local-record')},
+        ):
+            error = self.rejected(*guarded, input=payload, env=blocked)
+            self.assertIn('verified local project Orchestrator', error)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertIn('--if-updated-at', self.rejected(*command, input=payload, env=env))
+        self.assertEqual(path.read_bytes(), before)
+        actor.write_text(json.dumps({'id': 'project-orchestrator', 'labels': {'role': 'Lead'}}))
+        self.assertIn('verified local project Orchestrator', self.rejected(*guarded, input=payload, env=env))
+        self.assertEqual(path.read_bytes(), before)
+        actor.write_text(json.dumps({'id': 'project-orchestrator', 'labels': {'role': 'Orchestrator'}}))
+        self.board('next', 'work', '--next', 'Verify the pilot date')
+        self.assertIn('deliverable changed', self.rejected(*guarded, input=payload, env=env))
+        current = self.board('show', 'work')['item']
+        self.board(*command, '--if-updated-at', current['updated_at'], input=payload, env=env)
+        saved = json.loads(path.read_text())
+        saved['items']['work']['questions'][0]['text'] = 'Open the pilot on Monday?'
+        path.write_text(json.dumps(saved))
+        self.assertNotIn('context', self.board('show', 'work')['item']['questions'][0])
+        answered = self.board('answer', 'work', asked['question']['id'], '--text', 'Yes', '--by', 'Alex')['item']
+        error = self.rejected(*command, '--if-updated-at', answered['updated_at'], input=payload, env=env)
+        self.assertIn('active owner question', error)
 
     def test_feedback_pins_retain_normalized_positions_and_html_screen_context(self):
         path = test_board.ROOT / 'schemas' / 'work-board.schema.json'
